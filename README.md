@@ -245,6 +245,37 @@ for msg in client.stream_signals("app", mode="each"):
     print(msg.event, msg.data)
 ```
 
+## HTTP Prefix Scan Formats
+
+`POST /v2/scan/prefix` accepts an optional `projection` field on the existing
+request. The default response uses JSON byte arrays. Unrecognized projection
+values fall back to the default response, which omits the `projection` field.
+
+| `projection` | Response records |
+| --- | --- |
+| `records-base64/1` | `key` and `value` as standard padded base64 strings, plus the original `meta` object |
+| `keys-base64/1` | Only `key` as a standard padded base64 string |
+
+Both opt-in responses echo `projection` and encode a non-null `next_cursor` as
+standard padded base64. Pass that string directly as `after_key_b64` to continue.
+`snapshot_seq`, `truncated`, authorization, ordering, limits, and the stored-byte
+budget follow the default scan semantics. Projection changes wire bytes; the
+storage scan still reads and validates the values. If a subsequent point read
+supplies evidence, verify it against the expected edition and proof budget.
+
+The loopback benchmark runs a fresh resident on an ephemeral port and compares
+100 warmed, interleaved pairs for each opt-in format. The key-only comparison
+includes an exact point read and verifies the selected proof's digest and edition.
+
+```bash
+cargo build --locked --bin membus
+python examples/prefix_scan_bench.py --binary target/debug/membus --state-dir <NEW_DIR> --check
+```
+
+Use `--fixture` with a saved legacy page of 32 native `records/` heads and
+`--expected-cut` with the SHA-256 of its ordered `(id, sha256)` pairs to replay a
+pinned cohort. On Windows, pass the binary path ending in `.exe`.
+
 ## Longitudinal Architecture & Semantic Profiling
 
 Membus tracks architectural health (zero circular dependency clusters, bounded function size and

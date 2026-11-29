@@ -5,7 +5,9 @@ use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::Json;
-use serde::Deserialize;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::storage::contract::StorageEngine;
@@ -22,7 +24,8 @@ use crate::transport::write_coord::{
 use crate::types::encode_sha256_hex;
 use crate::types::{
     Ack, AuthMode, ExpectedVersion, IdempotencyContext, IndexMutations, IndexedMutation,
-    LeaseGuard, MembusError, Permission, ScanOptions, ScanPage, SearchLogOp, VersionGuard,
+    LeaseGuard, MembusError, Permission, RecordMeta, ScanOptions, ScanPage, SearchLogOp,
+    StoredRecord, VersionGuard,
 };
 
 fn lookup_commit_ts_ms(storage: &dyn StorageEngine, seq: u64) -> Option<u64> {
@@ -436,13 +439,52 @@ pub(super) struct HttpScanPrefixReq {
     after_key_b64: Option<String>,
     limit: Option<usize>,
     max_bytes: Option<usize>,
+    projection: Option<serde_json::Value>,
+}
+
+#[derive(Serialize)]
+struct HttpPrefixPage<T> {
+    projection: &'static str,
+    records: Vec<T>,
+    next_cursor: Option<String>,
+    truncated: bool,
+    snapshot_seq: u64,
+}
+
+impl<T: Serialize> HttpPrefixPage<T> {
+    fn response(
+        page: ScanPage,
+        projection: &'static str,
+        encode: impl Fn(StoredRecord) -> T,
+    ) -> AxumResponse {
+        Json(Self {
+            projection,
+            records: page.records.into_iter().map(encode).collect(),
+            next_cursor: page.next_cursor.map(|cursor| STANDARD.encode(cursor)),
+            truncated: page.truncated,
+            snapshot_seq: page.snapshot_seq,
+        })
+        .into_response()
+    }
+}
+
+#[derive(Serialize)]
+struct HttpPrefixKey {
+    key: String,
+}
+
+#[derive(Serialize)]
+struct HttpPrefixRecord {
+    key: String,
+    value: String,
+    meta: RecordMeta,
 }
 
 pub(super) async fn handle_scan_prefix(
     State(state): State<HttpState>,
     headers: HeaderMap,
     Json(req): Json<HttpScanPrefixReq>,
-) -> Result<Json<ScanPage>, HttpError> {
+) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
     let prefix = decode_bytes_field(req.prefix_utf8, req.prefix_b64, "prefix")?;
     state.ctx.auth.authorize(
@@ -463,7 +505,23 @@ pub(super) async fn handle_scan_prefix(
         storage.scan_prefix(&snap, &req.namespace, &prefix, &options)
     })
     .await?;
-    Ok(Json(page))
+    // Project the completed storage page so all formats share its membership and cursor.
+    let response = match req.projection.as_ref().and_then(serde_json::Value::as_str) {
+        Some("keys-base64/1") => {
+            HttpPrefixPage::response(page, "keys-base64/1", |record| HttpPrefixKey {
+                key: STANDARD.encode(record.key),
+            })
+        }
+        Some("records-base64/1") => {
+            HttpPrefixPage::response(page, "records-base64/1", |record| HttpPrefixRecord {
+                key: STANDARD.encode(record.key),
+                value: STANDARD.encode(record.value),
+                meta: record.meta,
+            })
+        }
+        _ => Json(page).into_response(),
+    };
+    Ok(response)
 }
 
 #[derive(Deserialize)]

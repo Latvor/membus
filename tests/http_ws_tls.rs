@@ -2,6 +2,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Empty, Full};
@@ -10,9 +12,10 @@ use hyper::{Method, Request, StatusCode, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use membus::cli::{parse_args, Command};
 use membus::{
-    Ack, Client, Endpoint, MembusServer, RocksDbStorage, SearchConfig, SearchEngine, ServerConfig,
-    SignalBroker, SignalConfig, SignalPublisher, SignalRing, StorageConfig, StorageEngine,
-    TlsClientConfig, TlsServerConfig,
+    Ack, AclGrant, AuthConfig, Client, Endpoint, ExpectedVersion, MembusServer, Permission,
+    Principal, RocksDbStorage, ScanPage, SearchConfig, SearchEngine, ServerConfig, SignalBroker,
+    SignalConfig, SignalPublisher, SignalRing, StorageConfig, StorageEngine, TlsClientConfig,
+    TlsServerConfig, TokenBinding,
 };
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -70,6 +73,16 @@ async fn http1_json(
     path: &str,
     body: Option<serde_json::Value>,
 ) -> (StatusCode, Bytes) {
+    http1_json_with_bearer(addr, method, path, body, None).await
+}
+
+async fn http1_json_with_bearer(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+    bearer: Option<&str>,
+) -> (StatusCode, Bytes) {
     let stream = TcpStream::connect(addr).await.expect("connect");
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -82,6 +95,9 @@ async fn http1_json(
         .method(method)
         .uri(path)
         .header("host", addr.to_string());
+    if let Some(bearer) = bearer {
+        builder = builder.header("authorization", format!("Bearer {bearer}"));
+    }
     let req = if let Some(val) = body {
         builder = builder.header(CONTENT_TYPE, "application/json");
         builder
@@ -89,12 +105,21 @@ async fn http1_json(
             .expect("req")
     } else {
         builder
-            .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
+            .body(
+                Empty::<Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
             .expect("req")
     };
     let resp = sender.send_request(req).await.expect("send");
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.expect("collect").to_bytes();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
     (status, bytes)
 }
 
@@ -121,6 +146,150 @@ async fn http1_raw(
     let status = resp.status();
     let bytes = resp.into_body().collect().await.expect("collect").to_bytes();
     (status, bytes)
+}
+
+#[tokio::test]
+async fn prefix_scan_projection_preserves_pages_and_legacy_wire() {
+    use serde_json::{json, Value};
+
+    let dir = TempDir::new().unwrap();
+    let (storage, server) = build_full_server(&dir, None);
+    for (key, value) in [
+        (&b"scope/\x00"[..], (0..=255).collect::<Vec<u8>>()),
+        (&b"scope/\x80"[..], Vec::new()),
+        (&b"scope/\xff"[..], vec![0xff; 9]),
+        (&b"outside"[..], vec![1]),
+    ] {
+        storage
+            .put("pages", key, &value, Ack::Fast, ExpectedVersion::Absent)
+            .unwrap();
+    }
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected HTTP endpoint");
+    };
+
+    let scan = |body| http1_json(addr, Method::POST, "/v2/scan/prefix", Some(body));
+    let first = STANDARD.encode(b"scope/\x00");
+    for (query, keys, truncated) in [
+        (json!({"limit": 1}), vec![&b"scope/\x00"[..]], true),
+        (json!({"max_bytes": 1}), vec![&b"scope/\x00"[..]], true),
+        (
+            json!({"after_key_b64": first}),
+            vec![&b"scope/\x80"[..], &b"scope/\xff"[..]],
+            false,
+        ),
+        (
+            json!({"after_key_b64": STANDARD.encode(b"z")}),
+            vec![],
+            false,
+        ),
+    ] {
+        let mut query = query;
+        query["namespace"] = json!("pages");
+        query["prefix_b64"] = json!(STANDARD.encode(b"scope/"));
+        let (status, legacy) = scan(query.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let page: ScanPage = serde_json::from_slice(&legacy).unwrap();
+        assert_eq!(legacy, serde_json::to_vec(&page).unwrap());
+        assert_eq!(
+            page.records
+                .iter()
+                .map(|row| row.key.as_slice())
+                .collect::<Vec<_>>(),
+            keys
+        );
+        assert_eq!(page.truncated, truncated);
+        assert_eq!(
+            page.next_cursor.as_deref(),
+            truncated.then(|| *keys.last().unwrap())
+        );
+
+        for unrecognized in [Value::Null, json!("keys-base64/2"), json!(["opaque"])] {
+            query["projection"] = unrecognized;
+            assert_eq!(scan(query.clone()).await, (StatusCode::OK, legacy.clone()));
+        }
+        for projection in ["keys-base64/1", "records-base64/1"] {
+            query["projection"] = json!(projection);
+            let (status, body) = scan(query.clone()).await;
+            assert_eq!(status, StatusCode::OK);
+            let expected_rows: Vec<_> = page.records.iter().map(|record| {
+                let key = STANDARD.encode(&record.key);
+                if projection == "keys-base64/1" {
+                    json!({"key": key})
+                } else {
+                    json!({"key": key, "value": STANDARD.encode(&record.value), "meta": record.meta})
+                }
+            }).collect();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({
+                    "projection": projection,
+                    "records": expected_rows,
+                    "next_cursor": page.next_cursor.as_ref().map(|cursor| STANDARD.encode(cursor)),
+                    "truncated": page.truncated,
+                    "snapshot_seq": page.snapshot_seq,
+                })
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn prefix_scan_projection_enforces_the_same_read_scope() {
+    let dir = TempDir::new().unwrap();
+    let (storage, server) = build_full_server(&dir, None);
+    for key in [b"scope/ok".as_slice(), b"private/hidden".as_slice()] {
+        storage
+            .put(
+                "pages",
+                key,
+                b"evidence",
+                Ack::Fast,
+                ExpectedVersion::Absent,
+            )
+            .unwrap();
+    }
+    let reader = "tok-prefix-reader";
+    let server = server.with_auth(AuthConfig::enforced(vec![TokenBinding {
+        token: reader.to_owned(),
+        principal: Principal {
+            id: "prefix-reader".to_owned(),
+            grants: vec![AclGrant {
+                namespace_pattern: "pages".to_owned(),
+                key_prefix: b"scope/".to_vec(),
+                permissions: vec![Permission::Read],
+            }],
+        },
+    }]));
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected HTTP endpoint");
+    };
+    for projection in [None, Some("keys-base64/1"), Some("records-base64/1")] {
+        for (namespace, prefix, token, expected) in [
+            ("pages", "scope/", Some(reader), StatusCode::OK),
+            ("pages", "", Some(reader), StatusCode::UNAUTHORIZED),
+            ("pages", "private/", Some(reader), StatusCode::UNAUTHORIZED),
+            ("another", "scope/", Some(reader), StatusCode::UNAUTHORIZED),
+            ("pages", "scope/", None, StatusCode::UNAUTHORIZED),
+        ] {
+            let (status, body) = http1_json_with_bearer(addr, Method::POST, "/v2/scan/prefix", Some(
+                serde_json::json!({"namespace": namespace, "prefix_utf8": prefix, "projection": projection})
+            ), token).await;
+            assert_eq!(status, expected);
+            if status == StatusCode::OK {
+                let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(page["records"].as_array().unwrap().len(), 1);
+            }
+        }
+    }
 }
 
 #[tokio::test]
