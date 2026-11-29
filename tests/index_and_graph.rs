@@ -964,3 +964,113 @@ fn graph_posting_candidates_match_an_edition_bound_canonical_sweep() {
         .map(|hit| &hit.owner_key)
         .eq(expected.iter()));
 }
+
+#[test]
+fn graph_posting_continuation_keeps_owner_editions_on_its_pinned_snapshot() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage = open_storage(&dir);
+    let indexes = |destination: &[u8]| IndexMutations {
+        ordered: Vec::new(),
+        edges: vec![GraphEdgeEntry {
+            index_id: "catalog".to_owned(),
+            src_id: b"document".to_vec(),
+            rel_label: b"mentions".to_vec(),
+            dst_id: destination.to_vec(),
+            meta: Vec::new(),
+        }],
+    };
+    let write = |key: &[u8], value: &[u8], destination: &[u8], expected| {
+        storage
+            .put_indexed(
+                "records",
+                key,
+                value,
+                Ack::Flush,
+                expected,
+                Some(&indexes(destination)),
+                None,
+            )
+            .expect("write indexed head")
+            .versions[0]
+    };
+    write(b"a", b"original a", b"shared", ExpectedVersion::Absent);
+    let version_b = write(b"b", b"original b", b"shared", ExpectedVersion::Absent);
+    let version_c = write(b"c", b"original c", b"shared", ExpectedVersion::Absent);
+
+    let pinned = storage.open_snapshot().expect("initial snapshot");
+    let mut options = GraphPostingQueryOptions {
+        neighbors: NeighborQueryOptions {
+            direction: GraphDirection::In,
+            limit: 1,
+            ..NeighborQueryOptions::default()
+        },
+        ..GraphPostingQueryOptions::default()
+    };
+    let first = storage
+        .query_graph_postings(&pinned, "records", "catalog", b"shared", &options)
+        .expect("first page");
+    assert!(first.truncated);
+    assert_eq!(first.postings[0].owner_key, b"a");
+    let continuation = first.next_cursor.expect("continuation");
+
+    let new_version = write(
+        b"b",
+        b"updated b",
+        b"moved",
+        ExpectedVersion::Version(version_b),
+    );
+    storage
+        .remove_indexed(
+            "records",
+            b"c",
+            Ack::Flush,
+            ExpectedVersion::Version(version_c),
+            None,
+        )
+        .expect("remove indexed head");
+
+    options.neighbors.after_cursor = Some(continuation);
+    for (key, value, version) in [
+        (b"b", b"original b", version_b),
+        (b"c", b"original c", version_c),
+    ] {
+        let page = storage
+            .query_graph_postings(&pinned, "records", "catalog", b"shared", &options)
+            .expect("pinned continuation");
+        assert_eq!(page.snapshot_seq, first.snapshot_seq);
+        let [posting] = page.postings.as_slice() else {
+            panic!("expected one posting");
+        };
+        assert_eq!(posting.owner_key, key);
+        let owner = storage
+            .get_in_snapshot(&pinned, "records", &posting.owner_key)
+            .expect("read pinned owner")
+            .expect("pinned owner exists");
+        assert_eq!(owner.value, value);
+        assert_eq!(owner.meta.version, version);
+        options.neighbors.after_cursor = page.next_cursor;
+    }
+    assert!(options.neighbors.after_cursor.is_none());
+
+    let fresh = storage.open_snapshot().expect("fresh snapshot");
+    let shared = storage
+        .query_graph_postings(&fresh, "records", "catalog", b"shared", &options)
+        .expect("fresh original bucket");
+    assert!(!shared.truncated);
+    assert_eq!(shared.postings[0].owner_key, b"a");
+    let moved = storage
+        .query_graph_postings(&fresh, "records", "catalog", b"moved", &options)
+        .expect("fresh moved bucket");
+    assert!(!moved.truncated);
+    assert_eq!(moved.postings[0].owner_key, b"b");
+    let owner = storage
+        .get_in_snapshot(&fresh, "records", &moved.postings[0].owner_key)
+        .expect("read moved owner")
+        .expect("moved owner exists");
+    assert_eq!(owner.value, b"updated b");
+    assert_eq!(owner.meta.version, new_version);
+    assert!(storage
+        .get_in_snapshot(&fresh, "records", b"c")
+        .unwrap()
+        .is_none());
+}
