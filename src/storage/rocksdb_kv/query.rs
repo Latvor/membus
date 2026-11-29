@@ -6,8 +6,8 @@ use rocksdb::{Direction, IteratorMode, ReadOptions};
 use crate::index::{
     decode_edge_suffix, decode_ordered_suffix, encode_edge_seek_prefix, encode_index_prefix,
     encode_order_preserving_prefix, validate_bfs_options, validate_index_id, BfsOptions,
-    NeighborQueryOptions, OrderedKeyFilter, OrderedQueryOptions, EDGE_DIR_FORWARD,
-    EDGE_DIR_REVERSE,
+    GraphPostingQueryOptions, NeighborQueryOptions, OrderedKeyFilter, OrderedQueryOptions,
+    EDGE_DIR_FORWARD, EDGE_DIR_REVERSE,
 };
 use crate::storage::codec::{decode_kv_key, decode_record, encode_kv_key, next_key_after};
 use crate::storage::constants::{CF_IDX_EDGE, CF_IDX_ORD, CF_KV};
@@ -15,8 +15,9 @@ use crate::storage::rocksdb_kv::helpers::{map_rocksdb_err, validate_scan_options
 use crate::storage::rocksdb_kv::state::RocksDbStorage;
 use crate::storage::snapshot::OwnedSnapshot;
 use crate::types::{
-    validate_key, validate_namespace, BfsResult, GraphDirection, GraphEdgeRecord, MembusError,
-    NeighborPage, OrderedIndexHit, OrderedIndexPage, ScanOptions, ScanPage, StoredRecord,
+    validate_key, validate_namespace, BfsResult, GraphDirection, GraphEdgeRecord, GraphPosting,
+    GraphPostingPage, MembusError, NeighborPage, OrderedIndexHit, OrderedIndexPage, ScanOptions,
+    ScanPage, StoredRecord,
 };
 
 impl RocksDbStorage {
@@ -351,6 +352,52 @@ impl RocksDbStorage {
         node_id: &[u8],
         options: &NeighborQueryOptions,
     ) -> Result<NeighborPage, MembusError> {
+        let page =
+            self.scan_graph_postings(snapshot, namespace, index_id, node_id, options, usize::MAX)?;
+        Ok(NeighborPage {
+            edges: page
+                .postings
+                .into_iter()
+                .map(|posting| posting.edge)
+                .collect(),
+            next_cursor: page.next_cursor,
+            truncated: page.truncated,
+            snapshot_seq: page.snapshot_seq,
+        })
+    }
+
+    pub(crate) fn query_graph_postings_impl(
+        &self,
+        snapshot: &OwnedSnapshot,
+        namespace: &str,
+        index_id: &str,
+        node_id: &[u8],
+        options: &GraphPostingQueryOptions,
+    ) -> Result<GraphPostingPage, MembusError> {
+        if options.max_bytes == 0 {
+            return Err(MembusError::InvalidArgument(
+                "graph posting max_bytes must be > 0".to_owned(),
+            ));
+        }
+        self.scan_graph_postings(
+            snapshot,
+            namespace,
+            index_id,
+            node_id,
+            &options.neighbors,
+            options.max_bytes,
+        )
+    }
+
+    fn scan_graph_postings(
+        &self,
+        snapshot: &OwnedSnapshot,
+        namespace: &str,
+        index_id: &str,
+        node_id: &[u8],
+        options: &NeighborQueryOptions,
+        max_bytes: usize,
+    ) -> Result<GraphPostingPage, MembusError> {
         self.verify_snapshot_owner(snapshot)?;
         validate_namespace(namespace)?;
         validate_index_id(index_id)?;
@@ -376,7 +423,8 @@ impl RocksDbStorage {
 
         let idx_edge_cf = self.cf(CF_IDX_EDGE)?;
         let ns_idx_prefix = encode_index_prefix(namespace, index_id);
-        let mut edges = Vec::new();
+        let mut postings = Vec::new();
+        let mut posting_bytes = 0;
         let mut last_cursor: Option<Vec<u8>> = None;
         let mut truncated = false;
 
@@ -416,12 +464,24 @@ impl RocksDbStorage {
                 if !raw_k.starts_with(&seek_prefix) {
                     break;
                 }
-                if edges.len() >= options.limit {
+                if postings.len() >= options.limit {
                     truncated = true;
                     break 'dir_loop;
                 }
                 let suffix = &raw_k[dir_base_len..];
-                let (first, rel_label, second, _owner_pk) = decode_edge_suffix(suffix)?;
+                let (first, rel_label, second, owner_key) = decode_edge_suffix(suffix)?;
+                let bytes =
+                    first.len() + rel_label.len() + second.len() + owner_key.len() + raw_v.len();
+                if bytes > max_bytes - posting_bytes {
+                    if postings.is_empty() {
+                        return Err(MembusError::InvalidArgument(format!(
+                            "graph posting requires {bytes} bytes, max_bytes is {max_bytes}"
+                        )));
+                    }
+                    truncated = true;
+                    break 'dir_loop;
+                }
+                posting_bytes += bytes;
                 let (src_id, dst_id, direction) = if dir_tag == EDGE_DIR_FORWARD {
                     (first, second, GraphDirection::Out)
                 } else {
@@ -431,21 +491,25 @@ impl RocksDbStorage {
                 cursor.push(dir_tag);
                 cursor.extend_from_slice(suffix);
                 last_cursor = Some(cursor);
-                edges.push(GraphEdgeRecord {
-                    src_id,
-                    rel_label,
-                    dst_id,
-                    direction,
-                    meta: raw_v.to_vec(),
+                postings.push(GraphPosting {
+                    owner_key,
+                    edge: GraphEdgeRecord {
+                        src_id,
+                        rel_label,
+                        dst_id,
+                        direction,
+                        meta: raw_v.into_vec(),
+                    },
                 });
             }
         }
 
-        Ok(NeighborPage {
-            edges,
+        Ok(GraphPostingPage {
+            postings,
             next_cursor: if truncated { last_cursor } else { None },
             truncated,
             snapshot_seq: snapshot.snapshot_seq(),
+            posting_bytes,
         })
     }
 

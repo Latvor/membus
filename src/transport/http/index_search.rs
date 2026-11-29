@@ -4,9 +4,14 @@ use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response as AxumResponse;
 use axum::Json;
-use serde::Deserialize;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use crate::index::{BfsOptions, NeighborQueryOptions, OrderedKeyFilter, OrderedQueryOptions};
+use crate::index::{
+    BfsOptions, GraphPostingQueryOptions, NeighborQueryOptions, OrderedKeyFilter,
+    OrderedQueryOptions,
+};
 use crate::transport::helpers::run_blocking_query;
 use crate::transport::http::state::{
     authenticate_http, coordinated_commit_response, decode_bytes_field, decode_opt_bytes_field,
@@ -17,8 +22,8 @@ use crate::transport::write_coord::{
     coordinated_revoke_search_prefix,
 };
 use crate::types::{
-    Ack, BfsResult, GraphDirection, MembusError, NeighborPage, OrderedIndexPage, Permission,
-    SearchDocument, SearchPage, SearchQuery,
+    Ack, BfsResult, GraphDirection, GraphPosting, MembusError, NeighborPage, OrderedIndexPage,
+    Permission, SearchDocument, SearchPage, SearchQuery,
 };
 
 #[derive(Deserialize)]
@@ -151,6 +156,157 @@ pub(super) async fn handle_graph_neighbors(
         move || {
             let snap = storage.open_snapshot()?;
             storage.query_neighbors(&snap, &req.namespace, &req.index_id, &node_id, &options)
+        },
+    )
+    .await?;
+    Ok(Json(page))
+}
+
+const MAX_GRAPH_POSTING_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Deserialize)]
+pub(super) struct HttpGraphPostingsReq {
+    #[serde(flatten)]
+    neighbors: HttpNeighborsReq,
+    max_bytes: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct GraphPostingScope {
+    namespace: String,
+    index_id: String,
+    node_id: Vec<u8>,
+    direction: GraphDirection,
+    rel_filter: Option<Vec<u8>>,
+}
+
+#[derive(Serialize)]
+pub(super) struct HttpGraphPostingPage {
+    scope: GraphPostingScope,
+    postings: Vec<GraphPosting>,
+    next_cursor_b64: Option<String>,
+    truncated: bool,
+    snapshot_seq: u64,
+    storage_epoch: u64,
+    rocksdb_seq: u64,
+    limit: usize,
+    max_bytes: usize,
+    posting_bytes: usize,
+}
+
+pub(super) async fn handle_graph_postings(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<HttpGraphPostingsReq>,
+) -> Result<Json<HttpGraphPostingPage>, HttpError> {
+    let req_neighbors = req.neighbors;
+    let principal = authenticate_http(&state, &headers)?;
+    state.ctx.auth.authorize(
+        principal.as_ref(),
+        &req_neighbors.namespace,
+        b"",
+        Permission::Read,
+    )?;
+    let scope = GraphPostingScope {
+        namespace: req_neighbors.namespace,
+        index_id: req_neighbors.index_id,
+        node_id: decode_bytes_field(
+            req_neighbors.node_id_utf8,
+            req_neighbors.node_id_b64,
+            "node_id",
+        )?,
+        direction: req_neighbors.direction,
+        rel_filter: decode_opt_bytes_field(
+            req_neighbors.rel_filter_utf8,
+            req_neighbors.rel_filter_b64,
+            "rel_filter",
+        )?,
+    };
+    let cursor = decode_opt_bytes_field(None, req_neighbors.after_cursor_b64, "after_cursor")?;
+    let defaults = GraphPostingQueryOptions::default();
+    let limit = req_neighbors.limit.unwrap_or(defaults.neighbors.limit);
+    let max_bytes = req.max_bytes.unwrap_or(defaults.max_bytes);
+    if max_bytes > MAX_GRAPH_POSTING_BYTES {
+        return Err(MembusError::InvalidArgument(format!(
+            "graph posting max_bytes exceeds {MAX_GRAPH_POSTING_BYTES}"
+        ))
+        .into());
+    }
+
+    let storage = Arc::clone(&state.ctx.storage);
+    let page = run_blocking_query(
+        state.ctx.config.query_timeout,
+        "graph_postings",
+        move || {
+            let scope_bytes = serde_json::to_vec(&scope).map_err(|err| {
+                MembusError::Protocol(format!("encode graph posting scope: {err}"))
+            })?;
+            let scope_digest = Sha256::digest(scope_bytes);
+            let storage_epoch = storage.epoch();
+            let rocksdb_seq = storage.rocksdb_latest_sequence();
+            let snap = storage.open_snapshot()?;
+            // The published log sequence is a lower bound. Bracket snapshot creation with
+            // RocksDB's own sequence to establish an exact read cut for stateless continuation.
+            if storage.rocksdb_latest_sequence() != rocksdb_seq {
+                return Err(MembusError::TxConflict(
+                    "graph posting snapshot advanced".to_owned(),
+                ));
+            }
+            let mut cursor_prefix = Vec::with_capacity(scope_digest.len() + 16);
+            cursor_prefix.extend_from_slice(&scope_digest);
+            cursor_prefix.extend_from_slice(&storage_epoch.to_be_bytes());
+            cursor_prefix.extend_from_slice(&rocksdb_seq.to_be_bytes());
+            let after_cursor = match cursor {
+                Some(cursor) => {
+                    if cursor.len() <= cursor_prefix.len() || !cursor.starts_with(&scope_digest) {
+                        return Err(MembusError::InvalidArgument(
+                            "invalid graph posting cursor or query scope".to_owned(),
+                        ));
+                    }
+                    let suffix =
+                        cursor
+                            .strip_prefix(cursor_prefix.as_slice())
+                            .ok_or_else(|| {
+                                MembusError::TxConflict(
+                                    "graph posting cursor expired. Start a new query".to_owned(),
+                                )
+                            })?;
+                    Some(suffix.to_vec())
+                }
+                None => None,
+            };
+            let options = GraphPostingQueryOptions {
+                neighbors: NeighborQueryOptions {
+                    direction: scope.direction,
+                    rel_filter: scope.rel_filter.clone(),
+                    after_cursor,
+                    limit,
+                },
+                max_bytes,
+            };
+            let page = storage.query_graph_postings(
+                &snap,
+                &scope.namespace,
+                &scope.index_id,
+                &scope.node_id,
+                &options,
+            )?;
+            let next_cursor_b64 = page.next_cursor.map(|suffix| {
+                cursor_prefix.extend(suffix);
+                STANDARD.encode(cursor_prefix)
+            });
+            Ok(HttpGraphPostingPage {
+                scope,
+                postings: page.postings,
+                next_cursor_b64,
+                truncated: page.truncated,
+                snapshot_seq: page.snapshot_seq,
+                storage_epoch,
+                rocksdb_seq,
+                limit,
+                max_bytes,
+                posting_bytes: page.posting_bytes,
+            })
         },
     )
     .await?;

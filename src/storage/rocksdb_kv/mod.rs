@@ -19,7 +19,9 @@ use rocksdb::{
     WriteBufferManager, WriteOptions, DEFAULT_COLUMN_FAMILY_NAME,
 };
 
-use crate::index::{BfsOptions, NeighborQueryOptions, OrderedQueryOptions};
+use crate::index::{
+    BfsOptions, GraphPostingQueryOptions, NeighborQueryOptions, OrderedQueryOptions,
+};
 use crate::storage::admission::AdmissionGate;
 use crate::storage::codec::{
     decode_log_entry_delta, decode_log_seq, kv_prefix_in_domain, kv_prefix_transform,
@@ -40,11 +42,11 @@ use crate::storage::sequencer::PublishSequencer;
 use crate::storage::snapshot::{OwnedSnapshot, SnapshotAdmissionGate};
 use crate::storage::wal_sync::BackgroundWalSync;
 use crate::types::{
-    Ack, BfsResult, CommitResult, DeltaLogPage, ExpectedVersion, IdempotencyContext,
-    IndexMutations, IndexedMutation, LeaseGuard, LogScanPage, LogWatermark, MembusError,
-    MutationOp, NeighborPage, OrderedIndexPage, ReplicatedApplyResult, ReplicatedDelta,
-    ReplicationStamp, ScanOptions, ScanPage, SearchLogOp, SearchLogPage, StoredRecord,
-    VersionGuard, WalBatch, WriteMutation,
+    Ack, BfsResult, CommitResult, DeltaLogPage, ExpectedVersion, GraphPostingPage,
+    IdempotencyContext, IndexMutations, IndexedMutation, LeaseGuard, LogScanPage, LogWatermark,
+    MembusError, MutationOp, NeighborPage, OrderedIndexPage, ReplicatedApplyResult,
+    ReplicatedDelta, ReplicationStamp, ScanOptions, ScanPage, SearchLogOp, SearchLogPage,
+    StoredRecord, VersionGuard, WalBatch, WriteMutation,
 };
 
 pub use state::RocksDbStorage;
@@ -672,6 +674,17 @@ impl StorageEngine for RocksDbStorage {
         options: &NeighborQueryOptions,
     ) -> Result<NeighborPage, MembusError> {
         self.query_neighbors_impl(snapshot, namespace, index_id, node_id, options)
+    }
+
+    fn query_graph_postings(
+        &self,
+        snapshot: &OwnedSnapshot,
+        namespace: &str,
+        index_id: &str,
+        node_id: &[u8],
+        options: &GraphPostingQueryOptions,
+    ) -> Result<GraphPostingPage, MembusError> {
+        self.query_graph_postings_impl(snapshot, namespace, index_id, node_id, options)
     }
 
     fn bfs_traverse(

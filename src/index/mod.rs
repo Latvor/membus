@@ -68,6 +68,23 @@ impl Default for NeighborQueryOptions {
     }
 }
 
+/// Options for reading graph postings with their owning primary keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphPostingQueryOptions {
+    pub neighbors: NeighborQueryOptions,
+    /// Maximum combined bytes of endpoint keys, relation labels, owner keys and metadata.
+    pub max_bytes: usize,
+}
+
+impl Default for GraphPostingQueryOptions {
+    fn default() -> Self {
+        Self {
+            neighbors: NeighborQueryOptions::default(),
+            max_bytes: 1024 * 1024,
+        }
+    }
+}
+
 /// Bounded options for multi-hop graph BFS traversals strictly inside `idx_edge`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BfsOptions {

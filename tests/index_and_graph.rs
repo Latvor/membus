@@ -2,9 +2,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use membus::{
-    Ack, BfsOptions, Client, ExpectedVersion, GraphDirection, GraphEdgeEntry, IndexMutations,
+    Ack, BfsOptions, Client, ExpectedVersion, GraphDirection, GraphEdgeEntry,
+    GraphPostingQueryOptions, IndexMutations,
     IndexedMutation, MembusError, MembusServer, MutationOp, NeighborQueryOptions, NoopPublisher,
-    OrderedIndexEntry, OrderedKeyFilter, OrderedQueryOptions, RocksDbStorage, ServerConfig,
+    OrderedIndexEntry, OrderedKeyFilter, OrderedQueryOptions, RocksDbStorage, ScanOptions, ServerConfig,
     SignalBroker, SignalConfig, SignalPublisher, SignalRing, StorageConfig, StorageEngine,
     VersionGuard, WriteMutation,
 };
@@ -830,4 +831,136 @@ fn query_neighbors_rejects_invalid_and_mismatched_direction_cursors() {
         },
     );
     assert!(matches!(err_in, Err(MembusError::InvalidArgument(_))));
+}
+
+#[test]
+fn graph_posting_candidates_match_an_edition_bound_canonical_sweep() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage = open_storage(&dir);
+    let alias_bucket = |label: &str| -> &'static [u8] {
+        match label {
+            "calendar" | "schedule" => b"concept:schedule",
+            _ => b"concept:seating",
+        }
+    };
+    for i in 0..160 {
+        let key = format!("record-{i:03}").into_bytes();
+        let index_id = if i < 80 { "current" } else { "previous" };
+        let label = match i % 8 {
+            0 => "calendar",
+            4 => "schedule",
+            _ => "seating",
+        };
+        let body = serde_json::json!({
+            "edition": index_id,
+            "label": label,
+            "body": "a".repeat(512)
+        });
+        let edge = |bucket: &[u8]| GraphEdgeEntry {
+            index_id: index_id.to_owned(),
+            src_id: key.clone(),
+            rel_label: b"footprint".to_vec(),
+            dst_id: bucket.to_vec(),
+            meta: Vec::new(),
+        };
+        storage
+            .put_indexed(
+                "catalog",
+                &key,
+                &serde_json::to_vec(&body).unwrap(),
+                if i == 159 { Ack::Flush } else { Ack::Fast },
+                ExpectedVersion::Absent,
+                Some(&IndexMutations {
+                    ordered: Vec::new(),
+                    edges: vec![edge(alias_bucket(label)), edge(b"landmark:shared")],
+                }),
+                None,
+            )
+            .expect("write fixture");
+    }
+
+    let snap = storage.open_snapshot().expect("snapshot");
+    let matches = |raw: &[u8]| {
+        let body: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        body["edition"] == "current"
+            && alias_bucket(body["label"].as_str().unwrap()) == b"concept:schedule"
+    };
+    let sweep = storage
+        .scan_prefix(&snap, "catalog", b"record-", &ScanOptions::default())
+        .expect("full canonical sweep");
+    assert!(!sweep.truncated);
+    let sweep_bytes: usize = sweep.records.iter().map(|row| row.value.len()).sum();
+    let expected: Vec<_> = sweep
+        .records
+        .iter()
+        .filter(|row| matches(&row.value))
+        .map(|row| row.key.clone())
+        .collect();
+    assert_eq!(expected.len(), 20);
+
+    let mut options = GraphPostingQueryOptions {
+        neighbors: NeighborQueryOptions {
+            direction: GraphDirection::In,
+            rel_filter: Some(b"footprint".to_vec()),
+            limit: 7,
+            ..NeighborQueryOptions::default()
+        },
+        ..GraphPostingQueryOptions::default()
+    };
+    let landmark = storage
+        .query_graph_postings(&snap, "catalog", "current", b"landmark:shared", &options)
+        .expect("bounded landmark");
+    assert!(landmark.truncated);
+    assert_eq!(landmark.postings.len(), 7);
+    assert!(landmark.next_cursor.is_some());
+    let miss = storage
+        .query_graph_postings(&snap, "catalog", "current", b"concept:missing", &options)
+        .expect("missing bucket");
+    assert!(miss.postings.is_empty());
+    assert!(!miss.truncated);
+
+    let mut verified = Vec::new();
+    let mut delivered_bytes = 0;
+    loop {
+        let page = storage
+            .query_graph_postings(&snap, "catalog", "current", b"concept:schedule", &options)
+            .expect("exact bucket");
+        delivered_bytes += page.posting_bytes;
+        for hit in page.postings {
+            assert_eq!(hit.edge.direction, GraphDirection::In);
+            assert_eq!(hit.edge.dst_id, b"concept:schedule");
+            let row = storage
+                .get_in_snapshot(&snap, "catalog", &hit.owner_key)
+                .expect("canonical read")
+                .expect("posting owner");
+            delivered_bytes += row.value.len();
+            assert!(matches(&row.value));
+            assert_eq!(hit.edge.src_id, row.key);
+            verified.push(row.key);
+        }
+        options.neighbors.after_cursor = page.next_cursor;
+        if options.neighbors.after_cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(verified, expected);
+    assert!(delivered_bytes * 5 < sweep_bytes);
+    println!(
+        "verified {} of {} planted candidates, {delivered_bytes}/{sweep_bytes} payload bytes including owner reads",
+        verified.len(), expected.len()
+    );
+    drop(snap);
+    drop(storage);
+    let reopened = open_storage(&dir);
+    let snap = reopened.open_snapshot().expect("reopened snapshot");
+    options.neighbors.limit = 20;
+    let page = reopened
+        .query_graph_postings(&snap, "catalog", "current", b"concept:schedule", &options)
+        .expect("durable exact bucket");
+    assert!(!page.truncated);
+    assert!(page
+        .postings
+        .iter()
+        .map(|hit| &hit.owner_key)
+        .eq(expected.iter()));
 }

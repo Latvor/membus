@@ -84,6 +84,196 @@ async fn http1_call_with_headers(
     http1_call(addr, method, path, body, None).await
 }
 
+#[tokio::test]
+async fn graph_posting_pages_carry_scope_budget_and_guarded_head_evidence() {
+    use membus::{GraphDirection, GraphEdgeEntry, MutationOp, OrderedIndexEntry};
+    use serde_json::{json, Value};
+
+    let dir = TempDir::new().expect("tempdir");
+    let (storage, _search, server) =
+        open_test_stack(&dir, StorageConfig::default(), ServerConfig::default());
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .expect("bind HTTP");
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected HTTP");
+    };
+    let post = |path, body| http1_call(addr, Method::POST, path, Some(body), None);
+    let put = |key: &[u8], bucket: &[u8], rank, value: &[u8]| IndexedMutation {
+        mutation: WriteMutation {
+            namespace: "catalog".to_owned(),
+            key: key.to_vec(),
+            op: MutationOp::Put {
+                value: value.to_vec(),
+            },
+        },
+        indexes: Some(IndexMutations {
+            ordered: vec![OrderedIndexEntry {
+                index_id: "consolidation".to_owned(),
+                sort_key: vec![rank],
+                summary: Vec::new(),
+            }],
+            edges: vec![GraphEdgeEntry {
+                index_id: "edition-a".to_owned(),
+                src_id: b"document".to_vec(),
+                rel_label: b"footprint".to_vec(),
+                dst_id: bucket.to_vec(),
+                meta: b"m".to_vec(),
+            }],
+        }),
+        search_op: None,
+    };
+    let guard = |key: &[u8], expected| VersionGuard {
+        namespace: "catalog".to_owned(),
+        key: key.to_vec(),
+        expected,
+    };
+    let (status, _, _) = post("/v2/tx", json!({
+        "ack": Ack::Flush,
+        "guards": [guard(b"head-a", ExpectedVersion::Absent), guard(b"head-b", ExpectedVersion::Absent)],
+        "mutations": [
+            put(b"head-a", b"shared", 5, b"first"),
+            put(b"head-b", b"shared", 2, b"second")
+        ]
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    let path = "/v2/index/graph/postings";
+    // One posting is 8 + 9 + 6 + 6 + 1 bytes. The byte budget, independently of
+    // the row limit, gives two pages and preserves the distinct owners.
+    let request = json!({
+        "namespace": "catalog",
+        "index_id": "edition-a",
+        "node_id_utf8": "shared",
+        "rel_filter_utf8": "footprint",
+        "direction": "In",
+        "limit": 10,
+        "max_bytes": 30
+    });
+    let (status, _, data) = post(path, request.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let first: Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(first["scope"]["namespace"], "catalog");
+    assert_eq!(first["scope"]["index_id"], "edition-a");
+    assert_eq!(first["scope"]["direction"], "In");
+    assert_eq!(first["limit"], 10);
+    assert_eq!(first["max_bytes"], 30);
+    assert_eq!(first["posting_bytes"], 30);
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["postings"][0]["owner_key"], json!(b"head-a"));
+    assert_eq!(first["postings"][0]["edge"]["src_id"], json!(b"document"));
+    assert_eq!(first["postings"][0]["edge"]["dst_id"], json!(b"shared"));
+    let mut next = request.clone();
+    next["after_cursor_b64"] = first["next_cursor_b64"].clone();
+    let (status, _, data) = post(path, next.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let second: Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(second["storage_epoch"], first["storage_epoch"]);
+    assert_eq!(second["rocksdb_seq"], first["rocksdb_seq"]);
+    assert_eq!(second["postings"][0]["owner_key"], json!(b"head-b"));
+    assert_eq!(second["truncated"], false);
+    assert!(second["next_cursor_b64"].is_null());
+
+    for (field, value) in [
+        ("namespace", "another"),
+        ("index_id", "edition-b"),
+        ("node_id_utf8", "different"),
+        ("rel_filter_utf8", "other"),
+        ("direction", "Both"),
+    ] {
+        let mut wrong = next.clone();
+        wrong[field] = json!(value);
+        assert_eq!(post(path, wrong).await.0, StatusCode::BAD_REQUEST);
+    }
+    let mut too_small = request.clone();
+    too_small["max_bytes"] = json!(29);
+    assert_eq!(post(path, too_small).await.0, StatusCode::BAD_REQUEST);
+
+    let head = storage.get("catalog", b"head-a").unwrap().unwrap();
+    let updated = put(b"head-a", b"fresh", 1, b"changed");
+    for (version, expected_status) in [
+        (head.meta.version + 1, StatusCode::CONFLICT),
+        (head.meta.version, StatusCode::OK),
+    ] {
+        let (status, _, _) = post(
+            "/v2/tx",
+            json!({
+                "ack": Ack::Flush,
+                "guards": [guard(b"head-a", ExpectedVersion::Version(version))],
+                "mutations": [&updated]
+            }),
+        )
+        .await;
+        assert_eq!(status, expected_status);
+        if status == StatusCode::CONFLICT {
+            assert_eq!(post(path, next.clone()).await.0, StatusCode::OK);
+            assert_eq!(
+                storage.get("catalog", b"head-a").unwrap().unwrap().value,
+                b"first"
+            );
+        }
+    }
+    assert_eq!(post(path, next).await.0, StatusCode::CONFLICT);
+    let (_, _, data) = post(path, request.clone()).await;
+    let old: Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(old["postings"].as_array().unwrap().len(), 1);
+    assert_eq!(old["postings"][0]["owner_key"], json!(b"head-b"));
+    let mut forward = request.clone();
+    forward["direction"] = json!("Out");
+    forward["node_id_utf8"] = json!("document");
+    forward["max_bytes"] = json!(128);
+    let (_, _, data) = post(path, forward.clone()).await;
+    let page: Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(page["postings"][0]["edge"]["dst_id"], json!(b"fresh"));
+    assert_eq!(
+        page["postings"][0]["edge"]["direction"],
+        json!(GraphDirection::Out)
+    );
+    assert_eq!(page["postings"][1]["owner_key"], json!(b"head-b"));
+
+    let snap = storage.open_snapshot().expect("snapshot");
+    let priorities = storage
+        .query_ordered_index(
+            &snap,
+            "catalog",
+            "consolidation",
+            &OrderedQueryOptions::default(),
+        )
+        .expect("priority index");
+    assert_eq!(priorities.entries.len(), 2);
+    assert_eq!(priorities.entries[0].primary_key, b"head-a");
+    assert_eq!(priorities.entries[1].primary_key, b"head-b");
+    let current = storage
+        .get_in_snapshot(&snap, "catalog", b"head-a")
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.value, b"changed");
+    drop(snap);
+
+    let removed = WriteMutation {
+        namespace: "catalog".to_owned(),
+        key: b"head-a".to_vec(),
+        op: MutationOp::Remove,
+    };
+    let (status, _, _) = post(
+        "/v2/tx",
+        json!({
+            "ack": Ack::Flush,
+            "guards": [guard(b"head-a", ExpectedVersion::Version(current.meta.version))],
+            "mutations": [IndexedMutation { mutation: removed, indexes: None, search_op: None }]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    forward["direction"] = json!("In");
+    forward["node_id_utf8"] = json!("fresh");
+    let (_, _, data) = post(path, forward).await;
+    let deleted: Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(deleted["postings"], json!([]));
+    assert!(storage.get("catalog", b"head-a").unwrap().is_none());
+    handle.shutdown().await;
+}
+
 async fn http1_call(
     addr: SocketAddr,
     method: Method,

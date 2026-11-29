@@ -99,6 +99,23 @@ pub struct NeighborPage {
     pub snapshot_seq: u64,
 }
 
+/// An adjacency posting and the primary key that emitted it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphPosting {
+    pub owner_key: Vec<u8>,
+    pub edge: GraphEdgeRecord,
+}
+
+/// A bounded page from a graph index at the supplied storage snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphPostingPage {
+    pub postings: Vec<GraphPosting>,
+    pub next_cursor: Option<Vec<u8>>,
+    pub truncated: bool,
+    pub snapshot_seq: u64,
+    pub posting_bytes: usize,
+}
+
 /// Bounded multi-hop BFS traversal result executed strictly inside `idx_edge`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BfsResult {

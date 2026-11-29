@@ -19,8 +19,8 @@ pub use core::{
 };
 pub use index_search::{
     sanitize_score, sanitize_search_log_op, validate_search_document, BfsResult, CoordinatedCommit,
-    GraphDirection, GraphEdgeEntry, GraphEdgeRecord, IndexMutations, IndexedMutation, NeighborPage,
-    OrderedIndexEntry, OrderedIndexHit, OrderedIndexPage, SearchDocument, SearchHit, SearchLogOp,
-    SearchLogPage, SearchLogRecord, SearchMode, SearchPage, SearchQuery, SearchSyncStatus,
-    SearchVisibility,
+    GraphDirection, GraphEdgeEntry, GraphEdgeRecord, GraphPosting, GraphPostingPage,
+    IndexMutations, IndexedMutation, NeighborPage, OrderedIndexEntry, OrderedIndexHit,
+    OrderedIndexPage, SearchDocument, SearchHit, SearchLogOp, SearchLogPage, SearchLogRecord,
+    SearchMode, SearchPage, SearchQuery, SearchSyncStatus, SearchVisibility,
 };

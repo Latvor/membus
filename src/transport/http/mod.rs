@@ -38,8 +38,9 @@ use catalog::{
     handle_migration_rollback,
 };
 use index_search::{
-    handle_graph_bfs, handle_graph_neighbors, handle_ordered_query, handle_search_delete_doc,
-    handle_search_index_doc, handle_search_query, handle_search_revoke_prefix,
+    handle_graph_bfs, handle_graph_neighbors, handle_graph_postings, handle_ordered_query,
+    handle_search_delete_doc, handle_search_index_doc, handle_search_query,
+    handle_search_revoke_prefix,
 };
 use kv::{
     handle_kv_delete, handle_kv_get, handle_kv_put, handle_scan_prefix, handle_scan_range,
@@ -233,6 +234,7 @@ pub(crate) fn build_router(state: HttpState) -> Router {
         .route("/v2/scan/range", post(handle_scan_range))
         .route("/v2/index/ordered/query", post(handle_ordered_query))
         .route("/v2/index/graph/neighbors", post(handle_graph_neighbors))
+        .route("/v2/index/graph/postings", post(handle_graph_postings))
         .route("/v2/index/graph/bfs", post(handle_graph_bfs))
         .route("/v2/blobs/{ns}", put(handle_blob_put))
         .route(

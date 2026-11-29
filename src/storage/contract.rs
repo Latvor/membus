@@ -1,15 +1,18 @@
 use std::path::Path;
 use std::time::Duration;
 
-use crate::index::{BfsOptions, NeighborQueryOptions, OrderedQueryOptions};
+use crate::index::{
+    BfsOptions, GraphPostingQueryOptions, NeighborQueryOptions, OrderedQueryOptions,
+};
 use crate::storage::admission::AdmissionConfig;
 use crate::storage::snapshot::OwnedSnapshot;
 use crate::types::{
-    Ack, BfsResult, CommitResult, DeltaLogPage, ExpectedVersion, IdempotencyContext,
-    IndexMutations, IndexedMutation, LeaseGuard, LogScanPage, LogWatermark, MembusError,
-    NeighborPage, OrderedIndexPage, ReplicatedApplyResult, ReplicatedDelta, ReplicationStamp,
-    ScanOptions, ScanPage, SearchLogOp, SearchLogPage, StoredRecord, VersionGuard, WalBatch,
-    WriteMutation, DEFAULT_MAX_IDEMPOTENCY_ENTRIES, DEFAULT_MAX_VALUE_BYTES,
+    Ack, BfsResult, CommitResult, DeltaLogPage, ExpectedVersion, GraphPostingPage,
+    IdempotencyContext, IndexMutations, IndexedMutation, LeaseGuard, LogScanPage, LogWatermark,
+    MembusError, NeighborPage, OrderedIndexPage, ReplicatedApplyResult, ReplicatedDelta,
+    ReplicationStamp, ScanOptions, ScanPage, SearchLogOp, SearchLogPage, StoredRecord,
+    VersionGuard, WalBatch, WriteMutation, DEFAULT_MAX_IDEMPOTENCY_ENTRIES,
+    DEFAULT_MAX_VALUE_BYTES,
 };
 
 pub use crate::storage::publisher::{NoopPublisher, SignalPublisher};
@@ -342,6 +345,21 @@ pub trait StorageEngine: Send + Sync {
         node_id: &[u8],
         options: &NeighborQueryOptions,
     ) -> Result<NeighborPage, MembusError>;
+
+    /// Read graph postings with owner keys so callers can verify the emitting records in
+    /// the same snapshot. Keep the snapshot and query scope fixed when resuming a cursor.
+    fn query_graph_postings(
+        &self,
+        _snapshot: &OwnedSnapshot,
+        _namespace: &str,
+        _index_id: &str,
+        _node_id: &[u8],
+        _options: &GraphPostingQueryOptions,
+    ) -> Result<GraphPostingPage, MembusError> {
+        Err(MembusError::InvalidArgument(
+            "storage engine does not support graph posting queries".to_owned(),
+        ))
+    }
 
     fn bfs_traverse(
         &self,

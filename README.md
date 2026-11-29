@@ -172,6 +172,31 @@ configured, or `--allow-insecure-non-loopback` is explicitly supplied.
   (`membus_v2_client.py`) and end-to-end test suite targeting the HTTP/REST +
   SSE surface.
 
+## Bounded graph postings
+
+`POST /v2/index/graph/postings` reads one adjacency page and includes the primary
+key that emitted each posting. Use `direction: "In"` to find candidate records
+for a bucket node and `direction: "Out"` to read outgoing links. A caller can
+use an edition-specific `index_id` and emit its bucket keys and priority
+postings in the same guarded `/v2/tx` as the primary record. Verify a candidate
+against the owning record before relying on its relation.
+
+The request accepts the same node, direction, relation filter and row limit
+as `/v2/index/graph/neighbors`, plus `max_bytes` (default 1 MiB, maximum 32
+MiB). This budget counts the raw endpoint keys, relation label, owner key and
+metadata. The response reports the query scope, both requested limits and
+the actual `posting_bytes`. A wide bucket returns `truncated` and a
+`next_cursor_b64`. Send that cursor as `after_cursor_b64` with the same
+query scope. If a single posting exceeds the budget, increase `max_bytes`
+before retrying.
+
+The storage epoch and RocksDB sequence identify the page's read cut. A
+continuation from a different scope returns HTTP 400. Any intervening
+storage write can expire the cursor with HTTP 409. Start a new traversal
+after a conflict. Rust callers can hold an `OwnedSnapshot` and use
+`StorageEngine::query_graph_postings` to read and corroborate across
+multiple pages at the same cut.
+
 ## Durability Semantics
 
 - `Ack::Fast` commits with `WriteOptions::set_sync(false)`: updates land

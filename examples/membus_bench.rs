@@ -302,6 +302,8 @@ async fn bench_cross_process_signal_wake(root: &std::path::Path) {
     #[cfg(windows)]
     let pipe_name = format!(r"\\.\pipe\membus-v2-xproc-bench-{}", std::process::id());
     let mut cmd = Command::new(&server_bin);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     cmd.args([
         "serve",
         "--data-dir",

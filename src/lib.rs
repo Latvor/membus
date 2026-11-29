@@ -32,7 +32,10 @@ pub use backup::{
 };
 pub use catalog::CollectionCatalog;
 pub use client::{Client, ClientSnapshot, ClientSubscription};
-pub use index::{BfsOptions, NeighborQueryOptions, OrderedKeyFilter, OrderedQueryOptions};
+pub use index::{
+    BfsOptions, GraphPostingQueryOptions, NeighborQueryOptions, OrderedKeyFilter,
+    OrderedQueryOptions,
+};
 pub use mesh::{
     CatchupRequest, CatchupResponse, CatchupStats, DigestReply, DigestRequest, DigestResponse,
     MeshConfig, MeshDeltaEnvelope, MeshNode, MeshPeerWatermark, ReconcileReport,
@@ -55,14 +58,14 @@ pub use transport::{
 };
 pub use types::{
     sanitize_search_log_op, Ack, AclGrant, AuthMode, BfsResult, ColdRef, CollectionDescriptor,
-    CommitResult, CompatibilityMode, DeltaLogPage, ExpectedVersion, GraphDirection,
-    GraphEdgeEntry, GraphEdgeRecord, HealthStatus, IdempotencyContext, IndexKind, IndexMutations,
-    IndexSpec, IndexedMutation, LeaseGrant, LeaseGuard, LeaseInfo, LogDeltaEntry, LogMutationDelta,
-    LogScanPage, LogWatermark, MembusError, MigrationState, MutationOp, NamespaceParityDigest,
-    NeighborPage, OrderedIndexEntry, OrderedIndexHit, OrderedIndexPage, ParityDigestMode,
-    Permission, Principal, ReadMode, RecordMeta, ReplicatedApplyResult, ReplicatedDelta,
-    ReplicationStamp, RetentionPolicy, ScanOptions, ScanPage, SearchDocument, SearchHit,
-    SearchLogOp, SearchLogPage, SearchLogRecord, SearchMode, SearchPage, SearchQuery,
+    CommitResult, CompatibilityMode, DeltaLogPage, ExpectedVersion, GraphDirection, GraphEdgeEntry,
+    GraphEdgeRecord, GraphPosting, GraphPostingPage, HealthStatus, IdempotencyContext, IndexKind,
+    IndexMutations, IndexSpec, IndexedMutation, LeaseGrant, LeaseGuard, LeaseInfo, LogDeltaEntry,
+    LogMutationDelta, LogScanPage, LogWatermark, MembusError, MigrationState, MutationOp,
+    NamespaceParityDigest, NeighborPage, OrderedIndexEntry, OrderedIndexHit, OrderedIndexPage,
+    ParityDigestMode, Permission, Principal, ReadMode, RecordMeta, ReplicatedApplyResult,
+    ReplicatedDelta, ReplicationStamp, RetentionPolicy, ScanOptions, ScanPage, SearchDocument,
+    SearchHit, SearchLogOp, SearchLogPage, SearchLogRecord, SearchMode, SearchPage, SearchQuery,
     SearchSyncStatus, SearchVisibility, SignalEvent, SignalKind, SlotRole, SlotRoleState,
     StoreProfile, StoredRecord, VersionGuard, WalBatch, WriteMutation,
     DEFAULT_MAX_IDEMPOTENCY_ENTRIES, MAX_IDEMPOTENCY_KEY_BYTES,
