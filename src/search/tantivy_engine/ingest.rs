@@ -5,7 +5,8 @@ use crate::types::{
     SearchSyncStatus,
 };
 
-use super::state::{consume_fault, maybe_clear_dirty, SearchEngine};
+use super::state::SearchEngine;
+use super::worker_state::{consume_fault, maybe_clear_dirty};
 
 impl SearchEngine {
     /// Record a post-commit secondary search ingestion failure without rejecting the authoritative

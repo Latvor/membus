@@ -1,8 +1,11 @@
 mod collectors;
+mod error;
 mod ingest;
 mod query;
+mod revoke;
 mod schema;
 mod state;
+mod worker_state;
 mod writer;
 
 use std::collections::HashMap;
@@ -17,17 +20,16 @@ use crate::search::overlay::Tier0Overlay;
 use crate::storage::StorageEngine;
 use crate::types::MembusError;
 
-pub use state::{SearchConfig, SearchEngine};
+pub use state::SearchEngine;
+pub use worker_state::SearchConfig;
 
+use error::map_tantivy_err;
+use schema::{build_schema, SearchSchemaFields};
+use worker_state::WorkerState;
 use writer::{
-    apply_op_to_writer, spawn_commit_worker, CommitWorkerContext, OpStamp, OpWriteContext,
-    StagedDoc,
+    apply_op_to_writer, persist_search_checkpoint, read_search_checkpoint, spawn_commit_worker,
+    CommitWorkerContext, OpStamp, OpWriteContext, StagedDoc, LOG_REPLAY_PAGE_LIMIT,
 };
-use schema::{
-    build_schema, map_tantivy_err, persist_search_checkpoint, read_search_checkpoint,
-    SearchSchemaFields, LOG_REPLAY_PAGE_LIMIT,
-};
-use state::WorkerState;
 
 impl SearchEngine {
     /// Open or create `<state_dir>/search`, verify log horizon continuity, replay

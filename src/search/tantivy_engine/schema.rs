@@ -1,14 +1,6 @@
 use tantivy::schema::{Field, Schema, TantivyDocument, Value, INDEXED, STORED, STRING, TEXT};
 
-use crate::search::overlay::SanitizedDoc;
-use crate::search::trigram::extract_trigrams;
-use crate::storage::StorageEngine;
-use crate::types::MembusError;
-
-pub(super) const SEARCH_CHECKPOINT_META_KEY: &[u8] = b"search:checkpoint";
-pub(super) const WRITER_HEAP_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const MAX_SEARCH_LIMIT: usize = 1_000;
-pub(super) const LOG_REPLAY_PAGE_LIMIT: usize = 512;
 
 #[derive(Clone, Copy)]
 pub(super) struct SearchSchemaFields {
@@ -73,35 +65,6 @@ pub(super) struct StoredSearchDoc {
     pub(super) doc_op_idx: u32,
 }
 
-pub(super) fn build_tantivy_document(
-    sanitized: &SanitizedDoc,
-    fields: SearchSchemaFields,
-    seq: u64,
-    op_idx: u32,
-    epoch: u64,
-) -> TantivyDocument {
-    let trigrams = extract_trigrams(&[&sanitized.title, &sanitized.tags_joined, &sanitized.body]);
-
-    let mut tdoc = TantivyDocument::default();
-    tdoc.add_text(fields.doc_key, &sanitized.doc_key);
-    tdoc.add_text(fields.namespace, &sanitized.namespace);
-    tdoc.add_text(fields.doc_id, &sanitized.doc_id);
-    tdoc.add_text(fields.kind, &sanitized.kind);
-    tdoc.add_text(fields.title, &sanitized.title);
-    tdoc.add_text(fields.tags, &sanitized.tags_joined);
-    let tags_json = serde_json::to_string(&sanitized.tags).unwrap_or_else(|_| "[]".into());
-    tdoc.add_text(fields.tags_raw, &tags_json);
-    tdoc.add_text(fields.body, &sanitized.body);
-    for gram in &trigrams.grams {
-        tdoc.add_text(fields.trigrams, gram);
-    }
-    tdoc.add_u64(fields.trigram_overflow, u64::from(trigrams.overflow));
-    tdoc.add_u64(fields.doc_seq, seq);
-    tdoc.add_u64(fields.doc_op_idx, u64::from(op_idx));
-    tdoc.add_u64(fields.doc_epoch, epoch);
-    tdoc
-}
-
 pub(super) fn extract_stored_doc(
     doc: &TantivyDocument,
     fields: SearchSchemaFields,
@@ -149,36 +112,4 @@ pub(super) fn extract_stored_doc(
         doc_seq,
         doc_op_idx,
     })
-}
-
-pub(super) fn read_search_checkpoint(
-    storage: &dyn StorageEngine,
-) -> Result<Option<(u64, u64)>, MembusError> {
-    let Some(bytes) = storage.meta_get(SEARCH_CHECKPOINT_META_KEY)? else {
-        return Ok(None);
-    };
-    if bytes.len() != 16 {
-        return Err(MembusError::Corruption(format!(
-            "search checkpoint expected 16 bytes, got {}",
-            bytes.len()
-        )));
-    }
-    let epoch = u64::from_be_bytes(bytes[0..8].try_into().unwrap());
-    let seq = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
-    Ok(Some((epoch, seq)))
-}
-
-pub(super) fn persist_search_checkpoint(
-    storage: &dyn StorageEngine,
-    epoch: u64,
-    seq: u64,
-) -> Result<(), MembusError> {
-    let mut buf = [0u8; 16];
-    buf[0..8].copy_from_slice(&epoch.to_be_bytes());
-    buf[8..16].copy_from_slice(&seq.to_be_bytes());
-    storage.meta_put(SEARCH_CHECKPOINT_META_KEY, &buf, true)
-}
-
-pub(super) fn map_tantivy_err(err: tantivy::TantivyError) -> MembusError {
-    MembusError::Storage(format!("tantivy error: {err}"))
 }
