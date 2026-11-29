@@ -6,9 +6,7 @@ use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use crate::transport::helpers::{
-    authorize_index_mutations, authorize_search_op, run_blocking_query,
-};
+use crate::transport::helpers::run_blocking_query;
 use crate::transport::http::state::{
     authenticate_http, default_ack, extract_single_header, parse_role_epoch_header, HttpError,
     HttpState, HEADER_ECHO_LOOP, HEADER_ROUTE_ORIGIN, HEADER_SEARCH_SYNC,
@@ -84,15 +82,13 @@ pub(super) async fn handle_replication_apply(
         Permission::Write,
     )?;
     if let Some(idx) = &req.delta.indexes {
-        authorize_index_mutations(
-            &state.ctx.auth,
-            principal.as_ref(),
-            &req.delta.namespace,
-            idx,
-        )?;
+        state
+            .ctx
+            .auth
+            .authorize_index_mutations(principal.as_ref(), &req.delta.namespace, idx)?;
     }
     if let Some(op) = &req.delta.search_op {
-        authorize_search_op(&state.ctx.auth, principal.as_ref(), op)?;
+        state.ctx.auth.authorize_search_op(principal.as_ref(), op)?;
     }
     let role_epoch = parse_role_epoch_header(&headers)?;
     state.ctx.check_replicated_apply_allowed(role_epoch)?;

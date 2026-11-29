@@ -8,7 +8,6 @@ mod replication;
 mod signals;
 mod state;
 mod ws;
-mod ws_stream;
 
 use std::io;
 use std::net::SocketAddr;
@@ -292,7 +291,10 @@ pub(crate) fn build_router(state: HttpState) -> Router {
             "/v2/search/documents/{ns}/{*doc_id}",
             delete(handle_search_delete_doc),
         )
-        .route("/v2/search/revoke-prefix", post(handle_search_revoke_prefix))
+        .route(
+            "/v2/search/revoke-prefix",
+            post(handle_search_revoke_prefix),
+        )
         .route("/v2/search/query", post(handle_search_query))
         .route("/v2/signals/{ns}/stream", get(handle_signals_sse))
         .route("/v2/ws", get(handle_ws_upgrade))

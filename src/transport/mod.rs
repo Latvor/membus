@@ -29,6 +29,7 @@ use crate::signals::SignalBroker;
 use crate::storage::{MetaCasGuard, StorageEngine};
 use crate::types::{AuthMode, ExpectedVersion, HealthStatus, MembusError, SlotRole, SlotRoleState};
 
+pub(crate) use tls::connect_tcp_tls as connect_tls_endpoint;
 pub use tls::{TlsClientConfig, TlsServerConfig};
 pub use write_coord::CoordinatedCommit;
 

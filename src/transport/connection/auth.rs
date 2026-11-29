@@ -1,6 +1,5 @@
 use crate::auth::AuthStore;
 use crate::protocol::Request;
-use crate::transport::helpers::{authorize_index_mutations, authorize_search_op};
 use crate::types::{AuthMode, MembusError, Permission, Principal};
 
 pub(super) fn authorize_request(
@@ -21,7 +20,9 @@ pub(super) fn authorize_request(
         | Request::RemoveIndexed { .. }
         | Request::CommitTx { .. }
         | Request::CommitIndexedTx { .. }
-        | Request::CommitIndexedTxWithLeases { .. } => authorize_kv_tx_request(auth, principal, req),
+        | Request::CommitIndexedTxWithLeases { .. } => {
+            authorize_kv_tx_request(auth, principal, req)
+        }
         Request::OpenSnapshot
         | Request::CloseSnapshot { .. }
         | Request::Health
@@ -113,10 +114,10 @@ fn authorize_kv_tx_request(
         } => {
             auth.authorize(principal, namespace, key, Permission::Write)?;
             if let Some(idx) = indexes {
-                authorize_index_mutations(auth, principal, namespace, idx)?;
+                auth.authorize_index_mutations(principal, namespace, idx)?;
             }
             if let Some(op) = search_op {
-                authorize_search_op(auth, principal, op)?;
+                auth.authorize_search_op(principal, op)?;
             }
             Ok(())
         }
@@ -128,7 +129,7 @@ fn authorize_kv_tx_request(
         } => {
             auth.authorize(principal, namespace, key, Permission::Write)?;
             if let Some(op) = search_op {
-                authorize_search_op(auth, principal, op)?;
+                auth.authorize_search_op(principal, op)?;
             }
             Ok(())
         }
@@ -159,10 +160,10 @@ fn authorize_kv_tx_request(
                     Permission::Write,
                 )?;
                 if let Some(idx) = &m.indexes {
-                    authorize_index_mutations(auth, principal, &m.mutation.namespace, idx)?;
+                    auth.authorize_index_mutations(principal, &m.mutation.namespace, idx)?;
                 }
                 if let Some(op) = &m.search_op {
-                    authorize_search_op(auth, principal, op)?;
+                    auth.authorize_search_op(principal, op)?;
                 }
             }
             Ok(())
@@ -193,10 +194,10 @@ fn authorize_kv_tx_request(
                     Permission::Write,
                 )?;
                 if let Some(idx) = &m.indexes {
-                    authorize_index_mutations(auth, principal, &m.mutation.namespace, idx)?;
+                    auth.authorize_index_mutations(principal, &m.mutation.namespace, idx)?;
                 }
                 if let Some(op) = &m.search_op {
-                    authorize_search_op(auth, principal, op)?;
+                    auth.authorize_search_op(principal, op)?;
                 }
             }
             Ok(())
@@ -275,16 +276,19 @@ fn authorize_domain_request(
         Request::ApplyReplicatedDelta { delta, .. } => {
             auth.authorize(principal, &delta.namespace, &delta.key, Permission::Write)?;
             if let Some(idx) = &delta.indexes {
-                authorize_index_mutations(auth, principal, &delta.namespace, idx)?;
+                auth.authorize_index_mutations(principal, &delta.namespace, idx)?;
             }
             if let Some(op) = &delta.search_op {
-                authorize_search_op(auth, principal, op)?;
+                auth.authorize_search_op(principal, op)?;
             }
             Ok(())
         }
-        Request::IndexDocument { doc, .. } => {
-            auth.authorize(principal, &doc.namespace, doc.doc_id.as_bytes(), Permission::Write)
-        }
+        Request::IndexDocument { doc, .. } => auth.authorize(
+            principal,
+            &doc.namespace,
+            doc.doc_id.as_bytes(),
+            Permission::Write,
+        ),
         Request::DeleteSearchDocument {
             namespace, doc_id, ..
         } => auth.authorize(principal, namespace, doc_id.as_bytes(), Permission::Write),

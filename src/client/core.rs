@@ -13,8 +13,7 @@ use crate::protocol::{
     decode_response, decode_signal_event, decode_stream_end, encode_request, read_frame,
     run_batched_frame_writer, Frame, FrameKind, Request, Response, DEFAULT_MAX_FRAME_BODY,
 };
-use crate::transport::tls::connect_tcp_tls;
-use crate::transport::{connect_endpoint, Endpoint, TlsClientConfig};
+use crate::transport::{connect_endpoint, connect_tls_endpoint, Endpoint, TlsClientConfig};
 use crate::types::{MembusError, SignalEvent};
 
 const CLIENT_OUTBOUND_QUEUE: usize = 8192;
@@ -91,7 +90,7 @@ impl Client {
         addr: SocketAddr,
         tls_cfg: &TlsClientConfig,
     ) -> Result<Self, MembusError> {
-        let tls_stream = connect_tcp_tls(addr, tls_cfg).await?;
+        let tls_stream = connect_tls_endpoint(addr, tls_cfg).await?;
         Ok(Self::from_stream(tls_stream, DEFAULT_MAX_FRAME_BODY))
     }
 

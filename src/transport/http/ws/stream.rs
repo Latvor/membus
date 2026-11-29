@@ -11,9 +11,8 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::transport::http::state::{
-    default_ack, default_expected, wait_shutdown_ref, StreamSub,
+    default_ack, default_expected, wait_shutdown_ref, HttpState, StreamSub,
 };
-use crate::transport::ServerContext;
 use crate::types::{
     Ack, ExpectedVersion, IndexMutations, MembusError, Principal, SearchLogOp, SearchQuery,
 };
@@ -122,7 +121,7 @@ pub(super) struct WsStreamTable {
 }
 
 pub(super) struct WsConnState {
-    pub(super) ctx: ServerContext,
+    pub(super) http: HttpState,
     pub(super) active_streams: Mutex<WsStreamTable>,
     /// Priority control channel for RPC replies, pongs, `subscribed`, and `stream_end` frames.
     pub(super) control_tx: mpsc::Sender<Message>,
@@ -193,7 +192,7 @@ pub(super) async fn send_ws_or_shutdown(
 }
 
 pub(super) fn apply_ws_authenticate_inline(conn: &WsConnState, id: u64, token: &str) -> Message {
-    let auth_res = conn.ctx.auth.authenticate_token(Some(token));
+    let auth_res = conn.http.ctx.auth.authenticate_token(Some(token));
     let mut table = conn.active_streams.lock();
     match auth_res {
         Ok(Some(p)) => {
@@ -206,7 +205,11 @@ pub(super) fn apply_ws_authenticate_inline(conn: &WsConnState, id: u64, token: &
                     let _ = tx.send(());
                 }
             }
-            ws_ok_msg(id, "authenticated", serde_json::json!({ "principal_id": pid }))
+            ws_ok_msg(
+                id,
+                "authenticated",
+                serde_json::json!({ "principal_id": pid }),
+            )
         }
         Ok(None) => ws_ok_msg(
             id,
@@ -231,12 +234,15 @@ pub(super) async fn launch_ws_subscription(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let stream_id = meta.stream_id;
-    let stream_guard = match conn.ctx.try_acquire_stream_guard() {
+    let stream_guard = match conn.http.ctx.try_acquire_stream_guard() {
         Ok(guard) => guard,
         Err(err) => {
-            let _ =
-                send_ws_or_shutdown(&conn.control_tx, ws_err_msg(stream_id, &err), &mut shutdown_rx)
-                    .await;
+            let _ = send_ws_or_shutdown(
+                &conn.control_tx,
+                ws_err_msg(stream_id, &err),
+                &mut shutdown_rx,
+            )
+            .await;
             return;
         }
     };
@@ -254,7 +260,7 @@ pub(super) async fn launch_ws_subscription(
             Err(MembusError::Protocol(format!(
                 "duplicate ws stream_id {stream_id}"
             )))
-        } else if table.streams.len() >= conn.ctx.config.max_subscriptions_per_conn {
+        } else if table.streams.len() >= conn.http.ctx.config.max_subscriptions_per_conn {
             Err(MembusError::Busy {
                 retry_after_ms: 10,
                 reason: "ws per-connection subscription limit reached".to_owned(),
@@ -265,8 +271,12 @@ pub(super) async fn launch_ws_subscription(
         }
     };
     if let Err(err) = register_result {
-        let _ = send_ws_or_shutdown(&conn.control_tx, ws_err_msg(stream_id, &err), &mut shutdown_rx)
-            .await;
+        let _ = send_ws_or_shutdown(
+            &conn.control_tx,
+            ws_err_msg(stream_id, &err),
+            &mut shutdown_rx,
+        )
+        .await;
         return;
     }
 

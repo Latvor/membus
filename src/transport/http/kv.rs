@@ -9,10 +9,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::storage::contract::StorageEngine;
-use crate::types::encode_sha256_hex;
-use crate::transport::helpers::{
-    authorize_index_mutations, authorize_search_op, run_blocking_query,
-};
+use crate::transport::helpers::run_blocking_query;
 use crate::transport::http::state::{
     authenticate_http, coordinated_commit_response_with_ts, decode_bytes_field,
     decode_opt_bytes_field, default_ack, default_expected, parse_idempotency_key_header,
@@ -22,6 +19,7 @@ use crate::transport::write_coord::{
     coordinated_commit_indexed_tx_idempotent_with_leases, coordinated_put_indexed,
     coordinated_remove_indexed, CoordinatedPutArgs, CoordinatedRemoveArgs,
 };
+use crate::types::encode_sha256_hex;
 use crate::types::{
     Ack, AuthMode, ExpectedVersion, IdempotencyContext, IndexMutations, IndexedMutation,
     LeaseGuard, MembusError, Permission, ScanOptions, ScanPage, SearchLogOp, VersionGuard,
@@ -134,8 +132,9 @@ fn fingerprint_tx(
                 )
             })
             .collect();
-        let lease_bytes = serde_json::to_vec(&lease_ids)
-            .map_err(|err| MembusError::Storage(format!("lease fingerprint encode failed: {err}")))?;
+        let lease_bytes = serde_json::to_vec(&lease_ids).map_err(|err| {
+            MembusError::Storage(format!("lease fingerprint encode failed: {err}"))
+        })?;
         h.update((lease_bytes.len() as u32).to_be_bytes());
         h.update(&lease_bytes);
     }
@@ -186,10 +185,13 @@ pub(super) async fn handle_kv_put(
         .auth
         .authorize(principal.as_ref(), &ns, key.as_bytes(), Permission::Write)?;
     if let Some(idx) = &req.indexes {
-        authorize_index_mutations(&state.ctx.auth, principal.as_ref(), &ns, idx)?;
+        state
+            .ctx
+            .auth
+            .authorize_index_mutations(principal.as_ref(), &ns, idx)?;
     }
     if let Some(op) = &req.search_op {
-        authorize_search_op(&state.ctx.auth, principal.as_ref(), op)?;
+        state.ctx.auth.authorize_search_op(principal.as_ref(), op)?;
     }
     let role_epoch = parse_role_epoch_header(&headers)?;
     state.ctx.check_client_write_allowed(role_epoch)?;
@@ -282,7 +284,7 @@ pub(super) async fn handle_kv_delete(
         })?
     };
     if let Some(op) = &req.search_op {
-        authorize_search_op(&state.ctx.auth, principal.as_ref(), op)?;
+        state.ctx.auth.authorize_search_op(principal.as_ref(), op)?;
     }
     let role_epoch = parse_role_epoch_header(&headers)?;
     state.ctx.check_client_write_allowed(role_epoch)?;
@@ -372,15 +374,14 @@ pub(super) async fn handle_tx(
             Permission::Write,
         )?;
         if let Some(idx) = &m.indexes {
-            authorize_index_mutations(
-                &state.ctx.auth,
+            state.ctx.auth.authorize_index_mutations(
                 principal.as_ref(),
                 &m.mutation.namespace,
                 idx,
             )?;
         }
         if let Some(op) = &m.search_op {
-            authorize_search_op(&state.ctx.auth, principal.as_ref(), op)?;
+            state.ctx.auth.authorize_search_op(principal.as_ref(), op)?;
         }
     }
     let role_epoch = parse_role_epoch_header(&headers)?;
@@ -457,14 +458,10 @@ pub(super) async fn handle_scan_prefix(
         max_bytes: req.max_bytes.unwrap_or(defaults.max_bytes),
     };
     let storage = Arc::clone(&state.ctx.storage);
-    let page = run_blocking_query(
-        state.ctx.config.query_timeout,
-        "scan_prefix",
-        move || {
-            let snap = storage.open_snapshot()?;
-            storage.scan_prefix(&snap, &req.namespace, &prefix, &options)
-        },
-    )
+    let page = run_blocking_query(state.ctx.config.query_timeout, "scan_prefix", move || {
+        let snap = storage.open_snapshot()?;
+        storage.scan_prefix(&snap, &req.namespace, &prefix, &options)
+    })
     .await?;
     Ok(Json(page))
 }
@@ -503,14 +500,10 @@ pub(super) async fn handle_scan_range(
         max_bytes: req.max_bytes.unwrap_or(defaults.max_bytes),
     };
     let storage = Arc::clone(&state.ctx.storage);
-    let page = run_blocking_query(
-        state.ctx.config.query_timeout,
-        "scan_range",
-        move || {
-            let snap = storage.open_snapshot()?;
-            storage.scan_range(&snap, &req.namespace, &start_key, &end_key, &options)
-        },
-    )
+    let page = run_blocking_query(state.ctx.config.query_timeout, "scan_range", move || {
+        let snap = storage.open_snapshot()?;
+        storage.scan_range(&snap, &req.namespace, &start_key, &end_key, &options)
+    })
     .await?;
     Ok(Json(page))
 }

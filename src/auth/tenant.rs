@@ -3,7 +3,9 @@ use parking_lot::RwLock;
 use subtle::ConstantTimeEq;
 
 use crate::auth::{AuthConfig, TokenBinding};
-use crate::types::{AclGrant, AuthMode, MembusError, Permission, Principal};
+use crate::types::{
+    AclGrant, AuthMode, IndexMutations, MembusError, Permission, Principal, SearchLogOp,
+};
 
 pub const TENANT_NAMESPACE_PREFIX: &str = "t:";
 pub const MAX_TENANT_ID_LEN: usize = 64;
@@ -82,7 +84,10 @@ pub fn extract_tenant_id(namespace: &str) -> Option<&str> {
 }
 
 /// Build a tenant-isolated [`AclGrant`] scoped strictly to `t:<tenant_id>:*`.
-pub fn tenant_grant(tenant_id: &str, permissions: Vec<Permission>) -> Result<AclGrant, MembusError> {
+pub fn tenant_grant(
+    tenant_id: &str,
+    permissions: Vec<Permission>,
+) -> Result<AclGrant, MembusError> {
     if permissions.is_empty() {
         return Err(MembusError::InvalidArgument(
             "tenant_grant requires at least one permission".to_owned(),
@@ -204,7 +209,10 @@ impl AuthStore {
         self.inner.read().require_authenticated(principal)
     }
 
-    pub fn authenticate_token(&self, token: Option<&str>) -> Result<Option<Principal>, MembusError> {
+    pub fn authenticate_token(
+        &self,
+        token: Option<&str>,
+    ) -> Result<Option<Principal>, MembusError> {
         self.inner.read().authenticate_token(token)
     }
 
@@ -239,5 +247,46 @@ impl AuthStore {
         namespace: Option<&str>,
     ) -> Result<(), MembusError> {
         self.inner.read().authorize_admin(principal, namespace)
+    }
+}
+
+impl AuthStore {
+    /// Authorize write permissions on all graph edge endpoints referenced by `indexes`.
+    pub(crate) fn authorize_index_mutations(
+        &self,
+        principal: Option<&Principal>,
+        namespace: &str,
+        indexes: &IndexMutations,
+    ) -> Result<(), MembusError> {
+        if self.mode() == AuthMode::Disabled {
+            return Ok(());
+        }
+        for edge in &indexes.edges {
+            self.authorize(principal, namespace, &edge.src_id, Permission::Write)?;
+            self.authorize(principal, namespace, &edge.dst_id, Permission::Write)?;
+        }
+        Ok(())
+    }
+
+    /// Authorize write/admin permissions required for a secondary search log operation.
+    pub(crate) fn authorize_search_op(
+        &self,
+        principal: Option<&Principal>,
+        op: &SearchLogOp,
+    ) -> Result<(), MembusError> {
+        match op {
+            SearchLogOp::Index(doc) => self.authorize(
+                principal,
+                &doc.namespace,
+                doc.doc_id.as_bytes(),
+                Permission::Write,
+            ),
+            SearchLogOp::Delete { namespace, doc_id } => {
+                self.authorize(principal, namespace, doc_id.as_bytes(), Permission::Write)
+            }
+            SearchLogOp::RevokePrefix { namespace, .. } => {
+                self.authorize_admin(principal, Some(namespace))
+            }
+        }
     }
 }

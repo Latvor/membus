@@ -3,8 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::auth::AuthStore;
-use crate::types::{AuthMode, IndexMutations, MembusError, Permission, Principal, SearchLogOp};
+use crate::types::MembusError;
 
 /// RAII guard tracking one active transport connection (binary, WS, or SSE).
 pub(crate) struct ConnectionGuard {
@@ -23,42 +22,6 @@ impl ConnectionGuard {
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// Authorize write permissions on all graph edge endpoints referenced by `indexes`.
-pub(crate) fn authorize_index_mutations(
-    auth: &AuthStore,
-    principal: Option<&Principal>,
-    namespace: &str,
-    indexes: &IndexMutations,
-) -> Result<(), MembusError> {
-    if auth.mode() == AuthMode::Disabled {
-        return Ok(());
-    }
-    for edge in &indexes.edges {
-        auth.authorize(principal, namespace, &edge.src_id, Permission::Write)?;
-        auth.authorize(principal, namespace, &edge.dst_id, Permission::Write)?;
-    }
-    Ok(())
-}
-
-/// Authorize write/admin permissions required for a secondary search log operation.
-pub(crate) fn authorize_search_op(
-    auth: &AuthStore,
-    principal: Option<&Principal>,
-    op: &SearchLogOp,
-) -> Result<(), MembusError> {
-    match op {
-        SearchLogOp::Index(doc) => {
-            auth.authorize(principal, &doc.namespace, doc.doc_id.as_bytes(), Permission::Write)
-        }
-        SearchLogOp::Delete { namespace, doc_id } => {
-            auth.authorize(principal, namespace, doc_id.as_bytes(), Permission::Write)
-        }
-        SearchLogOp::RevokePrefix { namespace, .. } => {
-            auth.authorize_admin(principal, Some(namespace))
-        }
     }
 }
 
@@ -84,9 +47,9 @@ where
                 reason: format!("{op_name} query timeout exceeded ({limit:?})"),
             }),
         },
-        None => handle
-            .await
-            .map_err(|join_err| MembusError::Storage(format!("{op_name} task failed: {join_err}")))?,
+        None => handle.await.map_err(|join_err| {
+            MembusError::Storage(format!("{op_name} task failed: {join_err}"))
+        })?,
     }
 }
 

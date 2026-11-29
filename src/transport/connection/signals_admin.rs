@@ -6,7 +6,7 @@ use crate::protocol::{
     encode_signal_event, encode_stream_end, Frame, FrameKind, Request, Response,
 };
 use crate::signals::{EachChangeSubscription, LiveCoalescedSubscription};
-use crate::storage::compute_namespace_parity_digest_with_timeout;
+use crate::storage::parity::compute_namespace_parity_digest_with_timeout;
 use crate::transport::connection::state::{
     build_response_frame, send_or_shutdown, ConnectionState,
 };
@@ -199,13 +199,8 @@ pub(super) async fn start_live_stream(
         Ok(sub) => {
             let epoch = sub.epoch();
             let start_seq = stream_ctx.conn.ctx.storage.latest_seq();
-            launch_subscription_stream(
-                stream_ctx,
-                epoch,
-                start_seq,
-                ActiveSubscription::Live(sub),
-            )
-            .await;
+            launch_subscription_stream(stream_ctx, epoch, start_seq, ActiveSubscription::Live(sub))
+                .await;
         }
         Err(err) => {
             let reply = build_response_frame(

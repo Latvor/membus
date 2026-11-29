@@ -1,3 +1,5 @@
+mod stream;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -8,16 +10,14 @@ use futures_util::StreamExt;
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch, Semaphore};
 
-use crate::transport::helpers::{
-    authorize_index_mutations, authorize_search_op, run_blocking_query, ConnectionGuard,
+use self::stream::{
+    apply_ws_authenticate_inline, launch_ws_subscription, run_ws_writer, send_ws_or_shutdown,
+    ws_err_msg, ws_ok_msg, WsConnState, WsEnvelope, WsOp, WsStreamTable, WsSubscriptionMeta,
 };
+use crate::transport::helpers::{run_blocking_query, ConnectionGuard};
 use crate::transport::http::state::{
     decode_bytes_field, wait_shutdown_ref, AuthPrincipal, HttpCommitResp, HttpError, HttpState,
     StreamSub,
-};
-use crate::transport::http::ws_stream::{
-    apply_ws_authenticate_inline, launch_ws_subscription, run_ws_writer, send_ws_or_shutdown,
-    ws_err_msg, ws_ok_msg, WsConnState, WsEnvelope, WsOp, WsStreamTable, WsSubscriptionMeta,
 };
 use crate::transport::write_coord::{
     coordinated_put_indexed, coordinated_remove_indexed, CoordinatedPutArgs, CoordinatedRemoveArgs,
@@ -64,7 +64,7 @@ async fn handle_ws_socket(
         state.ctx.config.max_in_flight_per_conn.max(1),
     ));
     let conn = Arc::new(WsConnState {
-        ctx: state.ctx.clone(),
+        http: state.clone(),
         active_streams: Mutex::new(WsStreamTable {
             closed: false,
             auth_epoch: 0,
@@ -226,8 +226,8 @@ fn handle_ws_health(
     conn: &WsConnState,
     principal: Option<&Principal>,
 ) -> Result<(&'static str, serde_json::Value), MembusError> {
-    conn.ctx.auth.require_authenticated(principal)?;
-    let status = conn.ctx.health_status();
+    conn.http.ctx.auth.require_authenticated(principal)?;
+    let status = conn.http.ctx.health_status();
     Ok(("health", serde_json::to_value(status).unwrap_or_default()))
 }
 
@@ -243,10 +243,11 @@ async fn handle_ws_kv(
             key_b64,
         } => {
             let key = decode_bytes_field(key_utf8, key_b64, "key")?;
-            conn.ctx
+            conn.http
+                .ctx
                 .auth
                 .authorize(principal, &namespace, &key, Permission::Read)?;
-            let storage = Arc::clone(&conn.ctx.storage);
+            let storage = Arc::clone(&conn.http.ctx.storage);
             let rec = tokio::task::spawn_blocking(move || storage.get(&namespace, &key))
                 .await
                 .unwrap_or_else(|e| Err(MembusError::Storage(format!("ws get failed: {e}"))))?;
@@ -265,18 +266,22 @@ async fn handle_ws_kv(
         } => {
             let key = decode_bytes_field(key_utf8, key_b64, "key")?;
             let value = decode_bytes_field(value_utf8, value_b64, "value")?;
-            conn.ctx
+            conn.http
+                .ctx
                 .auth
                 .authorize(principal, &namespace, &key, Permission::Write)?;
             if let Some(idx) = &indexes {
-                authorize_index_mutations(&conn.ctx.auth, principal, &namespace, idx)?;
+                conn.http
+                    .ctx
+                    .auth
+                    .authorize_index_mutations(principal, &namespace, idx)?;
             }
             if let Some(op) = &search_op {
-                authorize_search_op(&conn.ctx.auth, principal, op)?;
+                conn.http.ctx.auth.authorize_search_op(principal, op)?;
             }
-            let ctx = conn.ctx.clone();
-            let storage = Arc::clone(&conn.ctx.storage);
-            let search = conn.ctx.search.clone();
+            let ctx = conn.http.ctx.clone();
+            let storage = Arc::clone(&conn.http.ctx.storage);
+            let search = conn.http.ctx.search.clone();
             let coord = tokio::task::spawn_blocking(move || {
                 let _fence = ctx.acquire_client_write_fence(None)?;
                 coordinated_put_indexed(
@@ -308,15 +313,16 @@ async fn handle_ws_kv(
             search_op,
         } => {
             let key = decode_bytes_field(key_utf8, key_b64, "key")?;
-            conn.ctx
+            conn.http
+                .ctx
                 .auth
                 .authorize(principal, &namespace, &key, Permission::Write)?;
             if let Some(op) = &search_op {
-                authorize_search_op(&conn.ctx.auth, principal, op)?;
+                conn.http.ctx.auth.authorize_search_op(principal, op)?;
             }
-            let ctx = conn.ctx.clone();
-            let storage = Arc::clone(&conn.ctx.storage);
-            let search = conn.ctx.search.clone();
+            let ctx = conn.http.ctx.clone();
+            let storage = Arc::clone(&conn.http.ctx.storage);
+            let search = conn.http.ctx.search.clone();
             let coord = tokio::task::spawn_blocking(move || {
                 let _fence = ctx.acquire_client_write_fence(None)?;
                 coordinated_remove_indexed(
@@ -349,11 +355,14 @@ async fn handle_ws_search(
     query: SearchQuery,
 ) -> Result<(&'static str, serde_json::Value), MembusError> {
     let ns = query.namespace.as_deref().unwrap_or("*");
-    conn.ctx.auth.authorize(principal, ns, b"", Permission::Read)?;
-    let search = conn.ctx.search.clone().ok_or_else(|| {
+    conn.http
+        .ctx
+        .auth
+        .authorize(principal, ns, b"", Permission::Read)?;
+    let search = conn.http.ctx.search.clone().ok_or_else(|| {
         MembusError::InvalidArgument("search engine is not enabled on this server".to_owned())
     })?;
-    let page = run_blocking_query(conn.ctx.config.query_timeout, "ws_search", move || {
+    let page = run_blocking_query(conn.http.ctx.config.query_timeout, "ws_search", move || {
         search.search(&query)
     })
     .await?;
@@ -377,12 +386,14 @@ async fn handle_ws_subscribe(
             since_seq,
         } => (|| {
             let prefix = decode_bytes_field(prefix_utf8, prefix_b64, "prefix")?;
-            conn.ctx
+            conn.http
+                .ctx
                 .auth
                 .authorize(principal, &namespace, &prefix, Permission::Read)?;
             let ep = epoch.unwrap_or(0);
-            let since = since_seq.unwrap_or_else(|| conn.ctx.storage.latest_seq());
+            let since = since_seq.unwrap_or_else(|| conn.http.ctx.storage.latest_seq());
             let sub = conn
+                .http
                 .ctx
                 .broker
                 .subscribe_each_change(&namespace, prefix, ep, since)?;
@@ -397,12 +408,17 @@ async fn handle_ws_subscribe(
             max_pending,
         } => (|| {
             let prefix = decode_bytes_field(prefix_utf8, prefix_b64, "prefix")?;
-            conn.ctx
+            conn.http
+                .ctx
                 .auth
                 .authorize(principal, &namespace, &prefix, Permission::Read)?;
-            let sub = conn.ctx.broker.subscribe_live(&namespace, prefix, max_pending)?;
+            let sub = conn
+                .http
+                .ctx
+                .broker
+                .subscribe_live(&namespace, prefix, max_pending)?;
             let ep_out = sub.epoch();
-            let seq_out = conn.ctx.storage.latest_seq();
+            let seq_out = conn.http.ctx.storage.latest_seq();
             Ok((ep_out, seq_out, StreamSub::Live(sub)))
         })(),
         _ => Err(MembusError::Protocol(
