@@ -206,7 +206,10 @@ fn cli_help_config_validation_and_fail_closed_ipv4_ipv6_bind_guard() {
 
     // Verify compiled binary exits 0 and writes usage to stdout on --help.
     let bin = env!("CARGO_BIN_EXE_membus-ab-router");
-    let out = StdCommand::new(bin)
+    let mut command = StdCommand::new(bin);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
+    let out = command
         .arg("--help")
         .output()
         .expect("run membus-ab-router --help");

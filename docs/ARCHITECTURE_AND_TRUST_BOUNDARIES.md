@@ -112,6 +112,10 @@ Tantivy (`SearchEngine`) is a **derived secondary projection**:
    - HTTP responses explicitly signal secondary state via both the `X-Membus-Search-Sync`
      header (`synced` or `deferred`) and the `search_sync` JSON field; WebSocket commits
      include `search_sync` in the payload.
+   - HTTP receipts for search mutations also report `search_committed_seq` when an
+     index checkpoint is available for that epoch. A write can be visible in the overlay
+     while its sequence is ahead of that durable watermark. Idempotent replay preserves
+     the original storage receipt and reports the current projection state.
    - `SearchEngine` logs the exact error, increments `search_ingest_deferred_total`, sets
      `search_dirty = true` (observable via `/v2/health`), and schedules `CF_LOG` catch-up.
 4. The background Tantivy commit worker (or an explicit `SearchEngine::catch_up_from_log()` /

@@ -3,8 +3,8 @@ use std::sync::Arc;
 use crate::search::SearchEngine;
 use crate::storage::StorageEngine;
 use crate::types::{
-    Ack, ExpectedVersion, IdempotencyContext, IndexMutations, IndexedMutation, LeaseGuard,
-    MembusError, ReplicatedApplyResult, ReplicatedDelta, SearchDocument, SearchLogOp,
+    Ack, CommitResult, ExpectedVersion, IdempotencyContext, IndexMutations, IndexedMutation,
+    LeaseGuard, MembusError, ReplicatedApplyResult, ReplicatedDelta, SearchDocument, SearchLogOp,
     SearchSyncStatus, VersionGuard,
 };
 
@@ -55,19 +55,13 @@ pub(crate) fn coordinated_put_indexed(
         args.search_op.as_ref(),
         args.idempotency,
     )?;
-    let search_sync = if replayed {
-        SearchSyncStatus::Synced
-    } else {
-        match (search, args.search_op) {
-            (Some(engine), Some(op)) => ingest_or_defer(engine, commit.seq, 0, commit.epoch, op),
-            _ => SearchSyncStatus::Synced,
-        }
-    };
-    Ok(CoordinatedCommit {
+    Ok(project_search(
+        search,
         commit,
-        search_sync,
-        idempotent_replay: replayed,
-    })
+        replayed,
+        args.idempotency.is_some(),
+        args.search_op.into_iter(),
+    ))
 }
 
 pub(crate) fn coordinated_remove_indexed(
@@ -83,19 +77,13 @@ pub(crate) fn coordinated_remove_indexed(
         args.search_op.as_ref(),
         args.idempotency,
     )?;
-    let search_sync = if replayed {
-        SearchSyncStatus::Synced
-    } else {
-        match (search, args.search_op) {
-            (Some(engine), Some(op)) => ingest_or_defer(engine, commit.seq, 0, commit.epoch, op),
-            _ => SearchSyncStatus::Synced,
-        }
-    };
-    Ok(CoordinatedCommit {
+    Ok(project_search(
+        search,
         commit,
-        search_sync,
-        idempotent_replay: replayed,
-    })
+        replayed,
+        args.idempotency.is_some(),
+        args.search_op.into_iter(),
+    ))
 }
 
 pub(crate) fn coordinated_commit_indexed_tx(
@@ -143,27 +131,43 @@ pub(crate) fn coordinated_commit_indexed_tx_idempotent_with_leases(
         ack,
         idempotency,
     )?;
-    let mut search_sync = SearchSyncStatus::Synced;
-    if !replayed {
-        if let Some(engine) = search {
-            let mut op_idx = 0u32;
-            for m in mutations {
-                if let Some(op) = m.search_op {
-                    if ingest_or_defer(engine, commit.seq, op_idx, commit.epoch, op)
-                        == SearchSyncStatus::Deferred
-                    {
-                        search_sync = SearchSyncStatus::Deferred;
-                    }
-                    op_idx = op_idx.saturating_add(1);
+    Ok(project_search(
+        search,
+        commit,
+        replayed,
+        idempotency.is_some(),
+        mutations.into_iter().filter_map(|m| m.search_op),
+    ))
+}
+
+fn project_search(
+    search: Option<&Arc<SearchEngine>>,
+    commit: CommitResult,
+    replayed: bool,
+    idempotent: bool,
+    mut ops: impl Iterator<Item = SearchLogOp>,
+) -> CoordinatedCommit {
+    let first_op = ops.next();
+    let (search_sync, search_committed_seq) = match (search, first_op) {
+        (_, None) => (SearchSyncStatus::Synced, None),
+        (None, Some(_)) => (SearchSyncStatus::Deferred, None),
+        (Some(engine), Some(first)) => {
+            let mut ingested = !replayed;
+            if !replayed {
+                for (idx, op) in std::iter::once(first).chain(ops).enumerate() {
+                    ingested &= ingest_or_defer(engine, commit.seq, idx as u32, commit.epoch, op)
+                        == SearchSyncStatus::Synced;
                 }
             }
+            engine.projection_receipt(commit.seq, commit.epoch, ingested, idempotent)
         }
-    }
-    Ok(CoordinatedCommit {
+    };
+    CoordinatedCommit {
         commit,
         search_sync,
+        search_committed_seq,
         idempotent_replay: replayed,
-    })
+    }
 }
 
 /// Apply one replicated delta with echo-loop detection and post-commit secondary search sync.
@@ -230,6 +234,7 @@ pub(crate) fn coordinated_index_document(
     Ok(CoordinatedCommit {
         commit,
         search_sync,
+        search_committed_seq: Some(search.committed_seq()),
         idempotent_replay: false,
     })
 }
@@ -244,6 +249,7 @@ pub(crate) fn coordinated_delete_search_document(
     Ok(CoordinatedCommit {
         commit,
         search_sync,
+        search_committed_seq: Some(search.committed_seq()),
         idempotent_replay: false,
     })
 }
@@ -258,6 +264,7 @@ pub(crate) fn coordinated_revoke_search_prefix(
     Ok(CoordinatedCommit {
         commit,
         search_sync,
+        search_committed_seq: Some(search.committed_seq()),
         idempotent_replay: false,
     })
 }

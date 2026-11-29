@@ -557,6 +557,7 @@ impl RouterRuntime {
 
     /// Verify parity digests across both Slot A and Slot B for `namespaces`, including
     /// `entry_count`, `xor_digest_hex`, and `catalog_schema_version`.
+    /// Each slot pins its own KV/catalog cut. The comparison does not synchronize cuts across slots.
     pub async fn verify_parity(
         &self,
         namespaces: &[String],

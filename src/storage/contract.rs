@@ -401,6 +401,14 @@ pub trait StorageEngine: Send + Sync {
     fn safe_trim_log_before(&self, keep_from_seq: u64, force: bool) -> Result<(), MembusError>;
 
     fn meta_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, MembusError>;
+    /// Read metadata from the same pinned MVCC cut as snapshot KV reads.
+    fn meta_get_in_snapshot(
+        &self,
+        snapshot: &OwnedSnapshot,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, MembusError> {
+        snapshot.meta_get(key)
+    }
     fn meta_put(&self, key: &[u8], value: &[u8], sync: bool) -> Result<(), MembusError>;
     fn meta_scan_prefix(&self, prefix: &[u8]) -> Result<Vec<RawKeyValue>, MembusError>;
     fn meta_cas_batch(

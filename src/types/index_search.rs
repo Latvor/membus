@@ -220,11 +220,11 @@ pub struct SearchPage {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchSyncStatus {
-    /// Post-commit search ingestion into the Tier-0 overlay succeeded synchronously.
+    /// The search operation is visible through the overlay or covered by the durable checkpoint.
+    /// Also used for commits with no search operation.
     #[default]
     Synced,
-    /// Authoritative storage committed, but secondary search ingestion failed and was
-    /// deferred for catch-up replay from `CF_LOG`.
+    /// Authoritative storage committed, but search projection is still pending or unconfirmed.
     Deferred,
 }
 
@@ -246,6 +246,8 @@ impl SearchSyncStatus {
 pub struct CoordinatedCommit {
     pub commit: CommitResult,
     pub search_sync: SearchSyncStatus,
+    /// Durable search watermark for the commit's epoch, when available.
+    pub search_committed_seq: Option<u64>,
     pub idempotent_replay: bool,
 }
 

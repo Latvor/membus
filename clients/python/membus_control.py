@@ -427,11 +427,7 @@ class MembusControlPlaneMixin:
                 "ack": ack,
             },
         )
-        return CommitResult(
-            seq=int(res["seq"]),
-            epoch=int(res["epoch"]),
-            versions=tuple(int(v) for v in res["versions"]),
-        )
+        return CommitResult.from_json(res)
 
     def delete_search_document(
         self,
@@ -444,11 +440,7 @@ class MembusControlPlaneMixin:
         doc_enc = _quote_segment(doc_id)
         qs = urllib.parse.urlencode({"ack": ack})
         res = self._request_json("DELETE", f"/v2/search/documents/{ns_enc}/{doc_enc}?{qs}")
-        return CommitResult(
-            seq=int(res["seq"]),
-            epoch=int(res["epoch"]),
-            versions=tuple(int(v) for v in res["versions"]),
-        )
+        return CommitResult.from_json(res)
 
     def revoke_search_prefix(
         self,
@@ -464,11 +456,7 @@ class MembusControlPlaneMixin:
             {"namespace": namespace, "prefix": prefix, "ack": ack},
             extra_headers=self._ab_headers(role_epoch=role_epoch),
         )
-        return CommitResult(
-            seq=int(res["seq"]),
-            epoch=int(res["epoch"]),
-            versions=tuple(int(v) for v in res["versions"]),
-        )
+        return CommitResult.from_json(res)
 
     def search(
         self,

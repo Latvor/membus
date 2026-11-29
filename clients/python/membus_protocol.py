@@ -43,9 +43,26 @@ class StoredRecord:
 
 @dataclass(frozen=True)
 class CommitResult:
+    """Authoritative storage commit with optional search projection metadata."""
+
     seq: int
     epoch: int
     versions: tuple[int, ...]
+    search_sync: str | None = None
+    search_committed_seq: int | None = None
+    idempotent_replay: bool | None = None
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> CommitResult:
+        watermark = data.get("search_committed_seq")
+        return cls(
+            seq=int(data["seq"]),
+            epoch=int(data["epoch"]),
+            versions=tuple(int(v) for v in data["versions"]),
+            search_sync=data.get("search_sync"),
+            search_committed_seq=int(watermark) if watermark is not None else None,
+            idempotent_replay=data.get("idempotent_replay"),
+        )
 
 
 @dataclass(frozen=True)

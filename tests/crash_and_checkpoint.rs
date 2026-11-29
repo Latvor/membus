@@ -17,7 +17,10 @@ async fn child_process_hard_kill_preserves_all_ack_flush_writes() {
     let dir = TempDir::new().expect("tempdir");
     let bin = env!("CARGO_BIN_EXE_membus");
 
-    let mut child = Command::new(bin)
+    let mut command = Command::new(bin);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
+    let mut child = command
         .args([
             "serve",
             "--data-dir",
@@ -43,7 +46,10 @@ async fn child_process_hard_kill_preserves_all_ack_flush_writes() {
     let addr: SocketAddr = addr_str.parse().expect("parse bound addr");
 
     // Verify `membus health` CLI subcommand against live child resident.
-    let health_out = Command::new(bin)
+    let mut command = Command::new(bin);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
+    let health_out = command
         .args(["health", "--tcp", addr_str])
         .output()
         .expect("run membus health");

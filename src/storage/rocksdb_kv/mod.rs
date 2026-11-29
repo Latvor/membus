@@ -762,6 +762,15 @@ impl StorageEngine for RocksDbStorage {
         self.meta_get_impl(key)
     }
 
+    fn meta_get_in_snapshot(
+        &self,
+        snapshot: &OwnedSnapshot,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, MembusError> {
+        self.verify_snapshot_owner(snapshot)?;
+        snapshot.meta_get(key)
+    }
+
     fn meta_put(&self, key: &[u8], value: &[u8], sync: bool) -> Result<(), MembusError> {
         self.meta_put_impl(key, value, sync)
     }

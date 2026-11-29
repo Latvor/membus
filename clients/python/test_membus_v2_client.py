@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 _CLIENT_DIR = str(pathlib.Path(__file__).resolve().parent)
 _ADDED_SYS_PATH = _CLIENT_DIR not in sys.path
@@ -41,6 +42,48 @@ def _find_membus_binary() -> pathlib.Path:
         "membus binary not found; build it first with `cargo build --bin membus` "
         "or set MEMBUS_BIN"
     )
+
+
+class MembusPythonCommitReceiptTest(unittest.TestCase):
+    def test_search_projection_is_preserved_on_write_and_idempotent_replay(self) -> None:
+        client = MembusClient("http://127.0.0.1:0")
+        replies = (
+            (False, "deferred", 6),
+            (True, "deferred", 6),
+            (True, "synced", 7),
+        )
+        operations = (
+            lambda: client.put("orders", "a", "value", idempotency_key="write"),
+            lambda: client.delete("orders", "a", idempotency_key="write"),
+            lambda: client.commit_tx(mutations=[], idempotency_key="write"),
+        )
+        for write in operations:
+            for replayed, status, watermark in replies:
+                with self.subTest(replayed=replayed, status=status, write=write):
+                    with patch.object(client, "_request_json", return_value={
+                        "seq": 7,
+                        "epoch": 1,
+                        "versions": [7],
+                        "search_sync": status,
+                        "search_committed_seq": watermark,
+                        "idempotent_replay": replayed,
+                    }):
+                        result = write()
+                    self.assertEqual((result.seq, result.epoch, result.versions), (7, 1, (7,)))
+                    self.assertEqual(result.search_sync, status)
+                    self.assertEqual(result.search_committed_seq, watermark)
+                    self.assertEqual(result.idempotent_replay, replayed)
+
+    def test_legacy_commit_receipt_can_omit_projection_metadata(self) -> None:
+        client = MembusClient("http://127.0.0.1:0")
+        with patch.object(client, "_request_json", return_value={
+            "seq": 7, "epoch": 1, "versions": [7],
+        }):
+            result = client.put("orders", "a", "value")
+        self.assertEqual((result.seq, result.epoch, result.versions), (7, 1, (7,)))
+        self.assertIsNone(result.search_sync)
+        self.assertIsNone(result.search_committed_seq)
+        self.assertIsNone(result.idempotent_replay)
 
 
 class MembusPythonClientEndToEndTest(unittest.TestCase):
@@ -73,6 +116,7 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
 
         ready_q: queue.Queue[str | None] = queue.Queue()
@@ -439,6 +483,7 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
         # 4. Idempotent PUT + Parity Digest + Slot Role Transition + Replicated Apply
         h = self.client.health()
         cur_epoch = int(h["role_epoch"])
+        search_op = {"Delete": {"namespace": "py_ab", "doc_id": "item/1"}}
         c_a = self.client.put(
             "py_ab",
             "item/1",
@@ -446,6 +491,7 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
             ack="Flush",
             idempotency_key="py-idem-1",
             role_epoch=cur_epoch,
+            search_op=search_op,
         )
         c_b = self.client.put(
             "py_ab",
@@ -454,8 +500,15 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
             ack="Flush",
             idempotency_key="py-idem-1",
             role_epoch=cur_epoch,
+            search_op=search_op,
         )
         self.assertEqual(c_a.seq, c_b.seq)
+        self.assertIs(c_a.idempotent_replay, False)
+        self.assertIs(c_b.idempotent_replay, True)
+        self.assertEqual(c_a.search_sync, "synced")
+        self.assertEqual(c_b.search_sync, "synced")
+        self.assertIsNotNone(c_a.search_committed_seq)
+        self.assertIsNotNone(c_b.search_committed_seq)
 
         dig_full = self.client.namespace_digest("py_ab", mode="full", prefix="item/")
         dig_keys = self.client.namespace_digest("py_ab", mode="keys_only", prefix="item/")

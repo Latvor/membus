@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -6,6 +7,7 @@ use tantivy::{Index, IndexReader};
 
 use crate::search::overlay::Tier0Overlay;
 use crate::storage::StorageEngine;
+use crate::types::SearchSyncStatus;
 
 use super::schema::{SearchSchemaFields, WRITER_HEAP_BYTES};
 
@@ -35,6 +37,8 @@ pub(super) struct WorkerState {
     pub(super) pending_count: usize,
     pub(super) flush_requested_seq: u64,
     pub(super) committed_seq: u64,
+    // Successful idempotent projections remain here until covered by the durable watermark.
+    pub(super) projected_idempotent_seqs: BTreeSet<u64>,
     pub(super) last_error: Option<String>,
     pub(super) shutdown: bool,
 }
@@ -82,6 +86,31 @@ impl SearchEngine {
     /// Last contiguous commit sequence durably flushed to Tantivy and checkpointed in `meta` CF.
     pub fn committed_seq(&self) -> u64 {
         self.committed_seq.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn projection_receipt(
+        &self,
+        seq: u64,
+        epoch: u64,
+        ingested: bool,
+        remember: bool,
+    ) -> (SearchSyncStatus, Option<u64>) {
+        if epoch != self.epoch {
+            return (SearchSyncStatus::Deferred, None);
+        }
+        let (lock, _) = &*self.worker_state;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let committed_seq = self.committed_seq();
+        if remember && ingested && seq > committed_seq {
+            state.projected_idempotent_seqs.insert(seq);
+        }
+        let status =
+            if seq <= committed_seq || ingested || state.projected_idempotent_seqs.contains(&seq) {
+                SearchSyncStatus::Synced
+            } else {
+                SearchSyncStatus::Deferred
+            };
+        (status, Some(committed_seq))
     }
 
     /// Number of uncommitted live/tombstone docs currently held in the Tier-0 RAM overlay.

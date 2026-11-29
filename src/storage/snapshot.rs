@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use rocksdb::{OptimisticTransactionDB, SnapshotWithThreadMode};
 
-use crate::types::MembusError;
+use crate::storage::constants::CF_META;
+use crate::types::{validate_key, MembusError};
 
 struct SnapshotGateInner {
     max_active: usize,
@@ -123,6 +124,17 @@ impl OwnedSnapshot {
 
     pub(crate) fn inner<'a>(&'a self) -> &'a SnapshotWithThreadMode<'a, OptimisticTransactionDB> {
         &self.snapshot
+    }
+
+    pub(crate) fn meta_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, MembusError> {
+        validate_key(key)?;
+        let meta_cf = self
+            ._db
+            .cf_handle(CF_META)
+            .ok_or_else(|| MembusError::Storage(format!("missing column family {CF_META}")))?;
+        self.inner()
+            .get_cf(&meta_cf, key)
+            .map_err(|err| MembusError::Storage(err.to_string()))
     }
 
     pub(crate) fn belongs_to(&self, db: &Arc<OptimisticTransactionDB>) -> bool {

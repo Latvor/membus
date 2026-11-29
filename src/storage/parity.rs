@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 
 use crate::catalog::CollectionCatalog;
 use crate::mesh::DigestResponse;
-use crate::storage::contract::StorageEngine;
+use crate::storage::{OwnedSnapshot, StorageEngine};
 use crate::tiering::TieringManager;
 use crate::types::{
     validate_namespace, MembusError, NamespaceParityDigest, ParityDigestMode, ScanOptions,
@@ -29,6 +29,20 @@ pub fn compute_namespace_xor_digest_with_mode(
     mode: ParityDigestMode,
     deadline: Option<Instant>,
 ) -> Result<(DigestResponse, u64), MembusError> {
+    let snap = open_namespace_snapshot(storage, namespace, key_prefix, deadline)?;
+    let log_horizon_seq = storage.log_horizon_seq();
+    let digest = digest_at_snapshot(
+        storage, &snap, node_id, namespace, key_prefix, mode, deadline,
+    )?;
+    Ok((digest, log_horizon_seq))
+}
+
+fn open_namespace_snapshot(
+    storage: &dyn StorageEngine,
+    namespace: &str,
+    key_prefix: &[u8],
+    deadline: Option<Instant>,
+) -> Result<OwnedSnapshot, MembusError> {
     validate_namespace(namespace)?;
     if key_prefix.len() > MAX_KEY_BYTES {
         return Err(MembusError::InvalidArgument(format!(
@@ -37,8 +51,18 @@ pub fn compute_namespace_xor_digest_with_mode(
         )));
     }
     check_digest_deadline(deadline)?;
-    let snap = storage.open_snapshot()?;
-    let log_horizon_seq = storage.log_horizon_seq();
+    storage.open_snapshot()
+}
+
+fn digest_at_snapshot(
+    storage: &dyn StorageEngine,
+    snap: &OwnedSnapshot,
+    node_id: &str,
+    namespace: &str,
+    key_prefix: &[u8],
+    mode: ParityDigestMode,
+    deadline: Option<Instant>,
+) -> Result<DigestResponse, MembusError> {
     let mut after_key: Option<Vec<u8>> = None;
     let mut xor_digest = [0u8; 32];
     let mut entry_count = 0u64;
@@ -46,7 +70,7 @@ pub fn compute_namespace_xor_digest_with_mode(
     loop {
         check_digest_deadline(deadline)?;
         let page = storage.scan_prefix(
-            &snap,
+            snap,
             namespace,
             key_prefix,
             &ScanOptions {
@@ -85,16 +109,13 @@ pub fn compute_namespace_xor_digest_with_mode(
         }
     }
 
-    Ok((
-        DigestResponse {
-            node_id: node_id.to_owned(),
-            epoch: storage.epoch(),
-            latest_seq: snap.snapshot_seq(),
-            entry_count,
-            xor_digest,
-        },
-        log_horizon_seq,
-    ))
+    Ok(DigestResponse {
+        node_id: node_id.to_owned(),
+        epoch: storage.epoch(),
+        latest_seq: snap.snapshot_seq(),
+        entry_count,
+        xor_digest,
+    })
 }
 
 /// Compute the full `(key, value_sha256)` XOR anti-entropy digest shared by mesh reconciliation
@@ -133,6 +154,7 @@ pub fn compute_namespace_parity_digest(
 
 /// Compute a [`NamespaceParityDigest`] enforcing a single overall cooperative timeout across
 /// all 512-key scan pages so timed-out requests release their MVCC snapshot and worker promptly.
+/// The KV rows and catalog must use the same storage and are read from the same MVCC snapshot.
 pub fn compute_namespace_parity_digest_with_timeout(
     storage: &dyn StorageEngine,
     catalog: &CollectionCatalog,
@@ -143,11 +165,14 @@ pub fn compute_namespace_parity_digest_with_timeout(
     timeout: Option<Duration>,
 ) -> Result<NamespaceParityDigest, MembusError> {
     let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
-    let (digest, log_horizon_seq) = compute_namespace_xor_digest_with_mode(
-        storage, node_id, namespace, key_prefix, mode, deadline,
+    let snapshot = open_namespace_snapshot(storage, namespace, key_prefix, deadline)?;
+    let log_horizon_seq = storage.log_horizon_seq();
+    let digest = digest_at_snapshot(
+        storage, &snapshot, node_id, namespace, key_prefix, mode, deadline,
     )?;
+    check_digest_deadline(deadline)?;
     let catalog_schema_version = catalog
-        .get_collection(namespace)?
+        .get_collection_in_snapshot(&snapshot, namespace)?
         .map(|desc| desc.schema_version);
     Ok(NamespaceParityDigest {
         node_id: digest.node_id,

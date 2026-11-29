@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use http_body_util::{BodyExt, Empty, Full};
 use hyper::header::CONTENT_TYPE;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
+use membus::catalog::CollectionCatalog;
 use membus::cli::{parse_args, shutdown_resident, Command};
 use membus::index::{BfsOptions, NeighborQueryOptions, OrderedQueryOptions};
 use membus::mesh::{validate_mesh_listen_endpoints, MeshConfig, MeshNode};
@@ -30,6 +31,7 @@ use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
 };
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 
@@ -79,6 +81,16 @@ async fn http1_call_with_headers(
     path: &str,
     body: Option<serde_json::Value>,
 ) -> (StatusCode, hyper::HeaderMap, Bytes) {
+    http1_call(addr, method, path, body, None).await
+}
+
+async fn http1_call(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+    idempotency_key: Option<&str>,
+) -> (StatusCode, hyper::HeaderMap, Bytes) {
     let stream = TcpStream::connect(addr).await.expect("connect");
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -91,6 +103,9 @@ async fn http1_call_with_headers(
         .method(method)
         .uri(path)
         .header("host", addr.to_string());
+    if let Some(key) = idempotency_key {
+        builder = builder.header("x-membus-idempotency-key", key);
+    }
     let req = if let Some(val) = body {
         builder = builder.header(CONTENT_TYPE, "application/json");
         builder
@@ -214,6 +229,131 @@ async fn http_post_commit_search_ingest_failure_returns_ok_deferred_and_recovers
     let health: serde_json::Value = serde_json::from_slice(&health_body).expect("health");
     assert_eq!(health["search_ingest_deferred_total"].as_u64(), Some(1));
     assert_eq!(health["search_dirty"].as_bool(), Some(false));
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_idempotent_replay_reports_search_projection_for_put_delete_and_tx() {
+    let dir = TempDir::new().expect("tempdir");
+    let (storage, search, server) =
+        open_test_stack(&dir, StorageConfig::default(), ServerConfig::default());
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected HTTP endpoint");
+    };
+
+    let delete_op = |id| serde_json::json!({"Delete": {"namespace": "orders", "doc_id": id}});
+    let requests = [
+        (
+            Method::PUT,
+            "/v2/kv/orders/put",
+            serde_json::json!({
+                "value_utf8": "value", "search_op": delete_op("put"), "ack": "Flush"
+            }),
+        ),
+        (
+            Method::DELETE,
+            "/v2/kv/orders/delete",
+            serde_json::json!({
+                "search_op": delete_op("delete"), "ack": "Flush"
+            }),
+        ),
+        (
+            Method::POST,
+            "/v2/tx",
+            serde_json::json!({
+                "ack": "Flush",
+                "guards": [],
+                "mutations": [
+                    {"mutation": {"namespace": "orders", "key": [65], "op": "Remove"},
+                     "search_op": delete_op("A")},
+                    {"mutation": {"namespace": "orders", "key": [66], "op": "Remove"},
+                     "search_op": delete_op("B")}
+                ]
+            }),
+        ),
+    ];
+    for (i, (method, path, payload)) in requests.into_iter().enumerate() {
+        let key = format!("write-{i}");
+        let call = || {
+            http1_call(
+                addr,
+                method.clone(),
+                path,
+                Some(payload.clone()),
+                Some(&key),
+            )
+        };
+        search.inject_ingest_failure(1);
+
+        let (status, headers, body) = call().await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(headers["x-membus-search-sync"], "deferred");
+        let first: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let seq = first["seq"].as_u64().unwrap();
+        assert!(search.committed_seq() < seq);
+        assert_eq!(first["search_committed_seq"], search.committed_seq());
+        assert_eq!(first["idempotent_replay"], false);
+
+        let (status, headers, body) = call().await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(headers["x-membus-idempotent-replay"], "true");
+        assert_eq!(headers["x-membus-search-sync"], "deferred");
+        let replay: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(replay["search_sync"], "deferred");
+        assert_eq!(
+            replay["search_committed_seq"],
+            first["search_committed_seq"]
+        );
+        assert_eq!(replay["idempotent_replay"], true);
+        for field in ["seq", "epoch", "versions"] {
+            assert_eq!(first[field], replay[field]);
+        }
+
+        let indexed = search.catch_up_from_log().unwrap();
+        assert!(indexed >= seq);
+        let (status, headers, body) = call().await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(headers["x-membus-idempotent-replay"], "true");
+        assert_eq!(headers["x-membus-search-sync"], "synced");
+        let replay: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(replay["search_sync"], "synced");
+        assert_eq!(replay["seq"], seq);
+        assert_eq!(replay["search_committed_seq"], indexed);
+        assert_eq!(storage.latest_seq(), seq);
+    }
+
+    // A successful overlay ingest is already synced even before its durable checkpoint.
+    let payload = serde_json::json!({
+        "value_utf8": "visible", "search_op": delete_op("overlay"), "ack": "Flush"
+    });
+    let call = || {
+        http1_call(
+            addr,
+            Method::PUT,
+            "/v2/kv/orders/overlay",
+            Some(payload.clone()),
+            Some("overlay"),
+        )
+    };
+    let (status, headers, body) = call().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-membus-search-sync"], "synced");
+    let first: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let seq = first["seq"].as_u64().unwrap();
+    assert!(search.committed_seq() < seq);
+    let (_, headers, body) = call().await;
+    assert_eq!(headers["x-membus-search-sync"], "synced");
+    let replay: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(replay["seq"], seq);
+    assert_eq!(
+        replay["search_committed_seq"],
+        first["search_committed_seq"]
+    );
 
     handle.shutdown().await;
 }
@@ -419,11 +559,14 @@ fn binary_resp_health_preserves_legacy_7_u64_wire_format_and_health_v2_roundtrip
 // 2. Resident Lifecycle: Clean Shutdown & Observable Error Propagation
 // ============================================================================
 
+type ScanPause = (tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>);
+
 struct SpyStorage {
     inner: Arc<RocksDbStorage>,
     wal_flush_called: Arc<AtomicBool>,
     fail_wal_flush: bool,
     get_barrier: Option<Arc<Barrier>>,
+    scan_pause: Mutex<Option<ScanPause>>,
 }
 
 impl StorageEngine for SpyStorage {
@@ -612,6 +755,13 @@ impl StorageEngine for SpyStorage {
         prefix: &[u8],
         options: &ScanOptions,
     ) -> Result<ScanPage, MembusError> {
+        let pause = self.scan_pause.lock().unwrap().take();
+        if let Some((pinned, resume)) = pause {
+            pinned.send(()).expect("parity receiver alive");
+            resume
+                .recv_timeout(Duration::from_secs(10))
+                .expect("resume parity scan");
+        }
         self.inner.scan_prefix(snapshot, namespace, prefix, options)
     }
     fn scan_range(
@@ -810,6 +960,7 @@ async fn resident_shutdown_propagates_flush_errors_and_completes_clean_shutdown(
             wal_flush_called: Arc::clone(&wal_called),
             fail_wal_flush: false,
             get_barrier: None,
+            scan_pause: Mutex::new(None),
         });
         let search = Arc::new(
             SearchEngine::open(
@@ -853,6 +1004,7 @@ async fn resident_shutdown_propagates_flush_errors_and_completes_clean_shutdown(
             wal_flush_called: Arc::clone(&wal_called),
             fail_wal_flush: true,
             get_barrier: None,
+            scan_pause: Mutex::new(None),
         });
         let search = Arc::new(
             SearchEngine::open(
@@ -883,6 +1035,137 @@ async fn resident_shutdown_propagates_flush_errors_and_completes_clean_shutdown(
 // ============================================================================
 // 3. Security: HTTP TLS/mTLS + Fail-Closed Non-Loopback Guard
 // ============================================================================
+
+#[tokio::test]
+async fn router_parity_uses_one_snapshot_for_kv_and_catalogue() {
+    use membus::router::{AbRouterServer, RouterConfig, SlotEndpointConfig};
+    use membus::types::{
+        CollectionDescriptor, MigrationState, ParityDigestMode, SlotRole, StoreProfile,
+    };
+
+    let mut dirs = Vec::new();
+    let mut handles = Vec::new();
+    let mut addrs = Vec::new();
+    let mut catalogs = Vec::new();
+    let mut first_storage = None;
+    for role in [SlotRole::Active, SlotRole::Shadow] {
+        let dir = TempDir::new().unwrap();
+        let config = SignalConfig::default();
+        let ring = Arc::new(SignalRing::new(config));
+        let storage = Arc::new(SpyStorage {
+            inner: Arc::new(
+                RocksDbStorage::open(
+                    dir.path(),
+                    StorageConfig::default(),
+                    Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+                )
+                .unwrap(),
+            ),
+            wal_flush_called: Arc::new(AtomicBool::new(false)),
+            fail_wal_flush: false,
+            get_barrier: None,
+            scan_pause: Mutex::new(None),
+        });
+        storage
+            .put("orders", b"key", b"value", Ack::Flush, ExpectedVersion::Any)
+            .unwrap();
+        let catalog = CollectionCatalog::new(Arc::clone(&storage) as Arc<dyn StorageEngine>);
+        let descriptor = |version| {
+            let schema = format!("schema-v{version}").into_bytes();
+            CollectionDescriptor {
+                namespace: "orders".into(),
+                store_profile: StoreProfile::Kv,
+                schema_version: version,
+                schema_sha256: Sha256::digest(&schema).into(),
+                schema_bytes: schema,
+                declared_indexes: Vec::new(),
+                retention_policy: Default::default(),
+                migration_state: MigrationState::Active,
+                compatible_versions: Vec::new(),
+                compatibility_mode: Default::default(),
+            }
+        };
+        catalog.register_collection(None, descriptor(1)).unwrap();
+        catalogs.push((catalog, descriptor(2)));
+        let storage_dyn = Arc::clone(&storage) as Arc<dyn StorageEngine>;
+        let broker = Arc::new(SignalBroker::new(Arc::clone(&storage_dyn), ring, config));
+        let server = MembusServer::new(
+            storage_dyn,
+            broker,
+            ServerConfig {
+                initial_slot_role: role,
+                ..ServerConfig::default()
+            },
+        );
+        let handle = server
+            .bind_http("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let Endpoint::Http(addr) = *handle.endpoint() else {
+            panic!("expected HTTP endpoint");
+        };
+        if first_storage.is_none() {
+            first_storage = Some(storage);
+        }
+        addrs.push(addr);
+        handles.push(handle);
+        dirs.push(dir);
+    }
+    let router = AbRouterServer::start(RouterConfig {
+        data_listen: "127.0.0.1:0".parse().unwrap(),
+        admin_listen: "127.0.0.1:0".parse().unwrap(),
+        slot_a: SlotEndpointConfig::new(format!("http://{}", addrs[0])),
+        slot_b: SlotEndpointConfig::new(format!("http://{}", addrs[1])),
+        ..RouterConfig::default()
+    })
+    .await
+    .unwrap();
+    let runtime = router.runtime();
+    let namespaces = ["orders".to_owned()];
+    let (pinned_tx, pinned_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    *first_storage.as_ref().unwrap().scan_pause.lock().unwrap() = Some((pinned_tx, resume_rx));
+
+    let transition = async {
+        tokio::time::timeout(Duration::from_secs(10), pinned_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let (catalog, next) = &catalogs[0];
+        catalog.register_collection(Some(1), next.clone()).unwrap();
+        resume_tx.send(()).unwrap();
+    };
+    let (report, ()) = tokio::join!(
+        runtime.verify_parity(&namespaces, ParityDigestMode::Full, None),
+        transition
+    );
+    let report = report.unwrap();
+    let compared = &report.namespaces[0];
+    assert_eq!(compared.slot_a.entry_count, 1);
+    assert_eq!(
+        compared.slot_a.xor_digest_hex,
+        compared.slot_b.xor_digest_hex
+    );
+    assert_eq!(compared.slot_a.catalog_schema_version, Some(1));
+    assert_eq!(compared.slot_b.catalog_schema_version, Some(1));
+    assert!(report.matched);
+
+    let after = runtime
+        .verify_parity(&namespaces, ParityDigestMode::Full, None)
+        .await
+        .unwrap();
+    assert!(!after.matched);
+    assert_eq!(after.namespaces[0].slot_a.catalog_schema_version, Some(2));
+    assert_eq!(
+        after.namespaces[0].slot_a.xor_digest_hex,
+        compared.slot_a.xor_digest_hex
+    );
+
+    router.shutdown().await;
+    for handle in handles {
+        handle.shutdown().await;
+    }
+}
 
 struct TestPki {
     ca_pem: std::path::PathBuf,
@@ -1236,6 +1519,7 @@ async fn global_snapshot_stream_http_and_scan_admission_limits_enforce_caps() {
             wal_flush_called: Arc::new(AtomicBool::new(false)),
             fail_wal_flush: false,
             get_barrier: Some(Arc::clone(&barrier)),
+            scan_pause: Mutex::new(None),
         });
         let signal_cfg = SignalConfig::default();
         let ring = Arc::new(SignalRing::new(signal_cfg));
@@ -1433,10 +1717,10 @@ fn cli_help_exits_zero_to_stdout_and_new_serve_flags_parse() {
         vec!["checkpoint", "--help"],
         vec!["diag", "--help"],
     ] {
-        let out = ProcessCommand::new(bin)
-            .args(&args)
-            .output()
-            .expect("spawn membus --help");
+        let mut command = ProcessCommand::new(bin);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
+        let out = command.args(&args).output().expect("spawn membus --help");
         assert!(
             out.status.success(),
             "membus {:?} should exit 0, got {:?}; stderr={}",

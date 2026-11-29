@@ -57,6 +57,20 @@ pub(super) struct HttpCommitResp {
     #[serde(flatten)]
     pub(super) commit: CommitResult,
     pub(super) search_sync: SearchSyncStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) search_committed_seq: Option<u64>,
+    pub(super) idempotent_replay: bool,
+}
+
+impl From<CoordinatedCommit> for HttpCommitResp {
+    fn from(result: CoordinatedCommit) -> Self {
+        Self {
+            commit: result.commit,
+            search_sync: result.search_sync,
+            search_committed_seq: result.search_committed_seq,
+            idempotent_replay: result.idempotent_replay,
+        }
+    }
 }
 
 pub(super) fn coordinated_commit_response(res: CoordinatedCommit) -> AxumResponse {
@@ -69,10 +83,7 @@ pub(super) fn coordinated_commit_response_with_ts(
 ) -> AxumResponse {
     let header_val = HeaderValue::from_static(res.search_sync.as_str());
     let replayed = res.idempotent_replay;
-    let body = HttpCommitResp {
-        commit: res.commit,
-        search_sync: res.search_sync,
-    };
+    let body = HttpCommitResp::from(res);
     let mut resp = (StatusCode::OK, Json(body)).into_response();
     resp.headers_mut().insert(HEADER_SEARCH_SYNC, header_val);
     if let Some(ts_ms) = commit_ts_ms {

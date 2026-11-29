@@ -81,6 +81,7 @@ impl SearchEngine {
                 pending_count: 0,
                 flush_requested_seq: 0,
                 committed_seq: last_indexed_seq,
+                projected_idempotent_seqs: Default::default(),
                 last_error: None,
                 shutdown: false,
             }),

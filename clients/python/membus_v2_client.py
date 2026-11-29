@@ -250,11 +250,7 @@ class MembusClient(MembusControlPlaneMixin):
                 idempotency_key=idempotency_key,
             ),
         )
-        return CommitResult(
-            seq=int(res["seq"]),
-            epoch=int(res["epoch"]),
-            versions=tuple(int(v) for v in res["versions"]),
-        )
+        return CommitResult.from_json(res)
 
     def get(self, namespace: str, key: str) -> StoredRecord | None:
         ns_enc = _quote_segment(namespace)
@@ -305,11 +301,7 @@ class MembusClient(MembusControlPlaneMixin):
                 idempotency_key=idempotency_key,
             ),
         )
-        return CommitResult(
-            seq=int(res["seq"]),
-            epoch=int(res["epoch"]),
-            versions=tuple(int(v) for v in res["versions"]),
-        )
+        return CommitResult.from_json(res)
 
     def commit_tx(
         self,
@@ -376,11 +368,7 @@ class MembusClient(MembusControlPlaneMixin):
                 idempotency_key=idempotency_key,
             ),
         )
-        return CommitResult(
-            seq=int(res["seq"]),
-            epoch=int(res["epoch"]),
-            versions=tuple(int(v) for v in res["versions"]),
-        )
+        return CommitResult.from_json(res)
 
     # --- Ordered Secondary Indexes & Graph Traversal ---
 

@@ -160,6 +160,9 @@ fn run_commit_step(
 
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             state.committed_seq = new_committed;
+            state.projected_idempotent_seqs =
+                state.projected_idempotent_seqs.split_off(&new_committed);
+            state.projected_idempotent_seqs.remove(&new_committed);
             if new_committed >= state.pending_hint_seq {
                 state.pending_count = 0;
             }

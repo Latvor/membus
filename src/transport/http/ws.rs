@@ -296,10 +296,7 @@ async fn handle_ws_kv(
             })
             .await
             .unwrap_or_else(|e| Err(MembusError::Storage(format!("ws put failed: {e}"))))?;
-            let payload = HttpCommitResp {
-                commit: coord.commit,
-                search_sync: coord.search_sync,
-            };
+            let payload = HttpCommitResp::from(coord);
             Ok(("commit", serde_json::to_value(payload).unwrap_or_default()))
         }
         WsOp::Remove {
@@ -337,10 +334,7 @@ async fn handle_ws_kv(
             })
             .await
             .unwrap_or_else(|e| Err(MembusError::Storage(format!("ws remove failed: {e}"))))?;
-            let payload = HttpCommitResp {
-                commit: coord.commit,
-                search_sync: coord.search_sync,
-            };
+            let payload = HttpCommitResp::from(coord);
             Ok(("commit", serde_json::to_value(payload).unwrap_or_default()))
         }
         _ => Err(MembusError::Protocol(

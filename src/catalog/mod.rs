@@ -3,7 +3,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::storage::{MetaCasGuard, StorageEngine};
+use crate::storage::{MetaCasGuard, OwnedSnapshot, StorageEngine};
 use crate::types::{
     validate_namespace, CollectionDescriptor, CompatibilityMode, ExpectedVersion, MembusError,
     MigrationState,
@@ -152,6 +152,18 @@ impl CollectionCatalog {
             return Ok(None);
         };
         Ok(Some(decode_descriptor(&raw)?))
+    }
+
+    pub(crate) fn get_collection_in_snapshot(
+        &self,
+        snapshot: &OwnedSnapshot,
+        namespace: &str,
+    ) -> Result<Option<CollectionDescriptor>, MembusError> {
+        self.storage
+            .meta_get_in_snapshot(snapshot, &current_key(namespace))?
+            .as_deref()
+            .map(decode_descriptor)
+            .transpose()
     }
 
     pub fn list_collections(&self) -> Result<Vec<CollectionDescriptor>, MembusError> {
