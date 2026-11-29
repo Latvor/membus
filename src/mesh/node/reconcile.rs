@@ -8,7 +8,7 @@ use crate::mesh::protocol::{validate_node_id, DigestReply, DigestRequest, Digest
 use crate::storage::{compute_namespace_xor_digest, StorageEngine};
 use crate::types::{validate_namespace, MembusError, MAX_KEY_BYTES};
 
-use super::state::{wait_shutdown, CatchupStats, MeshNode, ReconcileReport};
+use super::{wait_shutdown, CatchupStats, MeshNode, ReconcileReport};
 
 pub(super) struct DigestQueryableContext {
     pub(super) node_id: String,

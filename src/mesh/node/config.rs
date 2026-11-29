@@ -1,20 +1,8 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
-
-use parking_lot::Mutex as FastMutex;
-use tokio::sync::{watch, Mutex as AsyncMutex};
-use tokio::task::JoinHandle;
-
 use crate::mesh::protocol::{
     validate_cluster_prefix, validate_node_id, DEFAULT_MAX_CATCHUP_ROUNDS,
-    DEFAULT_MAX_DELTAS_PER_ENVELOPE, DEFAULT_MAX_MESH_PAYLOAD_BYTES,
+    DEFAULT_MAX_DELTAS_PER_ENVELOPE, DEFAULT_MAX_MESH_PAYLOAD_BYTES, MAX_CATCHUP_ENTRIES,
 };
-use crate::search::SearchEngine;
-use crate::storage::StorageEngine;
 use crate::types::{sanitize_search_log_op, MembusError, SearchLogOp};
-
-pub(super) const MAX_CATCHUP_ENTRIES: usize = 512;
 
 /// Configuration for an embedded Zenoh multi-node replication peer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,61 +41,6 @@ impl Default for MeshConfig {
     }
 }
 
-/// Counters returned by [`MeshNode::catchup_from_peer`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CatchupStats {
-    pub envelopes_received: usize,
-    pub deltas_applied: usize,
-    pub deltas_skipped: usize,
-    pub through_origin_seq: u64,
-}
-
-/// Summary returned by [`MeshNode::reconcile_with_peer`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReconcileReport {
-    pub local_digest_before: [u8; 32],
-    pub remote_digest: [u8; 32],
-    pub local_digest_after: [u8; 32],
-    pub was_divergent: bool,
-    pub converged: bool,
-    pub catchup: CatchupStats,
-}
-
-/// Embedded Zenoh multi-node mesh runtime providing:
-/// - Off-path live delta `Pub/Sub` (draining settled `CF_LOG` entries without blocking writes)
-/// - Bounded ordered gap catch-up `Queryable` (failing closed with `Gap` / `EpochMismatch`)
-/// - Deterministic XOR support-digest anti-entropy `Queryable`
-/// - Idempotent LWW convergence, 3+ node transitive relay, contiguous inbound watermarks,
-///   and payload size bounds enforced before deserialization.
-pub struct MeshNode {
-    pub(super) node_id: String,
-    pub(super) cluster_prefix: String,
-    pub(super) query_timeout: Duration,
-    pub(super) max_batch_entries: usize,
-    pub(super) max_mesh_payload_bytes: usize,
-    pub(super) max_deltas_per_envelope: usize,
-    pub(super) max_catchup_rounds: usize,
-    pub(super) storage: Arc<dyn StorageEngine>,
-    pub(super) search: Option<Arc<SearchEngine>>,
-    pub(super) session: zenoh::Session,
-    pub(super) published_seq: Arc<AtomicU64>,
-    pub(super) publish_lock: Arc<AsyncMutex<()>>,
-    pub(super) watermark_lock: Arc<FastMutex<()>>,
-    pub(super) shutdown_tx: watch::Sender<bool>,
-    pub(super) shutdown_rx: watch::Receiver<bool>,
-    pub(super) tasks: Vec<JoinHandle<()>>,
-}
-
-impl MeshNode {
-    pub fn node_id(&self) -> &str {
-        &self.node_id
-    }
-
-    pub fn published_seq(&self) -> u64 {
-        self.published_seq.load(Ordering::Acquire)
-    }
-}
-
 pub(super) fn validate_mesh_config(config: &MeshConfig) -> Result<(), MembusError> {
     validate_node_id(&config.node_id)?;
     validate_cluster_prefix(&config.cluster_prefix)?;
@@ -126,10 +59,7 @@ pub(super) fn validate_mesh_config(config: &MeshConfig) -> Result<(), MembusErro
             "mesh max_deltas_per_envelope and max_catchup_rounds must be > 0".to_owned(),
         ));
     }
-    validate_mesh_listen_endpoints(
-        &config.listen_endpoints,
-        config.allow_insecure_non_loopback,
-    )?;
+    validate_mesh_listen_endpoints(&config.listen_endpoints, config.allow_insecure_non_loopback)?;
     Ok(())
 }
 
@@ -162,13 +92,6 @@ pub(super) fn build_zenoh_config(cfg: &MeshConfig) -> Result<zenoh::Config, Memb
     });
     zenoh::Config::from_json5(&json.to_string())
         .map_err(|err| MembusError::InvalidArgument(format!("invalid zenoh mesh config: {err}")))
-}
-
-pub(super) async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
-    if *rx.borrow() {
-        return;
-    }
-    let _ = rx.changed().await;
 }
 
 /// Validate that Zenoh mesh listen endpoints are loopback-only unless the explicit

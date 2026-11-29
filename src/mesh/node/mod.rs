@@ -1,12 +1,12 @@
 mod catchup;
-mod envelope;
+mod config;
 mod publisher;
+mod receiver;
 mod reconcile;
-mod state;
 mod subscriber;
 mod watermarks;
 
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,17 +22,69 @@ use crate::types::MembusError;
 /// Compute a deterministic 32-byte XOR support-digest over `(key, value_sha256)` for all
 /// keys in `(namespace, key_prefix)` under an O(1) MVCC snapshot.
 pub use crate::storage::compute_namespace_xor_digest;
-pub use state::{
-    sanitize_for_mesh, validate_mesh_listen_endpoints, CatchupStats, MeshConfig, MeshNode,
-    ReconcileReport,
-};
+pub use config::{sanitize_for_mesh, validate_mesh_listen_endpoints, MeshConfig};
 
 use catchup::{spawn_catchup_queryable_task, CatchupQueryableContext};
+use config::{build_zenoh_config, validate_mesh_config};
 use publisher::{spawn_publisher_task, PublisherContext};
 use reconcile::{spawn_digest_queryable_task, DigestQueryableContext};
-use state::{build_zenoh_config, validate_mesh_config};
 use subscriber::{spawn_subscriber_task, SubscriberContext};
 use watermarks::{read_or_init_published_seq, read_peer_watermark};
+
+/// Counters returned by [`MeshNode::catchup_from_peer`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatchupStats {
+    pub envelopes_received: usize,
+    pub deltas_applied: usize,
+    pub deltas_skipped: usize,
+    pub through_origin_seq: u64,
+}
+
+/// Summary returned by [`MeshNode::reconcile_with_peer`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub local_digest_before: [u8; 32],
+    pub remote_digest: [u8; 32],
+    pub local_digest_after: [u8; 32],
+    pub was_divergent: bool,
+    pub converged: bool,
+    pub catchup: CatchupStats,
+}
+
+/// Embedded Zenoh multi-node mesh runtime providing:
+/// - Off-path live delta `Pub/Sub` (draining settled `CF_LOG` entries without blocking writes)
+/// - Bounded ordered gap catch-up `Queryable` (failing closed with `Gap` / `EpochMismatch`)
+/// - Deterministic XOR support-digest anti-entropy `Queryable`
+/// - Idempotent LWW convergence, 3+ node transitive relay, contiguous inbound watermarks,
+///   and payload size bounds enforced before deserialization.
+pub struct MeshNode {
+    node_id: String,
+    cluster_prefix: String,
+    query_timeout: Duration,
+    max_batch_entries: usize,
+    max_mesh_payload_bytes: usize,
+    max_deltas_per_envelope: usize,
+    max_catchup_rounds: usize,
+    storage: Arc<dyn StorageEngine>,
+    search: Option<Arc<SearchEngine>>,
+    session: zenoh::Session,
+    published_seq: Arc<AtomicU64>,
+    publish_lock: Arc<AsyncMutex<()>>,
+    watermark_lock: Arc<FastMutex<()>>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl MeshNode {
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    pub fn published_seq(&self) -> u64 {
+        self.published_seq.load(Ordering::Acquire)
+    }
+}
 
 struct MeshTaskHandles {
     storage: Arc<dyn StorageEngine>,
@@ -193,4 +245,11 @@ async fn spawn_mesh_tasks(
     );
 
     Ok(vec![sub_task, catchup_task, digest_task, pub_task])
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    let _ = rx.changed().await;
 }

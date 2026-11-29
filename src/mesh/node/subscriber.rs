@@ -8,8 +8,8 @@ use crate::mesh::protocol::MeshDeltaEnvelope;
 use crate::search::SearchEngine;
 use crate::storage::StorageEngine;
 
-use super::envelope::apply_envelope_blocking;
-use super::state::wait_shutdown;
+use super::receiver::apply_envelope_blocking;
+use super::wait_shutdown;
 
 pub(super) struct SubscriberContext {
     pub(super) node_id: String,
@@ -23,7 +23,9 @@ pub(super) struct SubscriberContext {
 }
 
 pub(super) fn spawn_subscriber_task(
-    subscriber: zenoh::pubsub::Subscriber<zenoh::handlers::FifoChannelHandler<zenoh::sample::Sample>>,
+    subscriber: zenoh::pubsub::Subscriber<
+        zenoh::handlers::FifoChannelHandler<zenoh::sample::Sample>,
+    >,
     mut ctx: SubscriberContext,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {

@@ -8,9 +8,9 @@ use tokio::task::JoinHandle;
 use crate::storage::StorageEngine;
 use crate::types::MembusError;
 
-use super::envelope::build_envelope_from_log_entry;
-use super::state::{wait_shutdown, MeshNode};
 use super::watermarks::persist_published_seq;
+use super::{wait_shutdown, MeshNode};
+use crate::mesh::protocol::build_envelope_from_log_entry;
 
 pub(super) struct PublisherContext {
     pub(super) session: zenoh::Session,

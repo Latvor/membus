@@ -6,17 +6,18 @@ use tokio::task::JoinHandle;
 use zenoh::query::{ConsolidationMode, QueryTarget};
 
 use crate::mesh::protocol::{
-    validate_node_id, CatchupRequest, CatchupResponse, MeshDeltaEnvelope,
+    build_envelope_from_log_entry, validate_node_id, CatchupRequest, CatchupResponse,
+    MeshDeltaEnvelope, MAX_CATCHUP_ENTRIES,
 };
 use crate::storage::StorageEngine;
 use crate::types::MembusError;
 
-use super::envelope::{apply_envelope_blocking, build_envelope_from_log_entry};
-use super::state::{wait_shutdown, CatchupStats, MeshNode, MAX_CATCHUP_ENTRIES};
+use super::receiver::apply_envelope_blocking;
 use super::watermarks::{
     read_peer_watermark, record_peer_outbound_ack, reset_peer_inbound_epoch,
     update_peer_inbound_watermark,
 };
+use super::{wait_shutdown, CatchupStats, MeshNode};
 
 pub(super) struct CatchupQueryableContext {
     pub(super) node_id: String,
@@ -237,8 +238,13 @@ impl MeshNode {
                     origin_node_id,
                     current_epoch,
                 } => {
-                    self.handle_epoch_mismatch(peer_id, &origin_node_id, current_epoch, &mut epoch_resets)
-                        .await?;
+                    self.handle_epoch_mismatch(
+                        peer_id,
+                        &origin_node_id,
+                        current_epoch,
+                        &mut epoch_resets,
+                    )
+                    .await?;
                     cursor = 0;
                     expected_epoch = Some(current_epoch);
                     stats.through_origin_seq = 0;
@@ -299,8 +305,9 @@ impl MeshNode {
         peer_id: &str,
         req: &CatchupRequest,
     ) -> Result<CatchupResponse, MembusError> {
-        let req_bytes = serde_json::to_vec(req)
-            .map_err(|err| MembusError::Protocol(format!("encode catchup request failed: {err}")))?;
+        let req_bytes = serde_json::to_vec(req).map_err(|err| {
+            MembusError::Protocol(format!("encode catchup request failed: {err}"))
+        })?;
         let replies = self
             .session
             .get(ke)

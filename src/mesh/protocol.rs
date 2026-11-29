@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::types::{
-    base64_bytes, GraphEdgeEntry, IndexMutations, MembusError, MutationOp, OrderedIndexEntry,
-    ReplicatedDelta, ReplicationStamp, SearchLogOp,
+    base64_bytes, sanitize_search_log_op, GraphEdgeEntry, IndexMutations, LogDeltaEntry,
+    MembusError, MutationOp, OrderedIndexEntry, ReplicatedDelta, ReplicationStamp, SearchLogOp,
 };
 
 /// `CF_META` key storing `(db_epoch_be8 || published_local_seq_be8)` for the outbound mesh publisher.
@@ -19,6 +20,8 @@ pub const DEFAULT_MAX_DELTAS_PER_ENVELOPE: usize = 1_024;
 
 /// Default maximum catch-up pagination rounds per [`crate::mesh::MeshNode::catchup_from_peer`] call.
 pub const DEFAULT_MAX_CATCHUP_ROUNDS: usize = 1_024;
+
+pub(in crate::mesh) const MAX_CATCHUP_ENTRIES: usize = 512;
 
 /// Validate a mesh node identifier (ASCII alphanumeric, `-`, `_`; 1..=64 bytes).
 /// Rejects Zenoh key-expression wildcards and path separators.
@@ -318,4 +321,88 @@ pub struct DigestResponse {
 pub enum DigestReply {
     Ok(DigestResponse),
     Error(String),
+}
+
+/// Convert one settled `CF_LOG` entry into an outbound [`MeshDeltaEnvelope`].
+///
+/// - Skips local tier-migration swaps (`is_tier_swap == true`) so ColdRef archival and
+///   rehydration never enter the mesh.
+/// - Relays replicated entries (`entry.replicated == true`) while preserving their original
+///   `origin_stamp` so 3+ node topologies (`A <-> B <-> C`) converge cleanly without loops.
+/// - Double-sanitizes every `SearchLogOp` so `SearchVisibility::Sealed` plaintext can NEVER
+///   leave the node.
+pub(in crate::mesh) fn build_envelope_from_log_entry(
+    sender_node_id: &str,
+    entry: &LogDeltaEntry,
+) -> Result<Option<MeshDeltaEnvelope>, MembusError> {
+    let mut deltas = Vec::with_capacity(entry.mutations.len());
+
+    for m in &entry.mutations {
+        if m.is_tier_swap {
+            continue;
+        }
+        let value_sha256: [u8; 32] = match &m.op {
+            MutationOp::Put { value } => Sha256::digest(value).into(),
+            MutationOp::Remove => [0u8; 32],
+        };
+        let stamp = if entry.replicated {
+            let Some(orig) = &m.origin_stamp else {
+                continue;
+            };
+            orig.clone()
+        } else {
+            ReplicationStamp {
+                timestamp_ms: entry.ts_ms,
+                origin_node_id: sender_node_id.to_owned(),
+                origin_seq: entry.seq,
+                value_sha256,
+            }
+        };
+        let search_op = match &m.search_op {
+            Some(op) => Some(sanitize_search_log_op(op)?),
+            None => None,
+        };
+        deltas.push(WireReplicatedDelta::from(ReplicatedDelta {
+            stamp,
+            namespace: m.namespace.clone(),
+            key: m.key.clone(),
+            op: m.op.clone(),
+            indexes: m.indexes.clone(),
+            search_op,
+        }));
+    }
+
+    let mut standalone_search_ops = Vec::with_capacity(entry.search_ops.len());
+    for op in &entry.search_ops {
+        standalone_search_ops.push(sanitize_search_log_op(op)?);
+    }
+
+    let standalone_origin = if !standalone_search_ops.is_empty() {
+        if entry.replicated {
+            entry.standalone_origin.clone()
+        } else {
+            Some(ReplicationStamp {
+                timestamp_ms: entry.ts_ms,
+                origin_node_id: sender_node_id.to_owned(),
+                origin_seq: entry.seq,
+                value_sha256: [0u8; 32],
+            })
+        }
+    } else {
+        None
+    };
+
+    if deltas.is_empty() && standalone_search_ops.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(MeshDeltaEnvelope {
+        origin_node_id: sender_node_id.to_owned(),
+        origin_epoch: entry.epoch,
+        origin_seq: entry.seq,
+        relayed: entry.replicated,
+        deltas,
+        standalone_search_ops,
+        standalone_origin,
+    }))
 }
