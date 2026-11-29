@@ -10,8 +10,8 @@ use crate::storage::codec::{
     encode_cas_blob_key, encode_log_entry_v4, encode_log_seq, encode_raw_blob_key,
 };
 use crate::storage::constants::{CF_BLOB, CF_LEASE, CF_LOG, CF_META};
-use crate::storage::contract::{MetaCasGuard, RawKeyValue};
 use crate::storage::mesh_replication::META_PREFIX_MESH_PEER;
+use crate::storage::metadata::{MetaCasGuard, RawKeyValue};
 use crate::storage::rocksdb_kv::helpers::{
     decode_epoch_seq_meta, estimate_search_op_bytes, map_rocksdb_err, map_tx_err,
     META_KEY_BACKUP_LAST_SEQ, META_KEY_LOG_HORIZON, META_KEY_MESH_PUB_SEQ,

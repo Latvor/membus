@@ -39,7 +39,8 @@ use crate::storage::rocksdb_kv::helpers::{
 use crate::storage::rocksdb_kv::replication::TierSwapReq;
 use crate::storage::rocksdb_kv::tx::SingleMutationReq;
 use crate::storage::sequencer::PublishSequencer;
-use crate::storage::snapshot::{OwnedSnapshot, SnapshotAdmissionGate};
+use crate::storage::snapshot::OwnedSnapshot;
+use crate::storage::snapshot_admission::SnapshotAdmissionGate;
 use crate::storage::wal_sync::BackgroundWalSync;
 use crate::types::{
     Ack, BfsResult, CommitResult, DeltaLogPage, ExpectedVersion, GraphPostingPage,
@@ -290,7 +291,13 @@ fn bootstrap_metadata(
         .cf_handle(CF_LOG)
         .ok_or_else(|| MembusError::Storage("missing log column family".to_owned()))?;
     let (last_log_seq, last_log_ts) = read_last_log_seq_and_ts(db, &log_cf)?;
-    Ok((epoch, log_horizon_seq, last_log_seq, last_log_ts, idem_count))
+    Ok((
+        epoch,
+        log_horizon_seq,
+        last_log_seq,
+        last_log_ts,
+        idem_count,
+    ))
 }
 
 fn read_last_log_seq_and_ts(
@@ -481,8 +488,10 @@ impl StorageEngine for RocksDbStorage {
         indexes: Option<&IndexMutations>,
         search_op: Option<&SearchLogOp>,
     ) -> Result<CommitResult, MembusError> {
-        self.put_indexed_idempotent(namespace, key, value, ack, expected, indexes, search_op, None)
-            .map(|(res, _)| res)
+        self.put_indexed_idempotent(
+            namespace, key, value, ack, expected, indexes, search_op, None,
+        )
+        .map(|(res, _)| res)
     }
 
     fn put_indexed_idempotent(
@@ -727,19 +736,11 @@ impl StorageEngine for RocksDbStorage {
         self.has_cas_blob_impl(namespace, sha256)
     }
 
-    fn scan_log_after(
-        &self,
-        after_seq: u64,
-        limit: usize,
-    ) -> Result<LogScanPage, MembusError> {
+    fn scan_log_after(&self, after_seq: u64, limit: usize) -> Result<LogScanPage, MembusError> {
         self.scan_log_after_impl(after_seq, limit)
     }
 
-    fn append_search_log_op(
-        &self,
-        op: SearchLogOp,
-        ack: Ack,
-    ) -> Result<CommitResult, MembusError> {
+    fn append_search_log_op(&self, op: SearchLogOp, ack: Ack) -> Result<CommitResult, MembusError> {
         self.append_search_log_op_impl(op, ack)
     }
 
@@ -751,11 +752,7 @@ impl StorageEngine for RocksDbStorage {
         self.scan_search_log_after_impl(after_seq, limit)
     }
 
-    fn scan_deltas_after(
-        &self,
-        after_seq: u64,
-        limit: usize,
-    ) -> Result<DeltaLogPage, MembusError> {
+    fn scan_deltas_after(&self, after_seq: u64, limit: usize) -> Result<DeltaLogPage, MembusError> {
         self.scan_deltas_after_impl(after_seq, limit)
     }
 
@@ -780,7 +777,7 @@ impl StorageEngine for RocksDbStorage {
         snapshot: &OwnedSnapshot,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, MembusError> {
-        self.verify_snapshot_owner(snapshot)?;
+        snapshot.verify_owner(&self.db)?;
         snapshot.meta_get(key)
     }
 

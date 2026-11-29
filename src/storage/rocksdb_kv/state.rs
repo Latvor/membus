@@ -8,13 +8,13 @@ use parking_lot::{Mutex as FastMutex, MutexGuard as FastMutexGuard};
 use rocksdb::{BoundColumnFamily, OptimisticTransactionDB};
 
 use crate::storage::admission::AdmissionGate;
+use crate::storage::config::StorageConfig;
 use crate::storage::constants::{
     ALL_COLUMN_FAMILIES, CF_IDX_EDGE, CF_IDX_ORD, CF_IDX_REV, CF_KV, CF_LOG,
 };
-use crate::storage::contract::StorageConfig;
 use crate::storage::hlc::HlcClock;
 use crate::storage::sequencer::PublishSequencer;
-use crate::storage::snapshot::{OwnedSnapshot, SnapshotAdmissionGate};
+use crate::storage::snapshot_admission::SnapshotAdmissionGate;
 use crate::storage::wal_sync::BackgroundWalSync;
 use crate::types::MembusError;
 
@@ -82,15 +82,6 @@ impl RocksDbStorage {
         } else {
             None
         }
-    }
-
-    pub(crate) fn verify_snapshot_owner(&self, snapshot: &OwnedSnapshot) -> Result<(), MembusError> {
-        if !snapshot.belongs_to(&self.db) {
-            return Err(MembusError::InvalidArgument(
-                "snapshot belongs to a different RocksDbStorage instance".to_owned(),
-            ));
-        }
-        Ok(())
     }
 
     pub(crate) fn query_deadline(&self) -> Option<Instant> {

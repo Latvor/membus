@@ -1,81 +1,20 @@
 use std::path::Path;
-use std::time::Duration;
 
 use crate::index::{
     BfsOptions, GraphPostingQueryOptions, NeighborQueryOptions, OrderedQueryOptions,
 };
-use crate::storage::admission::AdmissionConfig;
 use crate::storage::snapshot::OwnedSnapshot;
 use crate::types::{
     Ack, BfsResult, CommitResult, DeltaLogPage, ExpectedVersion, GraphPostingPage,
     IdempotencyContext, IndexMutations, IndexedMutation, LeaseGuard, LogScanPage, LogWatermark,
     MembusError, NeighborPage, OrderedIndexPage, ReplicatedApplyResult, ReplicatedDelta,
     ReplicationStamp, ScanOptions, ScanPage, SearchLogOp, SearchLogPage, StoredRecord,
-    VersionGuard, WalBatch, WriteMutation, DEFAULT_MAX_IDEMPOTENCY_ENTRIES,
-    DEFAULT_MAX_VALUE_BYTES,
+    VersionGuard, WalBatch, WriteMutation,
 };
 
+pub use crate::storage::config::StorageConfig;
+pub use crate::storage::metadata::{MetaCasGuard, RawKeyValue};
 pub use crate::storage::publisher::{NoopPublisher, SignalPublisher};
-
-/// Raw `(key, value)` byte pair returned by low-level `CF_META` prefix scans.
-pub type RawKeyValue = (Vec<u8>, Vec<u8>);
-
-/// Atomic compare-and-swap precondition on a raw `CF_META` key.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MetaCasGuard {
-    pub key: Vec<u8>,
-    pub expected: Option<Vec<u8>>,
-}
-
-/// Configuration for [`crate::storage::RocksDbStorage`].
-#[derive(Clone, Debug)]
-pub struct StorageConfig {
-    pub write_buffer_size: usize,
-    pub max_write_buffer_number: i32,
-    pub level0_slowdown_writes_trigger: i32,
-    pub level0_stop_writes_trigger: i32,
-    pub block_cache_bytes: usize,
-    pub total_write_buffer_bytes: usize,
-    pub blob_min_size: u64,
-    pub max_value_bytes: usize,
-    pub max_signal_hint_bytes: usize,
-    pub wal_ttl_seconds: u64,
-    pub wal_size_limit_mb: u64,
-    pub bg_sync_interval: Option<Duration>,
-    pub admission: AdmissionConfig,
-    /// Global maximum number of concurrently pinned MVCC [`OwnedSnapshot`] handles.
-    pub max_active_snapshots: usize,
-    /// Upper bound on requested items/nodes per scan, index query, or graph traversal page.
-    pub max_scan_limit: usize,
-    /// Optional cooperative execution deadline for scan, index query, and graph traversal loops.
-    pub query_timeout: Option<Duration>,
-    /// Maximum retained transactional idempotency dedup records in `CF_META` before pruning oldest.
-    pub max_idempotency_entries: usize,
-}
-
-impl Default for StorageConfig {
-    fn default() -> Self {
-        Self {
-            write_buffer_size: 64 * 1024 * 1024,
-            max_write_buffer_number: 4,
-            level0_slowdown_writes_trigger: 20,
-            level0_stop_writes_trigger: 36,
-            block_cache_bytes: 128 * 1024 * 1024,
-            total_write_buffer_bytes: 256 * 1024 * 1024,
-            blob_min_size: 16 * 1024,
-            max_value_bytes: DEFAULT_MAX_VALUE_BYTES,
-            max_signal_hint_bytes: 4096,
-            wal_ttl_seconds: 3600,
-            wal_size_limit_mb: 256,
-            bg_sync_interval: Some(Duration::from_millis(250)),
-            admission: AdmissionConfig::default(),
-            max_active_snapshots: 1024,
-            max_scan_limit: 10_000,
-            query_timeout: Some(Duration::from_secs(30)),
-            max_idempotency_entries: DEFAULT_MAX_IDEMPOTENCY_ENTRIES,
-        }
-    }
-}
 
 /// Core storage engine contract implemented by [`crate::storage::RocksDbStorage`].
 pub trait StorageEngine: Send + Sync {
@@ -373,12 +312,8 @@ pub trait StorageEngine: Send + Sync {
     fn put_blob(&self, digest: &[u8], data: &[u8], ack: Ack) -> Result<(), MembusError>;
     fn get_blob(&self, digest: &[u8]) -> Result<Option<Vec<u8>>, MembusError>;
 
-    fn put_cas_blob(
-        &self,
-        namespace: &str,
-        data: &[u8],
-        ack: Ack,
-    ) -> Result<[u8; 32], MembusError>;
+    fn put_cas_blob(&self, namespace: &str, data: &[u8], ack: Ack)
+        -> Result<[u8; 32], MembusError>;
     fn get_cas_blob(
         &self,
         namespace: &str,
@@ -386,17 +321,9 @@ pub trait StorageEngine: Send + Sync {
     ) -> Result<Option<Vec<u8>>, MembusError>;
     fn has_cas_blob(&self, namespace: &str, sha256: &[u8; 32]) -> Result<bool, MembusError>;
 
-    fn scan_log_after(
-        &self,
-        after_seq: u64,
-        limit: usize,
-    ) -> Result<LogScanPage, MembusError>;
+    fn scan_log_after(&self, after_seq: u64, limit: usize) -> Result<LogScanPage, MembusError>;
 
-    fn append_search_log_op(
-        &self,
-        op: SearchLogOp,
-        ack: Ack,
-    ) -> Result<CommitResult, MembusError>;
+    fn append_search_log_op(&self, op: SearchLogOp, ack: Ack) -> Result<CommitResult, MembusError>;
 
     fn scan_search_log_after(
         &self,
@@ -404,11 +331,7 @@ pub trait StorageEngine: Send + Sync {
         limit: usize,
     ) -> Result<SearchLogPage, MembusError>;
 
-    fn scan_deltas_after(
-        &self,
-        after_seq: u64,
-        limit: usize,
-    ) -> Result<DeltaLogPage, MembusError>;
+    fn scan_deltas_after(&self, after_seq: u64, limit: usize) -> Result<DeltaLogPage, MembusError>;
 
     fn trim_log_before(&self, keep_from_seq: u64) -> Result<(), MembusError>;
 

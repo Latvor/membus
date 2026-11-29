@@ -50,11 +50,11 @@ impl RocksDbStorage {
             validate_key(key)?;
         }
         let kv_cf = self.cf(CF_KV)?;
-        let encoded_keys: Vec<Vec<u8>> = keys
+        let encoded_keys: Vec<Vec<u8>> = keys.iter().map(|k| encode_kv_key(namespace, k)).collect();
+        let query_pairs: Vec<_> = encoded_keys
             .iter()
-            .map(|k| encode_kv_key(namespace, k))
+            .map(|k| (&kv_cf, k.as_slice()))
             .collect();
-        let query_pairs: Vec<_> = encoded_keys.iter().map(|k| (&kv_cf, k.as_slice())).collect();
         let raw_results = self.db.multi_get_cf(query_pairs);
         decode_multi_get_results(keys, raw_results)
     }
@@ -77,7 +77,7 @@ impl RocksDbStorage {
         namespace: &str,
         key: &[u8],
     ) -> Result<Option<StoredRecord>, MembusError> {
-        self.verify_snapshot_owner(snapshot)?;
+        snapshot.verify_owner(&self.db)?;
         validate_namespace(namespace)?;
         validate_key(key)?;
         let kv_cf = self.cf(CF_KV)?;
@@ -98,17 +98,17 @@ impl RocksDbStorage {
         namespace: &str,
         keys: &[Vec<u8>],
     ) -> Result<Vec<Option<StoredRecord>>, MembusError> {
-        self.verify_snapshot_owner(snapshot)?;
+        snapshot.verify_owner(&self.db)?;
         validate_namespace(namespace)?;
         for key in keys {
             validate_key(key)?;
         }
         let kv_cf = self.cf(CF_KV)?;
-        let encoded_keys: Vec<Vec<u8>> = keys
+        let encoded_keys: Vec<Vec<u8>> = keys.iter().map(|k| encode_kv_key(namespace, k)).collect();
+        let query_pairs: Vec<_> = encoded_keys
             .iter()
-            .map(|k| encode_kv_key(namespace, k))
+            .map(|k| (&kv_cf, k.as_slice()))
             .collect();
-        let query_pairs: Vec<_> = encoded_keys.iter().map(|k| (&kv_cf, k.as_slice())).collect();
         let raw_results = snapshot.inner().multi_get_cf(query_pairs);
         decode_multi_get_results(keys, raw_results)
     }
@@ -184,7 +184,7 @@ impl RocksDbStorage {
         prefix: &[u8],
         options: &ScanOptions,
     ) -> Result<ScanPage, MembusError> {
-        self.verify_snapshot_owner(snapshot)?;
+        snapshot.verify_owner(&self.db)?;
         validate_namespace(namespace)?;
         validate_scan_options(options, self.config.max_scan_limit)?;
         let effective_start = compute_scan_start(prefix, options.after_key.as_deref());
@@ -201,7 +201,7 @@ impl RocksDbStorage {
         end_key: &[u8],
         options: &ScanOptions,
     ) -> Result<ScanPage, MembusError> {
-        self.verify_snapshot_owner(snapshot)?;
+        snapshot.verify_owner(&self.db)?;
         validate_namespace(namespace)?;
         validate_scan_options(options, self.config.max_scan_limit)?;
 
@@ -236,7 +236,7 @@ impl RocksDbStorage {
         index_id: &str,
         options: &OrderedQueryOptions,
     ) -> Result<OrderedIndexPage, MembusError> {
-        self.verify_snapshot_owner(snapshot)?;
+        snapshot.verify_owner(&self.db)?;
         validate_namespace(namespace)?;
         validate_index_id(index_id)?;
         if options.limit == 0 || options.max_bytes == 0 {
@@ -398,7 +398,7 @@ impl RocksDbStorage {
         options: &NeighborQueryOptions,
         max_bytes: usize,
     ) -> Result<GraphPostingPage, MembusError> {
-        self.verify_snapshot_owner(snapshot)?;
+        snapshot.verify_owner(&self.db)?;
         validate_namespace(namespace)?;
         validate_index_id(index_id)?;
         validate_key(node_id)?;
@@ -521,7 +521,7 @@ impl RocksDbStorage {
         seed_node: &[u8],
         options: &BfsOptions,
     ) -> Result<BfsResult, MembusError> {
-        self.verify_snapshot_owner(snapshot)?;
+        snapshot.verify_owner(&self.db)?;
         validate_namespace(namespace)?;
         validate_index_id(index_id)?;
         validate_key(seed_node)?;

@@ -1,14 +1,18 @@
 pub mod admission;
+mod admission_config;
 pub mod codec;
+mod config;
 pub mod constants;
 pub mod contract;
 pub mod hlc;
 pub mod mesh_replication;
+mod metadata;
 pub mod parity;
 pub mod publisher;
 pub mod rocksdb_kv;
 pub mod sequencer;
 pub mod snapshot;
+mod snapshot_admission;
 pub mod wal_sync;
 
 /// Compatibility re-export module preserving `membus::storage::rocksdb_engine::*` paths.
