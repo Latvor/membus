@@ -5,7 +5,6 @@
 //! the router's control-plane bearer token) from authenticated internal control-plane calls
 //! (`send_json`).
 
-use std::collections::HashSet;
 use std::io;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -24,26 +23,14 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use crate::router::config::{load_secret_file, SlotEndpointConfig, SlotId};
+use crate::router::endpoint::{load_secret_file, SlotEndpointConfig};
+use crate::router::http_headers::{is_hop_by_hop, strip_hop_by_hop_headers};
+use crate::router::slot::SlotId;
 use crate::transport::tls::{build_tls_connector, TlsClientConfig};
 use crate::types::{
     Ack, CollectionDescriptor, DeltaLogPage, HealthStatus, MembusError, NamespaceParityDigest,
     ParityDigestMode, ReplicatedDelta, SlotRole, SlotRoleState,
 };
-
-const HOP_BY_HOP_HEADERS: &[&str] = &[
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "trailers",
-    "transfer-encoding",
-    "upgrade",
-    "host",
-    "content-length",
-];
 
 /// Upper bound on idle keep-alive connections retained per upstream slot.
 const MAX_IDLE_CONNS: usize = 128;
@@ -752,34 +739,6 @@ async fn read_bounded_body(
         }
     }
     Ok(Bytes::from(buf))
-}
-
-pub(crate) fn is_hop_by_hop(name: &HeaderName) -> bool {
-    let lower = name.as_str();
-    HOP_BY_HOP_HEADERS.contains(&lower)
-}
-
-/// Strip standard hop-by-hop headers AND any headers nominated by RFC 9110 `Connection`.
-pub(crate) fn strip_hop_by_hop_headers(headers: &HeaderMap) -> HeaderMap {
-    let mut nominated: HashSet<String> = HashSet::new();
-    for val in headers.get_all(header::CONNECTION) {
-        if let Ok(s) = val.to_str() {
-            for token in s.split(',') {
-                let trimmed = token.trim().to_ascii_lowercase();
-                if !trimmed.is_empty() {
-                    nominated.insert(trimmed);
-                }
-            }
-        }
-    }
-    let mut out = HeaderMap::new();
-    for (name, value) in headers {
-        if is_hop_by_hop(name) || nominated.contains(name.as_str()) {
-            continue;
-        }
-        out.append(name.clone(), value.clone());
-    }
-    out
 }
 
 fn percent_encode_segment(raw: &str) -> String {

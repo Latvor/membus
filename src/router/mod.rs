@@ -1,12 +1,14 @@
 //! Reusable primary-isolated multi-route A/B write-tee gateway for Membus v2.
 //!
-//! Strictly layered zero-SCC module graph:
-//! `config` -> `upstream` -> `shadow_queue` -> (`proxy`, `admin`) -> `mod` (composition root).
+//! Data and admin routes use the router runtime, which owns the upstream clients and shadow queue.
 
 pub mod admin;
 pub mod config;
+mod endpoint;
+mod http_headers;
 pub mod proxy;
 pub mod shadow_queue;
+mod slot;
 pub mod upstream;
 
 use std::io::Write;
@@ -135,7 +137,11 @@ impl Drop for RouterHandle {
     fn drop(&mut self) {
         let _ = self.listener_shutdown_tx.send(true);
         let _ = self.worker_shutdown_tx.send(true);
-        for task in [&mut self.data_task, &mut self.admin_task, &mut self.worker_task] {
+        for task in [
+            &mut self.data_task,
+            &mut self.admin_task,
+            &mut self.worker_task,
+        ] {
             if let Some(h) = task.take() {
                 h.abort();
             }
@@ -249,9 +255,8 @@ async fn wait_shutdown_signal() -> Result<&'static str, MembusError> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate()).map_err(|err| {
-            MembusError::Io(format!("failed to register SIGTERM handler: {err}"))
-        })?;
+        let mut sigterm = signal(SignalKind::terminate())
+            .map_err(|err| MembusError::Io(format!("failed to register SIGTERM handler: {err}")))?;
         tokio::select! {
             res = tokio::signal::ctrl_c() => {
                 res?;

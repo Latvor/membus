@@ -15,9 +15,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::router::config::SlotId;
 use crate::router::shadow_queue::RouterRuntime;
-use crate::router::upstream::UpstreamClient;
+use crate::router::slot::SlotId;
 use crate::types::{MembusError, ParityDigestMode, SlotRole};
 
 const MAX_ADMIN_BODY_BYTES: usize = 64 * 1024;
@@ -348,21 +347,12 @@ async fn execute_fenced_slot_swap(
     let timeout = runtime.primary_timeout();
     let old_primary = runtime.primary_slot();
     let candidate = old_primary.other();
-    let primary_client = runtime.client_for(old_primary);
-    let candidate_client = runtime.client_for(candidate);
 
-    let (primary_health, candidate_health) = verify_swap_preconditions(
-        &primary_client,
-        &candidate_client,
-        old_primary,
-        candidate,
-        timeout,
-    )
-    .await?;
+    let (primary_health, candidate_health) =
+        verify_swap_preconditions(runtime, old_primary, candidate, timeout).await?;
 
     let fenced_old = fence_outgoing_primary(
         runtime,
-        &primary_client,
         old_primary,
         primary_health.role_epoch,
         candidate_health.role_epoch,
@@ -372,8 +362,6 @@ async fn execute_fenced_slot_swap(
 
     let post_fence_ctx = PostFenceContext {
         runtime,
-        primary_client: &primary_client,
-        candidate_client: &candidate_client,
         old_primary,
         fenced_old_epoch: fenced_old.role_epoch,
         candidate_epoch: candidate_health.role_epoch,
@@ -384,8 +372,8 @@ async fn execute_fenced_slot_swap(
 
     let promoted = promote_candidate_slot(&post_fence_ctx, candidate).await?;
 
-    let new_primary_seq = candidate_client
-        .health(timeout)
+    let new_primary_seq = runtime
+        .slot_health(candidate, timeout)
         .await
         .map(|h| h.latest_seq)
         .unwrap_or(candidate_health.latest_seq);
@@ -408,18 +396,17 @@ async fn execute_fenced_slot_swap(
 }
 
 async fn verify_swap_preconditions(
-    primary_client: &UpstreamClient,
-    candidate_client: &UpstreamClient,
+    runtime: &RouterRuntime,
     old_primary: SlotId,
     candidate: SlotId,
     timeout: Duration,
 ) -> Result<(crate::types::HealthStatus, crate::types::HealthStatus), AdminError> {
-    let primary_health = primary_client
-        .health(timeout)
+    let primary_health = runtime
+        .slot_health(old_primary, timeout)
         .await
         .map_err(map_membus_error)?;
-    let candidate_health = candidate_client
-        .health(timeout)
+    let candidate_health = runtime
+        .slot_health(candidate, timeout)
         .await
         .map_err(map_membus_error)?;
     if primary_health.slot_role != SlotRole::Active {
@@ -447,18 +434,23 @@ async fn verify_swap_preconditions(
 
 async fn fence_outgoing_primary(
     runtime: &RouterRuntime,
-    primary_client: &UpstreamClient,
     old_primary: SlotId,
     primary_epoch: u64,
     candidate_epoch: u64,
     timeout: Duration,
 ) -> Result<crate::types::SlotRoleState, AdminError> {
-    match primary_client
-        .transition_role(SlotRole::Active, primary_epoch, SlotRole::Shadow, timeout)
+    match runtime
+        .transition_slot_role(
+            old_primary,
+            SlotRole::Active,
+            primary_epoch,
+            SlotRole::Shadow,
+            timeout,
+        )
         .await
     {
         Ok(st) => Ok(st),
-        Err(fence_err) => match primary_client.health(timeout).await {
+        Err(fence_err) => match runtime.slot_health(old_primary, timeout).await {
             Ok(h) if h.slot_role == SlotRole::Shadow => {
                 runtime.update_role_epochs(h.role_epoch, candidate_epoch);
                 Ok(crate::types::SlotRoleState {
@@ -498,8 +490,6 @@ async fn fence_outgoing_primary(
 
 struct PostFenceContext<'a> {
     runtime: &'a RouterRuntime,
-    primary_client: &'a UpstreamClient,
-    candidate_client: &'a UpstreamClient,
     old_primary: SlotId,
     fenced_old_epoch: u64,
     candidate_epoch: u64,
@@ -516,7 +506,7 @@ async fn drain_and_verify_post_fence_parity(
     let in_flight_deadline =
         tokio::time::Instant::now() + Duration::from_millis(POST_FENCE_IN_FLIGHT_DRAIN_MS);
     while tokio::time::Instant::now() < in_flight_deadline {
-        match ctx.primary_client.health(ctx.timeout).await {
+        match ctx.runtime.slot_health(ctx.old_primary, ctx.timeout).await {
             Ok(h) if h.in_flight_ops == 0 => break,
             Ok(_) => tokio::time::sleep(Duration::from_millis(5)).await,
             Err(_) => break,
@@ -535,8 +525,6 @@ async fn drain_and_verify_post_fence_parity(
     let (_, _, cursor, touched_tail, saw_standalone_search) = match ctx
         .runtime
         .replay_updates_until_caught_up(
-            ctx.primary_client,
-            ctx.candidate_client,
             ctx.old_primary,
             ctx.candidate_epoch,
             start_seq,
@@ -561,7 +549,7 @@ async fn drain_and_verify_post_fence_parity(
         return Err(compensate_restore_primary(ctx, err).await);
     }
 
-    let fenced_health = match ctx.primary_client.health(ctx.timeout).await {
+    let fenced_health = match ctx.runtime.slot_health(ctx.old_primary, ctx.timeout).await {
         Ok(h) => h,
         Err(err) => {
             ctx.runtime.mark_parity_dirty();
@@ -609,8 +597,9 @@ async fn promote_candidate_slot(
     candidate: SlotId,
 ) -> Result<crate::types::SlotRoleState, AdminError> {
     match ctx
-        .candidate_client
-        .transition_role(
+        .runtime
+        .transition_slot_role(
+            candidate,
             SlotRole::Shadow,
             ctx.candidate_epoch,
             SlotRole::Active,
@@ -619,7 +608,7 @@ async fn promote_candidate_slot(
         .await
     {
         Ok(st) => Ok(st),
-        Err(promo_err) => match ctx.candidate_client.health(ctx.timeout).await {
+        Err(promo_err) => match ctx.runtime.slot_health(candidate, ctx.timeout).await {
             Ok(h) if h.slot_role == SlotRole::Active => Ok(crate::types::SlotRoleState {
                 role: SlotRole::Active,
                 role_epoch: h.role_epoch,
@@ -627,8 +616,6 @@ async fn promote_candidate_slot(
             Ok(h) if h.slot_role == SlotRole::Shadow => {
                 let comp_ctx = PostFenceContext {
                     runtime: ctx.runtime,
-                    primary_client: ctx.primary_client,
-                    candidate_client: ctx.candidate_client,
                     old_primary: ctx.old_primary,
                     fenced_old_epoch: ctx.fenced_old_epoch,
                     candidate_epoch: h.role_epoch,
@@ -675,8 +662,9 @@ async fn compensate_restore_primary(
     original_err: AdminError,
 ) -> AdminError {
     match ctx
-        .primary_client
-        .transition_role(
+        .runtime
+        .transition_slot_role(
+            ctx.old_primary,
             SlotRole::Shadow,
             ctx.fenced_old_epoch,
             SlotRole::Active,
@@ -689,7 +677,7 @@ async fn compensate_restore_primary(
                 .update_role_epochs(restored.role_epoch, ctx.candidate_epoch);
             original_err
         }
-        Err(comp_err) => match ctx.primary_client.health(ctx.timeout).await {
+        Err(comp_err) => match ctx.runtime.slot_health(ctx.old_primary, ctx.timeout).await {
             Ok(h) if h.slot_role == SlotRole::Active => {
                 ctx.runtime
                     .update_role_epochs(h.role_epoch, ctx.candidate_epoch);

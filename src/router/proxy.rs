@@ -16,11 +16,11 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::router::config::SlotId;
+use crate::router::http_headers::{is_hop_by_hop, strip_hop_by_hop_headers};
 use crate::router::shadow_queue::{
     mutation_value_sha256, RouterRuntime, ShadowEnqueueStatus, ShadowItem,
 };
-use crate::router::upstream::{is_hop_by_hop, strip_hop_by_hop_headers};
+use crate::router::slot::SlotId;
 use crate::types::{
     now_unix_ms, IndexMutations, IndexedMutation, MutationOp, ReplicatedDelta, ReplicationStamp,
     SearchLogOp,
@@ -137,8 +137,15 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
     let primary_slot = topo.primary_slot;
 
     if route_kind == RouteKind::Read {
-        return forward_read(&state.runtime, primary_slot, method, &path_and_query, headers, body)
-            .await;
+        return forward_read(
+            &state.runtime,
+            primary_slot,
+            method,
+            &path_and_query,
+            headers,
+            body,
+        )
+        .await;
     }
 
     // Attach deterministic per-boot idempotency key if caller omitted one.
@@ -230,7 +237,13 @@ async fn forward_read(
 ) -> Response {
     let client = runtime.client_for(primary_slot);
     match client
-        .forward_client_raw(method, path_and_query, headers, body, runtime.primary_timeout())
+        .forward_client_raw(
+            method,
+            path_and_query,
+            headers,
+            body,
+            runtime.primary_timeout(),
+        )
         .await
     {
         Ok(resp) => build_client_response(resp.status, resp.headers, resp.body, primary_slot, None),

@@ -12,7 +12,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{watch, Notify, Semaphore};
 
-use crate::router::config::{RouterConfig, ShadowQueueConfig, SlotId};
+use crate::router::config::{RouterConfig, ShadowQueueConfig};
+use crate::router::slot::SlotId;
 use crate::router::upstream::UpstreamClient;
 use crate::types::{
     now_unix_ms, MembusError, MutationOp, NamespaceParityDigest, ParityDigestMode,
@@ -226,6 +227,27 @@ impl RouterRuntime {
             request_counter: AtomicU64::new(1),
             cutover_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    pub(crate) async fn slot_health(
+        &self,
+        slot: SlotId,
+        timeout: Duration,
+    ) -> Result<crate::types::HealthStatus, MembusError> {
+        self.client_for(slot).health(timeout).await
+    }
+
+    pub(crate) async fn transition_slot_role(
+        &self,
+        slot: SlotId,
+        from: SlotRole,
+        epoch: u64,
+        to: SlotRole,
+        timeout: Duration,
+    ) -> Result<crate::types::SlotRoleState, MembusError> {
+        self.client_for(slot)
+            .transition_role(from, epoch, to, timeout)
+            .await
     }
 
     pub fn client_for(&self, slot: SlotId) -> Arc<UpstreamClient> {
@@ -658,10 +680,14 @@ impl RouterRuntime {
             .await;
 
         let start_seq = from_seq.unwrap_or_else(|| topo.catchup_start_seq());
-        let (replayed_entries, replayed_mutations, cursor, touched_namespaces, saw_standalone_search) =
-            self.replay_updates_until_caught_up(
-                &primary,
-                &shadow,
+        let (
+            replayed_entries,
+            replayed_mutations,
+            cursor,
+            touched_namespaces,
+            saw_standalone_search,
+        ) = self
+            .replay_updates_until_caught_up(
                 primary_slot,
                 shadow_health.role_epoch,
                 start_seq,
@@ -732,13 +758,13 @@ impl RouterRuntime {
     /// Skips local tier-swap entries (`is_tier_swap == true`) and flags standalone `search_ops`.
     pub(crate) async fn replay_updates_until_caught_up(
         &self,
-        primary: &UpstreamClient,
-        shadow: &UpstreamClient,
         primary_slot: SlotId,
         shadow_role_epoch: u64,
         start_seq: u64,
         timeout: Duration,
     ) -> Result<(u64, u64, u64, BTreeSet<String>, bool), MembusError> {
+        let primary = self.client_for(primary_slot);
+        let shadow = self.client_for(primary_slot.other());
         let mut cursor = start_seq;
         let mut total_entries = 0u64;
         let mut total_mutations = 0u64;

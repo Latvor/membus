@@ -1,14 +1,29 @@
 //! Configuration, CLI parsing, and fail-closed bind security validation for `membus-ab-router`.
 
-use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
-
-use serde::{Deserialize, Serialize};
 
 use crate::protocol::DEFAULT_MAX_FRAME_BODY;
 use crate::types::MembusError;
+
+pub use super::endpoint::{load_secret_file, SlotEndpointConfig};
+pub use super::slot::SlotId;
+
+impl SlotId {
+    pub fn parse(raw: &str) -> Result<Self, MembusError> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("slot-a") || trimmed.eq_ignore_ascii_case("a") {
+            Ok(Self::SlotA)
+        } else if trimmed.eq_ignore_ascii_case("slot-b") || trimmed.eq_ignore_ascii_case("b") {
+            Ok(Self::SlotB)
+        } else {
+            Err(MembusError::InvalidArgument(format!(
+                "invalid slot '{raw}' (expected 'slot-a', 'slot-b', or 'auto')"
+            )))
+        }
+    }
+}
 
 /// Default bounded drain timeout during graceful router shutdown.
 pub const DEFAULT_ROUTER_DRAIN_TIMEOUT: Duration = Duration::from_secs(25);
@@ -33,89 +48,6 @@ pub const DEFAULT_PRIMARY_TIMEOUT_MS: u64 = 15_000;
 
 /// Default maximum concurrent in-flight data-plane requests handled by the router.
 pub const DEFAULT_MAX_IN_FLIGHT: usize = 1024;
-
-/// Explicit dual-slot identity managed by `membus-ab-router`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum SlotId {
-    #[default]
-    #[serde(rename = "slot-a")]
-    SlotA,
-    #[serde(rename = "slot-b")]
-    SlotB,
-}
-
-impl SlotId {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::SlotA => "slot-a",
-            Self::SlotB => "slot-b",
-        }
-    }
-
-    pub fn other(self) -> Self {
-        match self {
-            Self::SlotA => Self::SlotB,
-            Self::SlotB => Self::SlotA,
-        }
-    }
-
-    pub fn parse(raw: &str) -> Result<Self, MembusError> {
-        let trimmed = raw.trim();
-        if trimmed.eq_ignore_ascii_case("slot-a") || trimmed.eq_ignore_ascii_case("a") {
-            Ok(Self::SlotA)
-        } else if trimmed.eq_ignore_ascii_case("slot-b") || trimmed.eq_ignore_ascii_case("b") {
-            Ok(Self::SlotB)
-        } else {
-            Err(MembusError::InvalidArgument(format!(
-                "invalid slot '{raw}' (expected 'slot-a', 'slot-b', or 'auto')"
-            )))
-        }
-    }
-
-    pub fn route_origin(self) -> String {
-        format!("router:{}", self.as_str())
-    }
-}
-
-impl fmt::Display for SlotId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Connection and credential settings for a single upstream Membus slot.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SlotEndpointConfig {
-    pub url: String,
-    pub token_file: Option<PathBuf>,
-    pub inline_token: Option<String>,
-    pub tls_ca_file: Option<PathBuf>,
-    pub tls_cert_file: Option<PathBuf>,
-    pub tls_key_file: Option<PathBuf>,
-    pub tls_server_name: Option<String>,
-}
-
-impl SlotEndpointConfig {
-    pub fn new(url: impl Into<String>) -> Self {
-        Self {
-            url: url.into(),
-            token_file: None,
-            inline_token: None,
-            tls_ca_file: None,
-            tls_cert_file: None,
-            tls_key_file: None,
-            tls_server_name: None,
-        }
-    }
-
-    pub fn has_auth_configured(&self) -> bool {
-        self.token_file.is_some()
-            || self
-                .inline_token
-                .as_deref()
-                .is_some_and(|t| !t.trim().is_empty())
-    }
-}
 
 /// Capacity, timeout, and retry bounds for the asynchronous shadow write-tee queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -482,23 +414,6 @@ pub fn validate_router_bind_security(cfg: &RouterConfig) -> Result<(), MembusErr
 }
 
 /// Read and trim a bearer token secret from disk, failing closed on missing or empty files.
-pub fn load_secret_file(path: &Path) -> Result<String, MembusError> {
-    let raw = std::fs::read_to_string(path).map_err(|err| {
-        MembusError::InvalidArgument(format!(
-            "failed to read secret file '{}': {err}",
-            path.display()
-        ))
-    })?;
-    let trimmed = raw.trim().to_owned();
-    if trimmed.is_empty() {
-        return Err(MembusError::InvalidArgument(format!(
-            "secret file '{}' must not be empty",
-            path.display()
-        )));
-    }
-    Ok(trimmed)
-}
-
 fn parse_primary_setting(raw: &str, cfg: &mut RouterConfig) -> Result<(), MembusError> {
     if raw.trim().eq_ignore_ascii_case("auto") {
         cfg.primary_auto = true;
