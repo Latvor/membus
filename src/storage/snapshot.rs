@@ -71,11 +71,15 @@ impl OwnedSnapshot {
             .map_err(|err| MembusError::Storage(err.to_string()))
     }
 
+    fn belongs_to(&self, db: &Arc<OptimisticTransactionDB>) -> bool {
+        Arc::ptr_eq(&self._db, db)
+    }
+
     pub(crate) fn verify_owner(
         &self,
         db: &Arc<OptimisticTransactionDB>,
     ) -> Result<(), MembusError> {
-        if !Arc::ptr_eq(&self._db, db) {
+        if !self.belongs_to(db) {
             return Err(MembusError::InvalidArgument(
                 "snapshot belongs to a different RocksDbStorage instance".to_owned(),
             ));

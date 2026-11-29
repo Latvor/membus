@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex as FastMutex;
 
-use crate::mesh::protocol::{validate_node_id, MeshPeerWatermark};
+use crate::mesh::protocol::MeshPeerWatermark;
 use crate::storage::StorageEngine;
 use crate::types::{now_unix_ms, MembusError};
 
