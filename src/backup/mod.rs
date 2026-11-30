@@ -353,12 +353,12 @@ pub fn verify_delta_bundle(path: &Path) -> Result<DeltaBundle, MembusError> {
     Ok(bundle)
 }
 
-/// Clean-room restore from a verified backup directory plus zero or more ordered incremental
-/// delta bundles into a fresh `target_dir`:
-/// - Stages the entire restore (checkpoint copy, search copy, RocksDB open, epoch/gap checks,
-///   strictly increasing delta replay after `manifest.checkpoint_seq`, and Tantivy catch-up)
-///   inside a sibling temporary staging directory with automatic rollback cleanup on any error.
-/// - Atomically promotes `staging -> target_dir` only after full success.
+/// Restore a verified backup and ordered incremental deltas into an absent or empty target.
+/// The restore verifies inputs, replays the deltas and catches up search in a sibling staging
+/// directory. On error, the staging guard attempts to remove that directory.
+///
+/// The complete staging directory is promoted by rename. An existing empty target is removed
+/// immediately before that rename.
 pub fn restore_clean_room(
     backup_dir: &Path,
     delta_bundle_paths: &[PathBuf],
@@ -384,39 +384,9 @@ pub fn restore_clean_room(
         false
     };
 
-    // 1. Verify full backup manifest + every checkpoint & search file SHA-256 upfront.
     let manifest = verify_backup_dir(backup_dir)?;
+    let bundles = read_restore_bundles(delta_bundle_paths, manifest.db_epoch)?;
 
-    // 2. Verify all delta bundles and strictly monotonic sequence ordering upfront.
-    let mut bundles = Vec::with_capacity(delta_bundle_paths.len());
-    for bundle_path in delta_bundle_paths {
-        let bundle = verify_delta_bundle(bundle_path)?;
-        if bundle.db_epoch != manifest.db_epoch {
-            return Err(MembusError::Corruption(format!(
-                "delta bundle epoch {} does not match backup epoch {}",
-                bundle.db_epoch, manifest.db_epoch
-            )));
-        }
-        let mut prev_entry_seq = 0u64;
-        for entry in &bundle.entries {
-            if entry.epoch != manifest.db_epoch {
-                return Err(MembusError::Corruption(format!(
-                    "delta entry seq {} epoch {} mismatches backup epoch {}",
-                    entry.seq, entry.epoch, manifest.db_epoch
-                )));
-            }
-            if entry.seq <= prev_entry_seq {
-                return Err(MembusError::Corruption(format!(
-                    "delta bundle entries are not strictly increasing: seq {} <= {}",
-                    entry.seq, prev_entry_seq
-                )));
-            }
-            prev_entry_seq = entry.seq;
-        }
-        bundles.push(bundle);
-    }
-
-    // 3. Create sibling staging directory with automatic drop-rollback guard.
     let staging_parent = target_dir
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -433,118 +403,140 @@ pub fn restore_clean_room(
     ));
     let mut staging_guard = StagingDirGuard::create(staging_dir)?;
 
-    // 4. Copy verified checkpoint files (and optional Tantivy search files) into staging.
-    let checkpoint_dir = backup_dir.join("checkpoint");
-    for file in &manifest.files {
-        copy_verified_file(
-            &checkpoint_dir.join(&file.rel_path),
-            &staging_guard.path().join(&file.rel_path),
-            &file.sha256_hex,
-            &file.rel_path,
-        )?;
-    }
-    if !manifest.search_files.is_empty() {
-        let backup_search_dir = backup_dir.join("search");
-        let staging_search_dir = staging_guard.path().join("search");
-        for file in &manifest.search_files {
-            copy_verified_file(
-                &backup_search_dir.join(&file.rel_path),
-                &staging_search_dir.join(&file.rel_path),
-                &file.sha256_hex,
-                &file.rel_path,
-            )?;
-        }
-    }
+    copy_verified_files(
+        &backup_dir.join("checkpoint"),
+        staging_guard.path(),
+        &manifest.files,
+    )?;
+    copy_verified_files(
+        &backup_dir.join("search"),
+        &staging_guard.path().join("search"),
+        &manifest.search_files,
+    )?;
+    let report = restore_staged_database(staging_guard.path(), &manifest, &bundles)?;
 
-    // 5. Open staged RocksDB and replay ALL delta entries strictly after `manifest.checkpoint_seq`
-    //    (closing any concurrent checkpoint/delta hole safely).
-    let (restored_seq, deltas_replayed, search_committed_seq) = {
-        let storage_cfg = StorageConfig {
-            bg_sync_interval: None,
-            ..Default::default()
-        };
-        let storage = Arc::new(RocksDbStorage::open(
-            staging_guard.path(),
-            storage_cfg,
-            Arc::new(NoopPublisher),
-        )?);
-        if storage.epoch() != manifest.db_epoch {
-            return Err(MembusError::Corruption(format!(
-                "restored db_epoch {} does not match manifest epoch {}",
-                storage.epoch(),
-                manifest.db_epoch
-            )));
-        }
-
-        let mut covered_seq = manifest.checkpoint_seq;
-        let mut last_replayed_origin_seq = manifest.checkpoint_seq;
-        let mut deltas_replayed = 0usize;
-        for bundle in &bundles {
-            if bundle.from_seq > covered_seq {
-                return Err(MembusError::Gap {
-                    earliest_available_seq: bundle.from_seq.saturating_add(1),
-                    current_epoch: manifest.db_epoch,
-                });
-            }
-            for entry in &bundle.entries {
-                if entry.seq <= manifest.checkpoint_seq {
-                    continue;
-                }
-                if entry.seq <= last_replayed_origin_seq {
-                    return Err(MembusError::Corruption(format!(
-                        "out-of-order or duplicate delta seq {} <= {}",
-                        entry.seq, last_replayed_origin_seq
-                    )));
-                }
-                replay_delta_entry(storage.as_ref(), entry)?;
-                last_replayed_origin_seq = entry.seq;
-                deltas_replayed = deltas_replayed.saturating_add(1);
-            }
-            if bundle.through_seq > covered_seq {
-                covered_seq = bundle.through_seq;
-            }
-        }
-
-        storage.flush_wal(true)?;
-        let restored_seq = storage.latest_seq();
-
-        // 6. Catch up Tantivy search cleanly:
-        //    - When `search/` was backed up, preserve `CF_META["search:checkpoint"]` so catch-up
-        //      succeeds even when `log_horizon_seq > 0`!
-        //    - When `search/` was absent: only reset `search:checkpoint` to 0 if `log_horizon_seq == 0`;
-        //      otherwise fail closed with `Gap`.
-        if manifest.search_files.is_empty() {
-            if storage.log_horizon_seq() == 0 {
-                let mut zero_cp = [0u8; 16];
-                zero_cp[..8].copy_from_slice(&manifest.db_epoch.to_be_bytes());
-                zero_cp[8..16].copy_from_slice(&0u64.to_be_bytes());
-                storage.meta_put(META_KEY_SEARCH_CHECKPOINT, &zero_cp, true)?;
-            } else {
-                return Err(MembusError::Gap {
-                    earliest_available_seq: storage.log_horizon_seq().saturating_add(1),
-                    current_epoch: manifest.db_epoch,
-                });
-            }
-        }
-
-        let search = SearchEngine::open(
-            staging_guard.path(),
-            Arc::clone(&storage) as Arc<dyn StorageEngine>,
-            SearchConfig::default(),
-        )?;
-        let search_committed_seq = search.flush_sync()?;
-        drop(search);
-        storage.flush_wal(true)?;
-        drop(storage);
-        (restored_seq, deltas_replayed, search_committed_seq)
-    };
-
-    // 7. Promote completed staging dir atomically into `target_dir`.
     if target_preexisted_empty {
         fs::remove_dir(target_dir)?;
     }
     fs::rename(staging_guard.path(), target_dir)?;
     staging_guard.disarm();
+
+    Ok(report)
+}
+
+fn read_restore_bundles(
+    delta_bundle_paths: &[PathBuf],
+    db_epoch: u64,
+) -> Result<Vec<DeltaBundle>, MembusError> {
+    let mut bundles = Vec::with_capacity(delta_bundle_paths.len());
+    for bundle_path in delta_bundle_paths {
+        let bundle = verify_delta_bundle(bundle_path)?;
+        if bundle.db_epoch != db_epoch {
+            return Err(MembusError::Corruption(format!(
+                "delta bundle epoch {} does not match backup epoch {}",
+                bundle.db_epoch, db_epoch
+            )));
+        }
+        let mut prev_entry_seq = 0u64;
+        for entry in &bundle.entries {
+            if entry.epoch != db_epoch {
+                return Err(MembusError::Corruption(format!(
+                    "delta entry seq {} epoch {} mismatches backup epoch {}",
+                    entry.seq, entry.epoch, db_epoch
+                )));
+            }
+            if entry.seq <= prev_entry_seq {
+                return Err(MembusError::Corruption(format!(
+                    "delta bundle entries are not strictly increasing: seq {} <= {}",
+                    entry.seq, prev_entry_seq
+                )));
+            }
+            prev_entry_seq = entry.seq;
+        }
+        bundles.push(bundle);
+    }
+    Ok(bundles)
+}
+
+fn restore_staged_database(
+    staging_dir: &Path,
+    manifest: &BackupManifest,
+    bundles: &[DeltaBundle],
+) -> Result<RestoreReport, MembusError> {
+    let storage_cfg = StorageConfig {
+        bg_sync_interval: None,
+        ..Default::default()
+    };
+    let storage = Arc::new(RocksDbStorage::open(
+        staging_dir,
+        storage_cfg,
+        Arc::new(NoopPublisher),
+    )?);
+    if storage.epoch() != manifest.db_epoch {
+        return Err(MembusError::Corruption(format!(
+            "restored db_epoch {} does not match manifest epoch {}",
+            storage.epoch(),
+            manifest.db_epoch
+        )));
+    }
+
+    let mut covered_seq = manifest.checkpoint_seq;
+    let mut last_replayed_origin_seq = manifest.checkpoint_seq;
+    let mut deltas_replayed = 0usize;
+    for bundle in bundles {
+        if bundle.from_seq > covered_seq {
+            return Err(MembusError::Gap {
+                earliest_available_seq: bundle.from_seq.saturating_add(1),
+                current_epoch: manifest.db_epoch,
+            });
+        }
+        for entry in &bundle.entries {
+            if entry.seq <= manifest.checkpoint_seq {
+                continue;
+            }
+            if entry.seq <= last_replayed_origin_seq {
+                return Err(MembusError::Corruption(format!(
+                    "out-of-order or duplicate delta seq {} <= {}",
+                    entry.seq, last_replayed_origin_seq
+                )));
+            }
+            replay_delta_entry(storage.as_ref(), entry)?;
+            last_replayed_origin_seq = entry.seq;
+            deltas_replayed = deltas_replayed.saturating_add(1);
+        }
+        if bundle.through_seq > covered_seq {
+            covered_seq = bundle.through_seq;
+        }
+    }
+
+    storage.flush_wal(true)?;
+    let restored_seq = storage.latest_seq();
+
+    // Preserve the backed-up search checkpoint across log trimming.
+    // Without a backed-up index, catch-up must be able to replay from sequence zero.
+    if manifest.search_files.is_empty() {
+        if storage.log_horizon_seq() == 0 {
+            let mut zero_cp = [0u8; 16];
+            zero_cp[..8].copy_from_slice(&manifest.db_epoch.to_be_bytes());
+            zero_cp[8..16].copy_from_slice(&0u64.to_be_bytes());
+            storage.meta_put(META_KEY_SEARCH_CHECKPOINT, &zero_cp, true)?;
+        } else {
+            return Err(MembusError::Gap {
+                earliest_available_seq: storage.log_horizon_seq().saturating_add(1),
+                current_epoch: manifest.db_epoch,
+            });
+        }
+    }
+
+    let search = SearchEngine::open(
+        staging_dir,
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        SearchConfig::default(),
+    )?;
+    let search_committed_seq = search.flush_sync()?;
+    drop(search);
+    storage.flush_wal(true)?;
+    drop(storage);
 
     Ok(RestoreReport {
         db_epoch: manifest.db_epoch,
@@ -706,21 +698,25 @@ fn copy_search_recursive(src: &Path, dst: &Path) -> Result<(), MembusError> {
     Ok(())
 }
 
-fn copy_verified_file(
-    src: &Path,
-    dst: &Path,
-    expected_sha256_hex: &str,
-    rel_label: &str,
+fn copy_verified_files(
+    src_root: &Path,
+    dst_root: &Path,
+    files: &[FileChecksum],
 ) -> Result<(), MembusError> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::copy(src, dst)?;
-    let copied_hash = sha256_file_hex(dst)?.0;
-    if !copied_hash.eq_ignore_ascii_case(expected_sha256_hex) {
-        return Err(MembusError::Corruption(format!(
-            "copied file '{rel_label}' failed post-copy SHA-256 check"
-        )));
+    for file in files {
+        let src = src_root.join(&file.rel_path);
+        let dst = dst_root.join(&file.rel_path);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(src, &dst)?;
+        let copied_hash = sha256_file_hex(&dst)?.0;
+        if !copied_hash.eq_ignore_ascii_case(&file.sha256_hex) {
+            return Err(MembusError::Corruption(format!(
+                "copied file '{}' failed post-copy SHA-256 check",
+                file.rel_path
+            )));
+        }
     }
     Ok(())
 }

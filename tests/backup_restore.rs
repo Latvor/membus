@@ -1,12 +1,13 @@
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use membus::{
-    create_full_backup, export_incremental_delta, restore_clean_room, verify_backup_dir, Ack,
-    ExpectedVersion, GraphDirection, GraphEdgeEntry, IndexMutations, MembusError,
-    NeighborQueryOptions, NoopPublisher, OrderedIndexEntry, OrderedQueryOptions, RocksDbStorage,
-    SearchConfig, SearchDocument, SearchEngine, SearchLogOp, SearchMode, SearchQuery,
-    SearchVisibility, StorageConfig, StorageEngine,
+    create_full_backup, create_full_backup_with_search, export_incremental_delta,
+    restore_clean_room, verify_backup_dir, Ack, ExpectedVersion, GraphDirection, GraphEdgeEntry,
+    IndexMutations, MembusError, NeighborQueryOptions, NoopPublisher, OrderedIndexEntry,
+    OrderedQueryOptions, RocksDbStorage, SearchConfig, SearchDocument, SearchEngine, SearchLogOp,
+    SearchMode, SearchQuery, SearchVisibility, StorageConfig, StorageEngine,
 };
 use tempfile::TempDir;
 
@@ -273,7 +274,7 @@ fn restore_fails_closed_on_tampered_checkpoint_and_delta_bundle() {
 fn backup_and_restore_after_safe_trim_log_before_preserves_search_and_cold_indexes() {
     use membus::types::now_unix_ms;
     use membus::{
-        create_full_backup_with_search, ColdStore, FileColdStore, TieringManager, TieringPolicy,
+        ColdStore, FileColdStore, TieringManager, TieringPolicy,
     };
 
     let src_dir = TempDir::new().unwrap();
@@ -454,4 +455,179 @@ fn backup_and_restore_after_safe_trim_log_before_preserves_search_and_cold_index
         })
         .unwrap();
     assert_eq!(h2.hits.len(), 1);
+}
+
+#[test]
+fn restore_rejects_unsupported_and_incomplete_generations() {
+    let fixture = TempDir::new().unwrap();
+    let source = fixture.path().join("source");
+    let backup = fixture.path().join("backup");
+    let target = fixture.path().join("restored");
+    let storage = Arc::new(
+        RocksDbStorage::open(&source, StorageConfig::default(), Arc::new(NoopPublisher)).unwrap(),
+    );
+    let search = SearchEngine::open(
+        &source,
+        storage.clone() as Arc<dyn StorageEngine>,
+        SearchConfig::default(),
+    )
+    .unwrap();
+    let manifest =
+        create_full_backup_with_search(storage.as_ref(), Some(&search), &backup).unwrap();
+    let manifest_path = backup.join("manifest.json");
+    let original_manifest = fs::read(&manifest_path).unwrap();
+    let mut wrong_version = manifest.clone();
+    wrong_version.format_version += 1;
+    fs::write(&manifest_path, serde_json::to_vec(&wrong_version).unwrap()).unwrap();
+
+    assert_restore_corruption(&backup, &[], &target, "unsupported backup manifest");
+
+    // A populated target takes precedence over a bad manifest.
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("marker"), b"keep").unwrap();
+    let err = restore_clean_room(&backup, &[], &target).unwrap_err();
+    assert!(matches!(err, MembusError::InvalidArgument(_)), "{err:?}");
+    assert_eq!(fs::read(target.join("marker")).unwrap(), b"keep");
+    fs::remove_file(target.join("marker")).unwrap();
+    fs::write(&manifest_path, original_manifest).unwrap();
+
+    let checkpoint = backup.join("checkpoint");
+    let held_checkpoint = fixture.path().join("held-checkpoint");
+    fs::rename(&checkpoint, &held_checkpoint).unwrap();
+    assert_restore_corruption(&backup, &[], &target, "checkpoint directory is missing");
+    fs::rename(&held_checkpoint, &checkpoint).unwrap();
+
+    let search_dir = backup.join("search");
+    let held_search = fixture.path().join("held-search");
+    fs::rename(&search_dir, &held_search).unwrap();
+    assert_restore_corruption(&backup, &[], &target, "search directory is missing");
+    fs::rename(&held_search, &search_dir).unwrap();
+
+    let search_entry = manifest
+        .search_files
+        .iter()
+        .find(|file| file.size_bytes > 0)
+        .unwrap();
+    let search_file = search_dir.join(&search_entry.rel_path);
+    let original_search = fs::read(&search_file).unwrap();
+    let mut altered_search = original_search.clone();
+    altered_search[0] ^= 1;
+    fs::write(&search_file, altered_search).unwrap();
+    assert_restore_corruption(&backup, &[], &target, "SHA-256 mismatch");
+    fs::write(&search_file, original_search).unwrap();
+
+    let delta_path = fixture.path().join("delta.json");
+    let mut delta =
+        export_incremental_delta(storage.as_ref(), manifest.checkpoint_seq, &delta_path).unwrap();
+    delta.format_version += 1;
+    fs::write(&delta_path, serde_json::to_vec(&delta).unwrap()).unwrap();
+    assert_restore_corruption(
+        &backup,
+        std::slice::from_ref(&delta_path),
+        &target,
+        "unsupported delta bundle",
+    );
+    fs::write(&delta_path, b"{").unwrap();
+    assert_restore_corruption(&backup, &[delta_path], &target, "corrupt delta bundle JSON");
+
+    assert!(fs::read_dir(&target).unwrap().next().is_none());
+    let report = restore_clean_room(&backup, &[], &target).unwrap();
+    assert_eq!(
+        report.files_verified,
+        manifest.files.len() + manifest.search_files.len()
+    );
+}
+
+#[test]
+fn restore_checks_delta_coverage_and_preserves_empty_target_on_replay_failure() {
+    let fixture = TempDir::new().unwrap();
+    let source = fixture.path().join("source");
+    let backup = fixture.path().join("backup");
+    let targets = fixture.path().join("targets");
+    let target = targets.join("restored");
+    fs::create_dir_all(&target).unwrap();
+    let storage =
+        RocksDbStorage::open(&source, StorageConfig::default(), Arc::new(NoopPublisher)).unwrap();
+    storage
+        .put(
+            "app",
+            b"checkpoint",
+            b"base",
+            Ack::Flush,
+            ExpectedVersion::Any,
+        )
+        .unwrap();
+    let manifest = create_full_backup(&storage, &backup).unwrap();
+
+    storage
+        .put("app", b"first", b"one", Ack::Flush, ExpectedVersion::Any)
+        .unwrap();
+    let first_seq = storage.latest_seq();
+    let overlap = fixture.path().join("overlap.json");
+    let overlap_bundle = export_incremental_delta(&storage, 0, &overlap).unwrap();
+    assert!(overlap_bundle
+        .entries
+        .iter()
+        .any(|entry| entry.seq <= manifest.checkpoint_seq));
+    storage
+        .put("app", b"second", b"two", Ack::Flush, ExpectedVersion::Any)
+        .unwrap();
+    let next = fixture.path().join("next.json");
+    export_incremental_delta(&storage, first_seq, &next).unwrap();
+
+    let err = restore_clean_room(&backup, std::slice::from_ref(&next), &target).unwrap_err();
+    assert!(
+        matches!(err, MembusError::Gap { earliest_available_seq, current_epoch }
+        if earliest_available_seq == first_seq + 1 && current_epoch == manifest.db_epoch),
+        "{err:?}"
+    );
+    assert_eq!(fs::read_dir(&targets).unwrap().count(), 1);
+    assert!(fs::read_dir(&target).unwrap().next().is_none());
+
+    assert_restore_corruption(
+        &backup,
+        &[overlap.clone(), overlap.clone()],
+        &target,
+        "duplicate delta seq",
+    );
+    assert_eq!(fs::read_dir(&targets).unwrap().count(), 1);
+    assert!(fs::read_dir(&target).unwrap().next().is_none());
+
+    let foreign = RocksDbStorage::open(
+        &fixture.path().join("foreign"),
+        StorageConfig::default(),
+        Arc::new(NoopPublisher),
+    )
+    .unwrap();
+    let foreign_path = fixture.path().join("foreign.json");
+    let foreign_bundle = export_incremental_delta(&foreign, 0, &foreign_path).unwrap();
+    assert_ne!(foreign_bundle.db_epoch, manifest.db_epoch);
+    assert_restore_corruption(
+        &backup,
+        &[foreign_path],
+        &target,
+        "does not match backup epoch",
+    );
+
+    let report = restore_clean_room(&backup, &[overlap, next], &target).unwrap();
+    assert_eq!(report.deltas_replayed, 2);
+    assert_eq!(report.restored_seq, storage.latest_seq());
+    assert_eq!(fs::read_dir(&targets).unwrap().count(), 1);
+    let restored =
+        RocksDbStorage::open(&target, StorageConfig::default(), Arc::new(NoopPublisher)).unwrap();
+    for (key, expected) in [
+        (b"checkpoint".as_slice(), b"base".as_slice()),
+        (b"first", b"one"),
+        (b"second", b"two"),
+    ] {
+        assert_eq!(restored.get("app", key).unwrap().unwrap().value, expected);
+    }
+}
+
+fn assert_restore_corruption(backup: &Path, deltas: &[PathBuf], target: &Path, message: &str) {
+    let err = restore_clean_room(backup, deltas, target).unwrap_err();
+    assert!(
+        matches!(&err, MembusError::Corruption(details) if details.contains(message)),
+        "{err:?}"
+    );
 }
