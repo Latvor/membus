@@ -1,6 +1,7 @@
 pub mod connection;
 pub(crate) mod helpers;
 pub mod http;
+mod listener;
 pub mod named_pipe;
 pub mod tcp;
 pub mod tls;
@@ -18,8 +19,7 @@ use std::time::Duration;
 use parking_lot::{RwLock, RwLockReadGuard};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::auth::{AuthConfig, AuthStore, LeaseManager};
 use crate::catalog::CollectionCatalog;
@@ -29,6 +29,7 @@ use crate::signals::SignalBroker;
 use crate::storage::{MetaCasGuard, StorageEngine};
 use crate::types::{AuthMode, ExpectedVersion, HealthStatus, MembusError, SlotRole, SlotRoleState};
 
+pub use listener::{validate_listener_bind_security, Endpoint, ServerHandle};
 pub(crate) use tls::connect_tcp_tls as connect_tls_endpoint;
 pub use tls::{TlsClientConfig, TlsServerConfig};
 pub use write_coord::CoordinatedCommit;
@@ -47,16 +48,6 @@ fn unpack_slot_role(packed: u64) -> SlotRoleState {
     let role = SlotRole::from_u8(role_bits).unwrap_or(SlotRole::Active);
     let role_epoch = packed & ROLE_EPOCH_MASK;
     SlotRoleState { role, role_epoch }
-}
-
-/// Concrete transport endpoint for serving or connecting.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Endpoint {
-    Tcp(SocketAddr),
-    TcpTls(SocketAddr),
-    Http(SocketAddr),
-    HttpTls(SocketAddr),
-    NamedPipe(String),
 }
 
 /// Configuration for the multiplexed async server.
@@ -533,112 +524,6 @@ fn load_or_init_slot_role(storage: &dyn StorageEngine, initial_role: SlotRole) -
                     }
                 },
             }
-        }
-    }
-}
-
-/// Fail-closed bind guard rejecting non-loopback TCP/HTTP listeners unless BOTH auth and TLS
-/// are configured or the explicit `allow_insecure_non_loopback` break-glass override is set.
-pub fn validate_listener_bind_security(
-    listener_kind: &str,
-    addr: SocketAddr,
-    auth_enabled: bool,
-    tls_enabled: bool,
-    allow_insecure_non_loopback: bool,
-) -> Result<(), MembusError> {
-    if addr.ip().is_loopback() {
-        return Ok(());
-    }
-    if auth_enabled && tls_enabled {
-        return Ok(());
-    }
-    if allow_insecure_non_loopback {
-        eprintln!(
-            "WARNING: binding {listener_kind} listener on non-loopback address {addr} with allow_insecure_non_loopback override (auth_enabled={auth_enabled}, tls_enabled={tls_enabled})"
-        );
-        return Ok(());
-    }
-    let mut missing = Vec::new();
-    if !auth_enabled {
-        missing.push("auth");
-    }
-    if !tls_enabled {
-        missing.push("TLS");
-    }
-    Err(MembusError::InvalidArgument(format!(
-        "refusing to bind {listener_kind} listener on non-loopback address {addr} without {} enabled; configure both auth and TLS or pass --allow-insecure-non-loopback / allow_insecure_non_loopback=true to override",
-        missing.join(" and ")
-    )))
-}
-
-/// Handle to a running TCP, TLS/mTLS TCP, HTTP/2+WS+SSE, HTTPS/mTLS, or Named Pipe listener.
-pub struct ServerHandle {
-    endpoint: Endpoint,
-    shutdown_tx: watch::Sender<bool>,
-    accept_task: Option<JoinHandle<()>>,
-    active_connections: Arc<AtomicUsize>,
-}
-
-impl ServerHandle {
-    pub(crate) fn new(
-        endpoint: Endpoint,
-        shutdown_tx: watch::Sender<bool>,
-        accept_task: JoinHandle<()>,
-        active_connections: Arc<AtomicUsize>,
-    ) -> Self {
-        Self {
-            endpoint,
-            shutdown_tx,
-            accept_task: Some(accept_task),
-            active_connections,
-        }
-    }
-
-    pub fn endpoint(&self) -> &Endpoint {
-        &self.endpoint
-    }
-
-    pub fn active_connections(&self) -> usize {
-        self.active_connections.load(Ordering::Acquire)
-    }
-
-    /// Trigger graceful shutdown and wait up to `timeout` for the listener accept loop to exit,
-    /// returning an explicit error on join panic or drain timeout.
-    pub async fn shutdown_with_timeout(mut self, timeout: Duration) -> Result<(), MembusError> {
-        let _ = self.shutdown_tx.send(true);
-        if let Some(mut task) = self.accept_task.take() {
-            match tokio::time::timeout(timeout, &mut task).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(join_err)) => Err(MembusError::Storage(format!(
-                    "listener {:?} accept task failed during shutdown: {join_err}",
-                    self.endpoint
-                ))),
-                Err(_) => {
-                    task.abort();
-                    Err(MembusError::Io(format!(
-                        "listener {:?} graceful shutdown timed out after {:?}",
-                        self.endpoint, timeout
-                    )))
-                }
-            }
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Trigger graceful shutdown and wait for the listener accept loop to exit.
-    pub async fn shutdown(self) {
-        if let Err(err) = self.shutdown_with_timeout(Duration::from_secs(30)).await {
-            eprintln!("membus listener shutdown error: {err}");
-        }
-    }
-}
-
-impl Drop for ServerHandle {
-    fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
-        if let Some(task) = self.accept_task.take() {
-            task.abort();
         }
     }
 }
