@@ -533,72 +533,14 @@ struct DecodedLogEntry {
 }
 
 fn decode_log_entry_all(raw: &[u8]) -> Result<DecodedLogEntry, MembusError> {
-    if raw.len() < LOG_HEADER_LEN {
-        return Err(MembusError::Corruption(format!(
-            "log entry shorter than {LOG_HEADER_LEN} bytes: {}",
-            raw.len()
-        )));
-    }
-    let format_ver = raw[1];
-    if raw[0] != LOG_MAGIC
-        || (format_ver != LOG_FORMAT_V2
-            && format_ver != LOG_FORMAT_V3
-            && format_ver != LOG_FORMAT_V4)
-    {
-        return Err(MembusError::Corruption(format!(
-            "unexpected log entry magic/version: 0x{:02x}/{format_ver}",
-            raw[0]
-        )));
-    }
-    let stored_crc = u32::from_be_bytes([raw[2], raw[3], raw[4], raw[5]]);
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(&raw[0..2]);
-    hasher.update(&raw[6..]);
-    let computed_crc = hasher.finalize();
-    if computed_crc != stored_crc {
-        return Err(MembusError::Corruption(format!(
-            "log entry CRC32 mismatch: stored 0x{stored_crc:08x}, computed 0x{computed_crc:08x}"
-        )));
-    }
-
-    let mut cur = &raw[6..];
+    let (format_ver, mut cur) = verified_log_body(raw)?;
     let epoch = read_u64(&mut cur)?;
     let seq = read_u64(&mut cur)?;
     let count = read_u32(&mut cur)? as usize;
 
     let mut events = Vec::with_capacity(count.min(cur.len()).min(256));
     for _ in 0..count {
-        let kind = SignalKind::from_u8(read_u8(&mut cur)?)?;
-        let version = read_u64(&mut cur)?;
-        let ns_len = read_u16(&mut cur)? as usize;
-        let ns_bytes = read_slice(&mut cur, ns_len)?;
-        let namespace = std::str::from_utf8(ns_bytes)
-            .map_err(|err| MembusError::Corruption(format!("log entry utf8 error: {err}")))?
-            .to_owned();
-        let key_len = read_u32(&mut cur)? as usize;
-        let key = read_slice(&mut cur, key_len)?.to_vec();
-        let has_hint = read_u8(&mut cur)?;
-        let value_hint = match has_hint {
-            0 => None,
-            1 => {
-                let hint_len = read_u32(&mut cur)? as usize;
-                Some(read_slice(&mut cur, hint_len)?.to_vec())
-            }
-            other => {
-                return Err(MembusError::Corruption(format!(
-                    "invalid value_hint tag: {other}"
-                )));
-            }
-        };
-        events.push(SignalEvent {
-            seq,
-            epoch,
-            namespace,
-            key,
-            version,
-            kind,
-            value_hint,
-        });
+        events.push(decode_log_event(&mut cur, epoch, seq)?);
     }
 
     let mut search_ops = Vec::new();
@@ -646,6 +588,71 @@ fn decode_log_entry_all(raw: &[u8]) -> Result<DecodedLogEntry, MembusError> {
         search_ops,
         mutations,
         standalone_origin,
+    })
+}
+
+fn verified_log_body(raw: &[u8]) -> Result<(u8, &[u8]), MembusError> {
+    if raw.len() < LOG_HEADER_LEN {
+        return Err(MembusError::Corruption(format!(
+            "log entry shorter than {LOG_HEADER_LEN} bytes: {}",
+            raw.len()
+        )));
+    }
+    let format_ver = raw[1];
+    if raw[0] != LOG_MAGIC
+        || (format_ver != LOG_FORMAT_V2
+            && format_ver != LOG_FORMAT_V3
+            && format_ver != LOG_FORMAT_V4)
+    {
+        return Err(MembusError::Corruption(format!(
+            "unexpected log entry magic/version: 0x{:02x}/{format_ver}",
+            raw[0]
+        )));
+    }
+    let stored_crc = u32::from_be_bytes([raw[2], raw[3], raw[4], raw[5]]);
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&raw[0..2]);
+    hasher.update(&raw[6..]);
+    let computed_crc = hasher.finalize();
+    if computed_crc != stored_crc {
+        return Err(MembusError::Corruption(format!(
+            "log entry CRC32 mismatch: stored 0x{stored_crc:08x}, computed 0x{computed_crc:08x}"
+        )));
+    }
+    Ok((format_ver, &raw[6..]))
+}
+
+fn decode_log_event(cur: &mut &[u8], epoch: u64, seq: u64) -> Result<SignalEvent, MembusError> {
+    let kind = SignalKind::from_u8(read_u8(cur)?)?;
+    let version = read_u64(cur)?;
+    let ns_len = read_u16(cur)? as usize;
+    let ns_bytes = read_slice(cur, ns_len)?;
+    let namespace = std::str::from_utf8(ns_bytes)
+        .map_err(|err| MembusError::Corruption(format!("log entry utf8 error: {err}")))?
+        .to_owned();
+    let key_len = read_u32(cur)? as usize;
+    let key = read_slice(cur, key_len)?.to_vec();
+    let has_hint = read_u8(cur)?;
+    let value_hint = match has_hint {
+        0 => None,
+        1 => {
+            let hint_len = read_u32(cur)? as usize;
+            Some(read_slice(cur, hint_len)?.to_vec())
+        }
+        other => {
+            return Err(MembusError::Corruption(format!(
+                "invalid value_hint tag: {other}"
+            )));
+        }
+    };
+    Ok(SignalEvent {
+        seq,
+        epoch,
+        namespace,
+        key,
+        version,
+        kind,
+        value_hint,
     })
 }
 
