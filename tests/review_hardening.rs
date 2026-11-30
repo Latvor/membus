@@ -1984,3 +1984,121 @@ fn cli_help_exits_zero_to_stdout_and_new_serve_flags_parse() {
         other => panic!("expected Serve, got {other:?}"),
     }
 }
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use serde_json::{json, Value};
+
+#[tokio::test]
+async fn graph_plan_projects_posting_owners_and_guards_the_complete_write_set() {
+    use membus::{GraphEdgeEntry, MutationOp};
+
+    let dir = TempDir::new().expect("tempdir");
+    let (storage, _search, server) =
+        open_test_stack(&dir, StorageConfig::default(), ServerConfig::default());
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected HTTP");
+    };
+    let payload = br#"{"title":"first","nullable":null,"private":"payload"}"#;
+    let put = |key: &[u8], value: &[u8]| IndexedMutation {
+        mutation: WriteMutation {
+            namespace: "project".to_owned(),
+            key: key.to_vec(),
+            op: MutationOp::Put {
+                value: value.to_vec(),
+            },
+        },
+        indexes: Some(IndexMutations {
+            ordered: Vec::new(),
+            edges: vec![GraphEdgeEntry {
+                index_id: "editions".to_owned(),
+                src_id: key.to_vec(),
+                rel_label: b"belongs".to_vec(),
+                dst_id: b"root".to_vec(),
+                meta: Vec::new(),
+            }],
+        }),
+        search_op: None,
+    };
+    let seeded = storage
+        .commit_indexed_tx(&[], &[put(b"a", payload), put(b"b", payload)], Ack::Fast)
+        .unwrap();
+    let post = |path, body, idempotency_key| {
+        http1_call(addr, Method::POST, path, Some(body), idempotency_key)
+    };
+    let source = json!({
+        "kind": "postings", "index_id": "editions", "direction": "In",
+        "node_b64": STANDARD.encode("root"), "relation_b64": STANDARD.encode("belongs"),
+    });
+    let request = json!({
+        "capability": "graph-plan/1", "namespace": "project", "source": source,
+        "projection": {"fields": ["/title", "/nullable", "/missing"]},
+        "limit": 2, "max_stored_bytes": 8192, "max_proof_bytes": 4096,
+    });
+    let (status, _, response) = post("/v2/graph/select", request.clone(), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let page: Value = serde_json::from_slice(&response).unwrap();
+    let sha = membus::types::encode_sha256_hex(&Sha256::digest(payload).into());
+    assert_eq!(page["complete"], true);
+    assert_eq!(
+        page["records"],
+        json!([
+            {"key_b64": STANDARD.encode("a"), "version": seeded.seq, "value_sha256": sha,
+             "fields": {"/title": "first", "/nullable": null}},
+            {"key_b64": STANDARD.encode("b"), "version": seeded.seq, "value_sha256": sha,
+             "fields": {"/title": "first", "/nullable": null}},
+        ])
+    );
+    let mut chain = json!({
+        "capability": "graph-plan/1", "namespace": "project", "storage_epoch": seeded.epoch,
+        "heads": [
+            {"key_b64": STANDARD.encode("a"), "version": seeded.seq, "value_sha256": sha},
+            {"key_b64": STANDARD.encode("b"), "version": seeded.seq, "value_sha256": "0".repeat(64)}
+        ],
+        "mutations": [put(b"a", br#"{"title":"second"}"#), put(b"b", br#"{"title":"third"}"#)],
+        "fields": ["/title"], "max_stored_bytes": 8192, "max_proof_bytes": 4096,
+    });
+    let (status, _, _) = post("/v2/graph/chain", chain.clone(), Some("stale")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    for key in [b"a", b"b"] {
+        assert_eq!(storage.get("project", key).unwrap().unwrap().value, payload);
+    }
+
+    chain["heads"][1]["value_sha256"] = json!(sha);
+    let (status, _, echoed) = post("/v2/graph/chain", chain.clone(), Some("operation")).await;
+    assert_eq!(status, StatusCode::OK);
+    let first: Value = serde_json::from_slice(&echoed).unwrap();
+    assert_eq!(first["readback"]["status"], "verified");
+    assert_eq!(
+        first["readback"]["records"][0]["fields"],
+        json!({"/title":"second"})
+    );
+    assert_eq!(
+        first["readback"]["records"][1]["fields"],
+        json!({"/title":"third"})
+    );
+
+    storage
+        .put(
+            "project",
+            b"a",
+            br#"{"title":"later"}"#,
+            Ack::Fast,
+            ExpectedVersion::Any,
+        )
+        .unwrap();
+    let (status, headers, echoed) = post("/v2/graph/chain", chain, Some("operation")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-membus-idempotent-replay"], "true");
+    let replay: Value = serde_json::from_slice(&echoed).unwrap();
+    assert_eq!(replay["seq"], first["seq"]);
+    assert_eq!(
+        replay["readback"],
+        json!({"status":"unverified","reason":"head_changed"})
+    );
+    handle.shutdown().await;
+}

@@ -3,10 +3,12 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response as AxumResponse;
-use axum::Json;
+use axum::{Extension, Json};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use super::pressure::{Meter, Mode, ReadCost};
 
 use crate::index::{
     BfsOptions, GraphPostingQueryOptions, NeighborQueryOptions, OrderedKeyFilter,
@@ -197,6 +199,7 @@ pub(super) struct HttpGraphPostingPage {
 pub(super) async fn handle_graph_postings(
     State(state): State<HttpState>,
     headers: HeaderMap,
+    meter: Option<Extension<Meter>>,
     Json(req): Json<HttpGraphPostingsReq>,
 ) -> Result<Json<HttpGraphPostingPage>, HttpError> {
     let req_neighbors = req.neighbors;
@@ -234,10 +237,14 @@ pub(super) async fn handle_graph_postings(
     }
 
     let storage = Arc::clone(&state.ctx.storage);
+    let meter = meter.map(|Extension(meter)| meter).unwrap_or_default();
+    meter.mode(Mode::Full);
+    meter.queued();
     let page = run_blocking_query(
         state.ctx.config.query_timeout,
         "graph_postings",
         move || {
+            meter.started();
             let scope_bytes = serde_json::to_vec(&scope).map_err(|err| {
                 MembusError::Protocol(format!("encode graph posting scope: {err}"))
             })?;
@@ -291,6 +298,10 @@ pub(super) async fn handle_graph_postings(
                 &scope.node_id,
                 &options,
             )?;
+            meter.cost(&ReadCost {
+                stored_bytes: page.posting_bytes,
+                ..ReadCost::default()
+            });
             let next_cursor_b64 = page.next_cursor.map(|suffix| {
                 cursor_prefix.extend(suffix);
                 STANDARD.encode(cursor_prefix)

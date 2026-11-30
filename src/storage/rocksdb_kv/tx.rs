@@ -15,10 +15,13 @@ use crate::storage::constants::{
     encode_prefixed_key, CF_IDX_EDGE, CF_IDX_ORD, CF_IDX_REV, CF_KV, CF_LEASE, CF_LOG, CF_META,
 };
 use crate::storage::mesh_replication::META_PREFIX_MESH_TOMB;
+use crate::storage::metadata::{
+    decode_idempotent_commit, encode_idempotency_key, validate_idempotency_context,
+    StoredIdempotencyRecord,
+};
 use crate::storage::rocksdb_kv::helpers::{
-    encode_idempotency_key, encode_idempotency_ord_key, estimate_search_op_bytes, map_rocksdb_err,
-    map_tx_err, validate_idempotency_context, verify_expected_version, verify_lease_guard_bytes,
-    StoredIdempotencyRecord, META_PREFIX_IDEM_ORD,
+    encode_idempotency_ord_key, estimate_search_op_bytes, map_rocksdb_err, map_tx_err,
+    verify_expected_version, verify_lease_guard_bytes, META_PREFIX_IDEM_ORD,
 };
 use crate::storage::rocksdb_kv::index_apply::{
     apply_index_mutations_in_tx, validate_and_estimate_indexes, IndexCfHandles, IndexTarget,
@@ -513,24 +516,11 @@ impl RocksDbStorage {
         else {
             return Ok(None);
         };
-        let stored: StoredIdempotencyRecord =
-            serde_json::from_slice(raw.as_ref()).map_err(|err| {
-                MembusError::Corruption(format!("corrupt idempotency dedup record: {err}"))
-            })?;
-        if stored.request_fingerprint_sha256 == idem.request_fingerprint_sha256 {
-            if ack == Ack::Flush {
-                self.db.flush_wal(true).map_err(map_rocksdb_err)?;
-            }
-            return Ok(Some(CommitResult {
-                seq: stored.committed_seq,
-                epoch: stored.committed_epoch,
-                versions: stored.committed_versions,
-            }));
+        let commit = decode_idempotent_commit(raw.as_ref(), idem)?;
+        if ack == Ack::Flush {
+            self.db.flush_wal(true).map_err(map_rocksdb_err)?;
         }
-        Err(MembusError::IdempotencyConflict(format!(
-            "idempotency key '{}' was already committed for a different payload (seq {})",
-            idem.key, stored.committed_seq
-        )))
+        Ok(Some(commit))
     }
 
     fn stage_idempotency_record(

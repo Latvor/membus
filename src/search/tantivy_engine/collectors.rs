@@ -365,7 +365,7 @@ pub(super) fn eval_bm25_tantivy(
     } else {
         // Filtered streaming collector prevents recall collapse under RevokePrefix / tombstones.
         let collector = FilteredBm25Collector {
-            fields: fields,
+            fields,
             overlay: Arc::clone(overlay_snap),
             limit: query.limit,
         };
@@ -412,7 +412,7 @@ pub(super) fn eval_literal_substring_tantivy(
 
     // Streaming exact-substring verification collector (ZERO 10k unverified candidate cap).
     let collector = LiteralSubstringCollector {
-        fields: fields,
+        fields,
         overlay: Arc::clone(overlay_snap),
         needle: query.query.clone(),
         limit: query.limit,

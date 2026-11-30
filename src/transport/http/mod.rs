@@ -1,9 +1,13 @@
 mod admin;
 mod blobs;
 mod catalog;
+mod graph_chain;
+mod graph_proof;
+mod graph_select;
 mod index_search;
 mod kv;
 mod leases;
+mod pressure;
 mod replication;
 mod signals;
 mod state;
@@ -229,6 +233,12 @@ pub(crate) fn build_router(state: HttpState) -> Router {
                 .delete(handle_kv_delete),
         )
         .route("/v2/tx", post(handle_tx))
+        .route(
+            "/v2/graph/capabilities",
+            get(graph_select::handle_graph_capabilities),
+        )
+        .route("/v2/graph/select", post(graph_select::handle_graph_select))
+        .route("/v2/graph/chain", post(graph_chain::handle_graph_chain))
         .route("/v2/scan/prefix", post(handle_scan_prefix))
         .route("/v2/scan/range", post(handle_scan_range))
         .route("/v2/index/ordered/query", post(handle_ordered_query))
@@ -298,6 +308,7 @@ pub(crate) fn build_router(state: HttpState) -> Router {
         .route("/v2/search/query", post(handle_search_query))
         .route("/v2/signals/{ns}/stream", get(handle_signals_sse))
         .route("/v2/ws", get(handle_ws_upgrade))
+        .layer(middleware::from_fn(move |req, next| pressure::measure(max_body, req, next)))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             enforce_http_concurrency_limit,

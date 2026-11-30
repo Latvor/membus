@@ -433,7 +433,7 @@ fn classify_route(method: &Method, path: &str) -> RouteKind {
     if *method == Method::DELETE && path.starts_with("/v2/kv/") {
         return RouteKind::KvDelete;
     }
-    if *method == Method::POST && path == "/v2/tx" {
+    if *method == Method::POST && matches!(path, "/v2/tx" | "/v2/graph/chain") {
         return RouteKind::Tx;
     }
     if matches!(*method, Method::PUT | Method::POST) && path.starts_with("/v2/blobs") {
@@ -446,6 +446,7 @@ fn is_read_only_post(path: &str) -> bool {
     matches!(
         path,
         "/v2/scan/prefix"
+            | "/v2/graph/select"
             | "/v2/scan/range"
             | "/v2/index/ordered/query"
             | "/v2/index/graph/neighbors"

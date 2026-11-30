@@ -10,6 +10,17 @@ use crate::types::{
 
 pub use crate::types::CoordinatedCommit;
 
+pub(crate) fn lookup_commit_ts_ms(storage: &dyn StorageEngine, seq: u64) -> Option<u64> {
+    if seq == 0 {
+        return None;
+    }
+    let page = storage.scan_deltas_after(seq.saturating_sub(1), 1).ok()?;
+    page.entries
+        .first()
+        .filter(|e| e.seq == seq)
+        .map(|e| e.ts_ms)
+}
+
 /// Result of applying a replicated delta paired with echo-loop and secondary search status.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoordinatedReplicatedApply {
@@ -140,7 +151,7 @@ pub(crate) fn coordinated_commit_indexed_tx_idempotent_with_leases(
     ))
 }
 
-fn project_search(
+pub(crate) fn project_search(
     search: Option<&Arc<SearchEngine>>,
     commit: CommitResult,
     replayed: bool,

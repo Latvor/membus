@@ -3,6 +3,9 @@ use std::path::Path;
 use crate::index::{
     BfsOptions, GraphPostingQueryOptions, NeighborQueryOptions, OrderedQueryOptions,
 };
+use crate::storage::metadata::{
+    decode_idempotent_commit, encode_idempotency_key, validate_idempotency_context,
+};
 use crate::storage::snapshot::OwnedSnapshot;
 use crate::types::{
     Ack, BfsResult, CommitResult, DeltaLogPage, ExpectedVersion, GraphPostingPage,
@@ -214,6 +217,23 @@ pub trait StorageEngine: Send + Sync {
             ));
         }
         Ok((self.commit_indexed_tx(guards, mutations, ack)?, false))
+    }
+
+    /// Look up a retained commit for this exact request fingerprint without writing.
+    fn lookup_idempotent_commit(
+        &self,
+        idempotency: &IdempotencyContext,
+        ack: Ack,
+    ) -> Result<Option<CommitResult>, MembusError> {
+        validate_idempotency_context(idempotency)?;
+        let Some(raw) = self.meta_get(&encode_idempotency_key(idempotency))? else {
+            return Ok(None);
+        };
+        let commit = decode_idempotent_commit(&raw, idempotency)?;
+        if ack == Ack::Flush {
+            self.flush_wal(true)?;
+        }
+        Ok(Some(commit))
     }
 
     /// Atomically commit a multi-key indexed transaction with both KV [`VersionGuard`]s

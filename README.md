@@ -289,3 +289,93 @@ Run the profile and budget check locally from the repository root:
 ```bash
 semantic-profiler check . --require-profile --base semantic-baseline.json
 ```
+
+## Graph projection and guarded chains
+
+Discover the serving binary's capabilities with `GET /v2/graph/capabilities`.
+Require `capability: "graph-plan/1"` and `projection: "json-pointers/1"` in the
+reply before using these routes. Check the same echo and the ordered `fields`
+list in each successful response. An unsupported endpoint or mismatched echo
+leaves the capability unavailable. A caller can separately choose the existing
+primitive endpoints within its own budget.
+
+`POST /v2/graph/select` accepts a bounded read with one source and one projection.
+
+```json
+{
+  "capability": "graph-plan/1",
+  "namespace": "catalog",
+  "source": {"kind": "prefix", "prefix_b64": "cmVjb3Jkcy8="},
+  "projection": {
+    "fields": ["/id", "/revision", "/content/title"],
+    "filter": {"pointer": "/active", "equals": true}
+  },
+  "limit": 16,
+  "max_stored_bytes": 262144,
+  "max_proof_bytes": 16384
+}
+```
+
+A source can also be `{"kind":"keys","keys_b64":["cmVjb3Jkcy9h"]}` or
+`{"kind":"postings","index_id":"catalog-v1","node_b64":"cm9vdA==","direction":"In","relation_b64":"b3ducw=="}`.
+The server uses a single storage snapshot for enumeration and owning head reads.
+Key batches and posting owners are sorted by raw key. Posting owners are
+deduplicated within a page. An unfiltered exact key read returns an absence
+witness for a missing key. Missing fields are omitted, and explicit JSON nulls are retained. Filtering uses
+JSON equality and considers a missing pointer different from JSON null. Each
+present witness carries the base64 key, a Membus KV version, SHA-256 of the exact
+stored value bytes, and the selected fields. Graph record revision and any
+embedded digest are ordinary optional projections.
+
+`complete` describes source enumeration, including candidates filtered out.
+Continue an incomplete prefix or posting page with its `continuation` and
+identical selection scope. A changed resident epoch or RocksDB sequence returns
+a conflict, so callers must start a fresh read to produce a complete result.
+An optional `cut` from an earlier reply pins these same cut coordinates on a
+fresh read. Use the `scope_sha256` echo to check that pages share the same scope.
+The byte limits cap key/value and posting payload processed and serialized
+witness bytes. A request that cannot prove its page within budget fails.
+
+`POST /v2/graph/chain` takes `capability`, `namespace`, `storage_epoch`,
+`heads`, `mutations`, `fields`, both byte budgets, and optional `ack`.
+`heads` contains exact `key_b64`, `version`, and `value_sha256` triples.
+Use null for both version and digest to guard absence. The server verifies
+those pins and uses their KV versions as atomic transaction guards. Supply
+native `/v2/tx` indexed mutations and an `X-Membus-Idempotency-Key`. Every
+unique target requires a pin. Additional pins can protect supporting heads
+in the same namespace. A chain guards named heads against changes. Use
+selection completeness separately when the caller needs a full predicate cut.
+
+A successful reply retains the native commit receipt and adds `readback`.
+`readback.status: "verified"` contains an independently read cut and the
+mutation-ordered field witnesses. Check each put's receipt version and raw
+value digest. A verified removal returns an absence witness. A committed
+write whose receiver proof is unavailable or has since changed returns its
+receipt with `readback.status: "unverified"`. Retry the identical request
+with the same idempotency key to recover a retained receipt and revalidate the
+current heads. A stale predecessor on a new request conflicts before any
+mutation. As with `/v2/tx`, idempotency history is bounded by resident retention.
+
+### Graph RPC pressure
+
+Send `X-Membus-RPC-Pressure: 1` to opt into a same-named response header on graph
+select, graph chain, prefix scan, graph postings, transactions, and point reads.
+The JSON header reports HTTP entity body bytes in both directions, alongside
+operation class, status, and monotonic blocking-queue and service durations.
+HTTP headers, transport framing, and TLS are outside the body-byte measurement.
+If a value is unavailable, its field is null. Read costs include bytes of
+stored key/value and posting payload, raw JSON value bytes decoded by the
+projection, serialized witness bytes, internal head reads and chain revalidations.
+The header distinguishes full, projected, and legacy fallback modes. Without
+the opt-in header the legacy routes retain their response wire format.
+
+```bash
+python examples/graph_plan_bench.py --binary target/debug/membus --state-dir <NEW_DIR>
+```
+
+The benchmark starts a separate loopback resident on an OS-assigned port. It
+compares 100 warmed, interleaved pairs whose two workloads start with identical
+keys, value bytes, and KV versions. It checks projected fields, exact stored
+value digests, and the winner's versions against each commit receipt. It reports
+directional body bytes and latency distributions for one chain and the equivalent
+primitive sequence.

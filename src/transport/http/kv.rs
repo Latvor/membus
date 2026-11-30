@@ -4,13 +4,13 @@ use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response as AxumResponse};
-use axum::Json;
+use axum::{Extension, Json};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::storage::contract::StorageEngine;
+use super::pressure::{Meter, Mode, ReadCost};
 use crate::transport::helpers::run_blocking_query;
 use crate::transport::http::state::{
     authenticate_http, coordinated_commit_response_with_ts, decode_bytes_field,
@@ -19,7 +19,7 @@ use crate::transport::http::state::{
 };
 use crate::transport::write_coord::{
     coordinated_commit_indexed_tx_idempotent_with_leases, coordinated_put_indexed,
-    coordinated_remove_indexed, CoordinatedPutArgs, CoordinatedRemoveArgs,
+    coordinated_remove_indexed, lookup_commit_ts_ms, CoordinatedPutArgs, CoordinatedRemoveArgs,
 };
 use crate::types::encode_sha256_hex;
 use crate::types::{
@@ -27,17 +27,6 @@ use crate::types::{
     LeaseGuard, MembusError, Permission, RecordMeta, ScanOptions, ScanPage, SearchLogOp,
     StoredRecord, VersionGuard,
 };
-
-fn lookup_commit_ts_ms(storage: &dyn StorageEngine, seq: u64) -> Option<u64> {
-    if seq == 0 {
-        return None;
-    }
-    let page = storage.scan_deltas_after(seq.saturating_sub(1), 1).ok()?;
-    page.entries
-        .first()
-        .filter(|e| e.seq == seq)
-        .map(|e| e.ts_ms)
-}
 
 fn tx_namespace_scope(
     guards: &[VersionGuard],
@@ -148,6 +137,7 @@ pub(super) async fn handle_kv_get(
     State(state): State<HttpState>,
     headers: HeaderMap,
     Path((ns, key)): Path<(String, String)>,
+    meter: Option<Extension<Meter>>,
 ) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
     state
@@ -155,9 +145,21 @@ pub(super) async fn handle_kv_get(
         .auth
         .authorize(principal.as_ref(), &ns, key.as_bytes(), Permission::Read)?;
     let storage = Arc::clone(&state.ctx.storage);
-    let rec = tokio::task::spawn_blocking(move || storage.get(&ns, key.as_bytes()))
-        .await
-        .map_err(|e| MembusError::Storage(format!("kv get failed: {e}")))??;
+    let meter = meter.map(|Extension(meter)| meter).unwrap_or_default();
+    meter.mode(Mode::Full);
+    meter.queued();
+    let rec = tokio::task::spawn_blocking(move || {
+        meter.started();
+        let record = storage.get(&ns, key.as_bytes())?;
+        meter.cost(&ReadCost {
+            reads: 1,
+            stored_bytes: record.as_ref().map_or(0, |r| r.key.len() + r.value.len()),
+            ..ReadCost::default()
+        });
+        Ok::<_, MembusError>(record)
+    })
+    .await
+    .map_err(|e| MembusError::Storage(format!("kv get failed: {e}")))??;
     match rec {
         Some(record) => Ok(Json(record).into_response()),
         None => Err(HttpError(MembusError::NotFound("key not found".to_owned()))),
@@ -351,6 +353,7 @@ pub(super) struct HttpTxReq {
 pub(super) async fn handle_tx(
     State(state): State<HttpState>,
     headers: HeaderMap,
+    meter: Option<Extension<Meter>>,
     Json(req): Json<HttpTxReq>,
 ) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
@@ -412,7 +415,11 @@ pub(super) async fn handle_tx(
     let ctx = state.ctx.clone();
     let storage = Arc::clone(&state.ctx.storage);
     let search = state.ctx.search.clone();
+    let meter = meter.map(|Extension(meter)| meter).unwrap_or_default();
+    meter.mode(Mode::Full);
+    meter.queued();
     let (coord, commit_ts_ms) = tokio::task::spawn_blocking(move || {
+        meter.started();
         let _fence = ctx.acquire_client_write_fence(role_epoch)?;
         let coord = coordinated_commit_indexed_tx_idempotent_with_leases(
             &storage,
@@ -483,6 +490,7 @@ struct HttpPrefixRecord {
 pub(super) async fn handle_scan_prefix(
     State(state): State<HttpState>,
     headers: HeaderMap,
+    meter: Option<Extension<Meter>>,
     Json(req): Json<HttpScanPrefixReq>,
 ) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
@@ -500,9 +508,30 @@ pub(super) async fn handle_scan_prefix(
         max_bytes: req.max_bytes.unwrap_or(defaults.max_bytes),
     };
     let storage = Arc::clone(&state.ctx.storage);
+    let meter = meter.map(|Extension(meter)| meter).unwrap_or_default();
+    let projection = req.projection.as_ref().and_then(serde_json::Value::as_str);
+    meter.mode(match projection {
+        Some("keys-base64/1" | "records-base64/1") => Mode::Projected,
+        _ if req.projection.is_some() => Mode::Fallback,
+        _ => Mode::Full,
+    });
+    meter.queued();
     let page = run_blocking_query(state.ctx.config.query_timeout, "scan_prefix", move || {
+        meter.started();
         let snap = storage.open_snapshot()?;
-        storage.scan_prefix(&snap, &req.namespace, &prefix, &options)
+        let page = storage.scan_prefix(&snap, &req.namespace, &prefix, &options)?;
+        if meter.enabled() {
+            meter.cost(&ReadCost {
+                reads: page.records.len(),
+                stored_bytes: page
+                    .records
+                    .iter()
+                    .map(|r| r.key.len() + r.value.len())
+                    .sum(),
+                ..ReadCost::default()
+            });
+        }
+        Ok(page)
     })
     .await?;
     // Project the completed storage page so all formats share its membership and cursor.
