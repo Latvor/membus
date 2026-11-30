@@ -447,33 +447,7 @@ pub fn encode_request(req: &Request) -> Result<Bytes, MembusError> {
             mutations,
         } => {
             buf.put_u8(OP_COMMIT_TX);
-            buf.put_u8(*ack as u8);
-            let guard_count = u32::try_from(guards.len()).map_err(|_| {
-                MembusError::InvalidArgument("commit_tx guard count exceeds u32".to_owned())
-            })?;
-            buf.put_u32(guard_count);
-            for guard in guards {
-                put_str(&mut buf, &guard.namespace);
-                put_bytes(&mut buf, &guard.key);
-                put_expected(&mut buf, guard.expected);
-            }
-            let mut_count = u32::try_from(mutations.len()).map_err(|_| {
-                MembusError::InvalidArgument("commit_tx mutation count exceeds u32".to_owned())
-            })?;
-            buf.put_u32(mut_count);
-            for m in mutations {
-                put_str(&mut buf, &m.namespace);
-                put_bytes(&mut buf, &m.key);
-                match &m.op {
-                    MutationOp::Put { value } => {
-                        buf.put_u8(1);
-                        put_bytes(&mut buf, value);
-                    }
-                    MutationOp::Remove => {
-                        buf.put_u8(2);
-                    }
-                }
-            }
+            put_transaction(&mut buf, *ack, guards, mutations)?;
         }
         Request::OpenSnapshot => {
             buf.put_u8(OP_OPEN_SNAPSHOT);
@@ -1696,6 +1670,41 @@ fn put_expected(buf: &mut BytesMut, expected: ExpectedVersion) {
             buf.put_u64(v);
         }
     }
+}
+
+fn put_transaction(
+    buf: &mut BytesMut,
+    ack: Ack,
+    guards: &[VersionGuard],
+    mutations: &[WriteMutation],
+) -> Result<(), MembusError> {
+    buf.put_u8(ack as u8);
+    let guard_count = u32::try_from(guards.len()).map_err(|_| {
+        MembusError::InvalidArgument("commit_tx guard count exceeds u32".to_owned())
+    })?;
+    buf.put_u32(guard_count);
+    for guard in guards {
+        put_str(buf, &guard.namespace);
+        put_bytes(buf, &guard.key);
+        put_expected(buf, guard.expected);
+    }
+
+    let mutation_count = u32::try_from(mutations.len()).map_err(|_| {
+        MembusError::InvalidArgument("commit_tx mutation count exceeds u32".to_owned())
+    })?;
+    buf.put_u32(mutation_count);
+    for mutation in mutations {
+        put_str(buf, &mutation.namespace);
+        put_bytes(buf, &mutation.key);
+        match &mutation.op {
+            MutationOp::Put { value } => {
+                buf.put_u8(1);
+                put_bytes(buf, value);
+            }
+            MutationOp::Remove => buf.put_u8(2),
+        }
+    }
+    Ok(())
 }
 
 fn put_scan_options(buf: &mut BytesMut, opts: &ScanOptions) -> Result<(), MembusError> {
