@@ -399,28 +399,8 @@ impl CollectionCatalog {
                         "reverse_shadow verified_through {verified_through} regressed below {prev_verified}"
                     )));
                 }
-                let mig_raw = self.storage.meta_get(&mig_key)?.ok_or_else(|| {
-                    MembusError::Corruption(format!(
-                        "missing pending migration payload for '{namespace}'"
-                    ))
-                })?;
-                let pending: PendingMigrationTarget =
-                    serde_json::from_slice(&mig_raw).map_err(|err| {
-                        MembusError::Corruption(format!("corrupt migration payload: {err}"))
-                    })?;
-                if pending.target_version != target_version || pending.target_sha256 != target_sha256
-                {
-                    return Err(MembusError::Corruption(
-                        "migration target metadata mismatch".to_owned(),
-                    ));
-                }
-                let actual_sha: [u8; 32] = Sha256::digest(&pending.target_schema_bytes).into();
-                if actual_sha != target_sha256 {
-                    return Err(MembusError::Corruption(
-                        "persisted migration target schema_bytes failed SHA-256 verification"
-                            .to_owned(),
-                    ));
-                }
+                let (pending_guard, pending) =
+                    self.read_migration_target(namespace, &mig_key, target_version, target_sha256)?;
 
                 let rollback_version = current.schema_version;
                 let rollback_sha256 = current.schema_sha256;
@@ -463,10 +443,7 @@ impl CollectionCatalog {
                         key: cur_key.clone(),
                         expected: Some(prev_raw),
                     },
-                    MetaCasGuard {
-                        key: mig_key.clone(),
-                        expected: Some(mig_raw),
-                    },
+                    pending_guard,
                 ];
                 let mut puts = vec![
                     (cur_key, cur_encoded),
@@ -670,29 +647,8 @@ impl CollectionCatalog {
                         "commit verified_through {verified_through} regressed below {prev_verified}"
                     )));
                 }
-                let mig_raw = self.storage.meta_get(&mig_key)?.ok_or_else(|| {
-                    MembusError::Corruption(format!(
-                        "missing pending migration payload for '{namespace}'"
-                    ))
-                })?;
-                let pending: PendingMigrationTarget =
-                    serde_json::from_slice(&mig_raw).map_err(|err| {
-                        MembusError::Corruption(format!("corrupt migration payload: {err}"))
-                    })?;
-                if pending.target_version != target_version || pending.target_sha256 != target_sha256
-                {
-                    return Err(MembusError::Corruption(
-                        "migration target metadata mismatch".to_owned(),
-                    ));
-                }
-                // Re-verify persisted pending schema bytes against the sealed target digest.
-                let actual_sha: [u8; 32] = Sha256::digest(&pending.target_schema_bytes).into();
-                if actual_sha != target_sha256 {
-                    return Err(MembusError::Corruption(
-                        "persisted migration target schema_bytes failed SHA-256 verification"
-                            .to_owned(),
-                    ));
-                }
+                let (pending_guard, pending) =
+                    self.read_migration_target(namespace, &mig_key, target_version, target_sha256)?;
 
                 current.schema_version = target_version;
                 current.schema_sha256 = target_sha256;
@@ -709,10 +665,7 @@ impl CollectionCatalog {
                         key: cur_key.clone(),
                         expected: Some(prev_raw),
                     },
-                    MetaCasGuard {
-                        key: mig_key.clone(),
-                        expected: Some(mig_raw),
-                    },
+                    pending_guard,
                 ];
                 let mut puts = vec![
                     (cur_key, cur_encoded.clone()),
@@ -751,6 +704,39 @@ impl CollectionCatalog {
                 "collection '{namespace}' has no active migration targeting version {target_version}"
             ))),
         }
+    }
+
+    /// Load the sealed migration target and its exact bytes for the commit guard.
+    fn read_migration_target(
+        &self,
+        namespace: &str,
+        migration_key: &[u8],
+        target_version: u32,
+        target_sha256: [u8; 32],
+    ) -> Result<(MetaCasGuard, PendingMigrationTarget), MembusError> {
+        let mig_raw = self.storage.meta_get(migration_key)?.ok_or_else(|| {
+            MembusError::Corruption(format!(
+                "missing pending migration payload for '{namespace}'"
+            ))
+        })?;
+        let pending: PendingMigrationTarget = serde_json::from_slice(&mig_raw)
+            .map_err(|err| MembusError::Corruption(format!("corrupt migration payload: {err}")))?;
+        if pending.target_version != target_version || pending.target_sha256 != target_sha256 {
+            return Err(MembusError::Corruption(
+                "migration target metadata mismatch".to_owned(),
+            ));
+        }
+        let actual_sha: [u8; 32] = Sha256::digest(&pending.target_schema_bytes).into();
+        if actual_sha != target_sha256 {
+            return Err(MembusError::Corruption(
+                "persisted migration target schema_bytes failed SHA-256 verification".to_owned(),
+            ));
+        }
+        let guard = MetaCasGuard {
+            key: migration_key.to_vec(),
+            expected: Some(mig_raw),
+        };
+        Ok((guard, pending))
     }
 
     /// Abort an in-flight migration cleanly, restoring `MigrationState::Active`.
