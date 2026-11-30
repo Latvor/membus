@@ -172,6 +172,46 @@ configured, or `--allow-insecure-non-loopback` is explicitly supplied.
   (`membus_v2_client.py`) and end-to-end test suite targeting the HTTP/REST +
   SSE surface.
 
+## Storage accounting and clean-room reclamation
+
+Run `membus diag accounting --data-dir <PATH>` against a closed RocksDB
+database, checkpoint, or clean-room restore. It opens RocksDB read-only and
+inventories the same directory. Keep the directory quiescent while the command
+runs so the file and logical samples describe the same cut.
+
+The file inventory charges each file identity once and separates SST, BlobDB,
+current and archived WAL, search, metadata, and unclassified allocation. The
+unclassified allocation is reported as the file inventory residual. Named
+file length and filesystem allocation use different denominators. The signed
+SST/BlobDB comparison uses file lengths and RocksDB's live-file size estimates.
+Per-column-family obsolete estimates are differences of RocksDB properties.
+Live data and garbage properties are estimates. Shared SST, BlobDB, log, WAL,
+and index bytes are charged at the store level.
+
+The logical report gives the RocksDB sequence, Membus commit-log sequence,
+namespace KV and conventional `records/` head payloads, and namespace-scoped
+CAS payloads. It counts recognized graph artifact references and
+`managed-ai-edition-publication/1` body digests. Edition manifests and edition
+bodies available in namespace CAS have separate counters. Opaque values and
+unresolved digests are reported separately. Other reference formats can use
+different keys, namespaces, or external archives. The commit log is a column
+family and WAL is a file family. Watermarks cover search, backup and mesh
+progress where present.
+
+`membus::reclamation::ReclamationRestore` exposes the mark, grace, re-mark and
+sweep sequence for a verified clean-room restore. The caller supplies a bounded
+candidate set, a decoder for references in current KV, the frozen inventories
+of external roots, and all required consumer watermark names. The decoder
+must cover every namespace that can refer into the selected CAS namespace.
+The restore has one exclusive RocksDB writer. Any write after re-mark, an open
+snapshot, or changed external roots invalidates the plan. Lagging or missing
+required watermarks block re-mark. A successful sweep atomically persists
+tombstones for candidates absent from both marks. Compaction is a separate
+RocksDB operation. Re-measure allocation after compaction to establish physical
+space returned. Plans expire on process exit and are scoped to the restored
+database for their entire lifetime.
+
+
 ## Bounded graph postings
 
 `POST /v2/index/graph/postings` reads one adjacency page and includes the primary

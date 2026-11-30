@@ -1,3 +1,9 @@
+mod accounting;
+pub use accounting::{
+    account_files, account_storage, ColumnFamilyEstimate, FileAccounting, FileBytes, NamespaceBytes,
+    StorageAccounting,
+};
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -82,6 +88,9 @@ pub struct DiagVerifyReport {
 /// Parsed `membus diag ...` subcommand.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiagCommand {
+    Accounting {
+        data_dir: PathBuf,
+    },
     Inspect {
         data_dir: PathBuf,
     },
@@ -99,10 +108,13 @@ pub enum DiagCommand {
 pub fn parse_diag_args(args: &[String]) -> Result<DiagCommand, MembusError> {
     if args.is_empty() {
         return Err(MembusError::InvalidArgument(
-            "diag requires a subcommand: inspect, verify, or restore".to_owned(),
+            "diag requires a subcommand: accounting, inspect, verify, or restore".to_owned(),
         ));
     }
     match args[0].as_str() {
+        "accounting" => Ok(DiagCommand::Accounting {
+            data_dir: parse_single_data_dir(&args[1..], "diag accounting")?,
+        }),
         "inspect" => {
             let data_dir = parse_single_data_dir(&args[1..], "diag inspect")?;
             Ok(DiagCommand::Inspect { data_dir })
@@ -113,7 +125,7 @@ pub fn parse_diag_args(args: &[String]) -> Result<DiagCommand, MembusError> {
         }
         "restore" => parse_diag_restore(&args[1..]),
         other => Err(MembusError::InvalidArgument(format!(
-            "unknown diag subcommand '{other}' (expected inspect, verify, or restore)"
+            "unknown diag subcommand '{other}' (expected accounting, inspect, verify, or restore)"
         ))),
     }
 }
@@ -121,6 +133,13 @@ pub fn parse_diag_args(args: &[String]) -> Result<DiagCommand, MembusError> {
 /// Execute a parsed `membus diag` subcommand and print canonical JSON output.
 pub fn run_diag(cmd: DiagCommand) -> Result<(), MembusError> {
     match cmd {
+        DiagCommand::Accounting { data_dir } => {
+            let report = account_storage(&data_dir)?;
+            let out = serde_json::to_string_pretty(&report)
+                .map_err(|err| MembusError::Storage(format!("serialize accounting report: {err}")))?;
+            println!("{out}");
+            Ok(())
+        }
         DiagCommand::Inspect { data_dir } => {
             let report = inspect_data_dir(&data_dir)?;
             let out = serde_json::to_string_pretty(&report)
@@ -159,8 +178,10 @@ pub fn run_diag(cmd: DiagCommand) -> Result<(), MembusError> {
 /// so `membus diag inspect` works against BOTH closed and live-open primary databases.
 pub fn inspect_data_dir(data_dir: &Path) -> Result<DiagInspectReport, MembusError> {
     let reader = SecondaryDbHandle::open(data_dir)?;
-    let db = reader.db();
+    inspect_db(reader.db())
+}
 
+fn inspect_db(db: &DB) -> Result<DiagInspectReport, MembusError> {
     let meta_cf = cf(db, CF_META)?;
     let db_epoch = read_u64_meta(db, &meta_cf, META_KEY_EPOCH)?.unwrap_or(0);
     let log_horizon_seq = read_u64_meta(db, &meta_cf, META_KEY_LOG_HORIZON)?.unwrap_or(0);
@@ -267,8 +288,8 @@ pub fn inspect_data_dir(data_dir: &Path) -> Result<DiagInspectReport, MembusErro
 /// Offline read-only deep integrity verification across `CF_KV`, `CF_BLOB` (SHA-256),
 /// `CF_LOG` (CRC32 & sequence monotonicity), and `CF_IDX_REV` <-> `CF_IDX_ORD`/`CF_IDX_EDGE`.
 pub fn verify_data_dir(data_dir: &Path) -> Result<DiagVerifyReport, MembusError> {
-    let reader = SecondaryDbHandle::open(data_dir)?;
-    let db = reader.db();
+    let reader = open_offline_db(data_dir)?;
+    let db = &reader;
     let meta_cf = cf(db, CF_META)?;
     let db_epoch = read_u64_meta(db, &meta_cf, META_KEY_EPOCH)?.unwrap_or(0);
     let log_horizon_seq = read_u64_meta(db, &meta_cf, META_KEY_LOG_HORIZON)?.unwrap_or(0);
@@ -454,6 +475,17 @@ pub fn verify_data_dir(data_dir: &Path) -> Result<DiagVerifyReport, MembusError>
     })
 }
 
+fn database_column_families() -> impl Iterator<Item = &'static str> {
+    std::iter::once(DEFAULT_COLUMN_FAMILY_NAME).chain(ALL_COLUMN_FAMILIES)
+}
+
+fn open_offline_db(data_dir: &Path) -> Result<DB, MembusError> {
+    // A closed restore can replay WAL in memory and read BlobDB using
+    // RocksDB's read-only path. No secondary scratch directory is needed.
+    DB::open_cf_for_read_only(&Options::default(), data_dir, database_column_families(), false)
+        .map_err(|err| MembusError::Storage(format!("open offline RocksDB data: {err}")))
+}
+
 /// Owned secondary RocksDB reader that never takes the primary write lock and removes
 /// its ephemeral secondary metadata directory strictly AFTER closing RocksDB handles.
 struct SecondaryDbHandle {
@@ -483,11 +515,12 @@ impl SecondaryDbHandle {
 
         let mut opts = Options::default();
         opts.set_max_open_files(-1);
-        let mut cf_names: Vec<&str> = Vec::with_capacity(ALL_COLUMN_FAMILIES.len() + 1);
-        cf_names.push(DEFAULT_COLUMN_FAMILY_NAME);
-        cf_names.extend_from_slice(&ALL_COLUMN_FAMILIES);
-
-        let db = match DB::open_cf_as_secondary(&opts, primary_dir, &secondary_dir, cf_names) {
+        let db = match DB::open_cf_as_secondary(
+            &opts,
+            primary_dir,
+            &secondary_dir,
+            database_column_families(),
+        ) {
             Ok(db) => {
                 if let Err(err) = db.try_catch_up_with_primary() {
                     drop(db);
