@@ -1,15 +1,88 @@
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::thread;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
 use axum::http::HeaderMap;
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response as AxumResponse};
-use axum::Json;
+use axum::{Extension, Json};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
+use super::pressure::Meter;
 use crate::transport::http::state::{
     authenticate_http, parse_role_epoch_header, HttpError, HttpState,
 };
 use crate::types::{LeaseGrant, MembusError, Permission};
+
+const RENEWAL_WORKERS: usize = 4;
+const MAX_RENEWALS_IN_FLIGHT: usize = 64;
+type RenewalJob = Box<dyn FnOnce() + Send>;
+
+/// Keep renewals schedulable even when bulk requests occupy the Tokio blocking pool.
+#[derive(Clone)]
+pub(super) struct LeaseRenewals {
+    permits: Arc<Semaphore>,
+    jobs: mpsc::Sender<RenewalJob>,
+}
+
+pub(super) struct RenewalWorkers(Vec<oneshot::Receiver<()>>);
+
+impl RenewalWorkers {
+    pub(super) async fn drain(self) {
+        for done in self.0 {
+            let _ = done.await;
+        }
+    }
+}
+
+impl LeaseRenewals {
+    pub(super) fn new() -> Result<(Self, RenewalWorkers), MembusError> {
+        let (jobs, receiver) = mpsc::channel::<RenewalJob>();
+        let receiver = Arc::new(Mutex::new(receiver));
+        let mut workers = Vec::with_capacity(RENEWAL_WORKERS);
+        for id in 0..RENEWAL_WORKERS {
+            let receiver = Arc::clone(&receiver);
+            let (finished, done) = oneshot::channel();
+            thread::Builder::new()
+                .name(format!("membus-http-renew-{id}"))
+                .spawn(move || {
+                    while let Ok(job) = {
+                        let receiver = receiver.lock();
+                        receiver.recv()
+                    } {
+                        job();
+                    }
+                    let _ = finished.send(());
+                })?;
+            workers.push(done);
+        }
+        Ok((
+            Self {
+                permits: Arc::new(Semaphore::new(MAX_RENEWALS_IN_FLIGHT)),
+                jobs,
+            },
+            RenewalWorkers(workers),
+        ))
+    }
+}
+
+pub(super) async fn admit_renewal(
+    State(renewals): State<LeaseRenewals>,
+    mut req: Request,
+    next: Next,
+) -> AxumResponse {
+    let Ok(permit) = Arc::clone(&renewals.permits).try_acquire_owned() else {
+        return HttpError(MembusError::Busy {
+            retry_after_ms: 10,
+            reason: "HTTP lease renewal request limit reached".to_owned(),
+        })
+        .into_response();
+    };
+    req.extensions_mut().insert(Arc::new(permit));
+    next.run(req).await
+}
 
 #[derive(Deserialize)]
 pub(super) struct LeaseAcquireReq {
@@ -56,7 +129,10 @@ pub(super) struct LeaseRenewReq {
 
 pub(super) async fn handle_lease_renew(
     State(state): State<HttpState>,
+    Extension(renewals): Extension<LeaseRenewals>,
+    Extension(permit): Extension<Arc<OwnedSemaphorePermit>>,
     headers: HeaderMap,
+    meter: Option<Extension<Meter>>,
     Json(req): Json<LeaseRenewReq>,
 ) -> Result<Json<LeaseGrant>, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
@@ -69,20 +145,31 @@ pub(super) async fn handle_lease_renew(
     let role_epoch = parse_role_epoch_header(&headers)?;
     state.ctx.check_client_write_allowed(role_epoch)?;
     let ctx = state.ctx.clone();
-    let leases = Arc::clone(&state.ctx.leases);
-    let grant = tokio::task::spawn_blocking(move || {
-        let _fence = ctx.acquire_client_write_fence(role_epoch)?;
-        leases.renew_lease(
-            &req.namespace,
-            &req.resource,
-            &req.holder,
-            req.generation,
-            &req.token,
-            req.ttl_ms,
-        )
-    })
-    .await
-    .map_err(|e| MembusError::Storage(format!("renew_lease failed: {e}")))??;
+    let meter = meter.map(|Extension(meter)| meter).unwrap_or_default();
+    let (reply, result) = oneshot::channel();
+    meter.queued();
+    renewals
+        .jobs
+        .send(Box::new(move || {
+            // Keep admission charged through durable completion, even if the client disconnects.
+            let _permit = permit;
+            meter.started();
+            let grant = ctx.acquire_client_write_fence(role_epoch).and_then(|_fence| {
+                ctx.leases.renew_lease(
+                    &req.namespace,
+                    &req.resource,
+                    &req.holder,
+                    req.generation,
+                    &req.token,
+                    req.ttl_ms,
+                )
+            });
+            let _ = reply.send(grant);
+        }))
+        .map_err(|_| MembusError::Closed)?;
+    let grant = result
+        .await
+        .map_err(|e| MembusError::Storage(format!("renew_lease failed: {e}")))??;
     Ok(Json(grant))
 }
 

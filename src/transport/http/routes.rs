@@ -35,6 +35,10 @@ pub(super) fn health_routes() -> Router<HttpState> {
     Router::new().route("/v2/health", get(handle_health))
 }
 
+pub(super) fn renewal_routes() -> Router<HttpState> {
+    Router::new().route("/v2/leases/renew", post(handle_lease_renew))
+}
+
 pub(super) fn data_routes() -> Router<HttpState> {
     Router::new()
         .route("/v2/checkpoint", post(handle_checkpoint))
@@ -63,7 +67,6 @@ pub(super) fn data_routes() -> Router<HttpState> {
             get(handle_blob_get).head(handle_blob_head),
         )
         .route("/v2/leases/acquire", post(handle_lease_acquire))
-        .route("/v2/leases/renew", post(handle_lease_renew))
         .route("/v2/leases/release", post(handle_lease_release))
         .route("/v2/leases/validate", post(handle_lease_validate))
         .route("/v2/leases/{ns}/{*resource}", get(handle_lease_inspect))

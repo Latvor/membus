@@ -749,14 +749,25 @@ fn binary_resp_health_preserves_legacy_7_u64_wire_format_and_health_v2_roundtrip
 // 2. Resident Lifecycle: Clean Shutdown & Observable Error Propagation
 // ============================================================================
 
-type ScanPause = (tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>);
+type StoragePause = (tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>);
+
+fn pause_storage_call(slot: &Mutex<Option<StoragePause>>) {
+    let pause = slot.lock().unwrap().take();
+    if let Some((entered, resume)) = pause {
+        entered.send(()).expect("storage test receiver alive");
+        resume
+            .recv_timeout(Duration::from_secs(15))
+            .expect("resume storage test call");
+    }
+}
 
 struct SpyStorage {
     inner: Arc<RocksDbStorage>,
     wal_flush_called: Arc<AtomicBool>,
     fail_wal_flush: bool,
     get_barrier: Option<Arc<Barrier>>,
-    scan_pause: Mutex<Option<ScanPause>>,
+    scan_pause: Mutex<Option<StoragePause>>,
+    write_pause: Mutex<Option<StoragePause>>,
 }
 
 impl StorageEngine for SpyStorage {
@@ -880,6 +891,9 @@ impl StorageEngine for SpyStorage {
         indexes: Option<&IndexMutations>,
         search_op: Option<&SearchLogOp>,
     ) -> Result<CommitResult, MembusError> {
+        if ack == Ack::Flush {
+            pause_storage_call(&self.write_pause);
+        }
         self.inner
             .put_indexed(namespace, key, value, ack, expected, indexes, search_op)
     }
@@ -945,13 +959,7 @@ impl StorageEngine for SpyStorage {
         prefix: &[u8],
         options: &ScanOptions,
     ) -> Result<ScanPage, MembusError> {
-        let pause = self.scan_pause.lock().unwrap().take();
-        if let Some((pinned, resume)) = pause {
-            pinned.send(()).expect("parity receiver alive");
-            resume
-                .recv_timeout(Duration::from_secs(10))
-                .expect("resume parity scan");
-        }
+        pause_storage_call(&self.scan_pause);
         self.inner.scan_prefix(snapshot, namespace, prefix, options)
     }
     fn scan_range(
@@ -1151,6 +1159,7 @@ async fn resident_shutdown_propagates_flush_errors_and_completes_clean_shutdown(
             fail_wal_flush: false,
             get_barrier: None,
             scan_pause: Mutex::new(None),
+            write_pause: Mutex::new(None),
         });
         let search = Arc::new(
             SearchEngine::open(
@@ -1195,6 +1204,7 @@ async fn resident_shutdown_propagates_flush_errors_and_completes_clean_shutdown(
             fail_wal_flush: true,
             get_barrier: None,
             scan_pause: Mutex::new(None),
+            write_pause: Mutex::new(None),
         });
         let search = Arc::new(
             SearchEngine::open(
@@ -1255,6 +1265,7 @@ async fn router_parity_uses_one_snapshot_for_kv_and_catalogue() {
             fail_wal_flush: false,
             get_barrier: None,
             scan_pause: Mutex::new(None),
+            write_pause: Mutex::new(None),
         });
         storage
             .put("orders", b"key", b"value", Ack::Flush, ExpectedVersion::Any)
@@ -1710,6 +1721,7 @@ async fn global_snapshot_stream_http_and_scan_admission_limits_enforce_caps() {
             fail_wal_flush: false,
             get_barrier: Some(Arc::clone(&barrier)),
             scan_pause: Mutex::new(None),
+            write_pause: Mutex::new(None),
         });
         let signal_cfg = SignalConfig::default();
         let ring = Arc::new(SignalRing::new(signal_cfg));
@@ -1765,6 +1777,146 @@ async fn global_snapshot_stream_http_and_scan_admission_limits_enforce_caps() {
 
         handle.shutdown().await;
     }
+}
+
+#[test]
+fn http_lease_renewal_stays_responsive_during_prefix_and_flush_saturation() {
+    use serde_json::{json, Value};
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    runtime.block_on(async {
+        // With two permits the bulk gate is full. With three, the shared blocking pool
+        // alone is full, so merely bypassing the bulk gate would still leave renewal waiting.
+        for max_http_in_flight in [2, 3] {
+            let dir = TempDir::new().expect("tempdir");
+            let raw_storage = Arc::new(
+                RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
+                    .expect("open storage"),
+            );
+            let seed = vec![b'x'; 64 * 1024];
+            for i in 0..16 {
+                raw_storage
+                    .put(
+                        "saturation",
+                        format!("scan/{i:02}").as_bytes(),
+                        &seed,
+                        Ack::Fast,
+                        ExpectedVersion::Absent,
+                    )
+                    .expect("seed span");
+            }
+            let (scan_entered, scan_ready) = oneshot::channel();
+            let (write_entered, write_ready) = oneshot::channel();
+            let (resume_scan, scan_pause) = mpsc::channel();
+            let (resume_write, write_pause) = mpsc::channel();
+            let spy: Arc<dyn StorageEngine> = Arc::new(SpyStorage {
+                inner: Arc::clone(&raw_storage),
+                wal_flush_called: Arc::new(AtomicBool::new(false)),
+                fail_wal_flush: false,
+                get_barrier: None,
+                scan_pause: Mutex::new(Some((scan_entered, scan_pause))),
+                write_pause: Mutex::new(Some((write_entered, write_pause))),
+            });
+            let signals = SignalConfig::default();
+            let broker = Arc::new(SignalBroker::new(
+                Arc::clone(&spy),
+                Arc::new(SignalRing::new(signals)),
+                signals,
+            ));
+            let server = MembusServer::new(
+                spy,
+                broker,
+                ServerConfig {
+                    max_http_in_flight,
+                    ..ServerConfig::default()
+                },
+            );
+            let handle = server
+                .bind_http("127.0.0.1:0".parse().unwrap())
+                .await
+                .expect("bind HTTP");
+            let Endpoint::Http(addr) = *handle.endpoint() else {
+                panic!("expected HTTP");
+            };
+            let lease = json!({
+                "namespace": "saturation", "resource": "task", "holder": "worker",
+                "ttl_ms": 30_000
+            });
+            let (status, _, body) =
+                http1_call_with_headers(addr, Method::POST, "/v2/leases/acquire", Some(lease)).await;
+            assert_eq!(status, StatusCode::OK);
+            let original: Value = serde_json::from_slice(&body).expect("original lease");
+
+            let scan = tokio::spawn(http1_call_with_headers(
+                addr,
+                Method::POST,
+                "/v2/scan/prefix",
+                Some(json!({
+                    "namespace": "saturation", "prefix_utf8": "scan/", "limit": 16,
+                    "max_bytes": 2 * 1024 * 1024, "projection": "records-base64/1"
+                })),
+            ));
+            let value = "w".repeat(256 * 1024);
+            let write = tokio::spawn(http1_call_with_headers(
+                addr,
+                Method::PUT,
+                "/v2/kv/saturation/durable",
+                Some(json!({"value_utf8": value, "ack": "Flush", "expected": "Absent"})),
+            ));
+            timeout(Duration::from_secs(5), async {
+                scan_ready.await.expect("scan entered with a snapshot");
+                write_ready.await.expect("Flush write entered the storage path");
+            })
+            .await
+            .expect("both bulk workers occupied");
+
+            let renewal = json!({
+                "namespace": original["namespace"], "resource": original["resource"],
+                "holder": original["holder"], "generation": original["generation"],
+                "token": original["token"], "ttl_ms": 60_000
+            });
+            let started = std::time::Instant::now();
+            let response = timeout(
+                Duration::from_secs(2),
+                http1_call_with_headers(addr, Method::POST, "/v2/leases/renew", Some(renewal)),
+            )
+            .await;
+            eprintln!("bulk limit {max_http_in_flight}, renewal {:?}", started.elapsed());
+
+            if max_http_in_flight == 2 {
+                let (status, _, _) = http1_call_with_headers(
+                    addr, Method::GET, "/v2/kv/saturation/durable", None,
+                ).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            }
+            resume_scan.send(()).expect("release scan");
+            resume_write.send(()).expect("release write");
+
+            let (status, _, body) = response.expect("renewal timed out behind bulk workers");
+            assert_eq!(status, StatusCode::OK, "renewal blocked by bulk admission");
+            let renewed: Value = serde_json::from_slice(&body).expect("renewed lease");
+            assert_eq!(renewed["generation"], original["generation"]);
+            assert_eq!(renewed["token"], original["token"]);
+            assert!(renewed["expires_at_ms"].as_u64() > original["expires_at_ms"].as_u64());
+            let (scan_status, _, scan_body) = scan.await.expect("scan task");
+            assert_eq!(scan_status, StatusCode::OK);
+            let page: Value = serde_json::from_slice(&scan_body).expect("prefix page");
+            assert_eq!(page["records"].as_array().unwrap().len(), 16);
+            assert_eq!(write.await.expect("write task").0, StatusCode::OK);
+            assert_eq!(
+                raw_storage.get("saturation", b"durable").unwrap().unwrap().value,
+                value.as_bytes(),
+            );
+            handle.shutdown().await;
+        }
+    });
 }
 
 // ============================================================================

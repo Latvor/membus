@@ -137,6 +137,7 @@ fn operation(method: &Method, path: &str) -> Option<(&'static str, &'static str)
         (true, "/v2/graph/select") => Some(("select", "batch")),
         (true, "/v2/graph/chain") => Some(("read_cas_readback", "chain")),
         (true, "/v2/scan/prefix") => Some(("scan_prefix", "primitive")),
+        (true, "/v2/leases/renew") => Some(("lease_renew", "primitive")),
         (true, "/v2/index/graph/postings") => Some(("graph_postings", "primitive")),
         (true, "/v2/tx") => Some(("transaction", "primitive")),
         (false, path) if *method == Method::GET && path.starts_with("/v2/kv/") => {
