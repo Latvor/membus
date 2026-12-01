@@ -1,8 +1,8 @@
 # Vultr OpenTofu Module for Dual-Slot Membus A/B Deployments
 
-Provisions Layer 1 cloud infrastructure on Vultr: an isolated RFC1918 VPC, high-availability
-Vultr Kubernetes Engine (VKE) cluster, and fail-closed firewall rules attached directly to
-VKE's managed firewall group.
+The `platform-vke` module from Managed AI Platform Infrastructure owns the VPC,
+Vultr Kubernetes Engine cluster, and firewall rules. This root pins the
+Infrastructure Git revision and supplies Membus environment inputs.
 
 Kubernetes namespace, Pod Security `restricted` labels, NetworkPolicies, and the two
 independent ReadWriteOnce PVCs (`membus-data-slot-a` and `membus-data-slot-b`) are owned
@@ -18,16 +18,25 @@ self-referential Kubernetes provider bootstrap failures.
 - **Non-Overlapping RFC1918 VPC CIDRs:** Pass distinct canonical RFC1918 `vpc_v4_subnet`
   ranges per environment (for example `10.40.0.0/20` for dev, `10.40.16.0/20` for staging,
   `10.40.32.0/20` for prod).
-- **Fail-Closed VKE Firewall:** `allowed_admin_cidrs` defaults to `[]`, attaches rules
-  directly to `vultr_kubernetes.membus.firewall_group_id`, and rejects `/0`–`/7` wide CIDRs.
+- **Fail-Closed VKE Firewall:** `allowed_admin_cidrs` defaults to `[]`. Supply
+  canonical IPv4 networks with `/8` through `/32` prefixes for TCP port 6443.
 - **High-Availability Control Plane:** `ha_controlplanes` defaults to `true`.
+
+## Existing state
+
+Use the same environment backend and state key. The root's `moved` blocks
+map the existing cluster, VPC, and every keyed admin rule to the pinned
+module. Upgrade the Vultr provider to the 2.33.2 series during initialization
+and review the plan for those moves and any unexpected changes. The
+sensitive `kubeconfig_raw` output now comes from the provider's dedicated
+VKE kubeconfig data source.
 
 ## Usage
 
 ```bash
 export VULTR_API_KEY="<from-secret-manager>"
 
-tofu init \
+tofu init -upgrade \
   -backend-config="bucket=${TF_STATE_BUCKET}" \
   -backend-config="key=envs/${ENV_NAME}/membus-vultr.tfstate" \
   -backend-config="region=${TF_STATE_REGION}" \

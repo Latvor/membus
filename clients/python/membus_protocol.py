@@ -50,6 +50,52 @@ class StoredRecord:
 
 
 @dataclass(frozen=True)
+class PrefixScanPage:
+    """One keyset page and the resident's sequence for this page's snapshot."""
+
+    records: tuple[StoredRecord, ...]
+    next_cursor: bytes | None
+    truncated: bool
+    snapshot_seq: int
+
+    @classmethod
+    def from_json(
+        cls, data: Mapping[str, Any], *, prefix: bytes, after: bytes | None, limit: int
+    ) -> PrefixScanPage:
+        try:
+            wire_records = data["records"]
+            if not isinstance(wire_records, list) or len(wire_records) > limit:
+                raise ValueError
+            records = []
+            previous = after
+            for item in wire_records:
+                meta = item["meta"]
+                wire_key = item["key"]
+                wire_value = item["value"]
+                if not isinstance(wire_key, list) or not isinstance(wire_value, list):
+                    raise ValueError
+                key = bytes(wire_key)
+                if not key.startswith(prefix) or (previous is not None and key <= previous):
+                    raise ValueError
+                fields = [meta[name] for name in ("version", "flags", "ts_ms", "crc32")]
+                if any(type(field) is not int or field < 0 for field in fields):
+                    raise ValueError
+                records.append(StoredRecord(key, bytes(wire_value), RecordMeta(*fields)))
+                previous = key
+
+            cursor, truncated, seq = data["next_cursor"], data["truncated"], data["snapshot_seq"]
+            if type(truncated) is not bool or type(seq) is not int or seq < 0:
+                raise ValueError
+            if truncated and (not records or not isinstance(cursor, list) or bytes(cursor) != previous):
+                raise ValueError
+            if not truncated and cursor is not None:
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise MembusError(500, "protocol", "invalid prefix scan page or continuation") from None
+        return cls(tuple(records), previous if truncated else None, truncated, seq)
+
+
+@dataclass(frozen=True)
 class CommitResult:
     """Authoritative storage commit with optional search projection metadata."""
 

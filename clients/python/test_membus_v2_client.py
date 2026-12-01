@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 import pathlib
 import queue
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
@@ -29,6 +31,7 @@ try:
         MembusConflictError,
         MembusError,
         MembusUnavailableError,
+        PrefixScanPage,
         SearchDocument,
     )
 finally:
@@ -171,6 +174,7 @@ class MembusPythonTransportTest(unittest.TestCase):
         mutation = {"namespace": "allowed", "key": "a", "value": "new"}
         cases = (
             lambda: client.get("outside", "a"),
+            lambda: client.scan_prefix("outside", "a"),
             lambda: client.inspect_lease("outside", "lock"),
             lambda: client.commit_tx(
                 guards=[{"namespace": "outside", "key": "a", "expected": "Absent"}],
@@ -192,6 +196,14 @@ class MembusPythonTransportTest(unittest.TestCase):
                 self.assertEqual(error.exception.code, "namespace_scope")
             send.assert_not_called()
 
+    def test_prefix_scan_rejects_a_truncated_page_without_a_cursor(self) -> None:
+        client = MembusClient(self.endpoint)
+        response = {"records": [], "next_cursor": None, "truncated": True, "snapshot_seq": 7}
+        with patch.object(client, "_request_json", return_value=response):
+            with self.assertRaises(MembusError) as error:
+                client.scan_prefix("allowed", "records/")
+        self.assertEqual(error.exception.code, "protocol")
+
 
 class MembusPythonClientEndToEndTest(unittest.TestCase):
     proc: subprocess.Popen[str]
@@ -208,13 +220,14 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
         cls._start_resident()
 
     @classmethod
-    def _start_resident(cls) -> None:
+    def _start_resident(cls, auth_config: pathlib.Path | None = None) -> None:
         bin_path = _find_membus_binary()
         data_dir = cls.temp_dir / "data"
         ckpt_root = cls.temp_dir / "checkpoints"
         ckpt_root.mkdir(parents=True, exist_ok=True)
         cls._drain_threads = []
 
+        auth_args = [] if auth_config is None else ["--auth-config", str(auth_config)]
         cls.proc = subprocess.Popen(
             [
                 str(bin_path),
@@ -225,6 +238,7 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
                 "127.0.0.1:0",
                 "--checkpoint-root",
                 str(ckpt_root),
+                *auth_args,
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -836,6 +850,112 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
         self.assertEqual(fresh.get_cas_blob(namespace, digest), value)
         after = fresh.namespace_digest(namespace)
         self.assertEqual(after["xor_digest_hex"], before["xor_digest_hex"])
+
+    def test_prefix_scan_continues_in_key_order(self) -> None:
+        namespace = "py_scan"
+        keys = (b"records/a", b"records/a\x00", b"records/\xff")
+        writes = [{"namespace": namespace, "key": key, "value": key[::-1]} for key in keys]
+        writes.append({"namespace": namespace, "key": b"other/a", "value": b"outside"})
+        commit = self.client.commit_tx(mutations=writes, ack="Flush")
+        page = self.client.scan_prefix(namespace, "records/", limit=1)
+        self.assertIsInstance(page, PrefixScanPage)
+        for index, key in enumerate(keys):
+            with self.subTest(key=key):
+                self.assertEqual(len(page.records), 1)
+                row, = page.records
+                self.assertEqual((row.key, row.value, row.meta.version),
+                                 (key, key[::-1], commit.versions[index]))
+                self.assertGreaterEqual(page.snapshot_seq, commit.seq)
+                more = index < len(keys) - 1
+                self.assertEqual((page.truncated, page.next_cursor), (more, key if more else None))
+                if more:
+                    page = self.client.scan_prefix(namespace, b"records/", after=page.next_cursor,
+                                                   max_bytes=1)
+        empty = self.client.scan_prefix(namespace, "records/", after=keys[-1])
+        self.assertEqual((empty.records, empty.truncated, empty.next_cursor), ((), False, None))
+
+    def test_indexed_tx_is_atomic_under_native_acl_and_cas(self) -> None:
+        namespace, policy = "py_acl_data", "py_acl_policy"
+        writer_token, reader_token = "test-prefix-writer", "test-read-only"
+        auth = self.temp_dir / "auth.json"
+        auth.write_text(json.dumps({"mode": "Enforced", "tokens": [
+            {"token": writer_token, "principal": {"id": "writer", "grants": [
+                {"namespace_pattern": namespace, "key_prefix": [], "permissions": ["Read", "Write"]},
+                {"namespace_pattern": policy, "key_prefix": list(b"permit/"),
+                 "permissions": ["Read", "Write"]},
+            ]}},
+            {"token": reader_token, "principal": {"id": "reader", "grants": [
+                {"namespace_pattern": namespace, "key_prefix": [], "permissions": ["Read"]},
+                {"namespace_pattern": policy, "key_prefix": list(b"permit/"), "permissions": ["Read"]},
+            ]}},
+        ]}), encoding="utf-8")
+        type(self)._stop_resident()
+        try:
+            type(self)._start_resident(auth)
+            writer = MembusClient(self.client.base_url, token=writer_token)
+            reader = MembusClient(self.client.base_url, token=reader_token)
+            permit = writer.put(policy, "permit/one", "yes", expected="Absent", ack="Flush")
+            guard = {"namespace": policy, "key": "permit/one", "expected": permit.versions[0]}
+            record_key = "records/atomic"
+            mutation = {
+                "namespace": namespace, "key": record_key, "value": b"accepted",
+                "ordered_indexes": [{"index_id": "rank", "sort_key": "010"}],
+                "graph_edges": [{"index_id": "deps", "src_id": "a", "rel_label": "uses", "dst_id": "b"}],
+                "search_document": SearchDocument("note", "AtomicTitle", "NativeAtomicBody"),
+            }
+            with self.assertRaises(MembusError) as unauthorized:
+                self.client.scan_prefix(namespace, "records/")
+            self.assertEqual((unauthorized.exception.status, unauthorized.exception.code), (401, "unauthorized"))
+            with self.assertRaises(MembusError) as prefix_denied:
+                reader.scan_prefix(policy, "")
+            self.assertEqual(prefix_denied.exception.code, "unauthorized")
+            with self.assertRaises(MembusError) as denied:
+                reader.commit_tx(guards=[guard], mutations=[mutation], ack="Flush")
+            self.assertEqual(denied.exception.code, "unauthorized")
+            self.assertIsNone(reader.get(namespace, record_key))
+            result = writer.commit_tx(guards=[guard], mutations=[mutation], ack="Flush")
+            self.assertEqual(result.search_sync, "synced")
+            snapshot = reader.get(namespace, record_key)
+            self.assertEqual((snapshot.value, snapshot.meta.version), (b"accepted", result.versions[0]))
+
+            writer.put(policy, "permit/one", "no", expected=permit.versions[0], ack="Flush")
+            with self.assertRaises(MembusConflictError):
+                writer.commit_tx(guards=[guard], mutations=[{
+                    **mutation, "value": b"rejected", "ordered_indexes": [], "graph_edges": [],
+                    "search_document": SearchDocument("note", "RejectedTitle", "RejectedAtomicBody"),
+                }, {"namespace": namespace, "key": "records/side-effect", "value": b"no"}], ack="Flush")
+            self.assertEqual(reader.get(namespace, record_key), snapshot)
+            self.assertIsNone(reader.get(namespace, "records/side-effect"))
+            self.assertEqual(reader.scan_prefix(namespace, "records/").records, (snapshot,))
+            ordered = reader.query_ordered_index(namespace, "rank")["entries"]
+            self.assertEqual([(row["primary_key"], row["sort_key"]) for row in ordered],
+                             [(record_key.encode(), b"010")])
+            edges = reader.query_neighbors(namespace, "deps", "a")["edges"]
+            self.assertEqual([(edge["rel_label"], edge["dst_id"]) for edge in edges], [(b"uses", b"b")])
+            hits = reader.search("NativeAtomicBody", mode="LiteralSubstring", namespace=namespace)["hits"]
+            self.assertEqual([hit["doc_id"] for hit in hits], [record_key])
+            self.assertEqual(reader.search("RejectedAtomicBody", mode="LiteralSubstring",
+                                           namespace=namespace)["hits"], [])
+        finally:
+            type(self)._stop_resident()
+            type(self)._start_resident()
+
+    def test_each_change_resume_and_gap(self) -> None:
+        namespace = "py_resume"
+        first = self.client.put(namespace, "events/1", b"first", ack="Flush")
+        second = self.client.put(namespace, "events/2", b"second", ack="Flush")
+        third = self.client.put(namespace, "events/3", b"third", ack="Flush")
+        with closing(self.client.stream_signals(namespace, mode="each", prefix="events/",
+                                                epoch=first.epoch, since_seq=first.seq, timeout=5)) as stream:
+            self.assertEqual(next(stream).event, "subscribed")
+            resumed = [self.client.parse_signal_event(next(stream).data) for _ in range(2)]
+        self.assertEqual([(event.seq, event.value_hint) for event in resumed],
+                         [(second.seq, b"second"), (third.seq, b"third")])
+        with closing(self.client.stream_signals(namespace, mode="each", prefix="events/",
+                                                epoch=first.epoch ^ 2, since_seq=first.seq, timeout=5)) as stream:
+            with self.assertRaises(MembusError) as gap:
+                next(stream)
+        self.assertEqual((gap.exception.status, gap.exception.code), (410, "gap"))
 
 
 if __name__ == "__main__":

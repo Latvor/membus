@@ -305,6 +305,12 @@ visibility. `visibility="Sealed"` removes the search projection. Use
 mutation mappings accept the same `search_document` and `tombstone_search`
 options.
 
+Use `scan_prefix(namespace, prefix, limit=..., max_bytes=...)` to read a
+`PrefixScanPage`. Pass the page's `next_cursor` as `after` while it is
+non-null. Each request opens a fresh snapshot and returns its
+`snapshot_seq`. Use `max_response_bytes` for a hard wire limit, since the
+resident's scan budget always allows the first matching record.
+
 Run the portable vectors with
 `python -m unittest discover -s clients/python -v`. The integration tests use
 `MEMBUS_BIN` or a locally built binary to start a disposable resident.

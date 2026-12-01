@@ -56,6 +56,7 @@ LeaseInfo = _proto.LeaseInfo
 MembusConflictError = _proto.MembusConflictError
 MembusError = _proto.MembusError
 MembusUnavailableError = _proto.MembusUnavailableError
+PrefixScanPage = _proto.PrefixScanPage
 RecordMeta = _proto.RecordMeta
 SearchDocument = _proto.SearchDocument
 SignalEvent = _proto.SignalEvent
@@ -77,6 +78,7 @@ __all__ = [
     "MembusConflictError",
     "MembusError",
     "MembusUnavailableError",
+    "PrefixScanPage",
     "RecordMeta",
     "SearchDocument",
     "SignalEvent",
@@ -352,6 +354,33 @@ class MembusClient(MembusControlPlaneMixin):
             return StoredRecord(key=wire_key, value=_from_byte_list(value), meta=meta)
         except (TypeError, ValueError):
             raise MembusError(500, "protocol", "invalid KV value") from None
+
+    def scan_prefix(
+        self,
+        namespace: str,
+        prefix: bytes | str,
+        *,
+        after: bytes | None = None,
+        limit: int = 256,
+        max_bytes: int = 256 * 1024,
+    ) -> PrefixScanPage:
+        """Read a prefix page. Pass its next_cursor as after to continue."""
+        self._check_namespace(namespace)
+        if type(limit) is not int or limit < 1:
+            raise ValueError("scan limit must be a positive integer")
+        if type(max_bytes) is not int or not 1 <= max_bytes < sys.maxsize:
+            raise ValueError("scan byte budget must be a positive integer")
+        prefix_bytes = _to_bytes(prefix)
+        payload = {
+            "namespace": namespace,
+            "prefix_b64": base64.b64encode(prefix_bytes).decode("ascii"),
+            "limit": limit,
+            "max_bytes": max_bytes,
+        }
+        if after is not None:
+            payload["after_key_b64"] = base64.b64encode(after).decode("ascii")
+        data = self._request_json("POST", "/v2/scan/prefix", payload)
+        return PrefixScanPage.from_json(data, prefix=prefix_bytes, after=after, limit=limit)
 
     def delete(
         self,
