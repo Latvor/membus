@@ -14,7 +14,7 @@ use hyper::{HeaderMap, Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use membus::router::{
     parse_router_args, validate_router_bind_security, validate_router_config, AbRouterServer,
-    RouterCliCommand, RouterConfig, ShadowQueueConfig, SlotEndpointConfig, SlotId,
+    RouterCliCommand, RouterConfig, RouterHandle, ShadowQueueConfig, SlotEndpointConfig, SlotId,
 };
 use membus::{
     AclGrant, AuthConfig, Endpoint, MembusServer, Permission, Principal, RocksDbStorage,
@@ -622,6 +622,47 @@ async fn ab_router_idempotent_replay_does_not_resurrect_older_value_on_shadow() 
     slot_b.shutdown().await;
 }
 
+async fn forward_slot_request(addr: SocketAddr, req: AxumRequest) -> AxumResponse {
+    let method = req.method().clone();
+    let pq = req
+        .uri()
+        .path_and_query()
+        .map(|p| p.as_str().to_owned())
+        .unwrap_or_else(|| "/".to_owned());
+    let headers = req.headers().clone();
+    let body = to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_default();
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut b = Request::builder()
+        .method(method)
+        .uri(pq)
+        .header("host", addr.to_string());
+    for (k, v) in &headers {
+        if k != "host" && k != "content-length" {
+            b = b.header(k, v);
+        }
+    }
+    let resp = sender
+        .send_request(b.body(Full::new(body)).unwrap())
+        .await
+        .unwrap();
+    let st = resp.status();
+    let resp_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    AxumResponse::builder()
+        .status(st)
+        .header(CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(resp_bytes))
+        .unwrap()
+}
+
 #[tokio::test]
 async fn ab_router_stage4_promotion_failure_compensates_and_updates_primary_epoch() {
     let slot_a = EphemeralSlot::start("slot-a", SlotRole::Active, test_slot_auth()).await;
@@ -639,44 +680,7 @@ async fn ab_router_stage4_promotion_failure_compensates_and_updates_primary_epoc
             )
                 .into_response();
         }
-        let method = req.method().clone();
-        let pq = req
-            .uri()
-            .path_and_query()
-            .map(|p| p.as_str().to_owned())
-            .unwrap_or_else(|| "/".to_owned());
-        let headers = req.headers().clone();
-        let body = to_bytes(req.into_body(), 1024 * 1024)
-            .await
-            .unwrap_or_default();
-
-        let stream = TcpStream::connect(real_b_addr).await.unwrap();
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .unwrap();
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let mut b = Request::builder()
-            .method(method)
-            .uri(pq)
-            .header("host", real_b_addr.to_string());
-        for (k, v) in &headers {
-            if k != "host" && k != "content-length" {
-                b = b.header(k, v);
-            }
-        }
-        let resp = sender
-            .send_request(b.body(Full::new(body)).unwrap())
-            .await
-            .unwrap();
-        let st = resp.status();
-        let resp_bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        AxumResponse::builder()
-            .status(st)
-            .header(CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(resp_bytes))
-            .unwrap()
+        forward_slot_request(real_b_addr, req).await
     });
     let fault_task = tokio::spawn(async move {
         let _ = axum::serve(fault_listener, fault_app).await;
@@ -1080,6 +1084,249 @@ async fn ab_router_full_e2e_multi_ns_shadow_503_catchup_parity_cutover_auto_rest
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
+    router.shutdown().await;
+    slot_a.shutdown().await;
+    slot_b.shutdown().await;
+}
+
+struct ReplicationGate {
+    addr: SocketAddr,
+    open: tokio::sync::watch::Sender<bool>,
+    entered: Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ReplicationGate {
+    async fn start(slot: &EphemeralSlot) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let addr = listener.local_addr().expect("proxy address");
+        let upstream = slot.http_addr;
+        let (open, state) = tokio::sync::watch::channel(true);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_handler = Arc::clone(&entered);
+        let proxy = AxumRouter::new().fallback(move |req: AxumRequest| {
+            let mut state = state.clone();
+            let entered = Arc::clone(&entered_handler);
+            async move {
+                if req.uri().path() == "/v2/replication/apply" && !*state.borrow_and_update() {
+                    entered.notify_one();
+                    while !*state.borrow_and_update() {
+                        state.changed().await.expect("gate is owned by the test");
+                    }
+                }
+                forward_slot_request(upstream, req).await
+            }
+        });
+        let task = tokio::spawn(async move {
+            axum::serve(listener, proxy).await.expect("serve proxy");
+        });
+        Self {
+            addr,
+            open,
+            entered,
+            task,
+        }
+    }
+
+    async fn wait_for_delivery(&self) {
+        tokio::time::timeout(Duration::from_secs(5), self.entered.notified())
+            .await
+            .expect("shadow worker must start applying a queued write");
+    }
+}
+
+impl Drop for ReplicationGate {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn start_drain_router(
+    slot_a: SocketAddr,
+    slot_b: SocketAddr,
+    budget: Duration,
+) -> RouterHandle {
+    let mut cfg = RouterConfig {
+        data_listen: "127.0.0.1:0".parse().unwrap(),
+        admin_listen: "127.0.0.1:0".parse().unwrap(),
+        slot_a: SlotEndpointConfig::new(format!("http://{slot_a}")),
+        slot_b: SlotEndpointConfig::new(format!("http://{slot_b}")),
+        admin_inline_token: Some("adm-drain".to_owned()),
+        shadow: ShadowQueueConfig {
+            timeout_ms: budget.as_millis() as u64,
+            catchup_interval_ms: 60_000,
+            ..ShadowQueueConfig::default()
+        },
+        ..RouterConfig::default()
+    };
+    cfg.slot_a.inline_token = Some("tok-router-admin".to_owned());
+    cfg.slot_b.inline_token = Some("tok-router-admin".to_owned());
+    AbRouterServer::start(cfg)
+        .await
+        .expect("start drain test router")
+}
+
+async fn drain_test_write(router: &RouterHandle, key: &str) -> (StatusCode, serde_json::Value) {
+    let (status, _, body) = http_json(
+        router.data_addr(),
+        Method::PUT,
+        &format!("/v2/kv/orders/{key}"),
+        Some("tok-client"),
+        &[],
+        Some(serde_json::json!({ "value_utf8": key, "ack": "Flush" })),
+    )
+    .await;
+    (status, body)
+}
+
+async fn drain_test_swap(router: &RouterHandle, path: &str) -> (StatusCode, serde_json::Value) {
+    let (status, _, body) = tokio::time::timeout(
+        Duration::from_secs(10),
+        http_json(
+            router.admin_addr(),
+            Method::POST,
+            path,
+            Some("adm-drain"),
+            &[],
+            Some(serde_json::json!({ "namespaces": ["orders"] })),
+        ),
+    )
+    .await
+    .expect("swap must complete within the test's runtime bound");
+    (status, body)
+}
+
+async fn drain_test_role(slot: &EphemeralSlot) -> serde_json::Value {
+    let (status, _, health) = http_json(
+        slot.http_addr,
+        Method::GET,
+        "/v2/health",
+        Some("tok-router-admin"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    health
+}
+
+#[tokio::test]
+async fn ab_router_fences_before_draining_shadow_in_both_directions() {
+    let slot_a = EphemeralSlot::start("slot-a", SlotRole::Active, test_slot_auth()).await;
+    let slot_b = EphemeralSlot::start("slot-b", SlotRole::Shadow, test_slot_auth()).await;
+    let gate_a = ReplicationGate::start(&slot_a).await;
+    let gate_b = ReplicationGate::start(&slot_b).await;
+    let router = start_drain_router(gate_a.addr, gate_b.addr, Duration::from_secs(2)).await;
+    let mut acknowledged = Vec::new();
+
+    for (path, outgoing, shadow_gate, prefix, next_primary) in [
+        ("/admin/cutover", &slot_a, &gate_b, "forward", "slot-b"),
+        ("/admin/rollback", &slot_b, &gate_a, "reverse", "slot-a"),
+    ] {
+        shadow_gate.open.send_replace(false);
+        // Keep a pending tail even if the first delivery reaches its individual deadline.
+        for sequence in 0..3 {
+            let key = format!("{prefix}-{sequence}");
+            assert_eq!(drain_test_write(&router, &key).await.0, StatusCode::OK);
+            acknowledged.push(key);
+        }
+        shadow_gate.wait_for_delivery().await;
+        let swap = drain_test_swap(&router, path);
+        tokio::pin!(swap);
+        tokio::select! {
+            result = &mut swap => panic!("{path} ended before fencing the outgoing slot: {result:?}"),
+            () = async {
+                while drain_test_role(outgoing).await["slot_role"] != "shadow" {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+        let (status, body) = drain_test_write(&router, "during-fence").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "role_fenced");
+        shadow_gate.open.send_replace(true);
+        let (status, body) = swap.await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["new_primary"], next_primary);
+    }
+
+    let status = wait_for_status(router.admin_addr(), "adm-drain", |s| {
+        s["shadow_queue_depth"] == 0 && s["parity_dirty"] == false
+    })
+    .await;
+    assert_eq!(status["shadow_errors_total"], 0);
+    assert_eq!(status["shadow_dropped_total"], 0);
+    for slot in [&slot_a, &slot_b] {
+        for key in &acknowledged {
+            let record = slot
+                .storage
+                .get("orders", key.as_bytes())
+                .unwrap()
+                .expect("mirrored write");
+            assert_eq!(record.value, key.as_bytes());
+        }
+    }
+    router.shutdown().await;
+    slot_a.shutdown().await;
+    slot_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn ab_router_stalled_shadow_drain_restores_primary() {
+    let slot_a = EphemeralSlot::start("slot-a", SlotRole::Active, test_slot_auth()).await;
+    let slot_b = EphemeralSlot::start("slot-b", SlotRole::Shadow, test_slot_auth()).await;
+    let gate_b = ReplicationGate::start(&slot_b).await;
+    let budget = Duration::from_secs(1);
+    let router = start_drain_router(slot_a.http_addr, gate_b.addr, budget).await;
+
+    gate_b.open.send_replace(false);
+    for key in ["held-a", "held-b", "held-c"] {
+        assert_eq!(drain_test_write(&router, key).await.0, StatusCode::OK);
+    }
+    gate_b.wait_for_delivery().await;
+    let started = tokio::time::Instant::now();
+    let (status, body) = drain_test_swap(&router, "/admin/cutover").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "shadow_queue_not_empty");
+    assert!(started.elapsed() >= budget);
+
+    let restored = drain_test_role(&slot_a).await;
+    assert_eq!(restored["slot_role"], "active");
+    assert_eq!(
+        restored["role_epoch"], 3,
+        "fence and compensation each advance the epoch"
+    );
+    assert_eq!(drain_test_role(&slot_b).await["slot_role"], "shadow");
+    gate_b.open.send_replace(true);
+    assert_eq!(
+        drain_test_write(&router, "after-restore").await.0,
+        StatusCode::OK
+    );
+    wait_for_status(router.admin_addr(), "adm-drain", |s| {
+        s["shadow_queue_depth"] == 0
+    })
+    .await;
+
+    let (status, _, body) = http_json(
+        router.admin_addr(),
+        Method::POST,
+        "/admin/catchup",
+        Some("adm-drain"),
+        &[],
+        Some(serde_json::json!({ "namespaces": ["orders"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for slot in [&slot_a, &slot_b] {
+        for key in ["held-a", "held-b", "held-c", "after-restore"] {
+            let record = slot
+                .storage
+                .get("orders", key.as_bytes())
+                .unwrap()
+                .expect("recovered write");
+            assert_eq!(record.value, key.as_bytes());
+        }
+    }
     router.shutdown().await;
     slot_a.shutdown().await;
     slot_b.shutdown().await;

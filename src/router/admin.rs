@@ -216,18 +216,6 @@ async fn handle_admin_cutover(
         ));
     }
 
-    let drain_budget = Duration::from_millis(state.runtime.shadow_timeout().as_millis() as u64);
-    if !state.runtime.wait_shadow_queue_drain(drain_budget).await {
-        let depth = state.runtime.shadow_queue_depth();
-        return Err(admin_error(
-            StatusCode::CONFLICT,
-            "shadow_queue_not_empty",
-            format!(
-                "cutover blocked: shadow_queue_depth is {depth} (did not drain within timeout)"
-            ),
-        ));
-    }
-
     let explicit = collect_namespaces(req.namespaces, req.namespace);
     let namespaces = state
         .runtime
@@ -280,15 +268,6 @@ async fn handle_admin_rollback(
             "parity_dirty",
             "rollback blocked: reverse-shadow parity_dirty is true; run POST /admin/catchup first"
                 .to_owned(),
-        ));
-    }
-
-    let drain_budget = Duration::from_millis(state.runtime.shadow_timeout().as_millis() as u64);
-    if !state.runtime.wait_shadow_queue_drain(drain_budget).await {
-        return Err(admin_error(
-            StatusCode::CONFLICT,
-            "shadow_queue_not_empty",
-            "rollback blocked: reverse-shadow queue did not drain within timeout".to_owned(),
         ));
     }
 
@@ -512,10 +491,18 @@ async fn drain_and_verify_post_fence_parity(
             Err(_) => break,
         }
     }
-    let _ = ctx
-        .runtime
-        .wait_shadow_queue_drain(Duration::from_millis(500))
-        .await;
+    // The role fence stops new primary commits. Waiting for an empty queue before
+    // fencing can time out even when shadow delivery keeps making progress.
+    let drain_budget = ctx.runtime.shadow_timeout();
+    if !ctx.runtime.wait_shadow_queue_drain(drain_budget).await {
+        let depth = ctx.runtime.shadow_queue_depth();
+        let err = admin_error(
+            StatusCode::CONFLICT,
+            "shadow_queue_not_empty",
+            format!("swap blocked: shadow queue did not drain after fencing (depth {depth})"),
+        );
+        return Err(compensate_restore_primary(ctx, err).await);
+    }
 
     let start_seq = ctx
         .runtime
