@@ -962,6 +962,17 @@ impl StorageEngine for SpyStorage {
         pause_storage_call(&self.scan_pause);
         self.inner.scan_prefix(snapshot, namespace, prefix, options)
     }
+
+    fn scan_prefix_keys(
+        &self,
+        snapshot: &OwnedSnapshot,
+        namespace: &str,
+        prefix: &[u8],
+        options: &ScanOptions,
+    ) -> Result<ScanPage<Vec<u8>>, MembusError> {
+        pause_storage_call(&self.scan_pause);
+        self.inner.scan_prefix_keys(snapshot, namespace, prefix, options)
+    }
     fn scan_range(
         &self,
         snapshot: &OwnedSnapshot,

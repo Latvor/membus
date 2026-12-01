@@ -166,8 +166,8 @@ impl Default for ScanOptions {
 
 /// Stateless keyset-paginated scan result pinned to a specific MVCC snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScanPage {
-    pub records: Vec<StoredRecord>,
+pub struct ScanPage<T = StoredRecord> {
+    pub records: Vec<T>,
     pub next_cursor: Option<Vec<u8>>,
     pub truncated: bool,
     pub snapshot_seq: u64,

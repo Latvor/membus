@@ -378,6 +378,16 @@ impl StorageEngine for RocksDbStorage {
         self.scan_prefix_impl(snapshot, namespace, prefix, options)
     }
 
+    fn scan_prefix_keys(
+        &self,
+        snapshot: &OwnedSnapshot,
+        namespace: &str,
+        prefix: &[u8],
+        options: &ScanOptions,
+    ) -> Result<ScanPage<Vec<u8>>, MembusError> {
+        self.scan_prefix_keys_impl(snapshot, namespace, prefix, options)
+    }
+
     fn scan_range(
         &self,
         snapshot: &OwnedSnapshot,

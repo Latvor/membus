@@ -20,6 +20,8 @@ use crate::types::{
     ScanPage, StoredRecord,
 };
 
+const KEY_SCAN_ROW_OVERHEAD: usize = 16;
+
 impl RocksDbStorage {
     pub(crate) fn get_impl(
         &self,
@@ -113,17 +115,16 @@ impl RocksDbStorage {
         decode_multi_get_results(keys, raw_results)
     }
 
-    fn execute_keyset_scan<F>(
+    fn execute_keyset_scan<T>(
         &self,
         snapshot: &OwnedSnapshot,
         namespace: &str,
         effective_start: &[u8],
         options: &ScanOptions,
-        in_bounds: F,
-    ) -> Result<ScanPage, MembusError>
-    where
-        F: Fn(&[u8]) -> bool,
-    {
+        in_bounds: impl Fn(&[u8]) -> bool,
+        key_row_overhead: Option<usize>,
+        project: impl Fn(Vec<u8>, &[u8]) -> Result<T, MembusError>,
+    ) -> Result<ScanPage<T>, MembusError> {
         let deadline = self.query_deadline();
         let seek_key = encode_kv_key(namespace, effective_start);
         let kv_cf = self.cf(CF_KV)?;
@@ -131,47 +132,49 @@ impl RocksDbStorage {
         read_opts.set_prefix_same_as_start(true);
         read_opts.fill_cache(false);
 
-        let iter = snapshot.inner().iterator_cf_opt(
-            &kv_cf,
-            read_opts,
-            IteratorMode::From(&seek_key, Direction::Forward),
-        );
+        let mut iter = snapshot.inner().raw_iterator_cf_opt(&kv_cf, read_opts);
+        iter.seek(seek_key);
 
         let mut records = Vec::new();
         let mut accum_bytes = 0usize;
         let mut truncated = false;
+        let mut last_key = Vec::new();
 
-        for (step, item) in iter.enumerate() {
-            if step & 63 == 0 {
+        while let Some(raw_key) = iter.key() {
+            if records.len() & 63 == 0 {
                 Self::check_query_deadline(deadline)?;
             }
-            let (raw_k, raw_v) = item.map_err(map_rocksdb_err)?;
-            let (rec_ns, rec_key) = decode_kv_key(&raw_k)?;
+            let (rec_ns, rec_key) = decode_kv_key(raw_key)?;
             if rec_ns != namespace || !in_bounds(rec_key) {
                 break;
             }
-            let item_bytes = rec_key.len().saturating_add(raw_v.len());
-            if records.len() >= options.limit
-                || (!records.is_empty()
-                    && accum_bytes.saturating_add(item_bytes) > options.max_bytes)
-            {
+            if records.len() >= options.limit {
                 truncated = true;
                 break;
             }
-            let record = decode_record(rec_key.to_vec(), &raw_v)?;
+            let (value, row_overhead) = if let Some(overhead) = key_row_overhead {
+                (&[][..], overhead)
+            } else {
+                let value = iter.value().expect("valid RocksDB iterator has a value");
+                (value, value.len())
+            };
+            let item_bytes = rec_key.len().saturating_add(row_overhead);
+            if !records.is_empty() && accum_bytes.saturating_add(item_bytes) > options.max_bytes {
+                truncated = true;
+                break;
+            }
+            records.push(project(rec_key.to_vec(), value)?);
             accum_bytes = accum_bytes.saturating_add(item_bytes);
-            records.push(record);
+            last_key.clear();
+            last_key.extend_from_slice(rec_key);
+            iter.next();
         }
-
-        let next_cursor = if truncated {
-            records.last().map(|r| r.key.clone())
-        } else {
-            None
-        };
+        iter.status().map_err(map_rocksdb_err)?;
+        Self::check_query_deadline(deadline)?;
 
         Ok(ScanPage {
             records,
-            next_cursor,
+            next_cursor: truncated.then_some(last_key),
             truncated,
             snapshot_seq: snapshot.snapshot_seq(),
         })
@@ -188,9 +191,37 @@ impl RocksDbStorage {
         validate_namespace(namespace)?;
         validate_scan_options(options, self.config.max_scan_limit)?;
         let effective_start = compute_scan_start(prefix, options.after_key.as_deref());
-        self.execute_keyset_scan(snapshot, namespace, &effective_start, options, |key| {
-            key.starts_with(prefix)
-        })
+        self.execute_keyset_scan(
+            snapshot,
+            namespace,
+            &effective_start,
+            options,
+            |key| key.starts_with(prefix),
+            None,
+            decode_record,
+        )
+    }
+
+    pub(crate) fn scan_prefix_keys_impl(
+        &self,
+        snapshot: &OwnedSnapshot,
+        namespace: &str,
+        prefix: &[u8],
+        options: &ScanOptions,
+    ) -> Result<ScanPage<Vec<u8>>, MembusError> {
+        snapshot.verify_owner(&self.db)?;
+        validate_namespace(namespace)?;
+        validate_scan_options(options, self.config.max_scan_limit)?;
+        let effective_start = compute_scan_start(prefix, options.after_key.as_deref());
+        self.execute_keyset_scan(
+            snapshot,
+            namespace,
+            &effective_start,
+            options,
+            |key| key.starts_with(prefix),
+            Some(KEY_SCAN_ROW_OVERHEAD),
+            |key, _| Ok(key),
+        )
     }
 
     pub(crate) fn scan_range_impl(
@@ -224,9 +255,15 @@ impl RocksDbStorage {
             });
         }
 
-        self.execute_keyset_scan(snapshot, namespace, &effective_start, options, |key| {
-            end_key.is_empty() || key < end_key
-        })
+        self.execute_keyset_scan(
+            snapshot,
+            namespace,
+            &effective_start,
+            options,
+            |key| end_key.is_empty() || key < end_key,
+            None,
+            decode_record,
+        )
     }
 
     pub(crate) fn query_ordered_index_impl(

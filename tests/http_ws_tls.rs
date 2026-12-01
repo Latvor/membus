@@ -239,6 +239,93 @@ async fn prefix_scan_projection_preserves_pages_and_legacy_wire() {
 }
 
 #[tokio::test]
+async fn keys_only_prefix_scan_budgets_keys_and_preserves_order() {
+    use serde_json::{json, Value};
+
+    let dir = TempDir::new().unwrap();
+    let (storage, server) = build_full_server(&dir, None);
+    let value = vec![42; 7_500];
+    let expected_keys: Vec<_> = (0..4_500)
+        .map(|i| format!("scope/{i:026}"))
+        .collect();
+    for key in &expected_keys {
+        storage
+            .put("pages", key.as_bytes(), &value, Ack::Fast, ExpectedVersion::Absent)
+            .unwrap();
+    }
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected HTTP endpoint");
+    };
+    let snapshot_seq = storage.open_snapshot().unwrap().snapshot_seq();
+
+    for projection in ["keys-base64/1", "records-base64/1"] {
+        let mut offset = 0;
+        let mut cursor = Value::Null;
+        loop {
+            let query = json!({
+                "namespace": "pages",
+                "prefix_utf8": "scope/",
+                "after_key_b64": cursor,
+                "limit": 4096,
+                "max_bytes": 262_144,
+                "projection": projection,
+            });
+            let (status, body) =
+                http1_json(addr, Method::POST, "/v2/scan/prefix", Some(query)).await;
+            assert_eq!(status, StatusCode::OK);
+            let page: Value = serde_json::from_slice(&body).unwrap();
+            let rows = page["records"].as_array().unwrap();
+            assert_eq!(page["projection"], projection);
+            assert_eq!(page["snapshot_seq"], snapshot_seq);
+            assert!(!rows.is_empty());
+            if projection == "keys-base64/1" {
+                assert_eq!(rows.len(), if offset == 0 { 4096 } else { 404 });
+            } else if offset == 0 {
+                assert!(rows.len() < 4096);
+            }
+            for row in rows {
+                assert_eq!(row["key"], STANDARD.encode(&expected_keys[offset]));
+                if projection == "keys-base64/1" {
+                    assert_eq!(row.as_object().unwrap().len(), 1);
+                }
+                offset += 1;
+            }
+            let has_more = offset < expected_keys.len();
+            assert_eq!(page["truncated"], has_more);
+            cursor = page["next_cursor"].clone();
+            if !has_more {
+                assert!(cursor.is_null());
+                break;
+            }
+            assert_eq!(cursor, STANDARD.encode(&expected_keys[offset - 1]));
+        }
+        assert_eq!(offset, expected_keys.len());
+    }
+
+    // A short budget still charges both the raw key and fixed per-row overhead.
+    // Two 32-byte keys with 16 bytes of overhead each require 96 budgeted bytes.
+    let (status, body) = http1_json(
+        addr,
+        Method::POST,
+        "/v2/scan/prefix",
+        Some(json!({
+            "namespace": "pages", "prefix_utf8": "scope/", "max_bytes": 95,
+            "projection": "keys-base64/1",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let page: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(page["records"], json!([{"key": STANDARD.encode(&expected_keys[0])}]));
+    assert_eq!(page["next_cursor"], STANDARD.encode(&expected_keys[0]));
+    assert_eq!(page["truncated"], true);
+}
+
+#[tokio::test]
 async fn prefix_scan_projection_enforces_the_same_read_scope() {
     let dir = TempDir::new().unwrap();
     let (storage, server) = build_full_server(&dir, None);

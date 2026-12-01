@@ -23,7 +23,7 @@ use crate::transport::write_coord::{
 };
 use crate::types::{
     Ack, AuthMode, ExpectedVersion, IdempotencyContext, IndexMutations, MembusError, Permission,
-    RecordMeta, ScanOptions, ScanPage, SearchLogOp, StoredRecord,
+    RecordMeta, ScanOptions, ScanPage, SearchLogOp,
 };
 
 fn fingerprint_kv_put(
@@ -295,10 +295,10 @@ struct HttpPrefixPage<T> {
 }
 
 impl<T: Serialize> HttpPrefixPage<T> {
-    fn response(
-        page: ScanPage,
+    fn response<U>(
+        page: ScanPage<U>,
         projection: &'static str,
-        encode: impl Fn(StoredRecord) -> T,
+        encode: impl Fn(U) -> T,
     ) -> AxumResponse {
         Json(Self {
             projection,
@@ -321,6 +321,11 @@ struct HttpPrefixRecord {
     key: String,
     value: String,
     meta: RecordMeta,
+}
+
+enum PrefixScanPage {
+    Keys(ScanPage<Vec<u8>>),
+    Records(ScanPage),
 }
 
 pub(super) async fn handle_scan_prefix(
@@ -346,6 +351,7 @@ pub(super) async fn handle_scan_prefix(
     let storage = Arc::clone(&state.ctx.storage);
     let meter = meter.map(|Extension(meter)| meter).unwrap_or_default();
     let projection = req.projection.as_ref().and_then(serde_json::Value::as_str);
+    let keys_only = projection == Some("keys-base64/1");
     meter.mode(match projection {
         Some("keys-base64/1" | "records-base64/1") => Mode::Projected,
         _ if req.projection.is_some() => Mode::Fallback,
@@ -355,6 +361,17 @@ pub(super) async fn handle_scan_prefix(
     let page = run_blocking_query(state.ctx.config.query_timeout, "scan_prefix", move || {
         meter.started();
         let snap = storage.open_snapshot()?;
+        if keys_only {
+            let page = storage.scan_prefix_keys(&snap, &req.namespace, &prefix, &options)?;
+            if meter.enabled() {
+                meter.cost(&ReadCost {
+                    reads: page.records.len(),
+                    stored_bytes: page.records.iter().map(Vec::len).sum(),
+                    ..ReadCost::default()
+                });
+            }
+            return Ok(PrefixScanPage::Keys(page));
+        }
         let page = storage.scan_prefix(&snap, &req.namespace, &prefix, &options)?;
         if meter.enabled() {
             meter.cost(&ReadCost {
@@ -367,24 +384,23 @@ pub(super) async fn handle_scan_prefix(
                 ..ReadCost::default()
             });
         }
-        Ok(page)
+        Ok(PrefixScanPage::Records(page))
     })
     .await?;
-    // Project the completed storage page so all formats share its membership and cursor.
-    let response = match req.projection.as_ref().and_then(serde_json::Value::as_str) {
-        Some("keys-base64/1") => {
-            HttpPrefixPage::response(page, "keys-base64/1", |record| HttpPrefixKey {
-                key: STANDARD.encode(record.key),
+    let response = match (page, projection) {
+        (PrefixScanPage::Keys(page), _) => {
+            HttpPrefixPage::response(page, "keys-base64/1", |key| HttpPrefixKey {
+                key: STANDARD.encode(key),
             })
         }
-        Some("records-base64/1") => {
+        (PrefixScanPage::Records(page), Some("records-base64/1")) => {
             HttpPrefixPage::response(page, "records-base64/1", |record| HttpPrefixRecord {
                 key: STANDARD.encode(record.key),
                 value: STANDARD.encode(record.value),
                 meta: record.meta,
             })
         }
-        _ => Json(page).into_response(),
+        (PrefixScanPage::Records(page), _) => Json(page).into_response(),
     };
     Ok(response)
 }

@@ -328,14 +328,20 @@ values fall back to the default response, which omits the `projection` field.
 
 Both opt-in responses echo `projection` and encode a non-null `next_cursor` as
 standard padded base64. Pass that string directly as `after_key_b64` to continue.
-`snapshot_seq`, `truncated`, authorization, ordering, limits, and the stored-byte
-budget follow the default scan semantics. Projection changes wire bytes; the
-storage scan still reads and validates the values. If a subsequent point read
-supplies evidence, verify it against the expected edition and proof budget.
+`snapshot_seq`, `truncated`, authorization, ordering, and cursor semantics follow
+the default scan. For `keys-base64/1`, storage walks the same keyspace without
+copying or validating record values. Each row costs its raw key length plus 16
+bytes against `max_bytes`. The record formats charge raw key and stored record
+bytes, so their page boundaries can differ. All formats allow the first matching
+row to make cursor progress. If a subsequent point read supplies evidence,
+verify it against the expected edition and proof budget.
 
 The loopback benchmark runs a fresh resident on an ephemeral port and compares
 100 warmed, interleaved pairs for each opt-in format. The key-only comparison
 includes an exact point read and verifies the selected proof's digest and edition.
+Use `--case enumeration` to time two-page enumeration of 4,500 keys with
+7,500-byte values at a 262,144-byte budget and limit of 4,096. This case also
+times a single request at a 1 MiB budget and limit of 4,096.
 
 ```bash
 cargo build --locked --bin membus

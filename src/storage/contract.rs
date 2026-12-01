@@ -279,6 +279,15 @@ pub trait StorageEngine: Send + Sync {
         options: &ScanOptions,
     ) -> Result<ScanPage, MembusError>;
 
+    /// Enumerate matching keys without materializing stored records.
+    fn scan_prefix_keys(
+        &self,
+        snapshot: &OwnedSnapshot,
+        namespace: &str,
+        prefix: &[u8],
+        options: &ScanOptions,
+    ) -> Result<ScanPage<Vec<u8>>, MembusError>;
+
     fn scan_range(
         &self,
         snapshot: &OwnedSnapshot,

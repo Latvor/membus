@@ -1,4 +1,4 @@
-"""Compare prefix-scan wire formats on an isolated, pinned 32-head workload."""
+"""Measure prefix-scan wire formats and key enumeration on an isolated resident."""
 
 import argparse
 import base64
@@ -221,6 +221,69 @@ def benchmark(args, conn):
                 projected_with_hydration=projected, stale_and_over_budget_refused=True)
 
 
+def benchmark_enumeration(args, conn):
+    keys = [(PREFIX + f"{i:025}").encode() for i in range(4_500)]
+    for key in keys:
+        put(conn, key, hashlib.shake_256(key).digest(7_500))
+
+    def page(sample, max_bytes, after=None):
+        query = dict(namespace=NAMESPACE, prefix_utf8=PREFIX, limit=4096,
+                     max_bytes=max_bytes, projection=KEYS, after_key_b64=after)
+        result = sample.request(conn, "POST", "/v2/scan/prefix", encode(query))
+        projection = result.get("projection")
+        if projection == KEYS:
+            decoded = [base64.b64decode(row["key"], validate=True) for row in result["records"]]
+        else:
+            assert projection is None
+            decoded = [bytes(row["key"]) for row in result["records"]]
+        if result["truncated"]:
+            cursor = result["next_cursor"]
+            assert cursor is not None and decoded
+            if projection is None:
+                cursor = base64.b64encode(bytes(cursor)).decode()
+            assert base64.b64decode(cursor, validate=True) == decoded[-1]
+        else:
+            assert result["next_cursor"] is None
+            cursor = None
+        sample.mark("page_decode_ns")
+        return decoded, cursor, projection
+
+    def summarize(sample, rows, sizes, projection):
+        return dict(total_ns=sample.last - sample.started, wire_bytes=sample.wire_bytes,
+                    keys=rows, pages=len(sizes), first_page_keys=sizes[0],
+                    projection=projection, **sample.stages)
+
+    single_page = []
+    for _ in range(min(10, args.pairs)):
+        sample = Sample()
+        try:
+            decoded, _, projection = page(sample, 1_048_576)
+        except TimeoutError:
+            single_page.append(dict(timeout_ms=(perf_counter_ns() - sample.started) / 1e6))
+            conn.close()
+            break
+        assert decoded and decoded == keys[:len(decoded)]
+        single_page.append(summarize(sample, len(decoded), [len(decoded)], projection))
+
+    enumerations = []
+    for i in range(args.pairs + 2):
+        sample = Sample()
+        decoded, after, projection = page(sample, 262_144)
+        sizes = [len(decoded)]
+        while after is not None:
+            batch, after, mode = page(sample, 262_144, after)
+            assert batch and mode == projection and len(decoded) < len(keys)
+            sizes.append(len(batch))
+            decoded.extend(batch)
+        assert decoded == keys
+        if i >= 2:
+            enumerations.append(summarize(sample, len(decoded), sizes, projection))
+    return dict(stored_value_bytes=4_500 * 7_500, samples=args.pairs,
+                p50_enumeration=nearest_rank(enumerations, "total_ns", 0.50),
+                p95_enumeration=nearest_rank(enumerations, "total_ns", 0.95),
+                single_page_1_mib=single_page)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
@@ -228,13 +291,24 @@ def main():
     parser.add_argument("--fixture", type=Path, help="optional saved legacy scan page with 32 native heads")
     parser.add_argument("--expected-cut", help="SHA-256 of the ordered native (ID, digest) pairs")
     parser.add_argument("--pairs", type=int, default=100)
+    parser.add_argument("--case", choices=("pinned", "enumeration"), default="pinned")
     parser.add_argument("--check", action="store_true", help="enforce wire and latency thresholds")
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error("--pairs must be positive")
     with isolated_connection(args.binary, args.state_dir) as conn:
-        result = benchmark(args, conn)
+        result = (benchmark_enumeration if args.case == "enumeration" else benchmark)(args, conn)
     print(json.dumps(result, indent=2))
+    if args.case == "enumeration":
+        p50 = result["p50_enumeration"]
+        if args.check and not (
+            p50["projection"] == KEYS and p50["first_page_keys"] == 4096
+            and p50["pages"] == 2 and p50["total_ns"] <= 300_000_000
+            and all(sample.get("projection") == KEYS and sample["keys"] == 4096
+                    for sample in result["single_page_1_mib"])
+        ):
+            raise SystemExit("key enumeration thresholds missed")
+        return
     compact = result["compact"]
     projected = result["projected_with_hydration"]
     if args.check and not (compact["wire_ratio"] <= 0.5 and compact["outer_decode_p95_ratio"] <= 0.25
