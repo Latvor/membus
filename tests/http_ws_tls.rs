@@ -1203,3 +1203,88 @@ fn protocol_sanitizes_non_finite_search_scores() {
         other => panic!("unexpected: {other:?}"),
     }
 }
+
+/// POST JSON with the opt-in pressure header and return the status and parsed meter.
+async fn http1_pressure(
+    addr: SocketAddr,
+    path: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let stream = TcpStream::connect(addr).await.expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header("host", addr.to_string())
+        .header(CONTENT_TYPE, "application/json")
+        .header("x-membus-rpc-pressure", "1")
+        .body(Full::new(Bytes::from(body.to_string())).boxed())
+        .expect("req");
+    let resp = sender.send_request(req).await.expect("send");
+    let status = resp.status();
+    let meter = resp
+        .headers()
+        .get("x-membus-rpc-pressure")
+        .map(|v| serde_json::from_slice(v.as_bytes()).expect("meter json"))
+        .unwrap_or(serde_json::Value::Null);
+    let _ = resp.into_body().collect().await.expect("body");
+    (status, meter)
+}
+
+#[tokio::test]
+async fn prefix_scan_pressure_splits_snapshot_storage_and_encode_clocks() {
+    use serde_json::{json, Value};
+
+    let dir = TempDir::new().unwrap();
+    let (storage, server) = build_full_server(&dir, None);
+    for i in 0..64u32 {
+        let value = vec![7; if i % 4 == 0 { 20_000 } else { 700 }];
+        storage
+            .put(
+                "pages",
+                format!("scope/{i:04}").as_bytes(),
+                &value,
+                Ack::Fast,
+                ExpectedVersion::Absent,
+            )
+            .unwrap();
+    }
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected HTTP endpoint");
+    };
+
+    for projection in [
+        json!("keys-base64/1"),
+        json!("records-base64/1"),
+        Value::Null,
+    ] {
+        let query = json!({
+            "namespace": "pages",
+            "prefix_utf8": "scope/",
+            "limit": 4096,
+            "projection": projection,
+        });
+        let (status, meter) = http1_pressure(addr, "/v2/scan/prefix", query).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(meter["operation"], "scan_prefix", "{meter}");
+        let clock = |name: &str| {
+            meter[name]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{name} missing: {meter}"))
+        };
+        // Snapshot and storage run inside the blocking task; encoding follows it.
+        // All three are part of service time, which excludes the blocking queue.
+        let inner = clock("snapshot_ns") + clock("storage_ns") + clock("encode_ns");
+        assert!(inner <= clock("service_ns"), "{meter}");
+        let _ = clock("queue_ns");
+    }
+}

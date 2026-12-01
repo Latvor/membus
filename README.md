@@ -329,9 +329,9 @@ values fall back to the default response, which omits the `projection` field.
 Both opt-in responses echo `projection` and encode a non-null `next_cursor` as
 standard padded base64. Pass that string directly as `after_key_b64` to continue.
 `snapshot_seq`, `truncated`, authorization, ordering, and cursor semantics follow
-the default scan. For `keys-base64/1`, storage walks the same keyspace without
-copying or validating record values. Each row costs its raw key length plus 16
-bytes against `max_bytes`. The record formats charge raw key and stored record
+the default scan. For `keys-base64/1`, storage walks a keys-only directory
+instead of the records, so no record value is read, decompressed, or copied.
+Each row costs its raw key length plus 16 bytes against `max_bytes`. The record formats charge raw key and stored record
 bytes, so their page boundaries can differ. All formats allow the first matching
 row to make cursor progress. If a subsequent point read supplies evidence,
 verify it against the expected edition and proof budget.
@@ -342,6 +342,33 @@ includes an exact point read and verifies the selected proof's digest and editio
 Use `--case enumeration` to time two-page enumeration of 4,500 keys with
 7,500-byte values at a 262,144-byte budget and limit of 4,096. This case also
 times a single request at a 1 MiB budget and limit of 4,096.
+
+Use `--case tail` to time the same two-page enumeration at matched cardinality
+under concurrent load. It writes 5,163 keys of about 54 bytes; every twelfth
+value is 45,000 bytes, so it is stored in a blob file. It then reopens the
+resident so the data is on disk. Separate processes run whole-namespace
+default-format scans at 1 MiB pages plus a steady writer. Each page reports
+queue, snapshot, storage, encoding, and transport clocks. With `--check`, the
+p95 enumeration must finish within 300 ms in two pages.
+
+### Keys-only directory
+
+RocksDB iterators load the value of every entry they visit. Under BlobDB this
+includes reading and decompressing each large value from its blob file. The
+C API offers no way to defer it. A keys-only walk over the records therefore
+reads every value in range. When the file cache is cold or the disk is busy,
+that costs seconds per page. Membus keeps one empty-valued entry per live record
+key in `CF_META` under the `kdir:` prefix. Every put, delete, transaction, tier
+swap, and replicated delta writes the entry in the same transaction as its
+record. The same snapshot therefore sees the same key set in both places.
+
+A clean close records the RocksDB sequence number of its own final write as a
+seal. Open trusts the directory only if the database sequence still matches,
+meaning nothing was written since. Otherwise open reconciles the directory
+against the records before serving. The seal is removed when serving starts, so
+a crash or a write by an older binary also triggers reconciliation on the next
+open. Reconciling a 1.8 GB store took about one second. The directory lives in
+an existing column family, so older binaries still open the store and ignore it.
 
 ```bash
 cargo build --locked --bin membus
@@ -469,6 +496,9 @@ Send `X-Membus-RPC-Pressure: 1` to opt into a same-named response header on grap
 select, graph chain, prefix scan, graph postings, transactions, and point reads.
 The JSON header reports HTTP entity body bytes in both directions, alongside
 operation class, status, and monotonic blocking-queue and service durations.
+Prefix scans also report `snapshot_ns` (MVCC snapshot acquisition), `storage_ns`
+(the storage walk), and `encode_ns` (JSON response encoding). All three are
+part of `service_ns`.
 HTTP headers, transport framing, and TLS are outside the body-byte measurement.
 If a value is unavailable, its field is null. Read costs include bytes of
 stored key/value and posting payload, raw JSON value bytes decoded by the

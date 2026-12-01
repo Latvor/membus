@@ -28,6 +28,16 @@ struct Timing {
     queue_ns: Option<u64>,
     mode: Option<Mode>,
     cost: Option<ReadCost>,
+    phases: Phases,
+}
+
+/// Service time split for operations that report it: MVCC snapshot acquisition,
+/// the storage walk, and JSON response encoding.
+#[derive(Clone, Copy, Default)]
+struct Phases {
+    snapshot_ns: Option<u64>,
+    storage_ns: Option<u64>,
+    encode_ns: Option<u64>,
 }
 
 #[derive(Clone, Copy, Default, Serialize)]
@@ -68,9 +78,30 @@ impl Meter {
             timing.lock().cost = Some(*cost);
         }
     }
+
+    /// Record the snapshot and storage clocks measured inside the blocking task.
+    pub(super) fn storage(&self, snapshot_ns: u64, storage_ns: u64) {
+        if let Some(timing) = &self.0 {
+            let mut timing = timing.lock();
+            timing.phases.snapshot_ns = Some(snapshot_ns);
+            timing.phases.storage_ns = Some(storage_ns);
+        }
+    }
+
+    /// Time `encode` and record its duration as the response encoding clock.
+    pub(super) fn encode<R>(&self, encode: impl FnOnce() -> R) -> R {
+        let Some(timing) = &self.0 else {
+            return encode();
+        };
+        let start = Instant::now();
+        let out = encode();
+        timing.lock().phases.encode_ns = Some(elapsed_ns(start));
+        out
+    }
 }
 
-fn elapsed_ns(start: Instant) -> u64 {
+/// Nanoseconds elapsed since `start`, saturating.
+pub(super) fn elapsed_ns(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
@@ -85,6 +116,9 @@ struct Pressure<'a> {
     response_body_bytes: Option<u64>,
     queue_ns: Option<u64>,
     service_ns: Option<u64>,
+    snapshot_ns: Option<u64>,
+    storage_ns: Option<u64>,
+    encode_ns: Option<u64>,
     cost: Option<&'a ReadCost>,
 }
 
@@ -122,6 +156,9 @@ pub(super) async fn measure(max_body: usize, req: Request, next: Next) -> Respon
             .enqueued_at
             .is_none()
             .then(|| elapsed_ns(start).saturating_sub(timing.queue_ns.unwrap_or(0))),
+        snapshot_ns: timing.phases.snapshot_ns,
+        storage_ns: timing.phases.storage_ns,
+        encode_ns: timing.phases.encode_ns,
         cost: timing.cost.as_ref(),
     };
     if let Ok(value) = serde_json::to_string(&pressure) {

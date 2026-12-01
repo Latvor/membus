@@ -13,6 +13,7 @@ use crate::storage::constants::{
     ALL_COLUMN_FAMILIES, CF_IDX_EDGE, CF_IDX_ORD, CF_IDX_REV, CF_KV, CF_LOG,
 };
 use crate::storage::hlc::HlcClock;
+use crate::storage::rocksdb_kv::key_directory::{self, KeyDirectoryOpen};
 use crate::storage::sequencer::PublishSequencer;
 use crate::storage::snapshot_admission::SnapshotAdmissionGate;
 use crate::storage::wal_sync::BackgroundWalSync;
@@ -40,6 +41,14 @@ pub struct RocksDbStorage {
     pub(crate) admission: AdmissionGate,
     pub(crate) snapshot_gate: SnapshotAdmissionGate,
     pub(crate) bg_sync: Option<BackgroundWalSync>,
+    pub(crate) key_directory: KeyDirectoryOpen,
+}
+
+impl Drop for RocksDbStorage {
+    fn drop(&mut self) {
+        // A missing or stale seal only costs a reconciliation on the next open.
+        let _ = key_directory::seal(&self.db);
+    }
 }
 
 impl RocksDbStorage {

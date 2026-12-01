@@ -1,5 +1,6 @@
 pub(crate) mod helpers;
 mod index_apply;
+pub(crate) mod key_directory;
 mod log_meta;
 mod opening;
 mod query;
@@ -34,6 +35,7 @@ use crate::types::{
 };
 use parking_lot::Mutex as FastMutex;
 
+pub use key_directory::KeyDirectoryOpen;
 pub use state::RocksDbStorage;
 use state::LEASE_LOCK_STRIPES;
 
@@ -44,6 +46,7 @@ impl RocksDbStorage {
         publisher: Arc<dyn SignalPublisher>,
     ) -> Result<Self, MembusError> {
         let (db, metadata) = opening::open(path, &config)?;
+        let key_directory = key_directory::prepare(&db)?;
 
         let bg_sync = match config.bg_sync_interval {
             Some(interval) if !interval.is_zero() => Some(BackgroundWalSync::spawn(&db, interval)?),
@@ -69,7 +72,13 @@ impl RocksDbStorage {
             hlc: HlcClock::new(metadata.last_log_ts),
             sequencer: Arc::new(PublishSequencer::new(metadata.initial_seq, publisher)),
             bg_sync,
+            key_directory,
         })
+    }
+
+    /// How the keys-only directory was made current when this store opened.
+    pub fn key_directory_open(&self) -> key_directory::KeyDirectoryOpen {
+        self.key_directory
     }
 }
 

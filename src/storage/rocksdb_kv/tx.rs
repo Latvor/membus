@@ -26,6 +26,7 @@ use crate::storage::rocksdb_kv::helpers::{
 use crate::storage::rocksdb_kv::index_apply::{
     apply_index_mutations_in_tx, validate_and_estimate_indexes, IndexCfHandles, IndexTarget,
 };
+use crate::storage::rocksdb_kv::key_directory;
 use crate::storage::rocksdb_kv::state::RocksDbStorage;
 use crate::types::{
     sanitize_search_log_op, validate_key, validate_namespace, validate_value, Ack, CommitResult,
@@ -637,10 +638,12 @@ impl RocksDbStorage {
                 ctx.tx
                     .put_cf(ctx.kv_cf, enc_key, &encoded_val)
                     .map_err(map_tx_err)?;
+                key_directory::stage_put(ctx.tx, ctx.meta_cf, enc_key)?;
                 Ok((SignalKind::Put, self.build_value_hint(value)))
             }
             MutationOp::Remove => {
                 ctx.tx.delete_cf(ctx.kv_cf, enc_key).map_err(map_tx_err)?;
+                key_directory::stage_delete(ctx.tx, ctx.meta_cf, enc_key)?;
                 let tomb_key = encode_prefixed_key(META_PREFIX_MESH_TOMB, enc_key);
                 let mut tomb_val = [0u8; 16];
                 tomb_val[..8].copy_from_slice(&ctx.seq.to_be_bytes());

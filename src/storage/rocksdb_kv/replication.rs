@@ -23,6 +23,7 @@ use crate::storage::rocksdb_kv::helpers::{
 use crate::storage::rocksdb_kv::index_apply::{
     apply_index_mutations_in_tx, validate_and_estimate_indexes, IndexCfHandles, IndexTarget,
 };
+use crate::storage::rocksdb_kv::key_directory;
 use crate::storage::rocksdb_kv::state::RocksDbStorage;
 use crate::types::{
     sanitize_search_log_op, validate_key, validate_namespace, validate_value, Ack, CommitResult,
@@ -135,6 +136,7 @@ impl RocksDbStorage {
         let encoded_val = encode_record(seq, new_flags, old_meta.ts_ms, req.new_value);
         tx.put_cf(&kv_cf, &enc_key, &encoded_val)
             .map_err(map_tx_err)?;
+        key_directory::stage_put(&tx, &meta_cf, &enc_key)?;
 
         preserve_lww_lineage(
             &tx,
@@ -460,10 +462,12 @@ impl RocksDbStorage {
                 let encoded_val = encode_record(seq, 0, ts_ms, value);
                 tx.put_cf(cfs.kv, &keys.enc_key, &encoded_val)
                     .map_err(map_tx_err)?;
+                key_directory::stage_put(tx, cfs.meta, &keys.enc_key)?;
                 (SignalKind::Put, self.build_value_hint(value))
             }
             MutationOp::Remove => {
                 tx.delete_cf(cfs.kv, &keys.enc_key).map_err(map_tx_err)?;
+                key_directory::stage_delete(tx, cfs.meta, &keys.enc_key)?;
                 (SignalKind::Delete, None)
             }
         };

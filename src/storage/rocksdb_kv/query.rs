@@ -10,8 +10,11 @@ use crate::index::{
     EDGE_DIR_FORWARD, EDGE_DIR_REVERSE,
 };
 use crate::storage::codec::{decode_kv_key, decode_record, encode_kv_key, next_key_after};
-use crate::storage::constants::{CF_IDX_EDGE, CF_IDX_ORD, CF_KV};
+use crate::storage::constants::{CF_IDX_EDGE, CF_IDX_ORD, CF_KV, CF_META};
 use crate::storage::rocksdb_kv::helpers::{map_rocksdb_err, validate_scan_options};
+use crate::storage::rocksdb_kv::key_directory::{
+    directory_key, prefix_successor, KEY_DIRECTORY_PREFIX,
+};
 use crate::storage::rocksdb_kv::state::RocksDbStorage;
 use crate::storage::snapshot::OwnedSnapshot;
 use crate::types::{
@@ -21,6 +24,14 @@ use crate::types::{
 };
 
 const KEY_SCAN_ROW_OVERHEAD: usize = 16;
+
+/// Column family walked by a keyset scan.
+enum KeysetSource {
+    /// Records in `CF_KV`, values included.
+    Records,
+    /// The keys-only directory in `CF_META`, bounded above by `upper_bound`.
+    KeyDirectory { upper_bound: Option<Vec<u8>> },
+}
 
 impl RocksDbStorage {
     pub(crate) fn get_impl(
@@ -122,18 +133,35 @@ impl RocksDbStorage {
         namespace: &str,
         effective_start: &[u8],
         options: &ScanOptions,
+        source: KeysetSource,
         in_bounds: impl Fn(&[u8]) -> bool,
         key_row_overhead: Option<usize>,
         project: impl Fn(Vec<u8>, &[u8]) -> Result<T, MembusError>,
     ) -> Result<ScanPage<T>, MembusError> {
         let deadline = self.query_deadline();
-        let seek_key = encode_kv_key(namespace, effective_start);
-        let kv_cf = self.cf(CF_KV)?;
+        let enc_start = encode_kv_key(namespace, effective_start);
         let mut read_opts = ReadOptions::default();
-        read_opts.set_prefix_same_as_start(true);
-        read_opts.fill_cache(false);
+        let (cf, seek_key, strip) = match source {
+            KeysetSource::Records => {
+                read_opts.set_prefix_same_as_start(true);
+                read_opts.fill_cache(false);
+                (self.cf(CF_KV)?, enc_start, 0)
+            }
+            KeysetSource::KeyDirectory { upper_bound } => {
+                // Directory blocks hold key bytes only. Caching them keeps repeated
+                // enumeration off the disk without displacing record values.
+                if let Some(bound) = upper_bound {
+                    read_opts.set_iterate_upper_bound(bound);
+                }
+                (
+                    self.cf(CF_META)?,
+                    directory_key(&enc_start),
+                    KEY_DIRECTORY_PREFIX.len(),
+                )
+            }
+        };
 
-        let mut iter = snapshot.inner().raw_iterator_cf_opt(&kv_cf, read_opts);
+        let mut iter = snapshot.inner().raw_iterator_cf_opt(&cf, read_opts);
         iter.seek(seek_key);
 
         let mut records = Vec::new();
@@ -145,7 +173,10 @@ impl RocksDbStorage {
             if records.len() & 63 == 0 {
                 Self::check_query_deadline(deadline)?;
             }
-            let (rec_ns, rec_key) = decode_kv_key(raw_key)?;
+            let enc_key = raw_key.get(strip..).ok_or_else(|| {
+                MembusError::Corruption("key directory entry shorter than its prefix".to_owned())
+            })?;
+            let (rec_ns, rec_key) = decode_kv_key(enc_key)?;
             if rec_ns != namespace || !in_bounds(rec_key) {
                 break;
             }
@@ -197,6 +228,7 @@ impl RocksDbStorage {
             namespace,
             &effective_start,
             options,
+            KeysetSource::Records,
             |key| key.starts_with(prefix),
             None,
             decode_record,
@@ -214,11 +246,13 @@ impl RocksDbStorage {
         validate_namespace(namespace)?;
         validate_scan_options(options, self.config.max_scan_limit)?;
         let effective_start = compute_scan_start(prefix, options.after_key.as_deref());
+        let upper_bound = prefix_successor(&directory_key(&encode_kv_key(namespace, prefix)));
         self.execute_keyset_scan(
             snapshot,
             namespace,
             &effective_start,
             options,
+            KeysetSource::KeyDirectory { upper_bound },
             |key| key.starts_with(prefix),
             Some(KEY_SCAN_ROW_OVERHEAD),
             |key, _| Ok(key),
@@ -261,6 +295,7 @@ impl RocksDbStorage {
             namespace,
             &effective_start,
             options,
+            KeysetSource::Records,
             |key| end_key.is_empty() || key < end_key,
             None,
             decode_record,

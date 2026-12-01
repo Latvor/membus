@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -10,7 +11,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::pressure::{Meter, Mode, ReadCost};
+use super::pressure::{elapsed_ns, Meter, Mode, ReadCost};
 use crate::transport::helpers::run_blocking_query;
 use crate::transport::http::state::{
     authenticate_http, coordinated_commit_response_with_ts, decode_bytes_field,
@@ -366,11 +367,15 @@ pub(super) async fn handle_scan_prefix(
         _ => Mode::Full,
     });
     meter.queued();
+    let encode_meter = meter.clone();
     let page = run_blocking_query(state.ctx.config.query_timeout, "scan_prefix", move || {
         meter.started();
+        let begin = Instant::now();
         let snap = storage.open_snapshot()?;
+        let snapshot_ns = elapsed_ns(begin);
         if keys_only {
             let page = storage.scan_prefix_keys(&snap, &req.namespace, &prefix, &options)?;
+            meter.storage(snapshot_ns, elapsed_ns(begin).saturating_sub(snapshot_ns));
             if meter.enabled() {
                 meter.cost(&ReadCost {
                     reads: page.records.len(),
@@ -381,6 +386,7 @@ pub(super) async fn handle_scan_prefix(
             return Ok(PrefixScanPage::Keys(page));
         }
         let page = storage.scan_prefix(&snap, &req.namespace, &prefix, &options)?;
+        meter.storage(snapshot_ns, elapsed_ns(begin).saturating_sub(snapshot_ns));
         if meter.enabled() {
             meter.cost(&ReadCost {
                 reads: page.records.len(),
@@ -395,7 +401,7 @@ pub(super) async fn handle_scan_prefix(
         Ok(PrefixScanPage::Records(page))
     })
     .await?;
-    let response = match (page, projection) {
+    let response = encode_meter.encode(|| match (page, projection) {
         (PrefixScanPage::Keys(page), _) => {
             HttpPrefixPage::response(page, "keys-base64/1", |key| HttpPrefixKey {
                 key: STANDARD.encode(key),
@@ -409,7 +415,7 @@ pub(super) async fn handle_scan_prefix(
             })
         }
         (PrefixScanPage::Records(page), _) => Json(page).into_response(),
-    };
+    });
     Ok(response)
 }
 
