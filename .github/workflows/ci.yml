@@ -196,3 +196,26 @@ jobs:
 
       - name: Python OCI registry GC unit tests
         run: python3 -m unittest scripts/test_registry_gc.py -v
+
+  semantic-budget:
+    name: Semantic Budget
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository with history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Install pinned semantic profiler
+        run: |
+          cargo install --locked --git https://github.com/nestharus/semantic-profiler.git \
+            --rev c58b457610a98b0f7615d31ca83e6ffd7bbf9222 \
+            --root "$RUNNER_TEMP/semantic-profiler" semantic-profiler
+
+      - name: Check semantic budgets against the checkout
+        run: |
+          "$RUNNER_TEMP/semantic-profiler/bin/semantic-profiler" check . \
+            --require-profile --base semantic-baseline.json --window 100
