@@ -16,6 +16,8 @@ use crate::transport::http::state::{
 };
 use crate::types::{LeaseGrant, MembusError, Permission};
 
+use super::request_fields::RequestFields;
+
 const RENEWAL_WORKERS: usize = 4;
 const MAX_RENEWALS_IN_FLIGHT: usize = 64;
 type RenewalJob = Box<dyn FnOnce() + Send>;
@@ -92,6 +94,8 @@ pub(super) struct LeaseAcquireReq {
     ttl_ms: u64,
 }
 
+impl RequestFields for LeaseAcquireReq {}
+
 pub(super) async fn handle_lease_acquire(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -126,6 +130,8 @@ pub(super) struct LeaseRenewReq {
     token: String,
     ttl_ms: u64,
 }
+
+impl RequestFields for LeaseRenewReq {}
 
 pub(super) async fn handle_lease_renew(
     State(state): State<HttpState>,
@@ -181,6 +187,8 @@ pub(super) struct LeaseTokenReq {
     generation: u64,
     token: String,
 }
+
+impl RequestFields for LeaseTokenReq {}
 
 #[derive(Serialize)]
 pub(super) struct BoolResp {

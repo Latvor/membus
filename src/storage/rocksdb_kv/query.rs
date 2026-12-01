@@ -115,6 +115,7 @@ impl RocksDbStorage {
         decode_multi_get_results(keys, raw_results)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_keyset_scan<T>(
         &self,
         snapshot: &OwnedSnapshot,

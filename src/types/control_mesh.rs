@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::core::{MembusError, MutationOp, SlotRole};
@@ -321,4 +323,10 @@ pub struct HealthStatus {
     pub slot_role: SlotRole,
     #[serde(default)]
     pub role_epoch: u64,
+    /// Unknown top-level HTTP request fields ignored since start (strict contract phase 1).
+    #[serde(default)]
+    pub unknown_request_fields_total: u64,
+    /// The same observations keyed by `METHOD route field` (bounded; see the HTTP README).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unknown_request_fields: BTreeMap<String, u64>,
 }

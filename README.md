@@ -352,6 +352,37 @@ Use `--fixture` with a saved legacy page of 32 native `records/` heads and
 `--expected-cut` with the SHA-256 of its ordered `(id, sha256)` pairs to replay a
 pinned cohort. On Windows, pass the binary path ending in `.exe`.
 
+## Strict HTTP Request Contract
+
+HTTP JSON request bodies may contain only the fields each route declares. Most
+request structs still ignore undeclared fields, so a misspelling changes the
+meaning of a request without any error. `{"expected_version": ...}` on
+`PUT /v2/kv/{ns}/{key}` is ignored, and the write runs with the default
+`expected: "Any"`, without a guard. `{"prefix": ...}` on `POST /v2/scan/prefix`
+is ignored, and the scan runs with an empty prefix over the whole namespace.
+
+The contract lands in two phases:
+
+1. **Report (current).** Every JSON-body route that does not yet reject unknown
+   fields reports them without changing the outcome. The response carries
+   `x-membus-unknown-fields` with the ignored top-level field names,
+   comma-separated. At most 16 names are listed, then `+N`. Each name is
+   truncated to 64 bytes, and characters outside printable ASCII, plus commas,
+   become `?`. `GET /v2/health` reports `unknown_request_fields_total`. It also
+   reports `unknown_request_fields`, a map from `METHOD /route/template field`
+   to a count. The map holds at most 256 keys. Further pairs are counted under
+   `<overflow>`. The map is omitted while it is empty. Counters reset when the
+   resident restarts.
+2. **Reject (after one clean day).** Request structs will carry
+   `#[serde(deny_unknown_fields)]`, and an unknown field will return 422 naming
+   the field, with no write applied. Phase 2 lands only after
+   `unknown_request_fields_total` stays at zero across one day of fleet traffic.
+
+Only top-level fields are reported. Nested objects, query strings, and
+WebSocket frames are covered in phase 2. `POST /v2/graph/select` and
+`POST /v2/graph/chain` already reject unknown fields. Clients should treat a
+non-empty `x-membus-unknown-fields` header as a bug in the client.
+
 ## Longitudinal Architecture & Semantic Profiling
 
 Membus tracks architectural health (zero circular dependency clusters, bounded function size and

@@ -20,6 +20,8 @@ use crate::types::{
     Permission, VersionGuard,
 };
 
+use super::request_fields::RequestFields;
+
 fn tx_namespace_scope(
     guards: &[VersionGuard],
     lease_guards: &[LeaseGuard],
@@ -93,6 +95,8 @@ pub(super) struct HttpTxReq {
     lease_guards: Vec<LeaseGuard>,
     mutations: Vec<IndexedMutation>,
 }
+
+impl RequestFields for HttpTxReq {}
 
 pub(super) async fn handle_tx(
     State(state): State<HttpState>,

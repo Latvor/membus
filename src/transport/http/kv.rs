@@ -26,6 +26,8 @@ use crate::types::{
     RecordMeta, ScanOptions, ScanPage, SearchLogOp,
 };
 
+use super::request_fields::RequestFields;
+
 fn fingerprint_kv_put(
     ns: &str,
     key: &[u8],
@@ -113,6 +115,8 @@ pub(super) struct HttpKvPutReq {
     search_op: Option<SearchLogOp>,
 }
 
+impl RequestFields for HttpKvPutReq {}
+
 pub(super) async fn handle_kv_put(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -187,13 +191,15 @@ pub(super) async fn handle_kv_put(
 }
 
 #[derive(Deserialize)]
-struct HttpKvDeleteReq {
+pub(super) struct HttpKvDeleteReq {
     #[serde(default = "default_ack")]
     ack: Ack,
     #[serde(default = "default_expected")]
     expected: ExpectedVersion,
     search_op: Option<SearchLogOp>,
 }
+
+impl RequestFields for HttpKvDeleteReq {}
 
 impl Default for HttpKvDeleteReq {
     fn default() -> Self {
@@ -284,6 +290,8 @@ pub(super) struct HttpScanPrefixReq {
     max_bytes: Option<usize>,
     projection: Option<serde_json::Value>,
 }
+
+impl RequestFields for HttpScanPrefixReq {}
 
 #[derive(Serialize)]
 struct HttpPrefixPage<T> {
@@ -416,6 +424,8 @@ pub(super) struct HttpScanRangeReq {
     limit: Option<usize>,
     max_bytes: Option<usize>,
 }
+
+impl RequestFields for HttpScanRangeReq {}
 
 pub(super) async fn handle_scan_range(
     State(state): State<HttpState>,

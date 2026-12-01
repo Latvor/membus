@@ -16,6 +16,8 @@ use crate::types::{
     SlotRoleState,
 };
 
+use super::request_fields::RequestFields;
+
 pub(super) async fn handle_health(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -31,6 +33,8 @@ pub(super) async fn handle_health(
 pub(super) struct CheckpointReq {
     dest_dir: String,
 }
+
+impl RequestFields for CheckpointReq {}
 
 #[derive(Serialize)]
 pub(super) struct CheckpointResp {
@@ -56,12 +60,14 @@ pub(super) async fn handle_checkpoint(
 }
 
 #[derive(Default, Deserialize)]
-struct HttpNamespaceDigestReq {
+pub(super) struct HttpNamespaceDigestReq {
     #[serde(default)]
     mode: ParityDigestMode,
     prefix_utf8: Option<String>,
     prefix_b64: Option<String>,
 }
+
+impl RequestFields for HttpNamespaceDigestReq {}
 
 pub(super) async fn handle_namespace_digest(
     State(state): State<HttpState>,
@@ -108,6 +114,8 @@ pub(super) struct AdminRoleTransitionReq {
     expected_role_epoch: u64,
     new_role: SlotRole,
 }
+
+impl RequestFields for AdminRoleTransitionReq {}
 
 pub(super) async fn handle_admin_role_transition(
     State(state): State<HttpState>,

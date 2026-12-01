@@ -12,6 +12,8 @@ use crate::transport::http::state::{
 };
 use crate::types::{AuthMode, CollectionDescriptor, MembusError, Permission};
 
+use super::request_fields::RequestFields;
+
 async fn run_catalog_admin_write<F>(
     state: &HttpState,
     headers: &HeaderMap,
@@ -45,6 +47,8 @@ pub(super) struct RegisterCollectionReq {
     expected_version: Option<u32>,
     descriptor: CollectionDescriptor,
 }
+
+impl RequestFields for RegisterCollectionReq {}
 
 pub(super) async fn handle_catalog_register(
     State(state): State<HttpState>,
@@ -132,6 +136,8 @@ pub(super) struct BeginMigrationReq {
     target_schema_bytes: Vec<u8>,
 }
 
+impl RequestFields for BeginMigrationReq {}
+
 pub(super) async fn handle_migration_begin(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -157,6 +163,8 @@ pub(super) struct CommitMigrationReq {
     verified_through: u64,
 }
 
+impl RequestFields for CommitMigrationReq {}
+
 pub(super) async fn handle_migration_commit(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -174,6 +182,8 @@ pub(super) async fn handle_migration_commit(
 pub(super) struct AbortMigrationReq {
     target_version: u32,
 }
+
+impl RequestFields for AbortMigrationReq {}
 
 pub(super) async fn handle_migration_abort(
     State(state): State<HttpState>,
@@ -193,6 +203,8 @@ pub(super) struct AdvanceMigrationReq {
     target_version: u32,
     verified_through: u64,
 }
+
+impl RequestFields for AdvanceMigrationReq {}
 
 pub(super) async fn handle_migration_advance(
     State(state): State<HttpState>,
@@ -223,6 +235,8 @@ pub(super) struct ReverseShadowReq {
     verified_through: u64,
 }
 
+impl RequestFields for ReverseShadowReq {}
+
 pub(super) async fn handle_migration_reverse_shadow(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -247,6 +261,8 @@ pub(super) struct RollbackMigrationReq {
     rollback_version: u32,
 }
 
+impl RequestFields for RollbackMigrationReq {}
+
 pub(super) async fn handle_migration_rollback(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -264,6 +280,8 @@ pub(super) async fn handle_migration_rollback(
 pub(super) struct ContractMigrationReq {
     expected_version: u32,
 }
+
+impl RequestFields for ContractMigrationReq {}
 
 pub(super) async fn handle_migration_contract(
     State(state): State<HttpState>,

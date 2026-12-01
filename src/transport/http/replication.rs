@@ -19,6 +19,8 @@ use crate::types::{
     SearchSyncStatus,
 };
 
+use super::request_fields::RequestFields;
+
 #[derive(Serialize)]
 struct HttpReplicationApplyResp {
     #[serde(flatten)]
@@ -68,6 +70,8 @@ pub(super) struct HttpReplicationApplyReq {
     #[serde(default)]
     route_origin: Option<String>,
 }
+
+impl RequestFields for HttpReplicationApplyReq {}
 
 pub(super) async fn handle_replication_apply(
     State(state): State<HttpState>,

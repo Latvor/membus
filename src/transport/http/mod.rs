@@ -9,6 +9,7 @@ mod kv;
 mod leases;
 mod pressure;
 mod replication;
+mod request_fields;
 mod routes;
 mod signals;
 mod state;
@@ -32,6 +33,7 @@ use crate::types::MembusError;
 
 use state::{enforce_http_concurrency_limit, wait_shutdown, wait_shutdown_ref};
 
+pub(crate) use request_fields::UnknownRequestFields;
 pub(crate) use state::HttpState;
 
 /// Axum [`axum::serve::Listener`] adapter terminating TLS/mTLS off the accept loop
@@ -192,6 +194,7 @@ pub async fn spawn_http_tls_listener(
 
 fn build_router(state: HttpState) -> Result<(Router, leases::RenewalWorkers), MembusError> {
     let max_body = state.ctx.config.max_frame_body;
+    let unknown_fields = Extension(Arc::clone(&state.ctx.unknown_request_fields));
     // Keep `/v2/health` outside the data-plane concurrency gate so liveness/readiness probes
     // and live saturation metrics remain observable even while data-plane traffic is saturated.
     let health_router = routes::health_routes().with_state(state.clone());
@@ -199,6 +202,7 @@ fn build_router(state: HttpState) -> Result<(Router, leases::RenewalWorkers), Me
     let (renewals, renewal_workers) = leases::LeaseRenewals::new()?;
     let renewal_router = routes::renewal_routes()
         .layer(Extension(renewals.clone()))
+        .layer(unknown_fields.clone())
         .layer(middleware::from_fn(move |req, next| {
             pressure::measure(max_body, req, next)
         }))
@@ -207,6 +211,7 @@ fn build_router(state: HttpState) -> Result<(Router, leases::RenewalWorkers), Me
         .with_state(state.clone());
 
     let data_router = routes::data_routes()
+        .layer(unknown_fields)
         .layer(middleware::from_fn(move |req, next| {
             pressure::measure(max_body, req, next)
         }))

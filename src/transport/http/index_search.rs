@@ -28,6 +28,8 @@ use crate::types::{
     Permission, SearchDocument, SearchPage, SearchQuery,
 };
 
+use super::request_fields::RequestFields;
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum HttpOrderedFilter {
@@ -79,6 +81,8 @@ pub(super) struct HttpOrderedQueryReq {
     max_bytes: Option<usize>,
 }
 
+impl RequestFields for HttpOrderedQueryReq {}
+
 pub(super) async fn handle_ordered_query(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -128,6 +132,8 @@ pub(super) struct HttpNeighborsReq {
     limit: Option<usize>,
 }
 
+impl RequestFields for HttpNeighborsReq {}
+
 fn default_graph_dir() -> GraphDirection {
     GraphDirection::Out
 }
@@ -171,6 +177,13 @@ pub(super) struct HttpGraphPostingsReq {
     #[serde(flatten)]
     neighbors: HttpNeighborsReq,
     max_bytes: Option<usize>,
+}
+
+/// `#[serde(flatten)]` hides the field list from introspection, so name it from its parts.
+impl RequestFields for HttpGraphPostingsReq {
+    fn is_known(field: &str) -> bool {
+        field == "max_bytes" || HttpNeighborsReq::is_known(field)
+    }
 }
 
 #[derive(Serialize)]
@@ -338,6 +351,8 @@ pub(super) struct HttpBfsReq {
     max_nodes: Option<usize>,
 }
 
+impl RequestFields for HttpBfsReq {}
+
 pub(super) async fn handle_graph_bfs(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -377,6 +392,8 @@ pub(super) struct IndexDocReq {
     #[serde(default = "default_ack")]
     ack: Ack,
 }
+
+impl RequestFields for IndexDocReq {}
 
 pub(super) async fn handle_search_index_doc(
     State(state): State<HttpState>,
@@ -446,6 +463,10 @@ pub(super) struct RevokePrefixReq {
     #[serde(default = "default_ack")]
     ack: Ack,
 }
+
+impl RequestFields for RevokePrefixReq {}
+
+impl RequestFields for SearchQuery {}
 
 pub(super) async fn handle_search_revoke_prefix(
     State(state): State<HttpState>,

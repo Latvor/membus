@@ -114,6 +114,7 @@ pub struct ServerContext {
     pub(crate) active_streams: Arc<AtomicUsize>,
     pub(crate) stream_sem: Arc<Semaphore>,
     pub(crate) http_in_flight_sem: Arc<Semaphore>,
+    pub(crate) unknown_request_fields: Arc<http::UnknownRequestFields>,
 }
 
 impl ServerContext {
@@ -146,6 +147,7 @@ impl ServerContext {
             active_streams: Arc::new(AtomicUsize::new(0)),
             stream_sem,
             http_in_flight_sem,
+            unknown_request_fields: Arc::default(),
         }
     }
 
@@ -211,6 +213,8 @@ impl ServerContext {
             .as_ref()
             .map_or((0, false), |s| (s.deferred_ingest_total(), s.is_dirty()));
         let role_state = self.slot_role_state();
+        let (unknown_request_fields_total, unknown_request_fields) =
+            self.unknown_request_fields.snapshot();
         HealthStatus {
             epoch: self.storage.epoch(),
             latest_seq: self.storage.latest_seq(),
@@ -225,6 +229,8 @@ impl ServerContext {
             search_dirty,
             slot_role: role_state.role,
             role_epoch: role_state.role_epoch,
+            unknown_request_fields_total,
+            unknown_request_fields,
         }
     }
 }

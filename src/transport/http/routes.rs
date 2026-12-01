@@ -1,78 +1,130 @@
+use axum::handler::Handler;
+use axum::middleware::from_fn;
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 
+use crate::types::SearchQuery;
+
 use super::admin::{
     handle_admin_role_transition, handle_checkpoint, handle_health, handle_namespace_digest,
+    AdminRoleTransitionReq, CheckpointReq, HttpNamespaceDigestReq,
 };
 use super::blobs::{handle_blob_get, handle_blob_head, handle_blob_put};
 use super::catalog::{
     handle_catalog_get, handle_catalog_get_version, handle_catalog_list, handle_catalog_register,
     handle_migration_abort, handle_migration_advance, handle_migration_begin,
     handle_migration_commit, handle_migration_contract, handle_migration_reverse_shadow,
-    handle_migration_rollback,
+    handle_migration_rollback, AbortMigrationReq, AdvanceMigrationReq, BeginMigrationReq,
+    CommitMigrationReq, ContractMigrationReq, RegisterCollectionReq, ReverseShadowReq,
+    RollbackMigrationReq,
 };
 use super::index_search::{
     handle_graph_bfs, handle_graph_neighbors, handle_graph_postings, handle_ordered_query,
     handle_search_delete_doc, handle_search_index_doc, handle_search_query,
-    handle_search_revoke_prefix,
+    handle_search_revoke_prefix, HttpBfsReq, HttpGraphPostingsReq, HttpNeighborsReq,
+    HttpOrderedQueryReq, IndexDocReq, RevokePrefixReq,
 };
 use super::kv::{
     handle_kv_delete, handle_kv_get, handle_kv_put, handle_scan_prefix, handle_scan_range,
+    HttpKvDeleteReq, HttpKvPutReq, HttpScanPrefixReq, HttpScanRangeReq,
 };
 use super::leases::{
     handle_lease_acquire, handle_lease_inspect, handle_lease_release, handle_lease_renew,
-    handle_lease_validate,
+    handle_lease_validate, LeaseAcquireReq, LeaseRenewReq, LeaseTokenReq,
 };
-use super::replication::{handle_replication_apply, handle_updates_scan};
+use super::replication::{handle_replication_apply, handle_updates_scan, HttpReplicationApplyReq};
+use super::request_fields::observe;
 use super::signals::handle_signals_sse;
 use super::ws::handle_ws_upgrade;
 use super::HttpState;
 use super::{graph_chain, graph_select};
 
-use super::transaction::handle_tx;
+use super::transaction::{handle_tx, HttpTxReq};
+
+/// Report unknown top-level JSON fields of `$req` bodies sent to `$handler` (strict request
+/// contract, phase 1). graph/select and graph/chain already reject unknown fields.
+macro_rules! observed {
+    ($handler:expr, $req:ty) => {
+        $handler.layer(from_fn(observe::<$req>))
+    };
+}
 
 pub(super) fn health_routes() -> Router<HttpState> {
     Router::new().route("/v2/health", get(handle_health))
 }
 
 pub(super) fn renewal_routes() -> Router<HttpState> {
-    Router::new().route("/v2/leases/renew", post(handle_lease_renew))
+    Router::new().route(
+        "/v2/leases/renew",
+        post(observed!(handle_lease_renew, LeaseRenewReq)),
+    )
 }
 
 pub(super) fn data_routes() -> Router<HttpState> {
     Router::new()
-        .route("/v2/checkpoint", post(handle_checkpoint))
+        .route(
+            "/v2/checkpoint",
+            post(observed!(handle_checkpoint, CheckpointReq)),
+        )
         .route(
             "/v2/kv/{ns}/{*key}",
             get(handle_kv_get)
-                .put(handle_kv_put)
-                .delete(handle_kv_delete),
+                .put(observed!(handle_kv_put, HttpKvPutReq))
+                .delete(observed!(handle_kv_delete, HttpKvDeleteReq)),
         )
-        .route("/v2/tx", post(handle_tx))
+        .route("/v2/tx", post(observed!(handle_tx, HttpTxReq)))
         .route(
             "/v2/graph/capabilities",
             get(graph_select::handle_graph_capabilities),
         )
         .route("/v2/graph/select", post(graph_select::handle_graph_select))
         .route("/v2/graph/chain", post(graph_chain::handle_graph_chain))
-        .route("/v2/scan/prefix", post(handle_scan_prefix))
-        .route("/v2/scan/range", post(handle_scan_range))
-        .route("/v2/index/ordered/query", post(handle_ordered_query))
-        .route("/v2/index/graph/neighbors", post(handle_graph_neighbors))
-        .route("/v2/index/graph/postings", post(handle_graph_postings))
-        .route("/v2/index/graph/bfs", post(handle_graph_bfs))
+        .route(
+            "/v2/scan/prefix",
+            post(observed!(handle_scan_prefix, HttpScanPrefixReq)),
+        )
+        .route(
+            "/v2/scan/range",
+            post(observed!(handle_scan_range, HttpScanRangeReq)),
+        )
+        .route(
+            "/v2/index/ordered/query",
+            post(observed!(handle_ordered_query, HttpOrderedQueryReq)),
+        )
+        .route(
+            "/v2/index/graph/neighbors",
+            post(observed!(handle_graph_neighbors, HttpNeighborsReq)),
+        )
+        .route(
+            "/v2/index/graph/postings",
+            post(observed!(handle_graph_postings, HttpGraphPostingsReq)),
+        )
+        .route(
+            "/v2/index/graph/bfs",
+            post(observed!(handle_graph_bfs, HttpBfsReq)),
+        )
         .route("/v2/blobs/{ns}", put(handle_blob_put))
         .route(
             "/v2/blobs/{ns}/{sha256}",
             get(handle_blob_get).head(handle_blob_head),
         )
-        .route("/v2/leases/acquire", post(handle_lease_acquire))
-        .route("/v2/leases/release", post(handle_lease_release))
-        .route("/v2/leases/validate", post(handle_lease_validate))
+        .route(
+            "/v2/leases/acquire",
+            post(observed!(handle_lease_acquire, LeaseAcquireReq)),
+        )
+        .route(
+            "/v2/leases/release",
+            post(observed!(handle_lease_release, LeaseTokenReq)),
+        )
+        .route(
+            "/v2/leases/validate",
+            post(observed!(handle_lease_validate, LeaseTokenReq)),
+        )
         .route("/v2/leases/{ns}/{*resource}", get(handle_lease_inspect))
         .route(
             "/v2/catalog/collections",
-            get(handle_catalog_list).post(handle_catalog_register),
+            get(handle_catalog_list)
+                .post(observed!(handle_catalog_register, RegisterCollectionReq)),
         )
         .route("/v2/catalog/collections/{ns}", get(handle_catalog_get))
         .route(
@@ -81,46 +133,160 @@ pub(super) fn data_routes() -> Router<HttpState> {
         )
         .route(
             "/v2/catalog/collections/{ns}/migrations/begin",
-            post(handle_migration_begin),
+            post(observed!(handle_migration_begin, BeginMigrationReq)),
         )
         .route(
             "/v2/catalog/collections/{ns}/migrations/advance",
-            post(handle_migration_advance),
+            post(observed!(handle_migration_advance, AdvanceMigrationReq)),
         )
         .route(
             "/v2/catalog/collections/{ns}/migrations/reverse-shadow",
-            post(handle_migration_reverse_shadow),
+            post(observed!(handle_migration_reverse_shadow, ReverseShadowReq)),
         )
         .route(
             "/v2/catalog/collections/{ns}/migrations/rollback",
-            post(handle_migration_rollback),
+            post(observed!(handle_migration_rollback, RollbackMigrationReq)),
         )
         .route(
             "/v2/catalog/collections/{ns}/migrations/contract",
-            post(handle_migration_contract),
+            post(observed!(handle_migration_contract, ContractMigrationReq)),
         )
         .route(
             "/v2/catalog/collections/{ns}/migrations/commit",
-            post(handle_migration_commit),
+            post(observed!(handle_migration_commit, CommitMigrationReq)),
         )
         .route(
             "/v2/catalog/collections/{ns}/migrations/abort",
-            post(handle_migration_abort),
+            post(observed!(handle_migration_abort, AbortMigrationReq)),
         )
-        .route("/v2/namespaces/{ns}/digest", post(handle_namespace_digest))
-        .route("/v2/admin/role", post(handle_admin_role_transition))
-        .route("/v2/replication/apply", post(handle_replication_apply))
+        .route(
+            "/v2/namespaces/{ns}/digest",
+            post(observed!(handle_namespace_digest, HttpNamespaceDigestReq)),
+        )
+        .route(
+            "/v2/admin/role",
+            post(observed!(
+                handle_admin_role_transition,
+                AdminRoleTransitionReq
+            )),
+        )
+        .route(
+            "/v2/replication/apply",
+            post(observed!(handle_replication_apply, HttpReplicationApplyReq)),
+        )
         .route("/v2/updates", get(handle_updates_scan))
-        .route("/v2/search/documents", post(handle_search_index_doc))
+        .route(
+            "/v2/search/documents",
+            post(observed!(handle_search_index_doc, IndexDocReq)),
+        )
         .route(
             "/v2/search/documents/{ns}/{*doc_id}",
             delete(handle_search_delete_doc),
         )
         .route(
             "/v2/search/revoke-prefix",
-            post(handle_search_revoke_prefix),
+            post(observed!(handle_search_revoke_prefix, RevokePrefixReq)),
         )
-        .route("/v2/search/query", post(handle_search_query))
+        .route(
+            "/v2/search/query",
+            post(observed!(handle_search_query, SearchQuery)),
+        )
         .route("/v2/signals/{ns}/stream", get(handle_signals_sse))
         .route("/v2/ws", get(handle_ws_upgrade))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::request_fields::{struct_fields, unknown_top_level_fields, RequestFields};
+    use super::*;
+
+    /// Type name, the observer's field predicate and the introspected field list.
+    type Observed = (
+        &'static str,
+        fn(&str) -> bool,
+        Option<&'static [&'static str]>,
+    );
+
+    /// Every request type `observed!` attaches above.
+    fn observed() -> Vec<Observed> {
+        macro_rules! row {
+            ($ty:ty) => {
+                (
+                    stringify!($ty),
+                    <$ty as RequestFields>::is_known as fn(&str) -> bool,
+                    struct_fields::<$ty>(),
+                )
+            };
+        }
+        vec![
+            row!(AbortMigrationReq),
+            row!(AdminRoleTransitionReq),
+            row!(AdvanceMigrationReq),
+            row!(BeginMigrationReq),
+            row!(CheckpointReq),
+            row!(CommitMigrationReq),
+            row!(ContractMigrationReq),
+            row!(HttpBfsReq),
+            row!(HttpGraphPostingsReq),
+            row!(HttpKvDeleteReq),
+            row!(HttpKvPutReq),
+            row!(HttpNamespaceDigestReq),
+            row!(HttpNeighborsReq),
+            row!(HttpOrderedQueryReq),
+            row!(HttpReplicationApplyReq),
+            row!(HttpScanPrefixReq),
+            row!(HttpScanRangeReq),
+            row!(HttpTxReq),
+            row!(IndexDocReq),
+            row!(LeaseAcquireReq),
+            row!(LeaseRenewReq),
+            row!(LeaseTokenReq),
+            row!(RegisterCollectionReq),
+            row!(ReverseShadowReq),
+            row!(RevokePrefixReq),
+            row!(RollbackMigrationReq),
+            row!(SearchQuery),
+        ]
+    }
+
+    #[test]
+    fn every_observed_request_type_has_a_declared_field_list() {
+        let mut unobserved = Vec::new();
+        for (name, is_known, fields) in observed() {
+            if name == "HttpGraphPostingsReq" {
+                // Flattened: introspection is expected to fail; the override must still work.
+                assert!(fields.is_none());
+                assert!(is_known("max_bytes") && is_known("node_id_b64") && is_known("index_id"));
+                assert!(!is_known("max_byte"));
+                continue;
+            }
+            match fields {
+                Some(fields) if !fields.is_empty() => {
+                    assert!(fields.iter().all(|f| is_known(f)), "{name}");
+                    assert!(!is_known("__membus_probe_unknown__"), "{name}");
+                }
+                _ => unobserved.push(name),
+            }
+        }
+        assert_eq!(
+            unobserved,
+            Vec::<&str>::new(),
+            "request types without field lists"
+        );
+    }
+
+    #[test]
+    fn kv_put_and_scan_prefix_report_the_task_misspellings() {
+        assert!(HttpKvPutReq::is_known("expected"));
+        let unknown = unknown_top_level_fields(
+            br#"{"value_utf8":"v","expected_version":{"Version":1},"visibility":"Public"}"#,
+            HttpKvPutReq::is_known,
+        );
+        assert_eq!(unknown, ["expected_version", "visibility"]);
+        let unknown = unknown_top_level_fields(
+            br#"{"namespace":"ns","prefix":"a/","limit":10}"#,
+            HttpScanPrefixReq::is_known,
+        );
+        assert_eq!(unknown, ["prefix"]);
+    }
 }

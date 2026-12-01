@@ -710,6 +710,10 @@ fn binary_resp_health_preserves_legacy_7_u64_wire_format_and_health_v2_roundtrip
         search_dirty: true,
         slot_role: membus::SlotRole::Shadow,
         role_epoch: 7,
+        unknown_request_fields_total: 3,
+        unknown_request_fields: [("PUT /v2/kv/{ns}/{*key} expected_version".to_owned(), 3)]
+            .into_iter()
+            .collect(),
     };
 
     // Legacy RESP_HEALTH MUST stay strictly 1 tag byte + 7 * 8 bytes = 57 bytes.
@@ -736,6 +740,8 @@ fn binary_resp_health_preserves_legacy_7_u64_wire_format_and_health_v2_roundtrip
             search_dirty: false,
             slot_role: membus::SlotRole::Active,
             role_epoch: 0,
+            unknown_request_fields_total: 0,
+            unknown_request_fields: Default::default(),
         })
     );
 
