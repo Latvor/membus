@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import urllib.parse
-from dataclasses import dataclass
-from typing import Any, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Iterator, Literal, Mapping, Sequence
 
 
 class MembusError(RuntimeError):
@@ -16,6 +16,14 @@ class MembusError(RuntimeError):
         self.status = status
         self.code = code
         self.message = message
+
+
+class MembusConflictError(MembusError):
+    """The resident refused a write or lease precondition."""
+
+
+class MembusUnavailableError(MembusError):
+    """The endpoint could not serve or acknowledge the request."""
 
 
 @dataclass(frozen=True)
@@ -53,16 +61,61 @@ class CommitResult:
     idempotent_replay: bool | None = None
 
     @classmethod
-    def from_json(cls, data: Mapping[str, Any]) -> CommitResult:
-        watermark = data.get("search_committed_seq")
+    def from_json(
+        cls, data: Mapping[str, Any], *, expected_versions: int | None = None
+    ) -> CommitResult:
+        try:
+            seq, epoch, versions = data["seq"], data["epoch"], data["versions"]
+            watermark = data.get("search_committed_seq")
+            search_sync = data.get("search_sync")
+            replay = data.get("idempotent_replay")
+        except (KeyError, TypeError, AttributeError):
+            raise MembusError(500, "protocol", "invalid commit receipt") from None
+        if (
+            type(seq) is not int or seq < 1
+            or type(epoch) is not int or epoch < 1
+            or not isinstance(versions, (list, tuple))
+            or (expected_versions is not None and len(versions) != expected_versions)
+            or any(type(v) is not int or not 1 <= v <= seq for v in versions)
+            or (watermark is not None and (type(watermark) is not int or watermark < 0))
+            or (search_sync is not None and not isinstance(search_sync, str))
+            or (replay is not None and type(replay) is not bool)
+        ):
+            raise MembusError(500, "protocol", "invalid commit receipt")
         return cls(
-            seq=int(data["seq"]),
-            epoch=int(data["epoch"]),
-            versions=tuple(int(v) for v in data["versions"]),
-            search_sync=data.get("search_sync"),
-            search_committed_seq=int(watermark) if watermark is not None else None,
-            idempotent_replay=data.get("idempotent_replay"),
+            seq=seq,
+            epoch=epoch,
+            versions=tuple(versions),
+            search_sync=search_sync,
+            search_committed_seq=watermark,
+            idempotent_replay=replay,
         )
+
+
+@dataclass(frozen=True)
+class SearchDocument:
+    """Search projection for the same namespace and UTF-8 key as a KV write."""
+
+    kind: str
+    title: str
+    body: str = ""
+    tags: Sequence[str] = ()
+    visibility: Literal["Public", "MetadataOnly", "Sealed"] = "Public"
+
+    def to_wire(self, namespace: str, key: str) -> dict[str, Any]:
+        if self.visibility == "Sealed":
+            return {"Delete": {"namespace": namespace, "doc_id": key}}
+        if self.visibility not in ("Public", "MetadataOnly"):
+            raise ValueError("unknown search visibility")
+        return {"Index": {
+            "namespace": namespace,
+            "doc_id": key,
+            "kind": self.kind,
+            "title": self.title,
+            "body": self.body if self.visibility == "Public" else "",
+            "tags": list(self.tags),
+            "visibility": self.visibility,
+        }}
 
 
 @dataclass(frozen=True)
@@ -71,8 +124,18 @@ class LeaseGrant:
     resource: str
     holder: str
     generation: int
-    token: str
+    token: str = field(repr=False)
     expires_at_ms: int
+
+    def to_payload(self) -> dict[str, Any]:
+        """Encode the v2 lease identity and fencing credential."""
+        return {
+            "namespace": self.namespace,
+            "resource": self.resource,
+            "holder": self.holder,
+            "generation": self.generation,
+            "token": self.token,
+        }
 
 
 @dataclass(frozen=True)
@@ -130,15 +193,22 @@ def _quote_segment(seg: str) -> str:
 
 
 def _parse_http_error(status: int, raw: bytes, default_code: str = "http_error") -> MembusError:
+    if 300 <= status < 400:
+        return MembusError(status, "redirect", "Membus endpoint redirect refused")
+    message = raw.decode("utf-8", errors="replace")
+    code = default_code
     try:
-        parsed = json.loads(raw.decode("utf-8"))
+        parsed = json.loads(message)
         if isinstance(parsed, dict):
-            code = str(parsed.get("error", default_code))
-            msg = str(parsed.get("message", raw.decode("utf-8", errors="replace")))
-            return MembusError(status, code, msg)
-    except Exception:
+            code = str(parsed.get("error", code))
+            message = str(parsed.get("message", message))
+    except (ValueError, RecursionError):
         pass
-    return MembusError(status, default_code, raw.decode("utf-8", errors="replace"))
+    if status in (429, 502, 503, 504) or code == "role_fenced":
+        return MembusUnavailableError(status, code, message)
+    if status in (409, 412):
+        return MembusConflictError(status, code, message)
+    return MembusError(status, code, message)
 
 
 def _strip_sse_field_value(line: str, prefix: str) -> str:

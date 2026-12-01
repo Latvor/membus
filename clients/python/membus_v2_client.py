@@ -53,8 +53,11 @@ MembusControlPlaneMixin = _control.MembusControlPlaneMixin
 CommitResult = _proto.CommitResult
 LeaseGrant = _proto.LeaseGrant
 LeaseInfo = _proto.LeaseInfo
+MembusConflictError = _proto.MembusConflictError
 MembusError = _proto.MembusError
+MembusUnavailableError = _proto.MembusUnavailableError
 RecordMeta = _proto.RecordMeta
+SearchDocument = _proto.SearchDocument
 SignalEvent = _proto.SignalEvent
 SseMessage = _proto.SseMessage
 StoredRecord = _proto.StoredRecord
@@ -71,8 +74,11 @@ __all__ = [
     "LeaseGrant",
     "LeaseInfo",
     "MembusClient",
+    "MembusConflictError",
     "MembusError",
+    "MembusUnavailableError",
     "RecordMeta",
+    "SearchDocument",
     "SignalEvent",
     "SseMessage",
     "StoredRecord",
@@ -86,6 +92,11 @@ __all__ = [
 ]
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class MembusClient(MembusControlPlaneMixin):
     """Synchronous pure-stdlib client targeting the unified Membus v2 HTTP/REST + SSE API."""
 
@@ -95,10 +106,42 @@ class MembusClient(MembusControlPlaneMixin):
         *,
         token: str | None = None,
         timeout: float = 15.0,
+        max_response_bytes: int | None = None,
+        allowed_namespaces: Sequence[str] | None = None,
     ) -> None:
+        self._validate_budget(max_response_bytes)
+        if isinstance(allowed_namespaces, str) or (
+            allowed_namespaces is not None
+            and any(not isinstance(ns, str) or not ns for ns in allowed_namespaces)
+        ):
+            raise ValueError("allowed_namespaces must contain namespace names")
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.timeout = timeout
+        self._max_response_bytes = max_response_bytes
+        self._allowed_namespaces = (
+            frozenset(allowed_namespaces) if allowed_namespaces is not None else None
+        )
+        self._opener = urllib.request.build_opener(_RefuseRedirects())
+
+    @staticmethod
+    def _validate_budget(limit: int | None) -> None:
+        if limit is not None and (type(limit) is not int or not 1 <= limit < sys.maxsize):
+            raise ValueError("read budget is outside the supported byte range")
+
+    def _check_namespace(self, namespace: str | None) -> None:
+        if self._allowed_namespaces is not None and namespace not in self._allowed_namespaces:
+            raise MembusError(0, "namespace_scope", "namespace is outside the client's scope")
+
+    def _namespace_segment(self, namespace: str) -> str:
+        self._check_namespace(namespace)
+        return _quote_segment(namespace)
+
+    def _check_search_op(self, op: Mapping[str, Any] | None) -> None:
+        if self._allowed_namespaces is not None and op is not None:
+            if len(op) != 1:
+                raise ValueError("search_op must name one Membus search operation")
+            self._check_namespace(next(iter(op.values()))["namespace"])
 
     def _headers(self, extra: Mapping[str, str] | None = None) -> dict[str, str]:
         headers: dict[str, str] = {}
@@ -116,7 +159,11 @@ class MembusClient(MembusControlPlaneMixin):
         body: bytes | None = None,
         content_type: str | None = None,
         extra_headers: Mapping[str, str] | None = None,
+        max_response_bytes: int | None = None,
     ) -> tuple[int, bytes]:
+        budget = self._max_response_bytes
+        if max_response_bytes is not None:
+            budget = max_response_bytes if budget is None else min(budget, max_response_bytes)
         url = f"{self.base_url}{path}"
         extra: dict[str, str] = dict(extra_headers) if extra_headers else {}
         if content_type is not None:
@@ -128,17 +175,22 @@ class MembusClient(MembusControlPlaneMixin):
             method=method,
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return resp.status, resp.read()
-        except urllib.error.HTTPError as err:
             try:
-                raw = err.read()
-                status_code = err.code
-            finally:
-                err.close()
-            raise _parse_http_error(status_code, raw) from None
+                response = self._opener.open(req, timeout=self.timeout)
+            except urllib.error.HTTPError as err:
+                with err:
+                    error_budget = 65_536 if budget is None else min(budget, 65_536)
+                    raw = b"" if 300 <= err.code < 400 else err.read(error_budget)
+                    raise _parse_http_error(err.code, raw) from None
+            with response:
+                raw = response.read() if budget is None else response.read(budget + 1)
+                if budget is not None and len(raw) > budget:
+                    raise MembusError(
+                        response.status, "response_too_large", "Membus response exceeds the byte budget"
+                    )
+                return response.status, raw
         except (urllib.error.URLError, http.client.HTTPException, OSError) as err:
-            raise MembusError(0, "transport", str(err)) from None
+            raise MembusUnavailableError(0, "transport", type(err).__name__) from None
 
     def _request_json(
         self,
@@ -147,6 +199,7 @@ class MembusClient(MembusControlPlaneMixin):
         payload: Any | None = None,
         *,
         extra_headers: Mapping[str, str] | None = None,
+        max_response_bytes: int | None = None,
     ) -> Any:
         body: bytes | None = None
         content_type: str | None = None
@@ -159,6 +212,7 @@ class MembusClient(MembusControlPlaneMixin):
             body=body,
             content_type=content_type,
             extra_headers=extra_headers,
+            max_response_bytes=max_response_bytes,
         )
         if not raw:
             return None
@@ -189,6 +243,7 @@ class MembusClient(MembusControlPlaneMixin):
         return self._request_json("GET", "/v2/health")
 
     def checkpoint(self, dest_dir: str) -> int:
+        self._check_namespace(None)
         res = self._request_json("POST", "/v2/checkpoint", {"dest_dir": dest_dir})
         return int(res["seq"])
 
@@ -205,10 +260,11 @@ class MembusClient(MembusControlPlaneMixin):
         ordered_indexes: Sequence[Mapping[str, Any]] | None = None,
         graph_edges: Sequence[Mapping[str, Any]] | None = None,
         search_op: Mapping[str, Any] | None = None,
+        search_document: SearchDocument | None = None,
         idempotency_key: str | None = None,
         role_epoch: int | None = None,
     ) -> CommitResult:
-        ns_enc = _quote_segment(namespace)
+        ns_enc = self._namespace_segment(namespace)
         key_enc = _quote_segment(key)
         body: dict[str, Any] = {
             "ack": ack,
@@ -239,7 +295,12 @@ class MembusClient(MembusControlPlaneMixin):
                     for edge in (graph_edges or ())
                 ],
             }
+        if search_document is not None:
+            if search_op is not None:
+                raise ValueError("supply only one search operation")
+            search_op = search_document.to_wire(namespace, key)
         if search_op is not None:
+            self._check_search_op(search_op)
             body["search_op"] = dict(search_op)
         res = self._request_json(
             "PUT",
@@ -250,28 +311,47 @@ class MembusClient(MembusControlPlaneMixin):
                 idempotency_key=idempotency_key,
             ),
         )
-        return CommitResult.from_json(res)
+        return CommitResult.from_json(res, expected_versions=1 if ack == "Flush" else None)
 
-    def get(self, namespace: str, key: str) -> StoredRecord | None:
-        ns_enc = _quote_segment(namespace)
+    def get(
+        self, namespace: str, key: str, *, max_value_bytes: int | None = None
+    ) -> StoredRecord | None:
+        self._validate_budget(max_value_bytes)
+        ns_enc = self._namespace_segment(namespace)
         key_enc = _quote_segment(key)
+        key_bytes = key.encode("utf-8")
+        # Each native JSON byte can use up to three digits and a comma.
+        options = {}
+        if max_value_bytes is not None:
+            options["max_response_bytes"] = min(
+                4 * (max_value_bytes + len(key_bytes)) + 1024, sys.maxsize - 1
+            )
         try:
-            res = self._request_json("GET", f"/v2/kv/{ns_enc}/{key_enc}")
+            res = self._request_json("GET", f"/v2/kv/{ns_enc}/{key_enc}", **options)
         except MembusError as err:
             if err.status == 404:
                 return None
             raise
-        meta_raw = res["meta"]
-        return StoredRecord(
-            key=_from_byte_list(res["key"]),
-            value=_from_byte_list(res["value"]),
-            meta=RecordMeta(
+        try:
+            wire_key = _from_byte_list(res["key"])
+            value = res["value"]
+            meta_raw = res["meta"]
+            meta = RecordMeta(
                 version=int(meta_raw["version"]),
                 flags=int(meta_raw["flags"]),
                 ts_ms=int(meta_raw["ts_ms"]),
                 crc32=int(meta_raw["crc32"]),
-            ),
-        )
+            )
+        except (KeyError, TypeError, ValueError):
+            raise MembusError(500, "protocol", "invalid KV record") from None
+        if wire_key != key_bytes or not isinstance(value, list):
+            raise MembusError(500, "protocol", "KV response differs from the requested record")
+        if max_value_bytes is not None and len(value) > max_value_bytes:
+            raise MembusError(200, "response_too_large", "Membus value exceeds the byte budget")
+        try:
+            return StoredRecord(key=wire_key, value=_from_byte_list(value), meta=meta)
+        except (TypeError, ValueError):
+            raise MembusError(500, "protocol", "invalid KV value") from None
 
     def delete(
         self,
@@ -281,16 +361,22 @@ class MembusClient(MembusControlPlaneMixin):
         ack: str = "Fast",
         expected: str | int | Mapping[str, Any] = "Any",
         search_op: Mapping[str, Any] | None = None,
+        tombstone_search: bool = False,
         idempotency_key: str | None = None,
         role_epoch: int | None = None,
     ) -> CommitResult:
-        ns_enc = _quote_segment(namespace)
+        ns_enc = self._namespace_segment(namespace)
         key_enc = _quote_segment(key)
         body: dict[str, Any] = {
             "ack": ack,
             "expected": _encode_expected(expected),
         }
+        if tombstone_search:
+            if search_op is not None:
+                raise ValueError("supply only one search operation")
+            search_op = {"Delete": {"namespace": namespace, "doc_id": key}}
         if search_op is not None:
+            self._check_search_op(search_op)
             body["search_op"] = dict(search_op)
         res = self._request_json(
             "DELETE",
@@ -301,17 +387,23 @@ class MembusClient(MembusControlPlaneMixin):
                 idempotency_key=idempotency_key,
             ),
         )
-        return CommitResult.from_json(res)
+        return CommitResult.from_json(res, expected_versions=1 if ack == "Flush" else None)
 
     def commit_tx(
         self,
         *,
         guards: Sequence[Mapping[str, Any]] = (),
         mutations: Sequence[Mapping[str, Any]],
+        lease_guards: Sequence[LeaseGrant] = (),
         ack: str = "Fast",
         idempotency_key: str | None = None,
         role_epoch: int | None = None,
     ) -> CommitResult:
+        """Atomically apply mutations with optional read-only and native lease guards."""
+        for guard in guards:
+            self._check_namespace(guard["namespace"])
+        for grant in lease_guards:
+            self._check_namespace(grant.namespace)
         enc_guards = [
             {
                 "namespace": g["namespace"],
@@ -322,10 +414,24 @@ class MembusClient(MembusControlPlaneMixin):
         ]
         enc_mutations = []
         for m in mutations:
+            namespace, key = m["namespace"], m["key"]
+            self._check_namespace(namespace)
             if "value" in m and m["value"] is not None:
                 op: Any = {"Put": {"value": _to_byte_list(m["value"])}}
             else:
                 op = "Remove"
+            search_op = m.get("search_op")
+            search_document = m.get("search_document")
+            tombstone = m.get("tombstone_search", False)
+            if search_document is not None or tombstone:
+                if search_op is not None or (search_document is not None and tombstone):
+                    raise ValueError("supply only one search operation")
+                key_text = _to_bytes(key).decode("utf-8")
+                search_op = (
+                    {"Delete": {"namespace": namespace, "doc_id": key_text}}
+                    if tombstone else search_document.to_wire(namespace, key_text)
+                )
+            self._check_search_op(search_op)
             indexes = None
             if m.get("ordered_indexes") is not None or m.get("graph_edges") is not None:
                 indexes = {
@@ -351,24 +457,27 @@ class MembusClient(MembusControlPlaneMixin):
             enc_mutations.append(
                 {
                     "mutation": {
-                        "namespace": m["namespace"],
-                        "key": _to_byte_list(m["key"]),
+                        "namespace": namespace,
+                        "key": _to_byte_list(key),
                         "op": op,
                     },
                     "indexes": indexes,
-                    "search_op": m.get("search_op"),
+                    "search_op": search_op,
                 }
             )
+        payload = {"ack": ack, "guards": enc_guards, "mutations": enc_mutations}
+        if lease_guards:
+            payload["lease_guards"] = [grant.to_payload() for grant in lease_guards]
         res = self._request_json(
             "POST",
             "/v2/tx",
-            {"ack": ack, "guards": enc_guards, "mutations": enc_mutations},
+            payload,
             extra_headers=self._ab_headers(
                 role_epoch=role_epoch,
                 idempotency_key=idempotency_key,
             ),
         )
-        return CommitResult.from_json(res)
+        return CommitResult.from_json(res, expected_versions=len(mutations) if ack == "Flush" else None)
 
     # --- Ordered Secondary Indexes & Graph Traversal ---
 
@@ -383,6 +492,7 @@ class MembusClient(MembusControlPlaneMixin):
         after_cursor: bytes | None = None,
         limit: int = 256,
     ) -> dict[str, Any]:
+        self._check_namespace(namespace)
         flt: dict[str, Any]
         if prefix is not None:
             flt = {"kind": "prefix", "prefix_utf8": prefix}
@@ -431,6 +541,7 @@ class MembusClient(MembusControlPlaneMixin):
         rel_filter: str | None = None,
         limit: int = 256,
     ) -> dict[str, Any]:
+        self._check_namespace(namespace)
         req: dict[str, Any] = {
             "namespace": namespace,
             "index_id": index_id,
@@ -467,6 +578,7 @@ class MembusClient(MembusControlPlaneMixin):
         max_hops: int = 2,
         max_nodes: int = 1000,
     ) -> dict[str, Any]:
+        self._check_namespace(namespace)
         req: dict[str, Any] = {
             "namespace": namespace,
             "index_id": index_id,
@@ -498,7 +610,7 @@ class MembusClient(MembusControlPlaneMixin):
     # --- Content-Addressed Blobs ---
 
     def put_cas_blob(self, namespace: str, data: bytes, *, ack: str = "fast") -> str:
-        ns_enc = _quote_segment(namespace)
+        ns_enc = self._namespace_segment(namespace)
         qs = urllib.parse.urlencode({"ack": ack})
         _status, raw = self._request_raw(
             "PUT",
@@ -512,7 +624,7 @@ class MembusClient(MembusControlPlaneMixin):
             raise MembusError(500, "protocol", f"invalid blob response: {err}") from None
 
     def get_cas_blob(self, namespace: str, sha256_hex: str) -> bytes | None:
-        ns_enc = _quote_segment(namespace)
+        ns_enc = self._namespace_segment(namespace)
         sha_enc = _quote_segment(sha256_hex)
         try:
             _status, raw = self._request_raw("GET", f"/v2/blobs/{ns_enc}/{sha_enc}")
@@ -523,7 +635,7 @@ class MembusClient(MembusControlPlaneMixin):
             raise
 
     def has_cas_blob(self, namespace: str, sha256_hex: str) -> bool:
-        ns_enc = _quote_segment(namespace)
+        ns_enc = self._namespace_segment(namespace)
         sha_enc = _quote_segment(sha256_hex)
         try:
             status, _raw = self._request_raw("HEAD", f"/v2/blobs/{ns_enc}/{sha_enc}")

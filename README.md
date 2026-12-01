@@ -285,6 +285,30 @@ for msg in client.stream_signals("app", mode="each"):
     print(msg.event, msg.data)
 ```
 
+Use `allowed_namespaces=("app", "policy")` to constrain a client's namespace
+operands, including the guards and search operations in a transaction. The
+resident still applies its authorization rules. HTTP redirects are refused.
+`max_response_bytes` caps finite HTTP responses. On point reads,
+`get(..., max_value_bytes=N)` also bounds the decoded value.
+
+Missing KV values, blobs and inspected leases return `None`.
+`MembusConflictError` and `MembusUnavailableError` distinguish conflicts from
+transport and service failures. Both extend `MembusError`. Use the acquired
+`LeaseGrant` in `commit_tx(lease_guards=[grant], ...)` to fence a write by its
+generation. Other `guards` can protect keys the transaction only reads.
+
+Use `ack="Flush"` for a durable commit. `CommitResult` includes the storage
+sequence, epoch and mutation versions. Check its search status separately.
+`SearchDocument` opts a KV write into the search projection with an explicit
+visibility. `visibility="Sealed"` removes the search projection. Use
+`tombstone_search=True` to remove it alongside a KV delete. Transaction
+mutation mappings accept the same `search_document` and `tombstone_search`
+options.
+
+Run the portable vectors with
+`python -m unittest discover -s clients/python -v`. The integration tests use
+`MEMBUS_BIN` or a locally built binary to start a disposable resident.
+
 ## HTTP Prefix Scan Formats
 
 `POST /v2/scan/prefix` accepts an optional `projection` field on the existing

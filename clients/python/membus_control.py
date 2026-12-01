@@ -43,6 +43,7 @@ CommitResult = _proto.CommitResult
 LeaseGrant = _proto.LeaseGrant
 LeaseInfo = _proto.LeaseInfo
 MembusError = _proto.MembusError
+MembusUnavailableError = _proto.MembusUnavailableError
 SignalEvent = _proto.SignalEvent
 SseMessage = _proto.SseMessage
 _parse_http_error = _proto._parse_http_error
@@ -57,6 +58,13 @@ class MembusControlPlaneMixin:
 
     base_url: str
     timeout: float
+    _max_response_bytes: int | None
+
+    def _check_namespace(self, namespace: str | None) -> None:
+        raise NotImplementedError
+
+    def _namespace_segment(self, namespace: str) -> str:
+        raise NotImplementedError
 
     def _headers(self, extra: Mapping[str, str] | None = None) -> dict[str, str]:
         raise NotImplementedError
@@ -89,6 +97,7 @@ class MembusControlPlaneMixin:
         expected_version: int | None = None,
         role_epoch: int | None = None,
     ) -> dict[str, Any]:
+        self._check_namespace(descriptor.get("namespace"))
         return self._request_json(
             "POST",
             "/v2/catalog/collections",
@@ -100,11 +109,12 @@ class MembusControlPlaneMixin:
         )
 
     def list_collections(self) -> list[dict[str, Any]]:
+        self._check_namespace(None)
         res = self._request_json("GET", "/v2/catalog/collections")
         return list(res)
 
     def get_collection(self, namespace: str) -> dict[str, Any] | None:
-        ns_enc = _quote_segment(namespace)
+        ns_enc = self._namespace_segment(namespace)
         try:
             return self._request_json("GET", f"/v2/catalog/collections/{ns_enc}")
         except MembusError as err:
@@ -113,7 +123,7 @@ class MembusControlPlaneMixin:
             raise
 
     def get_collection_version(self, namespace: str, version: int) -> dict[str, Any] | None:
-        ns_enc = _quote_segment(namespace)
+        ns_enc = self._namespace_segment(namespace)
         try:
             return self._request_json(
                 "GET", f"/v2/catalog/collections/{ns_enc}/versions/{int(version)}"
@@ -133,7 +143,7 @@ class MembusControlPlaneMixin:
         target_schema_bytes: bytes | str,
         role_epoch: int | None = None,
     ) -> dict[str, Any]:
-        ns_enc = _quote_segment(namespace)
+        ns_enc = self._namespace_segment(namespace)
         return self._request_json(
             "POST",
             f"/v2/catalog/collections/{ns_enc}/migrations/begin",
@@ -154,7 +164,7 @@ class MembusControlPlaneMixin:
         verified_through: int,
         role_epoch: int | None = None,
     ) -> dict[str, Any]:
-        ns_enc = _quote_segment(namespace)
+        ns_enc = self._namespace_segment(namespace)
         return self._request_json(
             "POST",
             f"/v2/catalog/collections/{ns_enc}/migrations/advance",
@@ -173,7 +183,7 @@ class MembusControlPlaneMixin:
         verified_through: int,
         role_epoch: int | None = None,
     ) -> dict[str, Any]:
-        ns_enc = _quote_segment(namespace)
+        ns_enc = self._namespace_segment(namespace)
         return self._request_json(
             "POST",
             f"/v2/catalog/collections/{ns_enc}/migrations/reverse-shadow",
@@ -191,7 +201,7 @@ class MembusControlPlaneMixin:
         rollback_version: int,
         role_epoch: int | None = None,
     ) -> dict[str, Any]:
-        ns_enc = _quote_segment(namespace)
+        ns_enc = self._namespace_segment(namespace)
         return self._request_json(
             "POST",
             f"/v2/catalog/collections/{ns_enc}/migrations/rollback",
@@ -206,7 +216,7 @@ class MembusControlPlaneMixin:
         expected_version: int,
         role_epoch: int | None = None,
     ) -> dict[str, Any]:
-        ns_enc = _quote_segment(namespace)
+        ns_enc = self._namespace_segment(namespace)
         return self._request_json(
             "POST",
             f"/v2/catalog/collections/{ns_enc}/migrations/contract",
@@ -222,7 +232,7 @@ class MembusControlPlaneMixin:
         verified_through: int,
         role_epoch: int | None = None,
     ) -> dict[str, Any]:
-        ns_enc = _quote_segment(namespace)
+        ns_enc = self._namespace_segment(namespace)
         return self._request_json(
             "POST",
             f"/v2/catalog/collections/{ns_enc}/migrations/commit",
@@ -240,7 +250,7 @@ class MembusControlPlaneMixin:
         target_version: int,
         role_epoch: int | None = None,
     ) -> dict[str, Any]:
-        ns_enc = _quote_segment(namespace)
+        ns_enc = self._namespace_segment(namespace)
         return self._request_json(
             "POST",
             f"/v2/catalog/collections/{ns_enc}/migrations/abort",
@@ -257,7 +267,7 @@ class MembusControlPlaneMixin:
         mode: str = "full",
         prefix: bytes | str | None = None,
     ) -> dict[str, Any]:
-        ns_enc = _quote_segment(namespace)
+        ns_enc = self._namespace_segment(namespace)
         body: dict[str, Any] = {"mode": mode}
         if isinstance(prefix, str):
             body["prefix_utf8"] = prefix
@@ -272,6 +282,7 @@ class MembusControlPlaneMixin:
         expected_role_epoch: int,
         new_role: str,
     ) -> dict[str, Any]:
+        self._check_namespace(None)
         return self._request_json(
             "POST",
             "/v2/admin/role",
@@ -290,6 +301,7 @@ class MembusControlPlaneMixin:
         route_origin: str | None = None,
         role_epoch: int | None = None,
     ) -> dict[str, Any]:
+        self._check_namespace(None)
         return self._request_json(
             "POST",
             "/v2/replication/apply",
@@ -309,6 +321,7 @@ class MembusControlPlaneMixin:
         holder: str,
         ttl_ms: int,
     ) -> LeaseGrant:
+        self._check_namespace(namespace)
         res = self._request_json(
             "POST",
             "/v2/leases/acquire",
@@ -329,17 +342,11 @@ class MembusControlPlaneMixin:
         )
 
     def renew_lease(self, grant: LeaseGrant, ttl_ms: int) -> LeaseGrant:
+        self._check_namespace(grant.namespace)
         res = self._request_json(
             "POST",
             "/v2/leases/renew",
-            {
-                "namespace": grant.namespace,
-                "resource": grant.resource,
-                "holder": grant.holder,
-                "generation": grant.generation,
-                "token": grant.token,
-                "ttl_ms": ttl_ms,
-            },
+            {**grant.to_payload(), "ttl_ms": ttl_ms},
         )
         return LeaseGrant(
             namespace=res["namespace"],
@@ -351,35 +358,25 @@ class MembusControlPlaneMixin:
         )
 
     def release_lease(self, grant: LeaseGrant) -> bool:
+        self._check_namespace(grant.namespace)
         res = self._request_json(
             "POST",
             "/v2/leases/release",
-            {
-                "namespace": grant.namespace,
-                "resource": grant.resource,
-                "holder": grant.holder,
-                "generation": grant.generation,
-                "token": grant.token,
-            },
+            grant.to_payload(),
         )
         return bool(res["ok"])
 
     def validate_lease(self, grant: LeaseGrant) -> bool:
+        self._check_namespace(grant.namespace)
         res = self._request_json(
             "POST",
             "/v2/leases/validate",
-            {
-                "namespace": grant.namespace,
-                "resource": grant.resource,
-                "holder": grant.holder,
-                "generation": grant.generation,
-                "token": grant.token,
-            },
+            grant.to_payload(),
         )
         return bool(res["ok"])
 
     def inspect_lease(self, namespace: str, resource: str) -> LeaseInfo | None:
-        ns_enc = _quote_segment(namespace)
+        ns_enc = self._namespace_segment(namespace)
         res_enc = _quote_segment(resource)
         try:
             res = self._request_json("GET", f"/v2/leases/{ns_enc}/{res_enc}")
@@ -411,6 +408,7 @@ class MembusControlPlaneMixin:
         visibility: str = "Public",
         ack: str = "Fast",
     ) -> CommitResult:
+        self._check_namespace(namespace)
         res = self._request_json(
             "POST",
             "/v2/search/documents",
@@ -436,7 +434,7 @@ class MembusControlPlaneMixin:
         *,
         ack: str = "fast",
     ) -> CommitResult:
-        ns_enc = _quote_segment(namespace)
+        ns_enc = self._namespace_segment(namespace)
         doc_enc = _quote_segment(doc_id)
         qs = urllib.parse.urlencode({"ack": ack})
         res = self._request_json("DELETE", f"/v2/search/documents/{ns_enc}/{doc_enc}?{qs}")
@@ -450,6 +448,7 @@ class MembusControlPlaneMixin:
         ack: str = "Fast",
         role_epoch: int | None = None,
     ) -> CommitResult:
+        self._check_namespace(namespace)
         res = self._request_json(
             "POST",
             "/v2/search/revoke-prefix",
@@ -467,6 +466,7 @@ class MembusControlPlaneMixin:
         kind: str | None = None,
         limit: int = 20,
     ) -> dict[str, Any]:
+        self._check_namespace(namespace)
         return self._request_json(
             "POST",
             "/v2/search/query",
@@ -507,7 +507,7 @@ class MembusControlPlaneMixin:
         if max_pending is not None:
             params["max_pending"] = str(max_pending)
 
-        ns_enc = _quote_segment(namespace)
+        ns_enc = self._namespace_segment(namespace)
         path = f"{base_path}/v2/signals/{ns_enc}/stream?{urllib.parse.urlencode(params)}"
         effective_timeout = self.timeout if timeout is None else timeout
         conn_cls = (
@@ -521,14 +521,15 @@ class MembusControlPlaneMixin:
             conn.request("GET", path, headers=headers)
             resp = conn.getresponse()
             if resp.status != 200:
-                raw = resp.read()
+                budget = min(self._max_response_bytes or 65_536, 65_536)
+                raw = b"" if 300 <= resp.status < 400 else resp.read(budget)
                 raise _parse_http_error(resp.status, raw, default_code="sse_error")
 
             yield from self._parse_sse_lines(resp)
         except MembusError:
             raise
         except (http.client.HTTPException, OSError, UnicodeDecodeError) as err:
-            raise MembusError(0, "transport", str(err)) from None
+            raise MembusUnavailableError(0, "transport", type(err).__name__) from None
         finally:
             conn.close()
 

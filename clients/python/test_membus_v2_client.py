@@ -3,6 +3,7 @@ against a live spawned `membus serve --http-listen 127.0.0.1:0` resident."""
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import pathlib
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 _CLIENT_DIR = str(pathlib.Path(__file__).resolve().parent)
@@ -20,7 +22,15 @@ _ADDED_SYS_PATH = _CLIENT_DIR not in sys.path
 if _ADDED_SYS_PATH:
     sys.path.insert(0, _CLIENT_DIR)
 try:
-    from membus_v2_client import LeaseGrant, LeaseInfo, MembusClient, MembusError
+    from membus_v2_client import (
+        LeaseGrant,
+        LeaseInfo,
+        MembusClient,
+        MembusConflictError,
+        MembusError,
+        MembusUnavailableError,
+        SearchDocument,
+    )
 finally:
     if _ADDED_SYS_PATH and _CLIENT_DIR in sys.path:
         sys.path.remove(_CLIENT_DIR)
@@ -85,6 +95,103 @@ class MembusPythonCommitReceiptTest(unittest.TestCase):
         self.assertIsNone(result.search_committed_seq)
         self.assertIsNone(result.idempotent_replay)
 
+    def test_flush_rejects_incomplete_or_invalid_receipts(self) -> None:
+        client = MembusClient("http://127.0.0.1:0")
+        for reply in (
+            None, {"seq": 7, "epoch": 1}, {"seq": 7, "epoch": 1, "versions": []},
+            {"seq": 7, "epoch": 1, "versions": [True]},
+            {"seq": 7, "epoch": 1, "versions": [8]},
+        ):
+            with self.subTest(reply=reply), patch.object(client, "_request_json", return_value=reply):
+                with self.assertRaises(MembusError) as error:
+                    client.put("orders", "a", "value", ack="Flush")
+                self.assertEqual(error.exception.code, "protocol")
+
+
+class MembusPythonTransportTest(unittest.TestCase):
+    def setUp(self) -> None:
+        requests = self.requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                requests.append(self.path)
+                if self.path == "/v2/kv/allowed/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "/redirect-target")
+                    self.end_headers()
+                    return
+                status, body = (200, b"x" * 4096)
+                if self.path == "/v2/kv/allowed/busy":
+                    status, body = (503, b'{"error":"busy","message":"try later"}')
+                self.send_response(status)
+                # No Content-Length. The byte ceiling must apply while reading.
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True)
+        self.thread.start()
+        self.addCleanup(self.stop_server)
+        self.endpoint = f"http://127.0.0.1:{self.server.server_port}"
+
+    def stop_server(self) -> None:
+        if self.thread.is_alive():
+            self.server.shutdown()
+            self.thread.join(timeout=3)
+        self.server.server_close()
+
+    def test_redirect_is_refused_before_another_request(self) -> None:
+        client = MembusClient(self.endpoint, token="local-test-credential")
+        with self.assertRaises(MembusError) as error:
+            client.get("allowed", "redirect")
+        self.assertEqual((error.exception.status, error.exception.code), (302, "redirect"))
+        self.assertEqual(self.requests, ["/v2/kv/allowed/redirect"])
+
+    def test_oversized_wire_response_is_rejected_before_decoding(self) -> None:
+        client = MembusClient(self.endpoint, max_response_bytes=32)
+        with self.assertRaises(MembusError) as error:
+            client.get("allowed", "large")
+        self.assertEqual(error.exception.code, "response_too_large")
+
+    def test_unavailable_is_distinct_from_conflict_and_absence(self) -> None:
+        client = MembusClient(self.endpoint, timeout=0.5)
+        with self.assertRaises(MembusUnavailableError) as busy:
+            client.get("allowed", "busy")
+        self.assertEqual((busy.exception.status, busy.exception.code), (503, "busy"))
+        self.stop_server()
+        with self.assertRaises(MembusUnavailableError) as offline:
+            client.get("allowed", "busy")
+        self.assertEqual((offline.exception.status, offline.exception.code), (0, "transport"))
+
+    def test_namespace_scope_checks_all_transaction_operands(self) -> None:
+        client = MembusClient(self.endpoint, allowed_namespaces=("allowed",))
+        mutation = {"namespace": "allowed", "key": "a", "value": "new"}
+        cases = (
+            lambda: client.get("outside", "a"),
+            lambda: client.inspect_lease("outside", "lock"),
+            lambda: client.commit_tx(
+                guards=[{"namespace": "outside", "key": "a", "expected": "Absent"}],
+                mutations=[mutation],
+            ),
+            lambda: client.commit_tx(
+                lease_guards=[LeaseGrant("outside", "lock", "h", 1, "test", 1)],
+                mutations=[mutation],
+            ),
+            lambda: client.commit_tx(mutations=[{**mutation, "namespace": "outside"}]),
+            lambda: client.put("allowed", "a", "new",
+                               search_op={"Delete": {"namespace": "outside", "doc_id": "a"}}),
+            lambda: client.search("a"),
+        )
+        with patch.object(client._opener, "open") as send:
+            for call in cases:
+                with self.subTest(call=call), self.assertRaises(MembusError) as error:
+                    call()
+                self.assertEqual(error.exception.code, "namespace_scope")
+            send.assert_not_called()
+
 
 class MembusPythonClientEndToEndTest(unittest.TestCase):
     proc: subprocess.Popen[str]
@@ -94,8 +201,15 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls.temp_dir = pathlib.Path(tempfile.mkdtemp(
+            prefix="membus_py_e2e_", dir=os.environ.get("EVAL_LAUNCHER_SCRATCH"),
+        ))
+        cls.addClassCleanup(shutil.rmtree, cls.temp_dir)
+        cls._start_resident()
+
+    @classmethod
+    def _start_resident(cls) -> None:
         bin_path = _find_membus_binary()
-        cls.temp_dir = pathlib.Path(tempfile.mkdtemp(prefix="membus_py_e2e_"))
         data_dir = cls.temp_dir / "data"
         ckpt_root = cls.temp_dir / "checkpoints"
         ckpt_root.mkdir(parents=True, exist_ok=True)
@@ -146,17 +260,21 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
         try:
             http_addr = ready_q.get(timeout=15.0)
         except queue.Empty:
-            cls.tearDownClass()
+            cls._stop_resident()
             raise RuntimeError("timed out waiting for membus serve HTTP startup") from None
 
         if http_addr is None:
-            cls.tearDownClass()
+            cls._stop_resident()
             raise RuntimeError("membus serve exited before reporting listening http address")
 
         cls.client = MembusClient(f"http://{http_addr}", timeout=10.0)
 
     @classmethod
     def tearDownClass(cls) -> None:
+        cls._stop_resident()
+
+    @classmethod
+    def _stop_resident(cls) -> None:
         proc = getattr(cls, "proc", None)
         if proc is not None:
             if proc.poll() is None:
@@ -172,9 +290,7 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
                 proc.stdout.close()
             if proc.stderr is not None:
                 proc.stderr.close()
-        temp_dir = getattr(cls, "temp_dir", None)
-        if temp_dir is not None and temp_dir.exists():
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            del cls.proc
 
     def test_01_health_and_kv_tx_lifecycle(self) -> None:
         health = self.client.health()
@@ -592,6 +708,134 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
                 if k.startswith("_membus_v2_sibling_") or k == "standalone_membus_client":
                     sys.modules.pop(k, None)
             sys.modules.update(saved_mods)
+
+    def test_09_bounded_reads_and_cross_namespace_version_guards(self) -> None:
+        domain, policy = "py_parity_data", "py_parity_policy"
+        writer = MembusClient(
+            self.client.base_url, allowed_namespaces=(domain, policy), max_response_bytes=4096
+        )
+        reader = MembusClient(self.client.base_url)
+        self.assertIsNone(reader.get(domain, "target"))
+        current = writer.put(policy, "permit", b"yes", expected="Absent", ack="Flush")
+        with self.assertRaises(MembusConflictError):
+            writer.put(policy, "permit", b"no", expected="Absent")
+
+        mutation = {"namespace": domain, "key": "target", "value": b"\x00\xffdata"}
+        guard = {"namespace": policy, "key": "permit", "expected": current.versions[0]}
+        result = writer.commit_tx(guards=[guard], mutations=[mutation], ack="Flush")
+        value = reader.get(domain, "target", max_value_bytes=6)
+        assert value is not None
+        self.assertEqual((value.value, value.meta.version), (mutation["value"], result.versions[0]))
+        self.assertEqual(reader.get(policy, "permit").meta.version, current.versions[0])
+        with self.assertRaises(MembusError) as capped:
+            reader.get(domain, "target", max_value_bytes=5)
+        self.assertEqual(capped.exception.code, "response_too_large")
+
+        writer.put(policy, "permit", "revised", expected=current.versions[0], ack="Flush")
+        with self.assertRaises(MembusConflictError):
+            writer.commit_tx(
+                guards=[guard],
+                mutations=[{**mutation, "value": b"wrong"}, {**mutation, "key": "side-effect"}],
+                ack="Flush",
+            )
+        self.assertEqual(reader.get(domain, "target"), value)
+        self.assertIsNone(reader.get(domain, "side-effect"))
+
+    def test_10_native_lease_guard_refuses_the_superseded_generation(self) -> None:
+        namespace, locks = "py_parity_data", "py_parity_locks"
+        writer = MembusClient(self.client.base_url, allowed_namespaces=(namespace, locks))
+        self.assertIsNone(writer.inspect_lease(locks, "owner/leader"))
+        first = writer.acquire_lease(locks, "owner/leader", "worker-a", 30_000)
+        current = first
+        try:
+            self.assertNotIn(first.token, repr(first))
+            with self.assertRaises(MembusConflictError):
+                writer.acquire_lease(locks, "owner/leader", "worker-b", 30_000)
+            info = self.client.inspect_lease(locks, "owner/leader")
+            assert info is not None
+            self.assertEqual(info.generation, first.generation)
+            self.assertFalse(hasattr(info, "token"))
+            write = {"namespace": namespace, "key": "fenced", "value": "committed"}
+            result = writer.commit_tx(lease_guards=[first], mutations=[write], ack="Flush")
+            original = self.client.get(namespace, "fenced")
+            self.assertEqual(original.meta.version, result.versions[0])
+            self.assertTrue(writer.release_lease(first))
+            current = writer.acquire_lease(locks, "owner/leader", "worker-b", 30_000)
+            self.assertGreater(current.generation, first.generation)
+            with self.assertRaises(MembusConflictError):
+                writer.commit_tx(
+                    lease_guards=[first], mutations=[{**write, "value": "stale"}], ack="Flush"
+                )
+            self.assertEqual(self.client.get(namespace, "fenced"), original)
+        finally:
+            if writer.validate_lease(current):
+                self.assertTrue(writer.release_lease(current))
+
+    def test_11_search_visibility_and_tombstones_follow_the_kv_commit(self) -> None:
+        namespace = "py_parity_search"
+        writer = MembusClient(self.client.base_url, allowed_namespaces=(namespace,))
+        term = "ParityBodyUnique"
+        doc = SearchDocument("note", "ParityTitleUnique", body=term)
+
+        def hits(query: str) -> list[str]:
+            result = self.client.search(query, mode="LiteralSubstring", namespace=namespace)
+            return [hit["doc_id"] for hit in result["hits"]]
+
+        first = writer.put(namespace, "record", b"a", search_document=doc, ack="Flush")
+        self.assertEqual(first.search_sync, "synced")
+        self.assertEqual(hits(term), ["record"])
+        metadata = writer.put(
+            namespace, "record", b"b", expected=first.versions[0], ack="Flush",
+            search_document=SearchDocument("note", doc.title, term, visibility="MetadataOnly"),
+        )
+        self.assertEqual(metadata.search_sync, "synced")
+        self.assertEqual(hits(term), [])
+        self.assertEqual(hits(doc.title), ["record"])
+        sealed = writer.commit_tx(
+            guards=[{"namespace": namespace, "key": "record", "expected": metadata.versions[0]}],
+            mutations=[{
+                "namespace": namespace, "key": "record", "value": b"c",
+                "search_document": SearchDocument("note", doc.title, term, visibility="Sealed"),
+            }],
+            ack="Flush",
+        )
+        self.assertEqual(sealed.search_sync, "synced")
+        self.assertEqual(hits(doc.title), [])
+        self.assertEqual(self.client.get(namespace, "record").value, b"c")
+        replacement = writer.put(namespace, "record", b"d", search_document=doc, ack="Flush")
+        self.assertEqual(hits(term), ["record"])
+        writer.delete(namespace, "record", expected=replacement.versions[0], ack="Flush",
+                      tombstone_search=True)
+        self.assertEqual(hits(term), [])
+        self.assertIsNone(self.client.get(namespace, "record"))
+
+        writer.put(namespace, "tx-record", b"e", search_document=doc, ack="Flush")
+        self.assertEqual(hits(term), ["tx-record"])
+        writer.commit_tx(mutations=[{
+            "namespace": namespace, "key": "tx-record", "tombstone_search": True,
+        }], ack="Flush")
+        self.assertEqual(hits(term), [])
+        self.assertIsNone(self.client.get(namespace, "tx-record"))
+
+    def test_12_flush_and_digest_are_recoverable_after_resident_restart(self) -> None:
+        namespace = "py_parity_restart"
+        value = b"acknowledged immutable bytes"
+        commit = self.client.commit_tx(
+            mutations=[{"namespace": namespace, "key": "record", "value": value}], ack="Flush",
+        )
+        digest = self.client.put_cas_blob(namespace, value, ack="flush")
+        self.assertEqual(digest, hashlib.sha256(value).hexdigest())
+        before = self.client.namespace_digest(namespace)
+        self.assertEqual(before["entry_count"], 1)
+        type(self)._stop_resident()
+        type(self)._start_resident()
+        fresh = MembusClient(self.client.base_url)
+        stored = fresh.get(namespace, "record")
+        assert stored is not None
+        self.assertEqual((stored.value, stored.meta.version), (value, commit.versions[0]))
+        self.assertEqual(fresh.get_cas_blob(namespace, digest), value)
+        after = fresh.namespace_digest(namespace)
+        self.assertEqual(after["xor_digest_hex"], before["xor_digest_hex"])
 
 
 if __name__ == "__main__":
