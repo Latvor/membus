@@ -106,6 +106,54 @@ pub fn create_full_backup_with_search(
     search: Option<&SearchEngine>,
     dest_dir: &Path,
 ) -> Result<BackupManifest, MembusError> {
+    let manifest = capture_full_backup(storage, search, dest_dir)?;
+    update_backup_watermark(storage, manifest.db_epoch, manifest.checkpoint_seq)?;
+    Ok(manifest)
+}
+
+/// Publish a self-contained, verified historical backup to the configured
+/// secondary tier. Staging stays on that volume, the existing hot database
+/// and independently retained historical backups are never removed.
+pub fn create_cold_backup(
+    storage: &dyn StorageEngine,
+    search: Option<&SearchEngine>,
+    name: &str,
+) -> Result<BackupManifest, MembusError> {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err(MembusError::InvalidArgument("invalid cold backup name".into()));
+    }
+    let cold = storage.cold_backup_root()
+        .ok_or_else(|| MembusError::InvalidArgument("cold tier is not configured".into()))?;
+    let root = cold.join("checkpoints");
+    crate::storage::ensure_cold_dirs(cold, &root)?;
+    let dest = root.join(name);
+    if dest.try_exists()? {
+        return Err(MembusError::InvalidArgument("cold backup already exists".into()));
+    }
+    let seq = BACKUP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let stage = root.join(format!(".staging-{}-{seq}", std::process::id()));
+    fs::create_dir(&stage)?;
+    let manifest = capture_full_backup(storage, search, &stage)?;
+    if verify_backup_dir(&stage)? != manifest {
+        return Err(MembusError::Corruption("cold backup verification differs".into()));
+    }
+    // Keep failed staging and all source material. Only publish completed
+    // manifests; an interrupted operation never advances the watermark.
+    fs::rename(&stage, &dest)?;
+    #[cfg(unix)]
+    File::open(&root)?.sync_all()?;
+    if verify_backup_dir(&dest)? != manifest {
+        return Err(MembusError::Corruption("published cold backup verification differs".into()));
+    }
+    update_backup_watermark(storage, manifest.db_epoch, manifest.checkpoint_seq)?;
+    Ok(manifest)
+}
+
+fn capture_full_backup(
+    storage: &dyn StorageEngine,
+    search: Option<&SearchEngine>,
+    dest_dir: &Path,
+) -> Result<BackupManifest, MembusError> {
     reject_symlink(dest_dir, "backup destination")?;
     if dest_dir.exists() {
         let mut entries = fs::read_dir(dest_dir)?;
@@ -157,8 +205,6 @@ pub fn create_full_backup_with_search(
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|err| MembusError::Storage(format!("serialize backup manifest failed: {err}")))?;
     write_file_atomic(&dest_dir.join("manifest.json"), &manifest_bytes)?;
-    update_backup_watermark(storage, db_epoch, checkpoint_seq)?;
-
     Ok(manifest)
 }
 

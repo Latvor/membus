@@ -42,6 +42,7 @@ pub struct RocksDbStorage {
     pub(crate) snapshot_gate: SnapshotAdmissionGate,
     pub(crate) bg_sync: Option<BackgroundWalSync>,
     pub(crate) key_directory: KeyDirectoryOpen,
+    pub(crate) tiered_blobs: Option<crate::storage::tiered_blob::TieredBlobs>,
 }
 
 impl Drop for RocksDbStorage {

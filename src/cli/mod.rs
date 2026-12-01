@@ -1,5 +1,6 @@
 pub mod diag;
 mod serve;
+mod os_pressure;
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -13,7 +14,7 @@ use crate::client::Client;
 use crate::mesh::{validate_mesh_listen_endpoints, MeshConfig, MeshNode};
 use crate::search::{SearchConfig, SearchEngine};
 use crate::signals::{SignalBroker, SignalConfig, SignalRing};
-use crate::storage::{RocksDbStorage, SignalPublisher, StorageConfig, StorageEngine};
+use crate::storage::{RocksDbStorage, SignalPublisher, StorageConfig, StorageEngine, StorageTierConfig};
 use crate::transport::{
     validate_listener_bind_security, Endpoint, MembusServer, ServerConfig, ServerHandle,
     TlsClientConfig, TlsServerConfig,
@@ -48,6 +49,7 @@ pub enum Command {
 #[derive(Debug, PartialEq, Eq)]
 pub struct ServeArgs {
     pub data_dir: PathBuf,
+    pub storage_tiers: Option<StorageTierConfig>,
     pub tcp: Option<SocketAddr>,
     pub pipe: Option<String>,
     pub http_listen: Option<SocketAddr>,
@@ -399,11 +401,12 @@ async fn run_serve(args: ServeArgs) -> Result<(), MembusError> {
 
     let signal_cfg = SignalConfig::default();
     let ring = Arc::new(SignalRing::new(signal_cfg));
-    let storage = Arc::new(RocksDbStorage::open(
-        &args.data_dir,
-        storage_cfg,
-        Arc::clone(&ring) as Arc<dyn SignalPublisher>,
-    )?);
+    let publisher = Arc::clone(&ring) as Arc<dyn SignalPublisher>;
+    let storage = Arc::new(match args.storage_tiers {
+        Some(tiers) => RocksDbStorage::open_tiered(tiers, storage_cfg, publisher)?,
+        None => RocksDbStorage::open(&args.data_dir, storage_cfg, publisher)?,
+    });
+    let os_pressure = os_pressure::start(&storage);
     let broker = Arc::new(SignalBroker::new(
         Arc::clone(&storage) as Arc<dyn StorageEngine>,
         ring,
@@ -491,6 +494,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), MembusError> {
     let signal_name = wait_shutdown_signal().await?;
     eprintln!("membus received {signal_name}; draining listeners and flushing state...");
 
+    drop(os_pressure);
     shutdown_resident(
         mesh_node,
         handles,
@@ -710,11 +714,11 @@ fn require_arg<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<&'a str
 }
 
 fn usage_text() -> &'static str {
-    "Usage:\n  membus serve --data-dir <PATH> [--http-listen <ADDR> [--http-tls-cert <PEM> --http-tls-key <PEM> [--http-tls-client-ca <PEM>]]] [--tcp <ADDR> [--tls-cert <PEM> --tls-key <PEM> [--tls-client-ca <PEM>]]] [--pipe <PIPE_NAME>] [--auth-config <JSON>] [--allow-insecure-non-loopback] [--public-health-probe] [--slot-role <active|shadow|read_only|draining>] [--node-id <ID>] [--checkpoint-root <DIR>] [--mesh-node-id <ID> [--mesh-cluster <PREFIX>] [--mesh-listen <ENDPOINT>] [--mesh-connect <ENDPOINT>]] [--max-in-flight-ops <N>] [--max-in-flight-bytes <N>] [--max-in-flight-per-conn <N>] [--max-http-in-flight <N>] [--max-active-streams <N>] [--max-active-snapshots <N>] [--query-timeout-ms <N>]\n  membus health (--tcp <ADDR> | --pipe <PIPE_NAME>) [--token <TOKEN>] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]\n  membus checkpoint (--tcp <ADDR> | --pipe <PIPE_NAME>) --dest <RELATIVE_DIR> [--token <TOKEN>] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]\n  membus diag accounting --data-dir <PATH>\n  membus diag inspect --data-dir <PATH>\n  membus diag verify --data-dir <PATH>\n  membus diag restore --backup-dir <DIR> --target-dir <DIR> [--delta <FILE>...]\n  membus --help | -h | help"
+    "Usage:\n  membus serve --data-dir <PATH> [--http-listen <ADDR> [--http-tls-cert <PEM> --http-tls-key <PEM> [--http-tls-client-ca <PEM>]]] [--tcp <ADDR> [--tls-cert <PEM> --tls-key <PEM> [--tls-client-ca <PEM>]]] [--pipe <PIPE_NAME>] [--auth-config <JSON>] [--allow-insecure-non-loopback] [--public-health-probe] [--slot-role <active|shadow|read_only|draining>] [--node-id <ID>] [--checkpoint-root <DIR>] [--cold-blob-root <DIR>] [--os-cache-root <DIR>] [--os-max-iops <N>] [--os-max-inflight <N>] [--os-busy-cutoff-pct <N>] [--mesh-node-id <ID> [--mesh-cluster <PREFIX>] [--mesh-listen <ENDPOINT>] [--mesh-connect <ENDPOINT>]] [--max-in-flight-ops <N>] [--max-in-flight-bytes <N>] [--max-in-flight-per-conn <N>] [--max-http-in-flight <N>] [--max-active-streams <N>] [--max-active-snapshots <N>] [--query-timeout-ms <N>]\n  membus health (--tcp <ADDR> | --pipe <PIPE_NAME>) [--token <TOKEN>] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]\n  membus checkpoint (--tcp <ADDR> | --pipe <PIPE_NAME>) --dest <RELATIVE_DIR> [--token <TOKEN>] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]\n  membus diag accounting --data-dir <PATH>\n  membus diag inspect --data-dir <PATH>\n  membus diag verify --data-dir <PATH>\n  membus diag restore --backup-dir <DIR> --target-dir <DIR> [--delta <FILE>...]\n  membus --help | -h | help"
 }
 
 fn serve_usage_text() -> &'static str {
-    "Usage:\n  membus serve --data-dir <PATH> [--http-listen <ADDR> [--http-tls-cert <PEM> --http-tls-key <PEM> [--http-tls-client-ca <PEM>]]] [--tcp <ADDR> [--tls-cert <PEM> --tls-key <PEM> [--tls-client-ca <PEM>]]] [--pipe <PIPE_NAME>] [--auth-config <JSON>] [--allow-insecure-non-loopback] [--public-health-probe] [--slot-role <active|shadow|read_only|draining>] [--node-id <ID>] [--checkpoint-root <DIR>] [--mesh-node-id <ID> [--mesh-cluster <PREFIX>] [--mesh-listen <ENDPOINT>] [--mesh-connect <ENDPOINT>]] [--max-in-flight-ops <N>] [--max-in-flight-bytes <N>] [--max-in-flight-per-conn <N>] [--max-http-in-flight <N>] [--max-active-streams <N>] [--max-active-snapshots <N>] [--query-timeout-ms <N>]"
+    "Usage:\n  membus serve --data-dir <PATH> [--http-listen <ADDR> [--http-tls-cert <PEM> --http-tls-key <PEM> [--http-tls-client-ca <PEM>]]] [--tcp <ADDR> [--tls-cert <PEM> --tls-key <PEM> [--tls-client-ca <PEM>]]] [--pipe <PIPE_NAME>] [--auth-config <JSON>] [--allow-insecure-non-loopback] [--public-health-probe] [--slot-role <active|shadow|read_only|draining>] [--node-id <ID>] [--checkpoint-root <DIR>] [--cold-blob-root <DIR>] [--os-cache-root <DIR>] [--os-max-iops <N>] [--os-max-inflight <N>] [--os-busy-cutoff-pct <N>] [--mesh-node-id <ID> [--mesh-cluster <PREFIX>] [--mesh-listen <ENDPOINT>] [--mesh-connect <ENDPOINT>]] [--max-in-flight-ops <N>] [--max-in-flight-bytes <N>] [--max-in-flight-per-conn <N>] [--max-http-in-flight <N>] [--max-active-streams <N>] [--max-active-snapshots <N>] [--query-timeout-ms <N>]"
 }
 
 fn health_usage_text() -> &'static str {

@@ -22,6 +22,8 @@ pub use crate::storage::publisher::{NoopPublisher, SignalPublisher};
 /// Core storage engine contract implemented by [`crate::storage::RocksDbStorage`].
 pub trait StorageEngine: Send + Sync {
     fn data_dir(&self) -> Option<&Path>;
+    /// Root for explicit verified historical backups, if configured.
+    fn cold_backup_root(&self) -> Option<&Path> { None }
     fn epoch(&self) -> u64;
     fn latest_seq(&self) -> u64;
     fn log_horizon_seq(&self) -> u64;
@@ -349,6 +351,11 @@ pub trait StorageEngine: Send + Sync {
         sha256: &[u8; 32],
     ) -> Result<Option<Vec<u8>>, MembusError>;
     fn has_cas_blob(&self, namespace: &str, sha256: &[u8; 32]) -> Result<bool, MembusError>;
+
+    /// Explicitly publish a verified replica of a read-mostly CAS blob.
+    fn place_cas_blob(&self, _namespace: &str, _sha256: &[u8; 32]) -> Result<bool, MembusError> {
+        Err(MembusError::InvalidArgument("storage tiers are disabled".into()))
+    }
 
     fn scan_log_after(&self, after_seq: u64, limit: usize) -> Result<LogScanPage, MembusError>;
 

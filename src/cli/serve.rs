@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use super::{require_arg, serve_usage_text, Command, ServeArgs};
+use crate::storage::StorageTierConfig;
 use crate::types::{MembusError, SlotRole};
 
 pub(super) fn parse_serve(args: &[String]) -> Result<Command, MembusError> {
@@ -24,6 +25,11 @@ pub(super) fn parse_serve(args: &[String]) -> Result<Command, MembusError> {
 #[derive(Default)]
 struct ServeOptions {
     data_dir: Option<PathBuf>,
+    cold_blob_root: Option<PathBuf>,
+    os_cache_root: Option<PathBuf>,
+    os_max_iops: Option<u32>,
+    os_max_inflight: Option<usize>,
+    os_busy_cutoff_pct: Option<u32>,
     listeners: ServeListeners,
     auth_config: Option<PathBuf>,
     checkpoint_root: Option<PathBuf>,
@@ -54,6 +60,11 @@ impl ServeOptions {
 
         match flag {
             "--data-dir" => self.data_dir = Some(PathBuf::from(value()?)),
+            "--cold-blob-root" => self.cold_blob_root = Some(PathBuf::from(value()?)),
+            "--os-cache-root" => self.os_cache_root = Some(PathBuf::from(value()?)),
+            "--os-max-iops" => self.os_max_iops = Some(parse_u32(value()?, flag)?),
+            "--os-max-inflight" => self.os_max_inflight = Some(parse_usize(value()?, flag)?),
+            "--os-busy-cutoff-pct" => self.os_busy_cutoff_pct = Some(parse_u32(value()?, flag)?),
             "--tcp" => self.listeners.tcp = Some(parse_address(value()?, flag)?),
             "--pipe" => self.listeners.pipe = Some(value()?.to_owned()),
             "--http-listen" => self.listeners.http = Some(parse_address(value()?, flag)?),
@@ -102,6 +113,19 @@ impl ServeOptions {
             MembusError::InvalidArgument("serve requires --data-dir <PATH>".to_owned())
         })?;
         self.listeners.validate()?;
+        if self.os_cache_root.is_none() && (self.os_max_iops.is_some() || self.os_max_inflight.is_some() || self.os_busy_cutoff_pct.is_some()) {
+            return Err(MembusError::InvalidArgument("OS cache limits require --os-cache-root".into()));
+        }
+        let storage_tiers = if self.cold_blob_root.is_some() || self.os_cache_root.is_some() {
+            let mut tiers = StorageTierConfig::new(data_dir.clone());
+            tiers.cold_blob_root = self.cold_blob_root;
+            tiers.os_cache_root = self.os_cache_root;
+            if let Some(v) = self.os_max_iops { tiers.max_iops = v; }
+            if let Some(v) = self.os_max_inflight { tiers.max_inflight = v; }
+            if let Some(v) = self.os_busy_cutoff_pct { tiers.disk_busy_cutoff_pct = v; }
+            tiers.validate()?;
+            Some(tiers)
+        } else { None };
 
         let ServeListeners {
             tcp,
@@ -112,6 +136,7 @@ impl ServeOptions {
         } = self.listeners;
         Ok(ServeArgs {
             data_dir,
+            storage_tiers,
             tcp,
             pipe,
             http_listen: http,
@@ -214,4 +239,8 @@ fn parse_u64(val: &str, flag: &str) -> Result<u64, MembusError> {
     val.parse::<u64>().map_err(|err| {
         MembusError::InvalidArgument(format!("invalid integer for {flag} ('{val}'): {err}"))
     })
+}
+
+fn parse_u32(val: &str, flag: &str) -> Result<u32, MembusError> {
+    val.parse::<u32>().map_err(|err| MembusError::InvalidArgument(format!("invalid integer for {flag} ('{val}'): {err}")))
 }

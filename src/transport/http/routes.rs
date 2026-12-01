@@ -6,10 +6,10 @@ use axum::Router;
 use crate::types::SearchQuery;
 
 use super::admin::{
-    handle_admin_role_transition, handle_checkpoint, handle_health, handle_namespace_digest,
-    AdminRoleTransitionReq, CheckpointReq, HttpNamespaceDigestReq,
+    handle_admin_role_transition, handle_checkpoint, handle_cold_checkpoint, handle_health,
+    handle_namespace_digest, AdminRoleTransitionReq, CheckpointReq, ColdCheckpointReq, HttpNamespaceDigestReq,
 };
-use super::blobs::{handle_blob_get, handle_blob_head, handle_blob_put};
+use super::blobs::{handle_blob_get, handle_blob_head, handle_blob_place, handle_blob_put};
 use super::catalog::{
     handle_catalog_get, handle_catalog_get_version, handle_catalog_list, handle_catalog_register,
     handle_migration_abort, handle_migration_advance, handle_migration_begin,
@@ -67,6 +67,10 @@ pub(super) fn data_routes() -> Router<HttpState> {
             post(observed!(handle_checkpoint, CheckpointReq)),
         )
         .route(
+            "/v2/checkpoint/cold",
+            post(observed!(handle_cold_checkpoint, ColdCheckpointReq)),
+        )
+        .route(
             "/v2/kv/{ns}/{*key}",
             get(handle_kv_get)
                 .put(observed!(handle_kv_put, HttpKvPutReq))
@@ -108,6 +112,7 @@ pub(super) fn data_routes() -> Router<HttpState> {
             "/v2/blobs/{ns}/{sha256}",
             get(handle_blob_get).head(handle_blob_head),
         )
+        .route("/v2/blobs/{ns}/{sha256}/place-cold", post(handle_blob_place))
         .route(
             "/v2/leases/acquire",
             post(observed!(handle_lease_acquire, LeaseAcquireReq)),
@@ -224,6 +229,7 @@ mod tests {
             row!(AdvanceMigrationReq),
             row!(BeginMigrationReq),
             row!(CheckpointReq),
+            row!(ColdCheckpointReq),
             row!(CommitMigrationReq),
             row!(ContractMigrationReq),
             row!(HttpBfsReq),

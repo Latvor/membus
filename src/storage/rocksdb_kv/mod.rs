@@ -6,6 +6,7 @@ mod opening;
 mod query;
 mod replication;
 pub(crate) mod state;
+mod tier_placement;
 mod tx;
 
 use std::path::Path;
@@ -45,6 +46,26 @@ impl RocksDbStorage {
         config: StorageConfig,
         publisher: Arc<dyn SignalPublisher>,
     ) -> Result<Self, MembusError> {
+        Self::open_inner(path, config, publisher, None)
+    }
+
+    /// Open the unmodified RocksDB hot layout with opt-in immutable replicas.
+    pub fn open_tiered(
+        tiers: crate::storage::StorageTierConfig,
+        config: StorageConfig,
+        publisher: Arc<dyn SignalPublisher>,
+    ) -> Result<Self, MembusError> {
+        let hot = tiers.hot_wal_root.clone();
+        let tiered = crate::storage::tiered_blob::TieredBlobs::new(tiers)?;
+        Self::open_inner(&hot, config, publisher, tiered)
+    }
+
+    fn open_inner(
+        path: &Path,
+        config: StorageConfig,
+        publisher: Arc<dyn SignalPublisher>,
+        tiered_blobs: Option<crate::storage::tiered_blob::TieredBlobs>,
+    ) -> Result<Self, MembusError> {
         let (db, metadata) = opening::open(path, &config)?;
         let key_directory = key_directory::prepare(&db)?;
 
@@ -73,6 +94,7 @@ impl RocksDbStorage {
             sequencer: Arc::new(PublishSequencer::new(metadata.initial_seq, publisher)),
             bg_sync,
             key_directory,
+            tiered_blobs,
         })
     }
 
@@ -85,6 +107,10 @@ impl RocksDbStorage {
 impl StorageEngine for RocksDbStorage {
     fn data_dir(&self) -> Option<&Path> {
         Some(&self.data_dir)
+    }
+
+    fn cold_backup_root(&self) -> Option<&Path> {
+        self.storage_tiers()?.cold_blob_root.as_deref()
     }
 
     fn epoch(&self) -> u64 {
@@ -478,6 +504,10 @@ impl StorageEngine for RocksDbStorage {
 
     fn has_cas_blob(&self, namespace: &str, sha256: &[u8; 32]) -> Result<bool, MembusError> {
         self.has_cas_blob_impl(namespace, sha256)
+    }
+
+    fn place_cas_blob(&self, namespace: &str, sha256: &[u8; 32]) -> Result<bool, MembusError> {
+        RocksDbStorage::place_cas_blob(self, namespace, sha256)
     }
 
     fn scan_log_after(&self, after_seq: u64, limit: usize) -> Result<LogScanPage, MembusError> {

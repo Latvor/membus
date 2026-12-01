@@ -7,13 +7,22 @@ pub mod contract;
 pub mod hlc;
 pub mod mesh_replication;
 mod metadata;
+mod os_cache;
 pub mod parity;
 pub mod publisher;
 pub mod rocksdb_kv;
 pub mod sequencer;
 pub mod snapshot;
 mod snapshot_admission;
+mod tier_config;
+mod tier_routing;
+mod tiered_blob;
 pub mod wal_sync;
+
+pub use os_cache::{OsCacheStats, OS_CACHE_MAX_REQUEST_BYTES};
+pub use tier_config::StorageTierConfig;
+pub use tiered_blob::TierReadStats;
+pub(crate) use tiered_blob::ensure_cold_dirs;
 
 /// Compatibility re-export module preserving `membus::storage::rocksdb_engine::*` paths.
 pub mod rocksdb_engine {

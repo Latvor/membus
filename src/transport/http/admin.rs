@@ -6,10 +6,11 @@ use axum::http::HeaderMap;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
+use crate::backup::create_cold_backup;
 use crate::storage::compute_namespace_parity_digest_with_timeout;
 use crate::transport::helpers::{resolve_checkpoint_path, run_blocking_query};
 use crate::transport::http::state::{
-    authenticate_http, decode_bytes_field, HttpError, HttpState,
+    authenticate_http, decode_bytes_field, parse_role_epoch_header, HttpError, HttpState,
 };
 use crate::types::{
     HealthStatus, MembusError, NamespaceParityDigest, ParityDigestMode, Permission, SlotRole,
@@ -56,6 +57,32 @@ pub(super) async fn handle_checkpoint(
     let seq = tokio::task::spawn_blocking(move || storage.create_checkpoint(&safe_dest))
         .await
         .map_err(|e| MembusError::Storage(format!("checkpoint task failed: {e}")))??;
+    Ok(Json(CheckpointResp { seq }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ColdCheckpointReq {
+    name: String,
+}
+
+impl RequestFields for ColdCheckpointReq {}
+
+pub(super) async fn handle_cold_checkpoint(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<ColdCheckpointReq>,
+) -> Result<Json<CheckpointResp>, HttpError> {
+    let principal = authenticate_http(&state, &headers)?;
+    state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
+    let role_epoch = parse_role_epoch_header(&headers)?;
+    state.ctx.check_client_write_allowed(role_epoch)?;
+    let ctx = state.ctx.clone();
+    let storage = Arc::clone(&ctx.storage);
+    let search = ctx.search.clone();
+    let seq = tokio::task::spawn_blocking(move || {
+        let _fence = ctx.acquire_client_write_fence(role_epoch)?;
+        Ok::<_, MembusError>(create_cold_backup(storage.as_ref(), search.as_deref(), &req.name)?.checkpoint_seq)
+    }).await.map_err(|e| MembusError::Storage(format!("cold checkpoint failed: {e}")))??;
     Ok(Json(CheckpointResp { seq }))
 }
 

@@ -27,7 +27,7 @@ pub use auth::{
     LeaseManager, TokenBinding,
 };
 pub use backup::{
-    create_full_backup, create_full_backup_with_search, export_incremental_delta,
+    create_cold_backup, create_full_backup, create_full_backup_with_search, export_incremental_delta,
     restore_clean_room, verify_backup_dir, verify_delta_bundle, BackupCounts, BackupManifest,
     DeltaBundle, FileChecksum, RestoreReport,
 };
@@ -49,8 +49,8 @@ pub use signals::{
 pub use storage::{
     compute_namespace_parity_digest, compute_namespace_parity_digest_with_timeout,
     compute_namespace_xor_digest, compute_namespace_xor_digest_with_mode, AdmissionConfig,
-    AdmissionGate, MetaCasGuard, NoopPublisher, OwnedSnapshot, RocksDbStorage, SignalPublisher,
-    StorageConfig, StorageEngine,
+    AdmissionGate, MetaCasGuard, NoopPublisher, OsCacheStats, OwnedSnapshot, RocksDbStorage,
+    SignalPublisher, StorageConfig, StorageEngine, StorageTierConfig, TierReadStats, OS_CACHE_MAX_REQUEST_BYTES,
 };
 pub use tiering::{ArchiveReport, ColdStore, FileColdStore, TieringManager, TieringPolicy};
 pub use transport::{

@@ -105,6 +105,29 @@ pub(super) async fn handle_blob_get(
     }
 }
 
+ pub(super) async fn handle_blob_place(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path((ns, sha256_hex)): Path<(String, String)>,
+) -> Result<StatusCode, HttpError> {
+    let principal = authenticate_http(&state, &headers)?;
+    state.ctx.auth.authorize_admin(principal.as_ref(), Some(&ns))?;
+    let role_epoch = parse_role_epoch_header(&headers)?;
+    state.ctx.check_client_write_allowed(role_epoch)?;
+    let digest = parse_sha256_hex(&sha256_hex)?;
+    let ctx = state.ctx.clone();
+    let storage = Arc::clone(&state.ctx.storage);
+    let placed = tokio::task::spawn_blocking(move || {
+        let _fence = ctx.acquire_client_write_fence(role_epoch)?;
+        storage.place_cas_blob(&ns, &digest)
+    }).await.map_err(|e| MembusError::Storage(format!("blob placement failed: {e}")))??;
+    if placed {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(HttpError(MembusError::NotFound("blob not found".to_owned())))
+    }
+}
+
 pub(super) async fn handle_blob_head(
     State(state): State<HttpState>,
     headers: HeaderMap,

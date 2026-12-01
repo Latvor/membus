@@ -97,6 +97,14 @@ impl RocksDbStorage {
         namespace: &str,
         sha256: &[u8; 32],
     ) -> Result<Option<Vec<u8>>, MembusError> {
+        self.get_placed_cas_blob(namespace, sha256)
+    }
+
+    pub(super) fn get_hot_cas_blob(
+        &self,
+        namespace: &str,
+        sha256: &[u8; 32],
+    ) -> Result<Option<Vec<u8>>, MembusError> {
         let key = encode_cas_blob_key(namespace, sha256)?;
         let blob_cf = self.cf(CF_BLOB)?;
         let Some(data) = self.db.get_cf(&blob_cf, &key).map_err(map_rocksdb_err)? else {
