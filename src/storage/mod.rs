@@ -37,7 +37,8 @@ pub use constants::{
     CF_META,
 };
 pub use contract::{
-    MetaCasGuard, NoopPublisher, RawKeyValue, SignalPublisher, StorageConfig, StorageEngine,
+    CasReadSource, MetaCasGuard, NoopPublisher, RawKeyValue, SignalPublisher, StorageConfig,
+    StorageEngine,
 };
 pub use parity::{
     compute_namespace_parity_digest, compute_namespace_parity_digest_with_timeout,

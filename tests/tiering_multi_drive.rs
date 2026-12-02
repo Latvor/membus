@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use membus::storage::contract::CasReadSource;
+use membus::storage::CasReadSource;
 use membus::{
     create_cold_backup, restore_clean_room, verify_backup_dir, Ack, ExpectedVersion, NoopPublisher,
     RocksDbStorage, StorageConfig, StorageEngine, StorageTierConfig,
