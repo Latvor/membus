@@ -227,13 +227,18 @@ MiB). This budget counts the raw endpoint keys, relation label, owner key and
 metadata. The response reports the query scope, both requested limits and
 the actual `posting_bytes`. A wide bucket returns `truncated` and a
 `next_cursor_b64`. Send that cursor as `after_cursor_b64` with the same
-query scope. If a single posting exceeds the budget, increase `max_bytes`
-before retrying.
+query scope. A truncated page always carries at least one posting, so its
+cursor strictly advances. If the next posting alone exceeds the budget, the
+request returns `422 size_budget_too_small` with
+`detail: {"budget": "max_bytes", "required_bytes": N, "max_bytes": M}`
+instead of an empty page. Retry with `max_bytes` of at least `required_bytes`.
 
 The storage epoch and RocksDB sequence identify the page's read cut. A
 continuation from a different scope returns HTTP 400. Any intervening
 storage write can expire the cursor with HTTP 409. Start a new traversal
-after a conflict. Rust callers can hold an `OwnedSnapshot` and use
+after a conflict. A first page is not affected by concurrent writes to other
+keys: the server retries until it brackets an exact cut, and only reports
+`503 busy` if writes never pause. Rust callers can hold an `OwnedSnapshot` and use
 `StorageEngine::query_graph_postings` to read and corroborate across
 multiple pages at the same cut.
 
@@ -265,7 +270,10 @@ the owning record retracts both views.
   may not read are counted in `redacted_views` and omitted.
 - **Budgets.** `limit` caps the postings examined, including redacted ones.
   `max_bytes` (maximum 32 MiB) caps returned endpoint, relation, owner and
-  metadata bytes. A single posting larger than `max_bytes` returns 400.
+  metadata bytes. A truncated page always carries at least one view, so
+  `next_cursor` strictly advances. If the next posting alone is larger than
+  `max_bytes`, the request returns `422 size_budget_too_small` with
+  `detail.required_bytes`, never an empty page with a repeated cursor.
 - **Cut and cursor.** The first page pins an MVCC view for `retain_ms`
   (default 30 s, maximum 300 s, at most 64 pinned views per resident) and reports it as
   `read_cut` (`group`, `generation`, `term`, `index`, `pin`). Each `next_cursor`
@@ -499,8 +507,8 @@ The contract lands in two phases:
 
 Only top-level fields are reported. Nested objects, query strings, and
 WebSocket frames are covered in phase 2. `POST /v2/graph/select`,
-`POST /v2/graph/chain` and `POST /v2/index/graph/batch-neighbors` already
-reject unknown fields. Clients should treat a
+`POST /v2/graph/chain`, `POST /v2/index/graph/batch-neighbors` and
+`POST /v2/record/patch` already reject unknown fields. Clients should treat a
 non-empty `x-membus-unknown-fields` header as a bug in the client.
 
 ## Longitudinal Architecture & Semantic Profiling
@@ -546,7 +554,7 @@ primitive endpoints within its own budget.
 A source can also be `{"kind":"keys","keys_b64":["cmVjb3Jkcy9h"]}` or
 `{"kind":"postings","index_id":"catalog-v1","node_b64":"cm9vdA==","direction":"In","relation_b64":"b3ducw=="}`.
 The server uses a single storage snapshot for enumeration and owning head reads.
-Key batches and posting owners are sorted by raw key. Posting owners are
+Key batches are sorted by raw key. Posting owners follow posting order and are
 deduplicated within a page. An unfiltered exact key read returns an absence
 witness for a missing key. Missing fields are omitted, and explicit JSON nulls are retained. Filtering uses
 JSON equality and considers a missing pointer different from JSON null. Each
@@ -561,7 +569,12 @@ a conflict, so callers must start a fresh read to produce a complete result.
 An optional `cut` from an earlier reply pins these same cut coordinates on a
 fresh read. Use the `scope_sha256` echo to check that pages share the same scope.
 The byte limits cap key/value and posting payload processed and serialized
-witness bytes. A request that cannot prove its page within budget fails.
+witness bytes. A prefix or posting page ends after the last witness that fits
+whole, and its `continuation` resumes strictly after it. If the first entry
+alone does not fit, the request returns `422 size_budget_too_small` with
+`detail: {"budget": "max_proof_bytes" | "max_stored_bytes", "required_bytes",
+"max_bytes"}`, where `required_bytes` is what that entry needs. A key selection
+does not paginate, so it returns the same refusal when its witnesses do not fit.
 
 `POST /v2/graph/chain` takes `capability`, `namespace`, `storage_epoch`,
 `heads`, `mutations`, `fields`, both byte budgets, and optional `ack`.
@@ -582,6 +595,9 @@ receipt with `readback.status: "unverified"`. Retry the identical request
 with the same idempotency key to recover a retained receipt and revalidate the
 current heads. A stale predecessor on a new request conflicts before any
 mutation. As with `/v2/tx`, idempotency history is bounded by resident retention.
+
+Pins are read from one consistent snapshot. Commits to other keys never fail
+a chain; only a changed pinned head does.
 
 ### Graph RPC pressure
 
@@ -609,3 +625,68 @@ keys, value bytes, and KV versions. It checks projected fields, exact stored
 value digests, and the winner's versions against each commit receipt. It reports
 directional body bytes and latency distributions for one chain and the equivalent
 primitive sequence.
+
+## Record patches and recovery reserves
+
+`POST /v2/record/patch` applies JSON-pointer edits (RFC 6901) to one JSON
+record on the server. Use it when many writers keep independent entries in one
+record. Whole-record CAS makes those writers invalidate each other: with `n`
+synchronized writers the last one needs `n` attempts even though no two edits
+overlap. Patches to one key take turns on the server, so a patch never loses a
+race to another patch. In tests, 64 and 65 synchronized writers each commit on
+their first attempt, alongside a disjoint campaign.
+
+```json
+{"namespace": "campaigns", "key_utf8": "campaign/a",
+ "ops": [{"op": "set", "pointer": "/tasks/t65", "value": {"status": "open"},
+          "expect": "absent"},
+         {"op": "remove", "pointer": "/tasks/t12/claimant",
+          "expect": {"equals": "agent-7"}}],
+ "budget": {"max_bytes": 131072, "reserve_bytes": 11495, "admit": true},
+ "dry_run": false, "ack": "Fast"}
+```
+
+- **Ops.** `set` creates or replaces an object member, replaces an array
+  element, or appends with `-`. Its parent must exist. `remove` is a no-op when
+  nothing is stored there. Pointer `""` is the whole record. An absent record
+  starts as `{}`. Up to 256 ops are applied in order. The record must hold JSON
+  without header flags (a cold record is refused). Secondary indexes are kept.
+- **Guards.** `expect` is `"absent"` or `{"equals": <json>}`. All guards are
+  checked against the stored record before any op applies. A failed guard
+  returns `409 pointer_conflict` with
+  `detail: {"pointer", "version", "actual_sha256"}`. Hash the value you sent to
+  see whether the record already holds your own earlier write.
+- **Receipt.** `committed`, `changed` (an unchanged record is not written),
+  `attempts`, `seq`, `epoch`, `version`, `before_bytes` and `after_bytes`
+  (compact JSON serialization). A plain write to the same key between the
+  server's read and commit costs a retry after a fixed 1, 2, 3... ms pause. After
+  8 attempts the patch returns `503 busy`.
+- **Budget.** `max_bytes` bounds the record and `reserve_bytes` is held back for
+  recovery. Ordinary writes (`admit: true`, the default) are admitted up to
+  `max_bytes - reserve_bytes`. Recovery writes (`admit: false`) may spend the
+  reserve up to `max_bytes`. A write that does not grow the record is always
+  admitted. A refused write returns `413 record_budget_refused` and writes
+  nothing. Its `detail` is the budget report (`max_bytes`, `reserve_bytes`,
+  `admission_limit_bytes`, `admit`, `limit_bytes`, `before_bytes`,
+  `after_bytes`, `delta_bytes`, `remaining_admission_bytes`,
+  `remaining_reserve_bytes`, `remaining_total_bytes`, `admitted`). Negative
+  `remaining_*` values are the overshoot.
+- **Preflight.** `dry_run: true` evaluates guards and the budget and returns
+  the same report in `budget` without writing. With no ops it reports the
+  current headroom. Dry runs need read permission; writes need write
+  permission and honor the role fence.
+
+The reserve tests admit 193 equal tasks into one record, refuse the 194th at
+119,578 bytes in both the preflight and the write with identical reports, and
+then show that a recovery write still fits up to `max_bytes`.
+
+### Typed refusals
+
+| Code | Status | `detail` |
+| --- | --- | --- |
+| `size_budget_too_small` | 422 | `budget`, `required_bytes`, `max_bytes` |
+| `record_budget_refused` | 413 | record budget report |
+| `pointer_conflict` | 409 | `pointer`, `version`, `actual_sha256` |
+| `conflict` | 409 | `actual` (current version) |
+
+The binary protocol carries the same errors as wire tags 20 to 22.

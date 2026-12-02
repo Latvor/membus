@@ -118,6 +118,8 @@ pub struct ServerContext {
     pub(crate) unknown_request_fields: Arc<http::UnknownRequestFields>,
     /// Retained MVCC views backing cut-bound continuation cursors.
     pub(crate) cut_pins: Arc<CutPins>,
+    /// Per-key turn-taking for server-side record patches.
+    pub(crate) record_patch_locks: Arc<helpers::KeyStripes>,
 }
 
 impl ServerContext {
@@ -152,6 +154,7 @@ impl ServerContext {
             http_in_flight_sem,
             unknown_request_fields: Arc::default(),
             cut_pins: Arc::new(CutPins::default()),
+            record_patch_locks: Arc::default(),
         }
     }
 

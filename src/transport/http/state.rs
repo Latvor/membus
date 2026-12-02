@@ -102,6 +102,36 @@ pub(super) fn coordinated_commit_response_with_ts(
 struct ErrorBody {
     error: &'static str,
     message: String,
+    /// Structured fields of typed refusals, so callers act without parsing `message`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<serde_json::Value>,
+}
+
+fn error_detail(err: &MembusError) -> Option<serde_json::Value> {
+    match err {
+        MembusError::SizeBudgetTooSmall {
+            budget,
+            required_bytes,
+            max_bytes,
+        } => Some(serde_json::json!({
+            "budget": budget,
+            "required_bytes": required_bytes,
+            "max_bytes": max_bytes,
+        })),
+        MembusError::RecordBudgetRefused(report) => serde_json::to_value(report.as_ref()).ok(),
+        MembusError::PointerConflict {
+            pointer,
+            version,
+            actual_sha256,
+            ..
+        } => Some(serde_json::json!({
+            "pointer": pointer,
+            "version": version,
+            "actual_sha256": actual_sha256,
+        })),
+        MembusError::Conflict { actual, .. } => Some(serde_json::json!({ "actual": actual })),
+        _ => None,
+    }
 }
 
 pub(super) struct HttpError(pub(super) MembusError);
@@ -143,12 +173,20 @@ impl IntoResponse for HttpError {
             MembusError::StaleRoute { .. } => (StatusCode::CONFLICT, "stale_route"),
             MembusError::CutExpired(_) => (StatusCode::GONE, "cut_expired"),
             MembusError::ReadRefused(_) => (StatusCode::SERVICE_UNAVAILABLE, "read_refused"),
+            MembusError::SizeBudgetTooSmall { .. } => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "size_budget_too_small")
+            }
+            MembusError::RecordBudgetRefused(_) => {
+                (StatusCode::PAYLOAD_TOO_LARGE, "record_budget_refused")
+            }
+            MembusError::PointerConflict { .. } => (StatusCode::CONFLICT, "pointer_conflict"),
         };
         (
             status,
             Json(ErrorBody {
                 error: code,
                 message: self.0.to_string(),
+                detail: error_detail(&self.0),
             }),
         )
             .into_response()

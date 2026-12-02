@@ -59,6 +59,9 @@ const ERR_IDEMPOTENCY_CONFLICT: u8 = 16;
 const ERR_STALE_ROUTE: u8 = 17;
 const ERR_CUT_EXPIRED: u8 = 18;
 const ERR_READ_REFUSED: u8 = 19;
+const ERR_SIZE_BUDGET_TOO_SMALL: u8 = 20;
+const ERR_RECORD_BUDGET_REFUSED: u8 = 21;
+const ERR_POINTER_CONFLICT: u8 = 22;
 
 pub fn encode_response(resp: &Response) -> Bytes {
     let mut buf = BytesMut::with_capacity(128);
@@ -515,6 +518,36 @@ fn put_error(buf: &mut BytesMut, err: &MembusError) {
             buf.put_u8(ERR_READ_REFUSED);
             put_str(buf, msg);
         }
+        MembusError::SizeBudgetTooSmall {
+            budget,
+            required_bytes,
+            max_bytes,
+        } => {
+            buf.put_u8(ERR_SIZE_BUDGET_TOO_SMALL);
+            put_str(buf, budget);
+            buf.put_u64(*required_bytes);
+            buf.put_u64(*max_bytes);
+        }
+        MembusError::RecordBudgetRefused(report) => {
+            buf.put_u8(ERR_RECORD_BUDGET_REFUSED);
+            // The report is plain integers and booleans, so encoding cannot fail.
+            let raw = serde_json::to_vec(report.as_ref()).unwrap_or_default();
+            put_bytes(buf, &raw);
+        }
+        MembusError::PointerConflict {
+            namespace,
+            key,
+            pointer,
+            version,
+            actual_sha256,
+        } => {
+            buf.put_u8(ERR_POINTER_CONFLICT);
+            put_str(buf, namespace);
+            put_bytes(buf, key);
+            put_str(buf, pointer);
+            put_opt_u64(buf, *version);
+            put_str(buf, actual_sha256.as_deref().unwrap_or_default());
+        }
     }
 }
 
@@ -565,6 +598,25 @@ fn take_error(cur: &mut &[u8]) -> Result<MembusError, MembusError> {
         }),
         ERR_CUT_EXPIRED => Ok(MembusError::CutExpired(take_string(cur)?)),
         ERR_READ_REFUSED => Ok(MembusError::ReadRefused(take_string(cur)?)),
+        ERR_SIZE_BUDGET_TOO_SMALL => Ok(MembusError::SizeBudgetTooSmall {
+            budget: take_string(cur)?,
+            required_bytes: take_u64(cur)?,
+            max_bytes: take_u64(cur)?,
+        }),
+        ERR_RECORD_BUDGET_REFUSED => {
+            let raw = take_bytes(cur)?;
+            let report = serde_json::from_slice(&raw).map_err(|err| {
+                MembusError::Protocol(format!("invalid record budget report: {err}"))
+            })?;
+            Ok(MembusError::RecordBudgetRefused(Box::new(report)))
+        }
+        ERR_POINTER_CONFLICT => Ok(MembusError::PointerConflict {
+            namespace: take_string(cur)?,
+            key: take_bytes(cur)?,
+            pointer: take_string(cur)?,
+            version: take_opt_u64(cur)?,
+            actual_sha256: Some(take_string(cur)?).filter(|s| !s.is_empty()),
+        }),
         other => Err(MembusError::Protocol(format!(
             "unknown wire error tag: {other}"
         ))),

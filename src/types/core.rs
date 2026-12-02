@@ -335,6 +335,103 @@ pub enum MembusError {
     /// The replica cannot serve the requested read consistency at this time.
     #[error("read refused: {0}")]
     ReadRefused(String),
+
+    /// A page budget cannot hold the next entry, so no page could advance the cursor.
+    /// Retry with `budget` of at least `required_bytes`.
+    #[error("size budget too small: {budget} is {max_bytes} bytes, the next entry needs at least {required_bytes}")]
+    SizeBudgetTooSmall {
+        budget: String,
+        required_bytes: u64,
+        max_bytes: u64,
+    },
+
+    /// A record write would leave less than its declared recovery reserve (or exceed its
+    /// total budget). Nothing was written; the report explains the remaining headroom.
+    #[error(
+        "record budget refused: {} bytes exceed the {} limit of {} bytes",
+        .0.after_bytes,
+        if .0.admit { "admission" } else { "total" },
+        .0.limit_bytes
+    )]
+    RecordBudgetRefused(Box<RecordBudgetReport>),
+
+    /// A guarded JSON pointer edit found a different value at its pointer. Other pointers
+    /// of the record are irrelevant to this outcome.
+    #[error("pointer conflict on {namespace} at '{pointer}' (record version {version:?})")]
+    PointerConflict {
+        namespace: String,
+        key: Vec<u8>,
+        pointer: String,
+        version: Option<u64>,
+        actual_sha256: Option<String>,
+    },
+}
+
+/// Size accounting for one record write admitted against a byte budget that keeps a
+/// recovery reserve.
+///
+/// Ordinary writes (`admit == true`) must leave `reserve_bytes` unused, so they are limited
+/// to `admission_limit_bytes = max_bytes - reserve_bytes`. Recovery writes
+/// (`admit == false`) may spend the reserve up to `max_bytes`. Signed fields are negative
+/// when the candidate is over that limit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordBudgetReport {
+    pub max_bytes: u64,
+    pub reserve_bytes: u64,
+    pub admission_limit_bytes: u64,
+    pub admit: bool,
+    /// Limit applied to this write: the admission limit or `max_bytes`.
+    pub limit_bytes: u64,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub delta_bytes: i64,
+    /// `admission_limit_bytes - after_bytes`: headroom left for ordinary admission.
+    pub remaining_admission_bytes: i64,
+    /// Reserve bytes still unspent after the write.
+    pub remaining_reserve_bytes: u64,
+    /// `max_bytes - after_bytes`.
+    pub remaining_total_bytes: i64,
+    pub admitted: bool,
+}
+
+impl RecordBudgetReport {
+    /// Evaluate a candidate size against `max_bytes` with `reserve_bytes` held back for
+    /// recovery. `reserve_bytes` must not exceed `max_bytes`. A write that does not grow
+    /// the record is admitted even above its limit, so shrinking recovery always fits.
+    pub fn evaluate(
+        max_bytes: u64,
+        reserve_bytes: u64,
+        admit: bool,
+        before_bytes: u64,
+        after_bytes: u64,
+    ) -> Self {
+        let admission_limit_bytes = max_bytes.saturating_sub(reserve_bytes);
+        let limit_bytes = if admit {
+            admission_limit_bytes
+        } else {
+            max_bytes
+        };
+        let signed = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        Self {
+            max_bytes,
+            reserve_bytes,
+            admission_limit_bytes,
+            admit,
+            limit_bytes,
+            before_bytes,
+            after_bytes,
+            delta_bytes: signed(after_bytes) - signed(before_bytes),
+            remaining_admission_bytes: signed(admission_limit_bytes) - signed(after_bytes),
+            remaining_reserve_bytes: if after_bytes <= admission_limit_bytes {
+                reserve_bytes
+            } else {
+                max_bytes.saturating_sub(after_bytes)
+            },
+            remaining_total_bytes: signed(max_bytes) - signed(after_bytes),
+            // A write that does not grow the record never makes headroom worse.
+            admitted: after_bytes <= limit_bytes || after_bytes <= before_bytes,
+        }
+    }
 }
 
 impl From<std::io::Error> for MembusError {

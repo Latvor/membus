@@ -37,12 +37,12 @@ use super::request_fields::observe;
 use super::signals::handle_signals_sse;
 use super::ws::handle_ws_upgrade;
 use super::HttpState;
-use super::{graph_batch, graph_chain, graph_select};
+use super::{graph_batch, graph_chain, graph_select, record_patch};
 
 use super::transaction::{handle_tx, HttpTxReq};
 
 /// Report unknown top-level JSON fields of `$req` bodies sent to `$handler` (strict request
-/// contract, phase 1). graph/select and graph/chain already reject unknown fields.
+/// contract, phase 1). graph/select, graph/chain and record/patch already reject unknown fields.
 macro_rules! observed {
     ($handler:expr, $req:ty) => {
         $handler.layer(from_fn(observe::<$req>))
@@ -77,6 +77,7 @@ pub(super) fn data_routes() -> Router<HttpState> {
                 .delete(observed!(handle_kv_delete, HttpKvDeleteReq)),
         )
         .route("/v2/tx", post(observed!(handle_tx, HttpTxReq)))
+        .route("/v2/record/patch", post(record_patch::handle_record_patch))
         .route(
             "/v2/graph/capabilities",
             get(graph_select::handle_graph_capabilities),

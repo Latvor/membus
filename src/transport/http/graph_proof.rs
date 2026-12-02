@@ -18,6 +18,18 @@ pub(super) const MAX_FIELDS: usize = 16;
 pub(super) const MAX_STORED_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PROOF_BYTES: usize = 1024 * 1024;
 
+/// Budget names reported by `size_budget_too_small` refusals.
+pub(super) const STORED_BUDGET: &str = "max_stored_bytes";
+pub(super) const PROOF_BUDGET: &str = "max_proof_bytes";
+
+fn too_small(budget: &str, required: usize, max: usize) -> MembusError {
+    MembusError::SizeBudgetTooSmall {
+        budget: budget.to_owned(),
+        required_bytes: required as u64,
+        max_bytes: max as u64,
+    }
+}
+
 pub(super) fn invalid(message: &str) -> MembusError {
     MembusError::InvalidArgument(message.to_owned())
 }
@@ -65,14 +77,38 @@ pub(super) struct GraphSnapshot {
     pub(super) cut: Cut,
 }
 
-pub(super) fn snapshot(storage: &dyn StorageEngine) -> Result<GraphSnapshot, MembusError> {
-    let rocksdb_seq = storage.rocksdb_latest_sequence();
-    let snapshot = storage.open_snapshot()?;
-    if rocksdb_seq != storage.rocksdb_latest_sequence() {
-        return Err(MembusError::TxConflict(
-            "graph snapshot advanced".to_owned(),
-        ));
+/// Attempts to bracket a snapshot between two equal RocksDB sequence reads.
+const EXACT_CUT_ATTEMPTS: usize = 256;
+
+/// Open a snapshot whose RocksDB sequence is known exactly.
+///
+/// A commit to any key between the two sequence reads makes the bracket inexact. That says
+/// nothing about the caller's keys, so it is retried here instead of being reported as a
+/// conflict. Only sustained failure to bracket is reported, as a retryable `busy`.
+pub(super) fn exact_snapshot(
+    storage: &dyn StorageEngine,
+) -> Result<(OwnedSnapshot, u64), MembusError> {
+    for attempt in 0..EXACT_CUT_ATTEMPTS {
+        let rocksdb_seq = storage.rocksdb_latest_sequence();
+        let snapshot = storage.open_snapshot()?;
+        if rocksdb_seq == storage.rocksdb_latest_sequence() {
+            return Ok((snapshot, rocksdb_seq));
+        }
+        drop(snapshot);
+        if attempt % 16 == 15 {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        } else {
+            std::thread::yield_now();
+        }
     }
+    Err(MembusError::Busy {
+        retry_after_ms: 1,
+        reason: "writes kept advancing while an exact read cut was taken".to_owned(),
+    })
+}
+
+pub(super) fn snapshot(storage: &dyn StorageEngine) -> Result<GraphSnapshot, MembusError> {
+    let (snapshot, rocksdb_seq) = exact_snapshot(storage)?;
     let cut = Cut {
         storage_epoch: storage.epoch(),
         rocksdb_seq,
@@ -195,25 +231,39 @@ impl ProofBudget {
         Ok(())
     }
 
+    /// An unlimited budget, used to measure what one entry needs.
+    pub(super) fn unbounded() -> Self {
+        Self::new(usize::MAX, usize::MAX)
+    }
+
     pub(super) fn store(&mut self, bytes: usize) -> Result<(), MembusError> {
-        self.cost.stored_bytes += bytes;
+        self.cost.stored_bytes = self.cost.stored_bytes.saturating_add(bytes);
         if self.cost.stored_bytes > self.max_stored_bytes {
-            return Err(invalid("graph stored byte budget exceeded"));
+            return Err(too_small(
+                STORED_BUDGET,
+                self.cost.stored_bytes,
+                self.max_stored_bytes,
+            ));
         }
         Ok(())
     }
 
     fn decode(&mut self, bytes: usize) -> Result<(), MembusError> {
-        self.cost.decoded_bytes += bytes;
+        self.cost.decoded_bytes = self.cost.decoded_bytes.saturating_add(bytes);
         if self.cost.decoded_bytes > self.max_stored_bytes {
-            return Err(invalid("graph decoded byte budget exceeded"));
+            return Err(too_small(
+                STORED_BUDGET,
+                self.cost.decoded_bytes,
+                self.max_stored_bytes,
+            ));
         }
         Ok(())
     }
 
     fn check_proof(&self, bytes: usize) -> Result<(), MembusError> {
-        if self.cost.proof_bytes + bytes > self.max_proof_bytes {
-            return Err(invalid("graph proof byte budget exceeded"));
+        let needed = self.cost.proof_bytes.saturating_add(bytes);
+        if needed > self.max_proof_bytes {
+            return Err(too_small(PROOF_BUDGET, needed, self.max_proof_bytes));
         }
         Ok(())
     }

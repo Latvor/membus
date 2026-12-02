@@ -8,6 +8,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::graph_proof::exact_snapshot;
 use super::pressure::{Meter, Mode, ReadCost};
 
 use crate::index::{
@@ -263,15 +264,9 @@ pub(super) async fn handle_graph_postings(
             })?;
             let scope_digest = Sha256::digest(scope_bytes);
             let storage_epoch = storage.epoch();
-            let rocksdb_seq = storage.rocksdb_latest_sequence();
-            let snap = storage.open_snapshot()?;
             // The published log sequence is a lower bound. Bracket snapshot creation with
             // RocksDB's own sequence to establish an exact read cut for stateless continuation.
-            if storage.rocksdb_latest_sequence() != rocksdb_seq {
-                return Err(MembusError::TxConflict(
-                    "graph posting snapshot advanced".to_owned(),
-                ));
-            }
+            let (snap, rocksdb_seq) = exact_snapshot(storage.as_ref())?;
             let mut cursor_prefix = Vec::with_capacity(scope_digest.len() + 16);
             cursor_prefix.extend_from_slice(&scope_digest);
             cursor_prefix.extend_from_slice(&storage_epoch.to_be_bytes());

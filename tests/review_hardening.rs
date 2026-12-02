@@ -187,7 +187,12 @@ async fn graph_posting_pages_carry_scope_budget_and_guarded_head_evidence() {
     }
     let mut too_small = request.clone();
     too_small["max_bytes"] = json!(29);
-    assert_eq!(post(path, too_small).await.0, StatusCode::BAD_REQUEST);
+    let (status, _, body) = post(path, too_small).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let refusal: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(refusal["error"], "size_budget_too_small");
+    assert_eq!(refusal["detail"]["max_bytes"], 29);
+    assert!(refusal["detail"]["required_bytes"].as_u64().unwrap() > 29);
 
     let head = storage.get("catalog", b"head-a").unwrap().unwrap();
     let updated = put(b"head-a", b"fresh", 1, b"changed");

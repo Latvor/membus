@@ -9,6 +9,7 @@ mod index_search;
 mod kv;
 mod leases;
 mod pressure;
+mod record_patch;
 mod replication;
 mod request_fields;
 mod routes;

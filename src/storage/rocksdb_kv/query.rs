@@ -547,9 +547,11 @@ impl RocksDbStorage {
                     first.len() + rel_label.len() + second.len() + owner_key.len() + raw_v.len();
                 if bytes > max_bytes - posting_bytes {
                     if postings.is_empty() {
-                        return Err(MembusError::InvalidArgument(format!(
-                            "graph posting requires {bytes} bytes, max_bytes is {max_bytes}"
-                        )));
+                        return Err(MembusError::SizeBudgetTooSmall {
+                            budget: "max_bytes".to_owned(),
+                            required_bytes: bytes as u64,
+                            max_bytes: max_bytes as u64,
+                        });
                     }
                     truncated = true;
                     break 'dir_loop;

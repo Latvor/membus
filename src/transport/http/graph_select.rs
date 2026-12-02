@@ -9,12 +9,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::index::{GraphPostingQueryOptions, NeighborQueryOptions};
 use crate::transport::helpers::run_blocking_query;
-use crate::types::{GraphDirection, MembusError, Permission, ScanOptions, StoredRecord};
+use crate::types::{
+    GraphDirection, GraphPosting, MembusError, Permission, ScanOptions, StoredRecord,
+};
 
 use super::graph_proof::{
     bound, digest, encode, invalid, key, require_capability, snapshot, Cut, GraphSnapshot,
     Projection, Proof, ProofBudget, CAPABILITY, MAX_FIELDS, MAX_HEADS, MAX_PROOF_BYTES,
-    MAX_STORED_BYTES, SHAPE,
+    MAX_STORED_BYTES, PROOF_BUDGET, SHAPE, STORED_BUDGET,
 };
 use super::pressure::{Meter, Mode};
 use super::state::{authenticate_http, HttpError, HttpState};
@@ -202,6 +204,50 @@ fn decode_cursor(token: &str) -> Result<Cursor, MembusError> {
     serde_json::from_slice(&raw).map_err(|_| invalid("invalid graph continuation"))
 }
 
+/// Whether one entry fit the rest of the page budget.
+enum Fit {
+    Taken,
+    Full(MembusError),
+}
+
+/// Run `charge`. On a size refusal, restore the budget and proofs and report the page full.
+fn try_fit(
+    budget: &mut ProofBudget,
+    proofs: &mut Vec<Proof>,
+    charge: impl FnOnce(&mut ProofBudget, &mut Vec<Proof>) -> Result<(), MembusError>,
+) -> Result<Fit, MembusError> {
+    let saved = budget.cost;
+    let len = proofs.len();
+    match charge(budget, proofs) {
+        Ok(()) => Ok(Fit::Taken),
+        Err(err @ MembusError::SizeBudgetTooSmall { .. }) => {
+            budget.cost = saved;
+            proofs.truncate(len);
+            Ok(Fit::Full(err))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// A truncated page must resume strictly after the position it started from.
+fn advances(after: Option<&[u8]>, next: Option<&[u8]>) -> bool {
+    match (after, next) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(after), Some(next)) => next > after,
+    }
+}
+
+/// Stored bytes of one posting, counted as the storage page counts them.
+fn posting_bytes(posting: &GraphPosting) -> usize {
+    let edge = &posting.edge;
+    edge.src_id.len()
+        + edge.rel_label.len()
+        + edge.dst_id.len()
+        + posting.owner_key.len()
+        + edge.meta.len()
+}
+
 struct Candidates {
     records: Vec<Proof>,
     after: Option<Vec<u8>>,
@@ -282,15 +328,31 @@ impl ReadPage<'_> {
                     self.namespace,
                     &prefix,
                     &ScanOptions {
-                        after_key: after,
+                        after_key: after.clone(),
                         limit: self.limit,
                         max_bytes: self.max_stored_bytes,
                     },
                 )?;
-                for record in page.records {
-                    self.project(&record.key, Some(&record), budget, &mut proofs)?;
+                let mut taken = 0;
+                let mut full = None;
+                for record in &page.records {
+                    match self.try_project(0, &record.key, Some(record), budget, &mut proofs)? {
+                        Fit::Taken => taken += 1,
+                        Fit::Full(err) => {
+                            full = Some(err);
+                            break;
+                        }
+                    }
                 }
-                (page.next_cursor, page.truncated)
+                match full {
+                    None => (page.next_cursor, page.truncated),
+                    Some(err) if taken == 0 => {
+                        let first = &page.records[0];
+                        return Err(self.refusal(err, 0, &first.key, Some(first)));
+                    }
+                    // Resume after the last record this page carried.
+                    Some(_) => (Some(page.records[taken - 1].key.clone()), true),
+                }
             }
             Source::Postings {
                 index_id,
@@ -298,36 +360,152 @@ impl ReadPage<'_> {
                 direction,
                 relation,
             } => {
-                let page = storage.query_graph_postings(
-                    &snap.inner,
-                    self.namespace,
-                    &index_id,
-                    &node,
-                    &GraphPostingQueryOptions {
-                        neighbors: NeighborQueryOptions {
-                            direction,
-                            rel_filter: Some(relation),
-                            after_cursor: after,
-                            limit: self.limit,
-                        },
-                        max_bytes: self.max_stored_bytes,
-                    },
-                )?;
-                budget.store(page.posting_bytes)?;
-                let owners = page
-                    .postings
-                    .into_iter()
-                    .map(|p| p.owner_key)
-                    .collect::<BTreeSet<_>>();
-                self.project_keys(snap, owners, budget, &mut proofs, true)?;
-                (page.next_cursor, page.truncated)
+                let query = |after: Option<Vec<u8>>, limit: usize| {
+                    storage
+                        .query_graph_postings(
+                            &snap.inner,
+                            self.namespace,
+                            &index_id,
+                            &node,
+                            &GraphPostingQueryOptions {
+                                neighbors: NeighborQueryOptions {
+                                    direction,
+                                    rel_filter: Some(relation.clone()),
+                                    after_cursor: after,
+                                    limit,
+                                },
+                                max_bytes: self.max_stored_bytes,
+                            },
+                        )
+                        .map_err(|err| match err {
+                            // Postings are charged to this request's stored-byte budget.
+                            MembusError::SizeBudgetTooSmall {
+                                required_bytes,
+                                max_bytes,
+                                ..
+                            } => MembusError::SizeBudgetTooSmall {
+                                budget: STORED_BUDGET.to_owned(),
+                                required_bytes,
+                                max_bytes,
+                            },
+                            other => other,
+                        })
+                };
+                let page = query(after.clone(), self.limit)?;
+                // Owners are projected in posting order, each once, and each posting is
+                // charged as it is consumed, so a page can end after any posting.
+                let mut seen = BTreeSet::new();
+                let mut consumed = 0;
+                let mut full = None;
+                for posting in &page.postings {
+                    let bytes = posting_bytes(posting);
+                    let owner = &posting.owner_key;
+                    let record = if seen.contains(owner) {
+                        None
+                    } else {
+                        let record = storage.get_in_snapshot(&snap.inner, self.namespace, owner)?;
+                        if record.is_none() {
+                            return Err(MembusError::Corruption(
+                                "graph posting owner is absent".to_owned(),
+                            ));
+                        }
+                        record
+                    };
+                    let fit = match &record {
+                        Some(record) => {
+                            self.try_project(bytes, owner, Some(record), budget, &mut proofs)?
+                        }
+                        None => try_fit(budget, &mut proofs, |budget, _| budget.store(bytes))?,
+                    };
+                    match fit {
+                        Fit::Taken => {
+                            seen.insert(owner.clone());
+                            consumed += 1;
+                        }
+                        Fit::Full(err) => {
+                            full = Some((err, bytes, record));
+                            break;
+                        }
+                    }
+                }
+                match full {
+                    None => (page.next_cursor, page.truncated),
+                    Some((err, bytes, record)) if consumed == 0 => {
+                        let owner = &page.postings[0].owner_key;
+                        return Err(self.refusal(err, bytes, owner, record.as_ref()));
+                    }
+                    Some(_) => {
+                        // The same snapshot yields the same postings, so this re-read ends
+                        // exactly after the last posting the page consumed.
+                        let carried = query(after.clone(), consumed)?;
+                        (carried.next_cursor, true)
+                    }
+                }
             }
         };
+        if truncated && !advances(after.as_deref(), next.as_deref()) {
+            return Err(MembusError::Corruption(
+                "graph selection page did not advance its continuation".to_owned(),
+            ));
+        }
         Ok(Candidates {
             records: proofs,
             after: next,
             truncated,
         })
+    }
+
+    /// Charge `pre_stored` bytes, then read and project one record. The budget is left
+    /// unchanged when the entry does not fit.
+    fn try_project(
+        &self,
+        pre_stored: usize,
+        key: &[u8],
+        record: Option<&StoredRecord>,
+        budget: &mut ProofBudget,
+        proofs: &mut Vec<Proof>,
+    ) -> Result<Fit, MembusError> {
+        try_fit(budget, proofs, |budget, proofs| {
+            budget.store(pre_stored)?;
+            self.project(key, record, budget, proofs)
+        })
+    }
+
+    /// The refusal for a first entry that cannot fit, carrying exactly what it needs.
+    fn refusal(
+        &self,
+        err: MembusError,
+        pre_stored: usize,
+        key: &[u8],
+        record: Option<&StoredRecord>,
+    ) -> MembusError {
+        let MembusError::SizeBudgetTooSmall {
+            budget: name,
+            max_bytes,
+            ..
+        } = &err
+        else {
+            return err;
+        };
+        let mut probe = ProofBudget::unbounded();
+        let mut sink = Vec::new();
+        if !matches!(
+            self.try_project(pre_stored, key, record, &mut probe, &mut sink),
+            Ok(Fit::Taken)
+        ) {
+            return err;
+        }
+        let cost = probe.cost;
+        let required = if name == PROOF_BUDGET {
+            cost.proof_bytes
+        } else {
+            cost.stored_bytes.max(cost.decoded_bytes)
+        };
+        MembusError::SizeBudgetTooSmall {
+            budget: name.clone(),
+            required_bytes: required as u64,
+            max_bytes: *max_bytes,
+        }
     }
 
     fn project_keys(

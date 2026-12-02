@@ -173,9 +173,11 @@ impl Plan {
         budget: &mut ProofBudget,
     ) -> Result<bool, MembusError> {
         let storage = &state.ctx.storage;
-        let snap = snapshot(storage.as_ref())?;
+        // Pins compare versions and digests of their own keys. They need one consistent view,
+        // not an exact cut, so commits to other keys cannot fail them.
+        let snap = storage.open_snapshot()?;
         for (key, (expected, digest_expected)) in &self.pins {
-            let record = storage.get_in_snapshot(&snap.inner, &self.request.namespace, key)?;
+            let record = storage.get_in_snapshot(&snap, &self.request.namespace, key)?;
             budget.read(record.as_ref())?;
             let matches = match (expected, record.as_ref(), digest_expected) {
                 (ExpectedVersion::Absent, None, _) => true,

@@ -85,10 +85,13 @@ impl PageBuilder {
             let bytes = first.len() + rel_label.len() + second.len() + owner_key.len() + meta.len();
             if bytes > self.max_bytes - self.posting_bytes {
                 if self.views.is_empty() {
-                    return Err(MembusError::InvalidArgument(format!(
-                        "graph posting requires {bytes} bytes, max_bytes is {}",
-                        self.max_bytes
-                    )));
+                    // Returning an empty page here would hand back a cursor that cannot
+                    // advance past this posting, so refuse with the size that would.
+                    return Err(MembusError::SizeBudgetTooSmall {
+                        budget: "max_bytes".to_owned(),
+                        required_bytes: bytes as u64,
+                        max_bytes: self.max_bytes as u64,
+                    });
                 }
                 self.truncated = true;
                 return Ok(Step::Stop);
@@ -138,6 +141,22 @@ impl PageBuilder {
         });
         self.by_identity.insert(identity, idx);
         idx
+    }
+}
+
+/// A truncated page must hand back a cursor strictly past the one it resumed from.
+fn ensure_progress(after: Option<&[u8]>, next: Option<&[u8]>) -> Result<(), MembusError> {
+    let advanced = match (after, next) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(after), Some(next)) => decode_batch_cursor(next)? > decode_batch_cursor(after)?,
+    };
+    if advanced {
+        Ok(())
+    } else {
+        Err(MembusError::Corruption(
+            "batch neighbor page did not advance its cursor".to_owned(),
+        ))
     }
 }
 
@@ -244,6 +263,9 @@ impl RocksDbStorage {
                     break 'nodes;
                 }
             }
+        }
+        if page.truncated {
+            ensure_progress(options.after_cursor.as_deref(), page.last_cursor.as_deref())?;
         }
         self.mark_indexed_views(snapshot, namespace, index_id, &mut page.edges)?;
 

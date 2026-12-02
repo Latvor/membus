@@ -268,7 +268,14 @@ fn page_budgets_and_cursors_cover_every_view_once() {
             &|_| true,
         )
         .expect_err("single posting exceeds max_bytes");
-    assert!(matches!(err, MembusError::InvalidArgument(_)));
+    assert!(
+        matches!(
+            err,
+            MembusError::SizeBudgetTooSmall { ref budget, required_bytes, max_bytes: 4 }
+                if budget == "max_bytes" && required_bytes > 4
+        ),
+        "{err:?}"
+    );
 }
 
 #[test]

@@ -5,6 +5,39 @@ use std::time::Duration;
 
 use crate::types::MembusError;
 
+/// Number of mutexes serializing read-modify-write record patches by key.
+const RECORD_PATCH_STRIPES: usize = 1024;
+
+/// Striped per-key mutexes for server-side read-modify-write of one record.
+///
+/// Patches to one key take turns instead of racing a CAS, so none of them loses a round
+/// to another patch. Keys sharing a stripe only wait for each other; they never conflict.
+pub(crate) struct KeyStripes {
+    stripes: Vec<parking_lot::Mutex<()>>,
+}
+
+impl Default for KeyStripes {
+    fn default() -> Self {
+        Self {
+            stripes: (0..RECORD_PATCH_STRIPES)
+                .map(|_| parking_lot::Mutex::new(()))
+                .collect(),
+        }
+    }
+}
+
+impl KeyStripes {
+    pub(crate) fn lock(&self, namespace: &str, key: &[u8]) -> parking_lot::MutexGuard<'_, ()> {
+        // FNV-1a over the namespace, a separator, and the key.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in namespace.as_bytes().iter().chain(&[0u8]).chain(key) {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.stripes[(h % self.stripes.len() as u64) as usize].lock()
+    }
+}
+
 /// RAII guard tracking one active transport connection (binary, WS, or SSE).
 pub(crate) struct ConnectionGuard {
     counter: Arc<AtomicUsize>,
