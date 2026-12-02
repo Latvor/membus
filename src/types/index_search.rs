@@ -116,6 +116,59 @@ pub struct GraphPostingPage {
     pub posting_bytes: usize,
 }
 
+/// One logical directed edge `src_id -[rel_label]-> dst_id` emitted by `owner_key`.
+///
+/// The edge is indexed twice: an `Out` view keyed at `src_id` and an `In` view keyed at
+/// `dst_id`. `out_indexed` / `in_indexed` report whether each view exists at the read cut.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogicalEdge {
+    pub src_id: Vec<u8>,
+    pub rel_label: Vec<u8>,
+    pub dst_id: Vec<u8>,
+    pub owner_key: Vec<u8>,
+    pub meta: Vec<u8>,
+    pub out_indexed: bool,
+    pub in_indexed: bool,
+}
+
+impl LogicalEdge {
+    /// Identity of the logical edge independent of the view it was reached through.
+    pub fn identity(&self) -> (&[u8], &[u8], &[u8], &[u8]) {
+        (&self.src_id, &self.rel_label, &self.dst_id, &self.owner_key)
+    }
+}
+
+/// One traversal of a [`LogicalEdge`] from a frontier node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraversalView {
+    pub frontier_id: Vec<u8>,
+    /// `Out` when the frontier node is the source, `In` when it is the destination.
+    pub direction: GraphDirection,
+    pub neighbor_id: Vec<u8>,
+    /// Index into the page's `edges`.
+    pub edge: usize,
+    /// Storage continuation position of this view. Not part of the wire format.
+    #[serde(skip)]
+    pub position: Vec<u8>,
+}
+
+/// A budgeted page of one-hop expansions for a deduplicated frontier at one read cut.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchNeighborPage {
+    /// Unique frontier IDs, sorted, that this page expanded.
+    pub frontier: Vec<Vec<u8>>,
+    pub duplicate_frontier: usize,
+    /// Logical edges referenced by `views`, each listed once.
+    pub edges: Vec<LogicalEdge>,
+    pub views: Vec<TraversalView>,
+    /// Postings skipped because the caller may not read their owning record.
+    pub redacted_views: usize,
+    pub next_cursor: Option<Vec<u8>>,
+    pub truncated: bool,
+    pub snapshot_seq: u64,
+    pub posting_bytes: usize,
+}
+
 /// Bounded multi-hop BFS traversal result executed strictly inside `idx_edge`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BfsResult {

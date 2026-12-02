@@ -1,5 +1,6 @@
 pub mod admission;
 mod admission_config;
+pub mod cluster;
 pub mod codec;
 mod config;
 pub mod constants;

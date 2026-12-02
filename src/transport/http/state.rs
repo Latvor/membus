@@ -140,6 +140,9 @@ impl IntoResponse for HttpError {
             MembusError::Storage(_) => (StatusCode::INTERNAL_SERVER_ERROR, "storage"),
             MembusError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "io"),
             MembusError::Closed => (StatusCode::SERVICE_UNAVAILABLE, "closed"),
+            MembusError::StaleRoute { .. } => (StatusCode::CONFLICT, "stale_route"),
+            MembusError::CutExpired(_) => (StatusCode::GONE, "cut_expired"),
+            MembusError::ReadRefused(_) => (StatusCode::SERVICE_UNAVAILABLE, "read_refused"),
         };
         (
             status,

@@ -237,6 +237,98 @@ after a conflict. Rust callers can hold an `OwnedSnapshot` and use
 `StorageEngine::query_graph_postings` to read and corroborate across
 multiple pages at the same cut.
 
+## Batch neighbors at a retained cut
+
+`POST /v2/index/graph/batch-neighbors` expands a whole frontier in one call.
+Every directed edge is indexed twice: an `Out` view keyed at its source and an
+`In` view keyed at its destination. The response lists each logical edge once
+in `edges` (`src_id`, `rel_label`, `dst_id`, `owner_key`, `meta`) with
+`out_indexed` and `in_indexed` confirming both views exist at the read cut.
+`views` holds one entry per traversal (`frontier_id`, `direction`,
+`neighbor_id`, and `edge`, an index into `edges`). An edge reached from both
+endpoints appears in `views` twice and in `edges` once. Deleting or rewriting
+the owning record retracts both views.
+
+```json
+{"namespace": "graph", "index_id": "links",
+ "frontier": [{"utf8": "a"}, {"b64": "Yg=="}],
+ "direction": "Both", "limit": 256, "max_bytes": 1048576,
+ "retain_ms": 30000, "min_position": {"generation": 123, "index": 456}}
+```
+
+- **Frontier.** IDs are deduplicated (`duplicate_frontier`) and visited in
+  byte order, at most 4096 per request. `direction` defaults to `Both`. Per node,
+  `Out` views precede `In` views. `rel_filter_utf8` / `rel_filter_b64` narrow
+  the relation.
+- **Authorization.** Frontier IDs the caller may not read are returned in
+  `denied_frontier` and never expanded. Postings whose owning record the caller
+  may not read are counted in `redacted_views` and omitted.
+- **Budgets.** `limit` caps the postings examined, including redacted ones.
+  `max_bytes` (maximum 32 MiB) caps returned endpoint, relation, owner and
+  metadata bytes. A single posting larger than `max_bytes` returns 400.
+- **Cut and cursor.** The first page pins an MVCC view for `retain_ms`
+  (default 30 s, maximum 300 s, at most 64 pinned views per resident) and reports it as
+  `read_cut` (`group`, `generation`, `term`, `index`, `pin`). Each `next_cursor`
+  is bound to the request scope and that view, so later pages read the same
+  cut even while writes continue. The final page releases the view. A
+  continuation with a different scope returns 400. A cursor whose view was
+  released or expired returns `410 cut_expired`. Start again without a cursor.
+- **Session minimum.** `min_position` refuses the read with
+  `503 read_refused` when the serving lineage (`generation`) differs or the cut
+  `index` is below the session's last observed index.
+- **Strict body.** Unknown fields return 422.
+
+Rust callers use `StorageEngine::batch_neighbors` with their own
+`OwnedSnapshot` and an owner-visibility predicate.
+
+## Partition routing, read cuts and stable cursors
+
+These library contracts in `membus::types` and `membus::storage::cluster` are
+tenant-agnostic: a tenant is an opaque string chosen by the embedder.
+
+- **Routing contract** (`PartitionMap`, `ROUTING_CONTRACT_VERSION`). An
+  immutable, versioned map stamped with a `map_epoch` assigns each
+  `(tenant, namespace)` scope a `NamespaceLayout`. `AffinityRule::Delimited`
+  routes a key by its affinity family (the prefix through the N-th delimiter),
+  so a record body, guard keys, index postings, idempotency entries and lease
+  subject stay in one group. `Placement::Ordered` splits a scope into
+  contiguous ranges whose starts must be family boundaries. `Placement::Hashed`
+  spreads independent families of a very large scope. `plan_prefix` prunes a
+  prefix to the groups and key ranges that can hold it, including the empty
+  prefix and `0xff` tails. `check_epoch` returns `StaleRoute` for a mismatched
+  epoch. Maps round-trip through JSON and reject unknown versions and fields.
+- **Stable prefix cursor** (`scan_prefix_page`, `PrefixCursor`). One page pins
+  a view per relevant group, issues one call per group, and k-way merges keys in
+  lexical order. The merge never emits a key past a group that still has unread
+  keys. The cursor binds the scope, prefix, `ReadCut` (map epoch plus one
+  position per group), last emitted key and retention deadline. After a split
+  or merge, a resume still reads from the groups that owned the range at the
+  cursor's epoch, so no key is missed or repeated. A retired epoch or released
+  view returns `CutExpired`. `contacted_groups` reports the groups called for
+  each page.
+- **Read cuts** (`ReplicaState`, `ReadBarrier`, `StalenessToken`). A position
+  carries group, generation, term and index, because a scalar sequence cannot
+  order independent shards. Linearizable reads need a leader that has
+  committed in its current term and a majority ReadIndex round
+  (`ReadIndexRound::confirm`). An ack from a newer term deposes the leader.
+  Any replica serves the barrier once `applied_index >= read_index`. The lease
+  fast path runs only while clock uncertainty and drift stay inside a
+  `LeaseContract`. Otherwise it falls back to ReadIndex. A `StalenessToken` is a
+  separate type carrying lineage, minimum index, staleness bound and issuer
+  uncertainty. A follower refuses it if the lineage differs, if it is behind
+  the session minimum, or if its closed time is too old. `read_cut_at_timestamp`
+  takes a cross-shard cut only after every shard has closed the timestamp, which
+  prevents fractured reads.
+- **Frontier expansion** (`expand_frontier`, `expand_two_hops`). Frontier IDs
+  are deduplicated, filtered by the caller's predicate, and grouped by owning
+  group. Each distinct group gets one `batch_neighbors` call at the cut, and the
+  results merge with one deterministic budget and cursor. Expanding 64
+  neighbors spread over eight groups takes 9 group calls, including the first
+  hop, instead of 65.
+
+`LocalGroups` implements the group traits over in-process `StorageEngine`
+instances, so these executors can run against real storage.
+
 ## Durability Semantics
 
 - `Ack::Fast` commits with `WriteOptions::set_sync(false)`: updates land
@@ -406,8 +498,9 @@ The contract lands in two phases:
    `unknown_request_fields_total` stays at zero across one day of fleet traffic.
 
 Only top-level fields are reported. Nested objects, query strings, and
-WebSocket frames are covered in phase 2. `POST /v2/graph/select` and
-`POST /v2/graph/chain` already reject unknown fields. Clients should treat a
+WebSocket frames are covered in phase 2. `POST /v2/graph/select`,
+`POST /v2/graph/chain` and `POST /v2/index/graph/batch-neighbors` already
+reject unknown fields. Clients should treat a
 non-empty `x-membus-unknown-fields` header as a bug in the client.
 
 ## Longitudinal Architecture & Semantic Profiling

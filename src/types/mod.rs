@@ -1,6 +1,9 @@
 mod control_mesh;
 mod core;
 mod index_search;
+pub mod read_cut;
+pub mod routing;
+pub mod scan_cursor;
 
 pub(crate) use control_mesh::base64_bytes;
 pub use control_mesh::{
@@ -18,9 +21,20 @@ pub use core::{
     DEFAULT_MAX_VALUE_BYTES, MAX_IDEMPOTENCY_KEY_BYTES, MAX_KEY_BYTES, MAX_NAMESPACE_BYTES,
 };
 pub use index_search::{
-    sanitize_score, sanitize_search_log_op, validate_search_document, BfsResult, CoordinatedCommit,
-    GraphDirection, GraphEdgeEntry, GraphEdgeRecord, GraphPosting, GraphPostingPage,
-    IndexMutations, IndexedMutation, NeighborPage, OrderedIndexEntry, OrderedIndexHit,
+    sanitize_score, sanitize_search_log_op, validate_search_document, BatchNeighborPage, BfsResult,
+    CoordinatedCommit, GraphDirection, GraphEdgeEntry, GraphEdgeRecord, GraphPosting, GraphPostingPage,
+    IndexMutations, IndexedMutation, LogicalEdge, NeighborPage, OrderedIndexEntry, OrderedIndexHit,
     OrderedIndexPage, SearchDocument, SearchHit, SearchLogOp, SearchLogPage, SearchLogRecord,
-    SearchMode, SearchPage, SearchQuery, SearchSyncStatus, SearchVisibility,
+    SearchMode, SearchPage, SearchQuery, SearchSyncStatus, SearchVisibility, TraversalView,
 };
+pub use read_cut::{
+    read_cut_at_timestamp, BoundedRead, ClockReading, LeaderLease, LeaseContract,
+    LeaseReadDecision, QuorumAck, ReadBarrier, ReadCut, ReadIndexRound, ReplicaRole, ReplicaState,
+    SessionFloor, ShardLineage, ShardPosition, StalenessToken, READ_CUT_CONTRACT_VERSION,
+};
+pub use routing::{
+    prefix_successor, AffinityRule, GroupId, GroupTarget, KeyRange, NamespaceLayout,
+    PartitionMap, PartitionMapHistory, Placement, PrefixPlan, RangeSplit, RouteStamp,
+    RoutingScope, ROUTING_CONTRACT_VERSION,
+};
+pub use scan_cursor::{PrefixCursor, PREFIX_CURSOR_VERSION};

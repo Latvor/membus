@@ -172,5 +172,29 @@ Tantivy (`SearchEngine`) is a **derived secondary projection**:
 - `rocksdb_kv/` — `RocksDbStorage` lifecycle (`mod.rs`, `state.rs`), stateless validation/error
   helpers (`helpers.rs`), secondary index application (`index_apply.rs`), optimistic
   KV/index/idempotent transactions (`tx.rs`), snapshot scans and graph queries (`query.rs`),
+  cut-bound frontier expansion with both views of each logical edge (`batch_neighbors.rs`),
   blob/log/meta/lease/checkpoint operations (`log_meta.rs`), and LWW replicated delta + tier-swap
   transitions (`replication.rs`).
+- `cluster/` — Partition-aware read executors: per-group read traits (`reader.rs`), bounded
+  retained MVCC views keyed by pin handle (`pins.rs`), pruned and merged prefix scans with
+  stable cursors (`scan.rs`), frontier expansion batched by destination group
+  (`traversal.rs`), and in-process groups over `StorageEngine` instances (`local.rs`).
+
+## 7. Routing, Read-Cut and Cursor Contracts
+
+The versioned contracts live in the foundation layer (`src/types/routing.rs`,
+`src/types/read_cut.rs`, `src/types/scan_cursor.rs`) and depend only on other foundation types.
+
+- A `PartitionMap` is immutable and identified by `map_epoch`. Requests routed with another
+  epoch fail with `StaleRoute`. Ordered splits must be affinity family boundaries, so one
+  family never spans two groups and key-range pruning equals family routing.
+- A `ShardPosition` is `(group, generation, term, index)`. Positions from different
+  generations are incomparable. A `ReadCut` holds one position per group plus the map epoch
+  that planned it.
+- Linearizable reads (`ReadBarrier`) and bounded-staleness reads (`StalenessToken`) are
+  distinct types. Refusals surface as `ReadRefused` (HTTP 503 `read_refused`, wire tag 19).
+  A released view or retired epoch surfaces as `CutExpired` (HTTP 410 `cut_expired`, wire
+  tag 18). `StaleRoute` is HTTP 409 `stale_route`, wire tag 17.
+- The single-node resident reports itself as group `0` with `generation = storage epoch`,
+  `term = 0` and `index = snapshot_seq`. `CutPins` caps retained views (64, at most 300 s each)
+  so cursors cannot pin unbounded MVCC history or exhaust the snapshot admission gate.

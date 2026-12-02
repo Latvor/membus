@@ -754,7 +754,7 @@ fn decode_multi_get_results(
     Ok(out)
 }
 
-fn direction_tags(direction: GraphDirection) -> &'static [u8] {
+pub(crate) fn direction_tags(direction: GraphDirection) -> &'static [u8] {
     match direction {
         GraphDirection::Out => &[EDGE_DIR_FORWARD],
         GraphDirection::In => &[EDGE_DIR_REVERSE],
@@ -783,7 +783,7 @@ fn parse_neighbor_cursor<'a>(
     }
 }
 
-fn build_neighbor_seek_key(
+pub(crate) fn build_neighbor_seek_key(
     ns_idx_prefix: &[u8],
     dir_tag: u8,
     seek_prefix: &[u8],

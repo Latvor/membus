@@ -1,3 +1,4 @@
+mod batch_neighbors;
 pub(crate) mod helpers;
 mod index_apply;
 pub(crate) mod key_directory;
@@ -15,7 +16,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::index::{
-    BfsOptions, GraphPostingQueryOptions, NeighborQueryOptions, OrderedQueryOptions,
+    BatchNeighborOptions, BfsOptions, GraphPostingQueryOptions, NeighborQueryOptions,
+    OrderedQueryOptions,
 };
 use crate::storage::admission::AdmissionGate;
 use crate::storage::contract::{MetaCasGuard, RawKeyValue, StorageConfig, StorageEngine};
@@ -28,7 +30,7 @@ use crate::storage::snapshot::OwnedSnapshot;
 use crate::storage::snapshot_admission::SnapshotAdmissionGate;
 use crate::storage::wal_sync::BackgroundWalSync;
 use crate::types::{
-    Ack, BfsResult, CommitResult, DeltaLogPage, ExpectedVersion, GraphPostingPage,
+    Ack, BatchNeighborPage, BfsResult, CommitResult, DeltaLogPage, ExpectedVersion, GraphPostingPage,
     IdempotencyContext, IndexMutations, IndexedMutation, LeaseGuard, LogScanPage, LogWatermark,
     MembusError, MutationOp, NeighborPage, OrderedIndexPage, ReplicatedApplyResult,
     ReplicatedDelta, ReplicationStamp, ScanOptions, ScanPage, SearchLogOp, SearchLogPage,
@@ -464,6 +466,18 @@ impl StorageEngine for RocksDbStorage {
         options: &GraphPostingQueryOptions,
     ) -> Result<GraphPostingPage, MembusError> {
         self.query_graph_postings_impl(snapshot, namespace, index_id, node_id, options)
+    }
+
+    fn batch_neighbors(
+        &self,
+        snapshot: &OwnedSnapshot,
+        namespace: &str,
+        index_id: &str,
+        frontier: &[Vec<u8>],
+        options: &BatchNeighborOptions,
+        owner_visible: &dyn Fn(&[u8]) -> bool,
+    ) -> Result<BatchNeighborPage, MembusError> {
+        self.batch_neighbors_impl(snapshot, namespace, index_id, frontier, options, owner_visible)
     }
 
     fn bfs_traverse(

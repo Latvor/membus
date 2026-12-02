@@ -85,6 +85,61 @@ impl Default for GraphPostingQueryOptions {
     }
 }
 
+/// Maximum frontier IDs accepted by one batch neighbor request.
+pub const MAX_BATCH_FRONTIER: usize = 4_096;
+
+/// Budgeted options for expanding a whole frontier in one call at one read cut.
+///
+/// Frontier IDs are deduplicated and visited in byte order; per node `Out` views (forward
+/// postings) precede `In` views (reverse postings). `limit` bounds the postings examined and
+/// `max_bytes` the bytes returned, so a page has a deterministic end and continuation cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchNeighborOptions {
+    pub direction: GraphDirection,
+    pub rel_filter: Option<Vec<u8>>,
+    pub after_cursor: Option<Vec<u8>>,
+    pub limit: usize,
+    pub max_bytes: usize,
+}
+
+impl Default for BatchNeighborOptions {
+    fn default() -> Self {
+        Self {
+            direction: GraphDirection::Both,
+            rel_filter: None,
+            after_cursor: None,
+            limit: 256,
+            max_bytes: 1024 * 1024,
+        }
+    }
+}
+
+/// Encode a batch neighbor continuation: `[u32_be node_len][node][dir_tag][posting_suffix]`.
+pub fn encode_batch_cursor(node: &[u8], dir_tag: u8, suffix: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + node.len() + suffix.len());
+    out.extend_from_slice(&(node.len() as u32).to_be_bytes());
+    out.extend_from_slice(node);
+    out.push(dir_tag);
+    out.extend_from_slice(suffix);
+    out
+}
+
+/// Decoded `(frontier_node, dir_tag, posting_suffix)` batch neighbor continuation.
+pub type BatchCursor = (Vec<u8>, u8, Vec<u8>);
+
+/// Decode a cursor produced by [`encode_batch_cursor`].
+pub fn decode_batch_cursor(raw: &[u8]) -> Result<BatchCursor, MembusError> {
+    let invalid = || MembusError::InvalidArgument("invalid batch neighbor cursor".to_owned());
+    let mut cur = raw;
+    let len = take_u32(&mut cur).map_err(|_| invalid())? as usize;
+    let node = take_slice(&mut cur, len).map_err(|_| invalid())?.to_vec();
+    let (&dir_tag, suffix) = cur.split_first().ok_or_else(invalid)?;
+    if dir_tag != EDGE_DIR_FORWARD && dir_tag != EDGE_DIR_REVERSE {
+        return Err(invalid());
+    }
+    Ok((node, dir_tag, suffix.to_vec()))
+}
+
 /// Bounded options for multi-hop graph BFS traversals strictly inside `idx_edge`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BfsOptions {

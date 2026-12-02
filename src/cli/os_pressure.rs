@@ -75,8 +75,8 @@ mod platform {
 
     impl Drop for Query {
         fn drop(&mut self) {
-            // SAFETY: uniquely owned query handle, which also owns the counters.
             if self.0 != 0 {
+                // SAFETY: uniquely owned query handle, which also owns the counters.
                 unsafe {
                     PdhCloseQuery(self.0);
                 }

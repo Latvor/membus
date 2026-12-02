@@ -451,6 +451,7 @@ fn is_read_only_post(path: &str) -> bool {
             | "/v2/index/ordered/query"
             | "/v2/index/graph/neighbors"
             | "/v2/index/graph/postings"
+            | "/v2/index/graph/batch-neighbors"
             | "/v2/index/graph/bfs"
             | "/v2/search/query"
             | "/v2/leases/validate"

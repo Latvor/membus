@@ -1155,7 +1155,9 @@ async fn resident_shutdown_propagates_flush_errors_and_completes_clean_shutdown(
             vec![http_h, tcp_h],
             Some(Arc::clone(&search)),
             storage as Arc<dyn StorageEngine>,
-            Duration::from_secs(5),
+            // The durability floor reserves min(drain, 5s); a 5s drain would leave the
+            // listeners a 0ns budget and make graceful shutdown a race.
+            Duration::from_secs(10),
         )
         .await
         .expect("clean shutdown should succeed");

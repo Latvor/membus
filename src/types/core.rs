@@ -323,6 +323,18 @@ pub enum MembusError {
 
     #[error("connection or runtime closed")]
     Closed,
+
+    /// The caller routed with a partition map epoch the serving side no longer accepts.
+    #[error("stale routing map: client epoch {client_epoch}, current epoch {map_epoch}")]
+    StaleRoute { client_epoch: u64, map_epoch: u64 },
+
+    /// A pinned read cut or cursor is no longer retained. Restart from a fresh cut.
+    #[error("read cut expired: {0}")]
+    CutExpired(String),
+
+    /// The replica cannot serve the requested read consistency at this time.
+    #[error("read refused: {0}")]
+    ReadRefused(String),
 }
 
 impl From<std::io::Error> for MembusError {

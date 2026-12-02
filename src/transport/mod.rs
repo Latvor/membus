@@ -26,6 +26,7 @@ use crate::catalog::CollectionCatalog;
 use crate::protocol::DEFAULT_MAX_FRAME_BODY;
 use crate::search::SearchEngine;
 use crate::signals::SignalBroker;
+use crate::storage::cluster::pins::CutPins;
 use crate::storage::StorageEngine;
 use crate::types::{AuthMode, HealthStatus, MembusError, SlotRole};
 
@@ -115,6 +116,8 @@ pub struct ServerContext {
     pub(crate) stream_sem: Arc<Semaphore>,
     pub(crate) http_in_flight_sem: Arc<Semaphore>,
     pub(crate) unknown_request_fields: Arc<http::UnknownRequestFields>,
+    /// Retained MVCC views backing cut-bound continuation cursors.
+    pub(crate) cut_pins: Arc<CutPins>,
 }
 
 impl ServerContext {
@@ -148,6 +151,7 @@ impl ServerContext {
             stream_sem,
             http_in_flight_sem,
             unknown_request_fields: Arc::default(),
+            cut_pins: Arc::new(CutPins::default()),
         }
     }
 

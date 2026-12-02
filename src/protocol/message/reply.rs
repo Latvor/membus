@@ -56,6 +56,9 @@ const ERR_UNAUTHORIZED: u8 = 13;
 const ERR_LEASE_HELD: u8 = 14;
 const ERR_ROLE_FENCED: u8 = 15;
 const ERR_IDEMPOTENCY_CONFLICT: u8 = 16;
+const ERR_STALE_ROUTE: u8 = 17;
+const ERR_CUT_EXPIRED: u8 = 18;
+const ERR_READ_REFUSED: u8 = 19;
 
 pub fn encode_response(resp: &Response) -> Bytes {
     let mut buf = BytesMut::with_capacity(128);
@@ -496,6 +499,22 @@ fn put_error(buf: &mut BytesMut, err: &MembusError) {
         MembusError::Closed => {
             buf.put_u8(ERR_CLOSED);
         }
+        MembusError::StaleRoute {
+            client_epoch,
+            map_epoch,
+        } => {
+            buf.put_u8(ERR_STALE_ROUTE);
+            buf.put_u64(*client_epoch);
+            buf.put_u64(*map_epoch);
+        }
+        MembusError::CutExpired(msg) => {
+            buf.put_u8(ERR_CUT_EXPIRED);
+            put_str(buf, msg);
+        }
+        MembusError::ReadRefused(msg) => {
+            buf.put_u8(ERR_READ_REFUSED);
+            put_str(buf, msg);
+        }
     }
 }
 
@@ -540,6 +559,12 @@ fn take_error(cur: &mut &[u8]) -> Result<MembusError, MembusError> {
         }),
         ERR_IO => Ok(MembusError::Io(take_string(cur)?)),
         ERR_CLOSED => Ok(MembusError::Closed),
+        ERR_STALE_ROUTE => Ok(MembusError::StaleRoute {
+            client_epoch: take_u64(cur)?,
+            map_epoch: take_u64(cur)?,
+        }),
+        ERR_CUT_EXPIRED => Ok(MembusError::CutExpired(take_string(cur)?)),
+        ERR_READ_REFUSED => Ok(MembusError::ReadRefused(take_string(cur)?)),
         other => Err(MembusError::Protocol(format!(
             "unknown wire error tag: {other}"
         ))),

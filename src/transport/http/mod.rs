@@ -1,6 +1,7 @@
 mod admin;
 mod blobs;
 mod catalog;
+mod graph_batch;
 mod graph_chain;
 mod graph_proof;
 mod graph_select;

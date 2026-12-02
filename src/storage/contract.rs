@@ -1,14 +1,15 @@
 use std::path::Path;
 
 use crate::index::{
-    BfsOptions, GraphPostingQueryOptions, NeighborQueryOptions, OrderedQueryOptions,
+    BatchNeighborOptions, BfsOptions, GraphPostingQueryOptions, NeighborQueryOptions,
+    OrderedQueryOptions,
 };
 use crate::storage::metadata::{
     decode_idempotent_commit, encode_idempotency_key, validate_idempotency_context,
 };
 use crate::storage::snapshot::OwnedSnapshot;
 use crate::types::{
-    Ack, BfsResult, CommitResult, DeltaLogPage, ExpectedVersion, GraphPostingPage,
+    Ack, BatchNeighborPage, BfsResult, CommitResult, DeltaLogPage, ExpectedVersion, GraphPostingPage,
     IdempotencyContext, IndexMutations, IndexedMutation, LeaseGuard, LogScanPage, LogWatermark,
     MembusError, NeighborPage, OrderedIndexPage, ReplicatedApplyResult, ReplicatedDelta,
     ReplicationStamp, ScanOptions, ScanPage, SearchLogOp, SearchLogPage, StoredRecord,
@@ -328,6 +329,23 @@ pub trait StorageEngine: Send + Sync {
     ) -> Result<GraphPostingPage, MembusError> {
         Err(MembusError::InvalidArgument(
             "storage engine does not support graph posting queries".to_owned(),
+        ))
+    }
+
+    /// Expand a deduplicated frontier at one snapshot. Each returned logical edge is listed once
+    /// with both its `Out` and `In` traversal views, and `owner_visible` redacts postings whose
+    /// owning record the caller may not read.
+    fn batch_neighbors(
+        &self,
+        _snapshot: &OwnedSnapshot,
+        _namespace: &str,
+        _index_id: &str,
+        _frontier: &[Vec<u8>],
+        _options: &BatchNeighborOptions,
+        _owner_visible: &dyn Fn(&[u8]) -> bool,
+    ) -> Result<BatchNeighborPage, MembusError> {
+        Err(MembusError::InvalidArgument(
+            "storage engine does not support batch neighbor queries".to_owned(),
         ))
     }
 

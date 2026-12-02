@@ -34,7 +34,7 @@ pub use backup::{
 pub use catalog::CollectionCatalog;
 pub use client::{Client, ClientSnapshot, ClientSubscription};
 pub use index::{
-    BfsOptions, GraphPostingQueryOptions, NeighborQueryOptions, OrderedKeyFilter,
+    BatchNeighborOptions, BfsOptions, GraphPostingQueryOptions, NeighborQueryOptions, OrderedKeyFilter,
     OrderedQueryOptions,
 };
 pub use mesh::{
@@ -52,10 +52,29 @@ pub use storage::{
     AdmissionGate, MetaCasGuard, NoopPublisher, OsCacheStats, OwnedSnapshot, RocksDbStorage,
     SignalPublisher, StorageConfig, StorageEngine, StorageTierConfig, TierReadStats, OS_CACHE_MAX_REQUEST_BYTES,
 };
+pub use storage::cluster::local::LocalGroups;
+pub use storage::cluster::pins::CutPins;
+pub use storage::cluster::reader::{
+    GroupGraphReader, GroupNeighborRequest, GroupReader, GroupScanPage, GroupScanRequest,
+    GroupScanner, PinnedPosition, ScanEntry,
+};
+pub use storage::cluster::scan::{scan_prefix_page, PrefixScanPage, PrefixScanRequest};
+pub use storage::cluster::traversal::{
+    expand_frontier, expand_two_hops, FrontierExpansion, FrontierRequest, TwoHopExpansion,
+    TwoHopRequest,
+};
 pub use tiering::{ArchiveReport, ColdStore, FileColdStore, TieringManager, TieringPolicy};
 pub use transport::{
     validate_listener_bind_security, CoordinatedCommit, Endpoint, MembusServer, ServerConfig,
     ServerHandle, TlsClientConfig, TlsServerConfig, META_KEY_SLOT_ROLE,
+};
+pub use types::{
+    read_cut_at_timestamp, AffinityRule, BatchNeighborPage, BoundedRead, ClockReading, GroupId,
+    GroupTarget, KeyRange, LeaderLease, LeaseContract, LeaseReadDecision, LogicalEdge,
+    NamespaceLayout, PartitionMap, PartitionMapHistory, Placement, PrefixCursor, PrefixPlan,
+    QuorumAck, RangeSplit, ReadBarrier, ReadCut, ReadIndexRound, ReplicaRole, ReplicaState,
+    RouteStamp, RoutingScope, SessionFloor, ShardLineage, ShardPosition, StalenessToken,
+    TraversalView, READ_CUT_CONTRACT_VERSION, ROUTING_CONTRACT_VERSION,
 };
 pub use types::{
     sanitize_search_log_op, Ack, AclGrant, AuthMode, BfsResult, ColdRef, CollectionDescriptor,

@@ -37,7 +37,7 @@ use super::request_fields::observe;
 use super::signals::handle_signals_sse;
 use super::ws::handle_ws_upgrade;
 use super::HttpState;
-use super::{graph_chain, graph_select};
+use super::{graph_batch, graph_chain, graph_select};
 
 use super::transaction::{handle_tx, HttpTxReq};
 
@@ -102,6 +102,10 @@ pub(super) fn data_routes() -> Router<HttpState> {
         .route(
             "/v2/index/graph/postings",
             post(observed!(handle_graph_postings, HttpGraphPostingsReq)),
+        )
+        .route(
+            "/v2/index/graph/batch-neighbors",
+            post(graph_batch::handle_batch_neighbors),
         )
         .route(
             "/v2/index/graph/bfs",
