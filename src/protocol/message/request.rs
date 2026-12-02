@@ -63,10 +63,23 @@ const OP_NAMESPACE_DIGEST: u8 = 47;
 const OP_TRANSITION_SLOT_ROLE: u8 = 48;
 const OP_APPLY_REPLICATED_DELTA: u8 = 49;
 const OP_COMMIT_INDEXED_TX_LEASED: u8 = 50;
+const OP_ATOMIC_KV: u8 = 51;
 
 pub fn encode_request(req: &Request) -> Result<Bytes, MembusError> {
     let mut buf = BytesMut::with_capacity(128);
     match req {
+        Request::AtomicKv {
+            namespace,
+            key,
+            op,
+            ack,
+        } => {
+            buf.put_u8(OP_ATOMIC_KV);
+            put_str(&mut buf, namespace);
+            put_bytes(&mut buf, key);
+            buf.put_u8(*ack as u8);
+            put_json(&mut buf, op)?;
+        }
         Request::Get { .. }
         | Request::GetMany { .. }
         | Request::Put { .. }
@@ -626,6 +639,12 @@ pub fn decode_request(raw: &[u8]) -> Result<Request, MembusError> {
     let mut cur = raw;
     let op = take_u8(&mut cur)?;
     let req = match op {
+        OP_ATOMIC_KV => Request::AtomicKv {
+            namespace: take_string(&mut cur)?,
+            key: take_bytes(&mut cur)?,
+            ack: Ack::from_u8(take_u8(&mut cur)?)?,
+            op: take_json(&mut cur)?,
+        },
         OP_GET..=OP_AUTHENTICATE => decode_kv_request(op, &mut cur)?,
         OP_PUT_INDEXED..=OP_VALIDATE_LEASE | OP_COMMIT_INDEXED_TX_LEASED => {
             decode_indexed_request(op, &mut cur)?

@@ -85,7 +85,9 @@ impl RocksDbStorage {
             epoch: metadata.epoch,
             log_horizon: AtomicU64::new(metadata.log_horizon_seq),
             trim_lock: FastMutex::new(()),
-            idem_prune_lock: FastMutex::new(()),
+            pruning: false.into(),
+            kv_hash: Default::default(),
+            kv_stripes: (0..4096).map(|_| FastMutex::new(())).collect(),
             lease_stripes: (0..LEASE_LOCK_STRIPES)
                 .map(|_| FastMutex::new(()))
                 .collect(),
@@ -121,6 +123,19 @@ impl StorageEngine for RocksDbStorage {
 
     fn latest_seq(&self) -> u64 {
         self.sequencer.published_seq()
+    }
+
+    fn commit_timestamp(&self, seq: u64) -> Option<u64> {
+        // A concurrent earlier ticket may still be settling. The point lookup sees our
+        // committed record even when a published-range scan cannot reach it yet.
+        let cf = self.cf(crate::storage::constants::CF_LOG).ok()?;
+        let raw = self
+            .db
+            .get_pinned_cf(&cf, crate::storage::codec::encode_log_seq(seq))
+            .ok()??;
+        crate::storage::codec::decode_log_entry_delta(&raw)
+            .ok()
+            .map(|entry| entry.ts_ms)
     }
 
     fn log_horizon_seq(&self) -> u64 {
@@ -161,6 +176,17 @@ impl StorageEngine for RocksDbStorage {
         keys: &[Vec<u8>],
     ) -> Result<Vec<Option<StoredRecord>>, MembusError> {
         self.get_many_impl(namespace, keys)
+    }
+
+    fn atomic_kv(
+        &self,
+        namespace: &str,
+        key: &[u8],
+        op: &crate::types::AtomicKvOp,
+        ack: Ack,
+        idempotency: Option<&IdempotencyContext>,
+    ) -> Result<(crate::types::AtomicKvResult, bool), MembusError> {
+        self.atomic_kv_impl(namespace, key, op, ack, idempotency)
     }
 
     fn put(
@@ -518,6 +544,15 @@ impl StorageEngine for RocksDbStorage {
 
     fn has_cas_blob(&self, namespace: &str, sha256: &[u8; 32]) -> Result<bool, MembusError> {
         self.has_cas_blob_impl(namespace, sha256)
+    }
+
+    fn list_cas_blobs(
+        &self,
+        namespace: &str,
+        after: Option<&[u8; 32]>,
+        limit: usize,
+    ) -> Result<Vec<[u8; 32]>, MembusError> {
+        self.list_cas_blobs_impl(namespace, after, limit)
     }
 
     fn place_cas_blob(&self, namespace: &str, sha256: &[u8; 32]) -> Result<bool, MembusError> {

@@ -6,6 +6,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::Json;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::storage::encode_sha256_hex;
 use crate::transport::http::state::{
@@ -74,6 +75,113 @@ pub(super) async fn handle_blob_put(
     })
     .await
     .map_err(|e| MembusError::Storage(format!("put_cas_blob failed: {e}")))??;
+    Ok(Json(BlobPutResp {
+        sha256_hex: encode_sha256_hex(&digest),
+    }))
+}
+
+/// Default and largest page of CAS digests returned by one `GET /v2/blobs/{ns}` request.
+const DEFAULT_CAS_LIST_LIMIT: usize = 1024;
+const MAX_CAS_LIST_LIMIT: usize = 4096;
+
+#[derive(Deserialize)]
+pub(super) struct BlobListQuery {
+    after: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub(super) struct BlobListResp {
+    namespace: String,
+    /// CAS digests in ascending byte order.
+    sha256_hex: Vec<String>,
+    /// Pass as `after` to read the next page. Null once the inventory is exhausted.
+    next_after: Option<String>,
+}
+
+/// `GET /v2/blobs/{ns}?after=<hex>&limit=<n>`: one page of the namespace's CAS inventory.
+pub(super) async fn handle_blob_list(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(ns): Path<String>,
+    Query(q): Query<BlobListQuery>,
+) -> Result<Json<BlobListResp>, HttpError> {
+    let principal = authenticate_http(&state, &headers)?;
+    state
+        .ctx
+        .auth
+        .authorize(principal.as_ref(), &ns, b"", Permission::Read)?;
+    let after = q.after.as_deref().map(parse_sha256_hex).transpose()?;
+    let limit = q
+        .limit
+        .unwrap_or(DEFAULT_CAS_LIST_LIMIT)
+        .clamp(1, MAX_CAS_LIST_LIMIT);
+    let storage = Arc::clone(&state.ctx.storage);
+    let list_ns = ns.clone();
+    let mut digests = tokio::task::spawn_blocking(move || {
+        storage.list_cas_blobs(&list_ns, after.as_ref(), limit + 1)
+    })
+    .await
+    .map_err(|e| MembusError::Storage(format!("list_cas_blobs failed: {e}")))??;
+    let more = digests.len() > limit;
+    digests.truncate(limit);
+    let sha256_hex: Vec<String> = digests.iter().map(encode_sha256_hex).collect();
+    let next_after = if more {
+        sha256_hex.last().cloned()
+    } else {
+        None
+    };
+    Ok(Json(BlobListResp {
+        namespace: ns,
+        sha256_hex,
+        next_after,
+    }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ReplicatedBlobPutQuery {
+    ack: Option<String>,
+    /// Expected SHA-256 of the body; a mismatch is rejected before anything is stored.
+    sha256: Option<String>,
+}
+
+/// `PUT /v2/replication/blobs/{ns}`: store a CAS blob copied from another slot.
+///
+/// CAS blobs are immutable and named by their digest, so a copy cannot overwrite or reorder
+/// anything. Unlike `PUT /v2/blobs/{ns}`, a `shadow` slot accepts it, under the same role fence
+/// as `/v2/replication/apply`: `read_only` and `draining` slots refuse it.
+pub(super) async fn handle_replicated_blob_put(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(ns): Path<String>,
+    Query(q): Query<ReplicatedBlobPutQuery>,
+    body: Bytes,
+) -> Result<Json<BlobPutResp>, HttpError> {
+    let principal = authenticate_http(&state, &headers)?;
+    state
+        .ctx
+        .auth
+        .authorize(principal.as_ref(), &ns, b"", Permission::Write)?;
+    let role_epoch = parse_role_epoch_header(&headers)?;
+    state.ctx.check_replicated_apply_allowed(role_epoch)?;
+    let ack = parse_ack_param(q.ack.as_deref())?;
+    if let Some(expected) = q.sha256.as_deref().map(parse_sha256_hex).transpose()? {
+        let actual: [u8; 32] = Sha256::digest(&body).into();
+        if actual != expected {
+            return Err(HttpError(MembusError::InvalidArgument(
+                "replicated CAS blob does not hash to the expected sha256".to_owned(),
+            )));
+        }
+    }
+    let ctx = state.ctx.clone();
+    let storage = Arc::clone(&state.ctx.storage);
+    let data = body.to_vec();
+    let digest = tokio::task::spawn_blocking(move || {
+        let _fence = ctx.acquire_replicated_apply_fence(role_epoch)?;
+        storage.put_cas_blob(&ns, &data, ack)
+    })
+    .await
+    .map_err(|e| MembusError::Storage(format!("replicated put_cas_blob failed: {e}")))??;
     Ok(Json(BlobPutResp {
         sha256_hex: encode_sha256_hex(&digest),
     }))

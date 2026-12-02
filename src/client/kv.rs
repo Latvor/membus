@@ -7,6 +7,31 @@ use crate::types::{
 use super::core::Client;
 
 impl Client {
+    /// Execute a server-side read/modify/write in one request, including the observed bytes.
+    pub async fn atomic_kv(
+        &self,
+        namespace: &str,
+        key: &[u8],
+        op: crate::types::AtomicKvOp,
+        ack: Ack,
+    ) -> Result<crate::types::AtomicKvResult, MembusError> {
+        match self
+            .call(Request::AtomicKv {
+                namespace: namespace.to_owned(),
+                key: key.to_vec(),
+                op,
+                ack,
+            })
+            .await?
+        {
+            Response::AtomicKv(result) => Ok(result),
+            Response::Error(error) => Err(error),
+            other => Err(MembusError::Protocol(format!(
+                "unexpected atomic KV response: {other:?}"
+            ))),
+        }
+    }
+
     pub async fn get(
         &self,
         namespace: &str,

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
@@ -14,7 +15,7 @@ use tokio::sync::{watch, Notify, Semaphore};
 
 use crate::router::config::{RouterConfig, ShadowQueueConfig};
 use crate::router::slot::SlotId;
-use crate::router::upstream::UpstreamClient;
+use crate::router::upstream::{CasBlobPage, UpstreamClient};
 use crate::types::{
     now_unix_ms, MembusError, MutationOp, NamespaceParityDigest, ParityDigestMode,
     ReplicatedDelta, ReplicationStamp, SlotRole,
@@ -22,6 +23,11 @@ use crate::types::{
 
 const MAX_CATCHUP_PASSES: usize = 32;
 const CATCHUP_PAGE_LIMIT: usize = 256;
+/// Page size for reading a slot's CAS inventory (`GET /v2/blobs/{ns}`). The resident reads
+/// each listed blob's value, so a page stays small enough to finish within one request timeout.
+const CAS_INVENTORY_PAGE: usize = 256;
+/// Missing digests listed by name in a parity report; the rest are only counted.
+const CAS_MISSING_SAMPLE: usize = 8;
 
 /// Header value emitted on `X-Route-Shadow-Sync` after an authoritative Primary commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -44,13 +50,24 @@ impl ShadowEnqueueStatus {
     }
 }
 
+/// One CAS blob stored on the Primary, copied to the Shadow under its digest.
+#[derive(Clone, Debug)]
+pub struct ShadowBlob {
+    pub namespace: String,
+    pub sha256_hex: String,
+    pub data: Bytes,
+}
+
 /// One committed Primary write batch queued for asynchronous shadow delivery.
+/// Blobs are delivered before deltas, so a record never reaches the Shadow ahead of the
+/// chunks it names.
 #[derive(Clone, Debug)]
 pub struct ShadowItem {
     pub origin_slot: SlotId,
     pub origin_seq: u64,
     pub approx_bytes: usize,
     pub deltas: Vec<ReplicatedDelta>,
+    pub blobs: Vec<ShadowBlob>,
 }
 
 /// Snapshot of the last completed parity digest verification.
@@ -64,14 +81,62 @@ pub struct VerifiedParityRecord {
     pub shadow_slot: SlotId,
 }
 
+/// How a namespace's CAS blobs were compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CasParityStatus {
+    /// Both slots listed their inventories and every Primary digest is on the Shadow.
+    Verified,
+    /// Both slots listed their inventories and the Shadow lacks Primary digests.
+    Missing,
+    /// A slot's binary has no inventory route. This is a mismatch unless the router runs with
+    /// `accept_unverified_cas`; then it rests on the router's own record and holds only while
+    /// no blob copy has failed or been dropped (`cas_dirty`).
+    Unverified,
+}
+
+/// CAS blob comparison for one namespace. The KV digest does not cover CAS blobs, so a slot
+/// can match on KV while lacking the chunks its records name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CasParityResult {
+    pub status: CasParityStatus,
+    #[serde(rename = "match")]
+    pub matched: bool,
+    /// Inventory sizes, absent for a slot without the inventory route.
+    pub primary_count: Option<u64>,
+    pub shadow_count: Option<u64>,
+    /// Primary digests the Shadow lacks. Promotion requires zero.
+    pub missing_on_shadow: u64,
+    /// Shadow digests the Primary lacks (for example blobs reclaimed only on the Primary).
+    /// Reported, never copied back, and not a mismatch.
+    pub extra_on_shadow: u64,
+    /// The first few missing digests, in byte order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_sample: Vec<String>,
+}
+
 /// Per-namespace digest comparison between Slot A and Slot B.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct NamespaceParityResult {
     pub namespace: String,
+    /// KV digest match and, when compared, CAS match.
     #[serde(rename = "match")]
     pub matched: bool,
     pub slot_a: NamespaceParityDigest,
     pub slot_b: NamespaceParityDigest,
+    /// CAS comparison. Absent when the check was limited to a key prefix.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cas: Option<CasParityResult>,
+}
+
+/// Result of copying CAS blobs the Shadow lacks from the Primary.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CasSyncReport {
+    /// Blobs copied onto the Shadow.
+    pub copied_blobs: u64,
+    pub copied_bytes: u64,
+    /// Namespaces skipped because a slot has no inventory route.
+    pub unverified_namespaces: Vec<String>,
 }
 
 /// Aggregate parity report returned by `POST /admin/parity`.
@@ -83,6 +148,8 @@ pub struct ParityCheckReport {
     pub primary_slot: SlotId,
     pub shadow_slot: SlotId,
     pub parity_dirty: bool,
+    /// A CAS blob copy failed or was dropped since the last verified inventory comparison.
+    pub cas_dirty: bool,
     pub namespaces: Vec<NamespaceParityResult>,
 }
 
@@ -96,6 +163,8 @@ pub struct CatchupReport {
     pub parity_verified: bool,
     pub parity_dirty: bool,
     pub verified_namespaces: Vec<String>,
+    /// CAS blobs copied from the Primary inventory during this catch-up.
+    pub cas_sync: CasSyncReport,
 }
 
 /// Live router telemetry returned by `GET /admin/status`.
@@ -107,6 +176,7 @@ pub struct RouterMetricsSnapshot {
     pub shadow_role_epoch: u64,
     pub shadow_enabled: bool,
     pub parity_dirty: bool,
+    pub cas_dirty: bool,
     pub shadow_queue_depth: usize,
     pub shadow_queue_bytes: usize,
     pub shadow_lag_ops: u64,
@@ -167,6 +237,8 @@ pub struct RouterRuntime {
     slot_a: Arc<UpstreamClient>,
     slot_b: Arc<UpstreamClient>,
     shadow_cfg: ShadowQueueConfig,
+    /// See [`RouterConfig::accept_unverified_cas`].
+    accept_unverified_cas: bool,
     primary_timeout: Duration,
     admin_token: Option<String>,
     boot_nonce: [u8; 16],
@@ -176,6 +248,10 @@ pub struct RouterRuntime {
     queue_notify: Notify,
     drain_notify: Notify,
     parity_dirty: AtomicBool,
+    /// Set when a CAS blob committed on the Primary may be missing on the Shadow (a blob copy
+    /// failed, was dropped, or was cleared from the queue). Cleared only by a verified
+    /// inventory comparison or a verified swap.
+    cas_dirty: AtomicBool,
     dirty_generation: AtomicU64,
     shadow_lag_ops: AtomicU64,
     shadow_applied_total: AtomicU64,
@@ -201,6 +277,7 @@ impl RouterRuntime {
             slot_a,
             slot_b,
             shadow_cfg: cfg.shadow,
+            accept_unverified_cas: cfg.accept_unverified_cas,
             primary_timeout: Duration::from_millis(cfg.primary_timeout_ms),
             admin_token,
             boot_nonce,
@@ -219,6 +296,7 @@ impl RouterRuntime {
             queue_notify: Notify::new(),
             drain_notify: Notify::new(),
             parity_dirty: AtomicBool::new(false),
+            cas_dirty: AtomicBool::new(false),
             dirty_generation: AtomicU64::new(0),
             shadow_lag_ops: AtomicU64::new(0),
             shadow_applied_total: AtomicU64::new(0),
@@ -306,6 +384,16 @@ impl RouterRuntime {
     pub fn mark_parity_dirty(&self) {
         self.dirty_generation.fetch_add(1, Ordering::AcqRel);
         self.parity_dirty.store(true, Ordering::Release);
+    }
+
+    pub fn is_cas_dirty(&self) -> bool {
+        self.cas_dirty.load(Ordering::Acquire)
+    }
+
+    /// Record that a Primary CAS blob may be missing on the Shadow, and mark parity dirty.
+    pub fn mark_cas_dirty(&self) {
+        self.cas_dirty.store(true, Ordering::Release);
+        self.mark_parity_dirty();
     }
 
     pub fn record_touched_namespace(&self, ns: &str) {
@@ -440,6 +528,8 @@ impl RouterRuntime {
         topo.last_shadowed_seq = new_last_shadowed_seq;
         topo.min_failed_seq = None;
         self.shadow_lag_ops.store(0, Ordering::Release);
+        // A swap commits only after post-fence parity matched, and that match includes CAS.
+        self.cas_dirty.store(false, Ordering::Release);
         self.parity_dirty.store(false, Ordering::Release);
     }
 
@@ -457,6 +547,7 @@ impl RouterRuntime {
             shadow_role_epoch: topo.shadow_role_epoch,
             shadow_enabled: topo.shadow_enabled,
             parity_dirty: self.parity_dirty.load(Ordering::Acquire),
+            cas_dirty: self.cas_dirty.load(Ordering::Acquire),
             shadow_queue_depth: depth,
             shadow_queue_bytes: bytes,
             shadow_lag_ops: self.shadow_lag_ops.load(Ordering::Acquire),
@@ -476,7 +567,7 @@ impl RouterRuntime {
         if !shadow_enabled {
             return ShadowEnqueueStatus::Disabled;
         }
-        if item.deltas.is_empty() {
+        if item.deltas.is_empty() && item.blobs.is_empty() {
             return ShadowEnqueueStatus::Queued;
         }
 
@@ -486,6 +577,9 @@ impl RouterRuntime {
         let exceeds_bytes = next_bytes.is_none_or(|b| b > self.shadow_cfg.max_bytes);
         if exceeds_ops || exceeds_bytes {
             drop(q);
+            if !item.blobs.is_empty() {
+                self.mark_cas_dirty();
+            }
             self.record_shadow_failure(item.origin_slot, item.origin_seq, false);
             return ShadowEnqueueStatus::Dropped;
         }
@@ -537,11 +631,20 @@ impl RouterRuntime {
         }
     }
 
+    /// Drop queued deltas, which catch-up replays from `CF_LOG`. Blob copies stay queued:
+    /// blobs are not logged, so nothing else would deliver them.
     fn clear_queued_items(&self) {
         let mut q = self.queue.lock();
-        q.items.clear();
-        q.queued_bytes = 0;
-        if q.in_flight == 0 {
+        q.items.retain_mut(|item| {
+            item.deltas.clear();
+            // The deltas that carried this sequence are gone; a failed blob copy marks
+            // `cas_dirty` instead of rewinding catch-up.
+            item.origin_seq = 0;
+            item.approx_bytes = item.blobs.iter().map(|b| b.data.len()).sum();
+            !item.blobs.is_empty()
+        });
+        q.queued_bytes = q.items.iter().map(|item| item.approx_bytes).sum();
+        if q.depth() == 0 {
             self.drain_notify.notify_waiters();
         }
     }
@@ -605,9 +708,15 @@ impl RouterRuntime {
             );
             let dig_a = dig_a_res?;
             let dig_b = dig_b_res?;
-            let matched = dig_a.entry_count == dig_b.entry_count
+            let kv_matched = dig_a.entry_count == dig_b.entry_count
                 && dig_a.xor_digest_hex == dig_b.xor_digest_hex
                 && dig_a.catalog_schema_version == dig_b.catalog_schema_version;
+            // CAS blobs have no keys, so a prefix-limited check compares KV only.
+            let cas = match prefix {
+                Some(_) => None,
+                None => Some(self.compare_cas(ns, primary_slot, timeout).await?),
+            };
+            let matched = kv_matched && cas.as_ref().is_none_or(|c| c.matched);
             if !matched {
                 all_matched = false;
             }
@@ -616,6 +725,7 @@ impl RouterRuntime {
                 matched,
                 slot_a: dig_a,
                 slot_b: dig_b,
+                cas,
             });
         }
 
@@ -635,8 +745,106 @@ impl RouterRuntime {
             primary_slot,
             shadow_slot,
             parity_dirty: self.is_parity_dirty(),
+            cas_dirty: self.is_cas_dirty(),
             namespaces: results,
         })
+    }
+
+    /// Compare one namespace's CAS inventory on the Primary and the Shadow.
+    async fn compare_cas(
+        &self,
+        namespace: &str,
+        primary_slot: SlotId,
+        timeout: Duration,
+    ) -> Result<CasParityResult, MembusError> {
+        let primary = self.client_for(primary_slot);
+        let shadow = self.client_for(primary_slot.other());
+        let (p_res, s_res) = tokio::join!(
+            list_cas_inventory(&primary, namespace, timeout),
+            list_cas_inventory(&shadow, namespace, timeout),
+        );
+        let count = |set: &BTreeSet<String>| u64::try_from(set.len()).unwrap_or(u64::MAX);
+        Ok(match (p_res?, s_res?) {
+            (Some(p), Some(s)) => {
+                let missing: Vec<&String> = p.difference(&s).collect();
+                let extra = s.difference(&p).count();
+                CasParityResult {
+                    status: if missing.is_empty() {
+                        CasParityStatus::Verified
+                    } else {
+                        CasParityStatus::Missing
+                    },
+                    matched: missing.is_empty(),
+                    primary_count: Some(count(&p)),
+                    shadow_count: Some(count(&s)),
+                    missing_on_shadow: u64::try_from(missing.len()).unwrap_or(u64::MAX),
+                    extra_on_shadow: u64::try_from(extra).unwrap_or(u64::MAX),
+                    missing_sample: missing
+                        .iter()
+                        .take(CAS_MISSING_SAMPLE)
+                        .map(|d| (*d).clone())
+                        .collect(),
+                }
+            }
+            (p, s) => CasParityResult {
+                status: CasParityStatus::Unverified,
+                matched: self.accept_unverified_cas && !self.is_cas_dirty(),
+                primary_count: p.as_ref().map(count),
+                shadow_count: s.as_ref().map(count),
+                missing_on_shadow: 0,
+                extra_on_shadow: 0,
+                missing_sample: Vec::new(),
+            },
+        })
+    }
+
+    /// Copy every CAS blob of `namespaces` that the Primary holds and the Shadow lacks.
+    ///
+    /// Blobs are not in `CF_LOG`, so `CF_LOG` catch-up cannot restore a blob copy that failed
+    /// or was dropped. Namespaces where a slot has no inventory route are skipped and listed.
+    pub(crate) async fn sync_cas_blobs(
+        &self,
+        namespaces: &[String],
+        timeout: Duration,
+    ) -> Result<CasSyncReport, MembusError> {
+        let topo = self.topology_snapshot();
+        let primary = self.client_for(topo.primary_slot);
+        let shadow = self.client_for(topo.primary_slot.other());
+        let route_origin = topo.primary_slot.route_origin();
+        let epoch_opt = (topo.shadow_role_epoch > 0).then_some(topo.shadow_role_epoch);
+        let mut report = CasSyncReport::default();
+        for ns in namespaces {
+            let (p_res, s_res) = tokio::join!(
+                list_cas_inventory(&primary, ns, timeout),
+                list_cas_inventory(&shadow, ns, timeout),
+            );
+            let (Some(p), Some(s)) = (p_res?, s_res?) else {
+                report.unverified_namespaces.push(ns.clone());
+                continue;
+            };
+            for digest in p.difference(&s) {
+                // A blob reclaimed on the Primary since the listing has nothing left to copy.
+                let Some(data) = primary.get_cas_blob(ns, digest, timeout).await? else {
+                    continue;
+                };
+                let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                let resp = shadow
+                    .put_replicated_cas_blob(ns, digest, data, &route_origin, epoch_opt, timeout)
+                    .await?;
+                if !resp.status.is_success() {
+                    return Err(MembusError::Io(format!(
+                        "shadow {} rejected CAS blob {ns}/{digest} with HTTP {}: {}",
+                        shadow.slot(),
+                        resp.status.as_u16(),
+                        String::from_utf8_lossy(&resp.body).trim()
+                    )));
+                }
+                report.copied_blobs = report.copied_blobs.saturating_add(1);
+                report.copied_bytes = report.copied_bytes.saturating_add(len);
+                self.shadow_applied_total.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        Ok(report)
     }
 
     /// Replay `CF_LOG` deltas from Primary (`GET /v2/updates`) to Shadow (`/v2/replication/apply`)
@@ -724,20 +932,30 @@ impl RouterRuntime {
             .discover_namespaces(requested_namespaces, &touched_namespaces)
             .await;
 
-        let parity_verified = if verify_list.is_empty() {
-            primary.health(timeout).await?.latest_seq <= cursor
+        // `CF_LOG` carries no CAS blobs: copy what the Shadow lacks from the Primary inventory.
+        let cas_sync = self.sync_cas_blobs(&verify_list, timeout).await?;
+
+        let (parity_verified, cas_inventory_verified) = if verify_list.is_empty() {
+            (primary.health(timeout).await?.latest_seq <= cursor, false)
         } else {
             let report = self.verify_parity(&verify_list, mode, None).await?;
-            report.matched
+            let cas_verified = report.namespaces.iter().all(|n| {
+                n.cas
+                    .as_ref()
+                    .is_some_and(|c| c.status == CasParityStatus::Verified)
+            });
+            (report.matched, cas_verified)
         };
+        let cas_clean = cas_inventory_verified || !self.is_cas_dirty();
 
         let post_primary = primary.health(timeout).await?;
         let queue_empty = self.shadow_queue_depth() == 0;
         let caught_up = post_primary.latest_seq <= cursor && queue_empty;
         let no_concurrent_dirty = self.dirty_generation.load(Ordering::Acquire) == gen_before;
 
-        if caught_up && parity_verified && no_concurrent_dirty {
+        if caught_up && parity_verified && cas_clean && no_concurrent_dirty {
             self.shadow_lag_ops.store(0, Ordering::Release);
+            self.cas_dirty.store(false, Ordering::Release);
             self.parity_dirty.store(false, Ordering::Release);
         } else {
             self.parity_dirty.store(true, Ordering::Release);
@@ -751,6 +969,7 @@ impl RouterRuntime {
             parity_verified,
             parity_dirty: self.is_parity_dirty(),
             verified_namespaces: verify_list,
+            cas_sync,
         })
     }
 
@@ -874,6 +1093,29 @@ impl RouterRuntime {
         let timeout = self.shadow_timeout();
         let epoch_opt = (shadow_epoch > 0).then_some(shadow_epoch);
 
+        for blob in &item.blobs {
+            let res = shadow
+                .put_replicated_cas_blob(
+                    &blob.namespace,
+                    &blob.sha256_hex,
+                    blob.data.clone(),
+                    &route_origin,
+                    epoch_opt,
+                    timeout,
+                )
+                .await;
+            match res {
+                Ok(resp) if resp.status.is_success() => {
+                    self.shadow_applied_total.fetch_add(1, Ordering::AcqRel);
+                }
+                Ok(_) | Err(_) => {
+                    self.mark_cas_dirty();
+                    self.record_shadow_failure(item.origin_slot, item.origin_seq, true);
+                    return false;
+                }
+            }
+        }
+
         for delta in &item.deltas {
             let res = shadow
                 .apply_replicated_delta(delta, &route_origin, epoch_opt, timeout)
@@ -963,6 +1205,34 @@ pub fn spawn_shadow_worker(
             }
         }
     })
+}
+
+/// Read a slot's whole CAS inventory for `namespace`. `Ok(None)` when its binary has no
+/// inventory route.
+async fn list_cas_inventory(
+    client: &UpstreamClient,
+    namespace: &str,
+    timeout: Duration,
+) -> Result<Option<BTreeSet<String>>, MembusError> {
+    let mut out = BTreeSet::new();
+    let mut after: Option<String> = None;
+    loop {
+        let Some(CasBlobPage {
+            sha256_hex,
+            next_after,
+        }) = client
+            .list_cas_blobs(namespace, after.as_deref(), CAS_INVENTORY_PAGE, timeout)
+            .await?
+        else {
+            return Ok(None);
+        };
+        out.extend(sha256_hex);
+        match next_after {
+            Some(next) if after.as_deref() != Some(next.as_str()) => after = Some(next),
+            _ => break,
+        }
+    }
+    Ok(Some(out))
 }
 
 pub(crate) fn mutation_value_sha256(op: &MutationOp) -> [u8; 32] {

@@ -8,6 +8,7 @@ use crate::storage::publisher::SignalPublisher;
 use crate::types::SignalEvent;
 
 struct SequencerState {
+    draining: bool,
     next_publish_seq: u64,
     ready: BTreeMap<u64, Option<Vec<SignalEvent>>>,
 }
@@ -27,6 +28,7 @@ impl PublishSequencer {
             next_seq: AtomicU64::new(initial_seq.saturating_add(1)),
             published_seq: AtomicU64::new(initial_seq),
             state: FastMutex::new(SequencerState {
+                draining: false,
                 next_publish_seq: initial_seq.saturating_add(1),
                 ready: BTreeMap::new(),
             }),
@@ -50,17 +52,30 @@ impl PublishSequencer {
     fn settle(&self, seq: u64, events: Option<Vec<SignalEvent>>) {
         let mut guard = self.state.lock();
         guard.ready.insert(seq, events);
+        // One caller delivers contiguous events. Other committers can settle while the
+        // publisher is running, including when publication calls back into storage.
+        if guard.draining {
+            return;
+        }
+        guard.draining = true;
         loop {
             let current = guard.next_publish_seq;
             let Some(entry) = guard.ready.remove(&current) else {
+                guard.draining = false;
                 break;
             };
             guard.next_publish_seq = current.saturating_add(1);
+            self.published_seq.store(current, Ordering::Release);
             if let Some(committed_events) = entry {
-                self.published_seq.store(current, Ordering::Release);
-                self.publisher.publish_ordered(&committed_events);
-            } else {
-                self.published_seq.store(current, Ordering::Release);
+                drop(guard);
+                let delivered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.publisher.publish_ordered(&committed_events);
+                }));
+                guard = self.state.lock();
+                if let Err(panic) = delivered {
+                    guard.draining = false;
+                    std::panic::resume_unwind(panic);
+                }
             }
         }
     }
@@ -122,6 +137,26 @@ mod tests {
             kind: SignalKind::Put,
             value_hint: None,
         }
+    }
+
+    #[test]
+    fn a_publisher_can_settle_another_ticket_without_deadlocking() {
+        struct ReentrantPublisher(Mutex<Option<super::SeqTicket>>, Mutex<Vec<u64>>);
+        impl SignalPublisher for ReentrantPublisher {
+            fn publish_ordered(&self, events: &[SignalEvent]) {
+                self.1.lock().unwrap().push(events[0].seq);
+                if let Some(ticket) = self.0.lock().unwrap().take() {
+                    ticket.commit(vec![dummy_event(2)]);
+                }
+            }
+        }
+        let publisher = Arc::new(ReentrantPublisher(Mutex::new(None), Mutex::new(Vec::new())));
+        let sequencer = Arc::new(PublishSequencer::new(0, publisher.clone()));
+        let first = sequencer.reserve();
+        *publisher.0.lock().unwrap() = Some(sequencer.reserve());
+        first.commit(vec![dummy_event(1)]);
+        assert_eq!(sequencer.published_seq(), 2);
+        assert_eq!(*publisher.1.lock().unwrap(), vec![1, 2]);
     }
 
     #[test]

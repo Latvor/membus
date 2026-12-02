@@ -27,6 +27,17 @@ pub trait StorageEngine: Send + Sync {
     fn cold_backup_root(&self) -> Option<&Path> { None }
     fn epoch(&self) -> u64;
     fn latest_seq(&self) -> u64;
+    /// Timestamp attached to an already committed log entry, used for shadow ordering.
+    fn commit_timestamp(&self, seq: u64) -> Option<u64> {
+        if seq == 0 {
+            return None;
+        }
+        let page = self.scan_deltas_after(seq.saturating_sub(1), 1).ok()?;
+        page.entries
+            .first()
+            .filter(|e| e.seq == seq)
+            .map(|e| e.ts_ms)
+    }
     fn log_horizon_seq(&self) -> u64;
     fn rocksdb_latest_sequence(&self) -> u64;
     fn in_flight_ops(&self) -> usize;
@@ -51,6 +62,21 @@ pub trait StorageEngine: Send + Sync {
         namespace: &str,
         keys: &[Vec<u8>],
     ) -> Result<Vec<Option<StoredRecord>>, MembusError>;
+
+    /// Execute one linearizable read/modify/write and return its observation and resulting version.
+    /// A supplied idempotency context replays the result of a previously committed exchange.
+    fn atomic_kv(
+        &self,
+        _namespace: &str,
+        _key: &[u8],
+        _op: &crate::types::AtomicKvOp,
+        _ack: Ack,
+        _idempotency: Option<&IdempotencyContext>,
+    ) -> Result<(crate::types::AtomicKvResult, bool), MembusError> {
+        Err(MembusError::InvalidArgument(
+            "atomic KV operations are unsupported by this engine".into(),
+        ))
+    }
 
     fn put(
         &self,
@@ -369,6 +395,19 @@ pub trait StorageEngine: Send + Sync {
         sha256: &[u8; 32],
     ) -> Result<Option<Vec<u8>>, MembusError>;
     fn has_cas_blob(&self, namespace: &str, sha256: &[u8; 32]) -> Result<bool, MembusError>;
+
+    /// List up to `limit` CAS blob digests of `namespace` in ascending byte order, strictly
+    /// after `after`. A/B parity uses this inventory to find chunks a shadow slot lacks.
+    fn list_cas_blobs(
+        &self,
+        _namespace: &str,
+        _after: Option<&[u8; 32]>,
+        _limit: usize,
+    ) -> Result<Vec<[u8; 32]>, MembusError> {
+        Err(MembusError::InvalidArgument(
+            "this storage engine does not list CAS blobs".into(),
+        ))
+    }
 
     /// Explicitly publish a verified replica of a read-mostly CAS blob.
     fn place_cas_blob(&self, _namespace: &str, _sha256: &[u8; 32]) -> Result<bool, MembusError> {

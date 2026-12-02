@@ -20,6 +20,8 @@ pub(crate) const META_PREFIX_IDEM_KEY: &[u8] = b"idem:k:";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StoredIdempotencyRecord {
     pub(crate) request_fingerprint_sha256: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) atomic_result: Option<crate::types::AtomicKvResult>,
     pub(crate) committed_seq: u64,
     pub(crate) committed_epoch: u64,
     pub(crate) committed_version: u64,
@@ -70,6 +72,23 @@ pub(crate) fn decode_idempotent_commit(
     raw: &[u8],
     context: &IdempotencyContext,
 ) -> Result<CommitResult, MembusError> {
+    Ok(decode_idempotency_record(raw, context)?.into_commit())
+}
+
+impl StoredIdempotencyRecord {
+    pub(crate) fn into_commit(self) -> CommitResult {
+        CommitResult {
+            seq: self.committed_seq,
+            epoch: self.committed_epoch,
+            versions: self.committed_versions,
+        }
+    }
+}
+
+pub(crate) fn decode_idempotency_record(
+    raw: &[u8],
+    context: &IdempotencyContext,
+) -> Result<StoredIdempotencyRecord, MembusError> {
     let stored: StoredIdempotencyRecord = serde_json::from_slice(raw).map_err(|err| {
         MembusError::Corruption(format!("corrupt idempotency dedup record: {err}"))
     })?;
@@ -79,9 +98,5 @@ pub(crate) fn decode_idempotent_commit(
             context.key, stored.committed_seq
         )));
     }
-    Ok(CommitResult {
-        seq: stored.committed_seq,
-        epoch: stored.committed_epoch,
-        versions: stored.committed_versions,
-    })
+    Ok(stored)
 }

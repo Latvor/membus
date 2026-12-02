@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use parking_lot::{RwLock, RwLockReadGuard};
+use parking_lot::{Condvar, Mutex};
 
 use crate::storage::{MetaCasGuard, StorageEngine};
 use crate::types::{ExpectedVersion, MembusError, SlotRole, SlotRoleState};
@@ -25,8 +25,56 @@ fn unpack_slot_role(packed: u64) -> SlotRoleState {
 
 pub(super) struct RolePolicy {
     packed: AtomicU64,
-    /// Linearizes role transitions against the complete storage or catalog mutation.
-    fence: RwLock<()>,
+    fence: RoleFence,
+}
+
+#[derive(Default)]
+struct RoleFence {
+    counts: Mutex<FenceCounts>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct FenceCounts {
+    active: usize,
+    transitioning: bool,
+}
+
+pub(crate) struct WritePermit<'a>(&'a RoleFence);
+struct TransitionPermit<'a>(&'a RoleFence);
+
+impl RoleFence {
+    fn enter(&self) -> WritePermit<'_> {
+        let mut counts = self.counts.lock();
+        self.changed.wait_while(&mut counts, |c| c.transitioning);
+        counts.active += 1;
+        WritePermit(self)
+    }
+
+    fn drain(&self) -> TransitionPermit<'_> {
+        let mut counts = self.counts.lock();
+        self.changed.wait_while(&mut counts, |c| c.transitioning);
+        counts.transitioning = true;
+        self.changed.wait_while(&mut counts, |c| c.active != 0);
+        TransitionPermit(self)
+    }
+}
+
+impl Drop for WritePermit<'_> {
+    fn drop(&mut self) {
+        let mut counts = self.0.counts.lock();
+        counts.active -= 1;
+        if counts.active == 0 && counts.transitioning {
+            self.0.changed.notify_all();
+        }
+    }
+}
+
+impl Drop for TransitionPermit<'_> {
+    fn drop(&mut self) {
+        self.0.counts.lock().transitioning = false;
+        self.0.changed.notify_all();
+    }
 }
 
 impl RolePolicy {
@@ -36,7 +84,7 @@ impl RolePolicy {
                 storage,
                 initial_role,
             ))),
-            fence: RwLock::new(()),
+            fence: RoleFence::default(),
         }
     }
 }
@@ -49,7 +97,7 @@ impl ServerContext {
     /// CAS-transition the resident's [`SlotRole`], monotonically incrementing `role_epoch`
     /// and persisting atomically to `CF_META` (`sys:slot_role`).
     ///
-    /// Acquires the exclusive role fence so all in-flight mutations complete
+    /// Closes write admission and waits for all in-flight mutations to complete
     /// before the transition commits and returns, preventing post-fence writes.
     pub fn transition_slot_role(
         &self,
@@ -57,7 +105,7 @@ impl ServerContext {
         expected_role_epoch: u64,
         new_role: SlotRole,
     ) -> Result<SlotRoleState, MembusError> {
-        let _write_gate = self.role_policy.fence.write();
+        let _write_gate = self.role_policy.fence.drain();
         let prev_raw = self.storage.meta_get(META_KEY_SLOT_ROLE)?;
         let current = match &prev_raw {
             Some(bytes) => {
@@ -151,13 +199,12 @@ impl ServerContext {
         Ok(state)
     }
 
-    /// Acquire the linearizable read fence guard and verify client write eligibility inside
-    /// `spawn_blocking` across the entire storage commit.
+    /// Admit a client write under the current role until its storage commit completes.
     pub(crate) fn acquire_client_write_fence(
         &self,
         supplied_role_epoch: Option<u64>,
-    ) -> Result<RwLockReadGuard<'_, ()>, MembusError> {
-        let guard = self.role_policy.fence.read();
+    ) -> Result<WritePermit<'_>, MembusError> {
+        let guard = self.role_policy.fence.enter();
         self.check_client_write_allowed(supplied_role_epoch)?;
         Ok(guard)
     }
@@ -193,12 +240,12 @@ impl ServerContext {
         Ok(state)
     }
 
-    /// Acquire the linearizable read fence guard and verify replicated-apply eligibility.
+    /// Admit replicated apply under the current role until its commit completes.
     pub(crate) fn acquire_replicated_apply_fence(
         &self,
         supplied_role_epoch: Option<u64>,
-    ) -> Result<RwLockReadGuard<'_, ()>, MembusError> {
-        let guard = self.role_policy.fence.read();
+    ) -> Result<WritePermit<'_>, MembusError> {
+        let guard = self.role_policy.fence.enter();
         self.check_replicated_apply_allowed(supplied_role_epoch)?;
         Ok(guard)
     }
@@ -235,12 +282,12 @@ impl ServerContext {
         Ok(state)
     }
 
-    /// Acquire the linearizable read fence guard and verify catalog write eligibility.
+    /// Admit a catalog write under the current role until its commit completes.
     pub(crate) fn acquire_catalog_write_fence(
         &self,
         supplied_role_epoch: Option<u64>,
-    ) -> Result<RwLockReadGuard<'_, ()>, MembusError> {
-        let guard = self.role_policy.fence.read();
+    ) -> Result<WritePermit<'_>, MembusError> {
+        let guard = self.role_policy.fence.enter();
         self.check_catalog_write_allowed(supplied_role_epoch)?;
         Ok(guard)
     }

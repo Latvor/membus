@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 use crate::router::http_headers::{is_hop_by_hop, strip_hop_by_hop_headers};
 use crate::router::shadow_queue::{
-    mutation_value_sha256, RouterRuntime, ShadowEnqueueStatus, ShadowItem,
+    mutation_value_sha256, RouterRuntime, ShadowBlob, ShadowEnqueueStatus, ShadowItem,
 };
 use crate::router::slot::SlotId;
 use crate::types::{
@@ -51,6 +51,7 @@ struct ProxyErrorBody {
 enum RouteKind {
     Read,
     KvPut,
+    KvAtomic,
     KvDelete,
     Tx,
     BlobWrite,
@@ -113,15 +114,6 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
     // checks and proxy header injection.
     let mut headers = strip_hop_by_hop_headers(req.headers());
 
-    let route_kind = classify_route(&method, &normalized_path);
-
-    // Strict echo-loop validation across ALL `X-Membus-Route-Origin` header occurrences.
-    if let Some(err_resp) =
-        validate_and_strip_route_origin(&mut headers, route_kind != RouteKind::Read)
-    {
-        return err_resp;
-    }
-
     let body = match to_bytes(req.into_body(), state.max_body_bytes).await {
         Ok(b) => b,
         Err(err) => {
@@ -132,6 +124,15 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
             );
         }
     };
+
+    let route_kind = classify_route(&method, &normalized_path, &body);
+
+    // Strict echo-loop validation across ALL `X-Membus-Route-Origin` header occurrences.
+    if let Some(err_resp) =
+        validate_and_strip_route_origin(&mut headers, route_kind != RouteKind::Read)
+    {
+        return err_resp;
+    }
 
     let topo = state.runtime.topology_snapshot();
     let primary_slot = topo.primary_slot;
@@ -152,7 +153,11 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
     if !headers.contains_key(&HEADER_IDEMPOTENCY_KEY)
         && matches!(
             route_kind,
-            RouteKind::KvPut | RouteKind::KvDelete | RouteKind::Tx | RouteKind::BlobWrite
+            RouteKind::KvPut
+                | RouteKind::KvAtomic
+                | RouteKind::KvDelete
+                | RouteKind::Tx
+                | RouteKind::BlobWrite
         )
     {
         let req_id = state.runtime.next_request_id();
@@ -317,22 +322,63 @@ fn handle_primary_write_shadow(
         });
     }
 
-    let origin_seq = parse_commit_seq(ctx.resp_body);
+    // Only the primary evaluates a compare or counter guard. The shadow gets the
+    // exact bytes, version and clock stamp from the successful exchange.
+    let (delta_body, delta_kind, origin_seq) = if ctx.route_kind == RouteKind::KvAtomic {
+        #[derive(Deserialize)]
+        struct Receipt {
+            swapped: bool,
+            version: Option<u64>,
+            value_b64: Option<serde::de::IgnoredAny>,
+        }
+        match serde_json::from_slice::<Receipt>(ctx.resp_body) {
+            Ok(Receipt { swapped: false, .. }) => return None,
+            Ok(Receipt {
+                swapped: true,
+                version: Some(seq),
+                value_b64: Some(_),
+            }) if seq > 0 => (ctx.resp_body, RouteKind::KvPut, seq),
+            _ => {
+                runtime.mark_parity_dirty();
+                return Some(ShadowEnqueueStatus::Deferred);
+            }
+        }
+    } else {
+        (
+            ctx.req_body,
+            ctx.route_kind,
+            parse_commit_seq(ctx.resp_body),
+        )
+    };
     let commit_ts_ms = parse_commit_ts_ms(ctx.resp_headers).unwrap_or(ctx.fallback_ts_ms);
+
+    // CAS blobs the request stored. They are not in `CF_LOG`, so they are copied by digest.
+    let stored = extract_blobs(ctx.route_kind, ctx.path, ctx.req_body);
+    if let Some(ns) = &stored.namespace {
+        runtime.record_touched_namespace(ns);
+    }
+    if stored.uncertain {
+        runtime.mark_cas_dirty();
+    }
 
     let deltas = match extract_deltas(
         ctx.primary_slot,
-        ctx.route_kind,
+        delta_kind,
         ctx.path,
-        ctx.req_body,
+        delta_body,
         origin_seq,
         commit_ts_ms,
     ) {
         Ok(d) if !d.is_empty() => d,
+        _ if stored.complete => Vec::new(),
         _ => {
-            // Any 2xx mutating request we cannot mirror (e.g., BlobWrite, catalog/lease/search
-            // OtherWrite, or parse mismatch) MUST invalidate parity rather than drifting silently.
+            // Any 2xx mutating request we cannot mirror (e.g., catalog/lease/search/anchor
+            // OtherWrite, or parse mismatch) MUST invalidate parity rather than drifting
+            // silently. `CF_LOG` catch-up restores its records; its blobs still go out below.
             runtime.mark_parity_dirty();
+            if !stored.blobs.is_empty() {
+                let _ = runtime.enqueue_shadow(blob_item(ctx, stored.blobs));
+            }
             return Some(ShadowEnqueueStatus::Deferred);
         }
     };
@@ -341,17 +387,142 @@ fn handle_primary_write_shadow(
         runtime.record_touched_namespace(&delta.namespace);
     }
 
-    let approx_bytes = ctx
-        .req_body
-        .len()
-        .max(deltas.iter().map(estimate_delta_bytes).sum());
+    let approx_bytes = ctx.req_body.len().max(
+        deltas.iter().map(estimate_delta_bytes).sum::<usize>()
+            + stored.blobs.iter().map(|b| b.data.len()).sum::<usize>(),
+    );
     let item = ShadowItem {
         origin_slot: ctx.primary_slot,
         origin_seq,
         approx_bytes,
         deltas,
+        blobs: stored.blobs,
     };
     Some(runtime.enqueue_shadow(item))
+}
+
+fn blob_item(ctx: &PrimaryWriteContext<'_>, blobs: Vec<ShadowBlob>) -> ShadowItem {
+    ShadowItem {
+        origin_slot: ctx.primary_slot,
+        // Blobs carry no commit sequence: a failed copy marks `cas_dirty` instead of
+        // rewinding `CF_LOG` catch-up.
+        origin_seq: 0,
+        approx_bytes: blobs.iter().map(|b| b.data.len()).sum(),
+        deltas: Vec::new(),
+        blobs,
+    }
+}
+
+/// CAS blobs written by one successful Primary request.
+#[derive(Default)]
+struct StoredBlobs {
+    namespace: Option<String>,
+    blobs: Vec<ShadowBlob>,
+    /// The blobs are the request's whole effect, so copying them mirrors it completely.
+    complete: bool,
+    /// The request may have stored blobs that could not be extracted.
+    uncertain: bool,
+}
+
+fn extract_blobs(route_kind: RouteKind, path: &str, req_body: &[u8]) -> StoredBlobs {
+    match route_kind {
+        // `PUT /v2/blobs/{ns}`: the body is the blob.
+        RouteKind::BlobWrite => {
+            let Some(raw_ns) = path
+                .strip_prefix("/v2/blobs/")
+                .filter(|rest| !rest.is_empty() && !rest.contains('/'))
+            else {
+                return StoredBlobs::default();
+            };
+            let Some(namespace) = percent_decode(raw_ns)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+            else {
+                return StoredBlobs::default();
+            };
+            let data = Bytes::copy_from_slice(req_body);
+            StoredBlobs {
+                blobs: vec![shadow_blob(&namespace, data)],
+                namespace: Some(namespace),
+                complete: true,
+                uncertain: false,
+            }
+        }
+        // `POST /v2/anchor/select` with `store` writes records only.
+        RouteKind::OtherWrite if path == "/v2/anchor/select" => {
+            #[derive(Deserialize)]
+            struct AnchorSelect {
+                namespace: String,
+            }
+            StoredBlobs {
+                namespace: serde_json::from_slice::<AnchorSelect>(req_body)
+                    .ok()
+                    .map(|s| s.namespace),
+                ..StoredBlobs::default()
+            }
+        }
+        // `POST /v2/anchor/revision` stores its inline chunks as CAS blobs and its manifest as
+        // a record.
+        RouteKind::OtherWrite if path == "/v2/anchor/revision" => {
+            #[derive(Deserialize)]
+            struct AnchorWrite {
+                namespace: String,
+                revision: AnchorRevision,
+            }
+            #[derive(Deserialize)]
+            struct AnchorRevision {
+                #[serde(default)]
+                chunks: Vec<AnchorChunk>,
+            }
+            #[derive(Deserialize)]
+            struct AnchorChunk {
+                data: AnchorChunkData,
+            }
+            #[derive(Deserialize)]
+            #[serde(tag = "type", rename_all = "snake_case")]
+            enum AnchorChunkData {
+                Inline { bytes: String },
+                Stored {},
+            }
+            // The Primary accepted the body, so these parses should not fail. If one does,
+            // fall back to a verified inventory sync rather than leave a silent gap.
+            let uncertain = StoredBlobs {
+                uncertain: true,
+                ..StoredBlobs::default()
+            };
+            let Ok(parsed) = serde_json::from_slice::<AnchorWrite>(req_body) else {
+                return uncertain;
+            };
+            let mut blobs = Vec::new();
+            for chunk in parsed.revision.chunks {
+                if let AnchorChunkData::Inline { bytes } = chunk.data {
+                    let Ok(data) = B64.decode(bytes) else {
+                        return StoredBlobs {
+                            namespace: Some(parsed.namespace),
+                            ..uncertain
+                        };
+                    };
+                    blobs.push(shadow_blob(&parsed.namespace, Bytes::from(data)));
+                }
+            }
+            StoredBlobs {
+                namespace: Some(parsed.namespace),
+                blobs,
+                complete: false,
+                uncertain: false,
+            }
+        }
+        _ => StoredBlobs::default(),
+    }
+}
+
+fn shadow_blob(namespace: &str, data: Bytes) -> ShadowBlob {
+    let digest: [u8; 32] = Sha256::digest(&data).into();
+    ShadowBlob {
+        namespace: namespace.to_owned(),
+        sha256_hex: crate::types::encode_sha256_hex(&digest),
+        data,
+    }
 }
 
 /// Reject ambiguous/traversal paths (`//`, raw `\`, encoded `%2f`/`%5c`, dot-segments `.`/`..`,
@@ -411,7 +582,8 @@ fn is_blocked_control_plane_path(path: &str) -> bool {
         || trimmed.starts_with("/v2/admin/")
         || trimmed == "/v2/checkpoint"
         || trimmed == "/v2/updates"
-        || trimmed == "/v2/replication/apply"
+        || trimmed == "/v2/replication"
+        || trimmed.starts_with("/v2/replication/")
 }
 
 fn is_unsupported_streaming_path(path: &str) -> bool {
@@ -420,12 +592,19 @@ fn is_unsupported_streaming_path(path: &str) -> bool {
         || (trimmed.starts_with("/v2/signals/") && trimmed.ends_with("/stream"))
 }
 
-fn classify_route(method: &Method, path: &str) -> RouteKind {
+fn classify_route(method: &Method, path: &str, body: &[u8]) -> RouteKind {
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return RouteKind::Read;
     }
     if *method == Method::POST && is_read_only_post(path) {
         return RouteKind::Read;
+    }
+    // A selector is only computed unless the request asks to store it.
+    if *method == Method::POST && path == "/v2/anchor/select" && !anchor_select_stores(body) {
+        return RouteKind::Read;
+    }
+    if *method == Method::POST && path.starts_with("/v2/kv/") {
+        return RouteKind::KvAtomic;
     }
     if *method == Method::PUT && path.starts_with("/v2/kv/") {
         return RouteKind::KvPut;
@@ -455,7 +634,21 @@ fn is_read_only_post(path: &str) -> bool {
             | "/v2/index/graph/bfs"
             | "/v2/search/query"
             | "/v2/leases/validate"
+            | "/v2/anchor/manifest"
+            | "/v2/anchor/resolve"
+            | "/v2/anchor/selectors"
     ) || (path.starts_with("/v2/namespaces/") && path.ends_with("/digest"))
+}
+
+/// `POST /v2/anchor/select` writes only with `"store": true`. A body that does not parse is
+/// treated as a write, so a successful response can never skip the parity bookkeeping.
+fn anchor_select_stores(body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct SelectStore {
+        #[serde(default)]
+        store: bool,
+    }
+    serde_json::from_slice::<SelectStore>(body).map_or(true, |s| s.store)
 }
 
 fn is_self_route_origin(origin: &str) -> bool {
@@ -615,7 +808,9 @@ fn extract_deltas(
             }
             Ok(out)
         }
-        RouteKind::BlobWrite | RouteKind::OtherWrite | RouteKind::Read => Err(()),
+        RouteKind::KvAtomic | RouteKind::BlobWrite | RouteKind::OtherWrite | RouteKind::Read => {
+            Err(())
+        }
     }
 }
 

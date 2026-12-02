@@ -241,6 +241,7 @@ async fn dispatch_unary(
         Request::Authenticate { token } => apply_authenticate_inline(conn, &token),
         Request::Get { .. }
         | Request::GetMany { .. }
+        | Request::AtomicKv { .. }
         | Request::Put { .. }
         | Request::PutIndexed { .. }
         | Request::Remove { .. }

@@ -38,6 +38,7 @@ const RESP_HEALTH_V2: u8 = 23;
 const RESP_NAMESPACE_DIGEST: u8 = 24;
 const RESP_SLOT_ROLE: u8 = 25;
 const RESP_REPLICATED_APPLY: u8 = 26;
+const RESP_ATOMIC_KV: u8 = 27;
 const RESP_ERROR: u8 = 255;
 
 const ERR_INVALID_ARG: u8 = 1;
@@ -66,6 +67,10 @@ const ERR_POINTER_CONFLICT: u8 = 22;
 pub fn encode_response(resp: &Response) -> Bytes {
     let mut buf = BytesMut::with_capacity(128);
     match resp {
+        Response::AtomicKv(result) => {
+            buf.put_u8(RESP_ATOMIC_KV);
+            put_json_infallible(&mut buf, result);
+        }
         Response::Get(rec) => {
             buf.put_u8(RESP_GET);
             put_opt_record(&mut buf, rec.as_ref());
@@ -291,6 +296,7 @@ pub fn decode_response(raw: &[u8]) -> Result<Response, MembusError> {
             active_subscriptions: take_u64(&mut cur)? as usize,
             ..HealthStatus::default()
         }),
+        RESP_ATOMIC_KV => Response::AtomicKv(take_json(&mut cur)?),
         RESP_HEALTH_V2 => Response::HealthV2(take_json(&mut cur)?),
         RESP_BLOB => {
             let blob = match take_u8(&mut cur)? {

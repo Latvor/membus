@@ -115,6 +115,36 @@ async fn run_multiplexed_pipeline_scenario(client: Client) {
         .await
         .expect("subscribe_live");
 
+    let exchanged = client
+        .atomic_kv(
+            "pipe",
+            b"counter",
+            membus::AtomicKvOp::FetchAdd {
+                amount: 2,
+                max_cap: Some(2),
+            },
+            Ack::Flush,
+        )
+        .await
+        .expect("fetch add");
+    assert!(exchanged.swapped);
+    assert_eq!(exchanged.actual, None);
+    assert_eq!(exchanged.value.as_deref(), Some(&b"2"[..]));
+    let rejected = client
+        .atomic_kv(
+            "pipe",
+            b"counter",
+            membus::AtomicKvOp::FetchSub {
+                amount: 3,
+                min_floor: Some(0),
+            },
+            Ack::Fast,
+        )
+        .await
+        .expect("fetch sub");
+    assert!(!rejected.swapped);
+    assert_eq!(rejected.version, exchanged.version);
+
     // Blast 128 concurrent pipelined RPCs over the single shared connection.
     let mut tasks = Vec::new();
     for i in 0..128u32 {

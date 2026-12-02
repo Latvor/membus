@@ -11,14 +11,7 @@ use crate::types::{
 pub use crate::types::CoordinatedCommit;
 
 pub(crate) fn lookup_commit_ts_ms(storage: &dyn StorageEngine, seq: u64) -> Option<u64> {
-    if seq == 0 {
-        return None;
-    }
-    let page = storage.scan_deltas_after(seq.saturating_sub(1), 1).ok()?;
-    page.entries
-        .first()
-        .filter(|e| e.seq == seq)
-        .map(|e| e.ts_ms)
+    storage.commit_timestamp(seq)
 }
 
 /// Result of applying a replicated delta paired with echo-loop and secondary search status.

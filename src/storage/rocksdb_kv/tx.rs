@@ -16,7 +16,7 @@ use crate::storage::constants::{
 };
 use crate::storage::mesh_replication::META_PREFIX_MESH_TOMB;
 use crate::storage::metadata::{
-    decode_idempotent_commit, encode_idempotency_key, validate_idempotency_context,
+    decode_idempotency_record, encode_idempotency_key, validate_idempotency_context,
     StoredIdempotencyRecord,
 };
 use crate::storage::rocksdb_kv::helpers::{
@@ -29,9 +29,10 @@ use crate::storage::rocksdb_kv::index_apply::{
 use crate::storage::rocksdb_kv::key_directory;
 use crate::storage::rocksdb_kv::state::RocksDbStorage;
 use crate::types::{
-    sanitize_search_log_op, validate_key, validate_namespace, validate_value, Ack, CommitResult,
-    ExpectedVersion, IdempotencyContext, IndexMutations, IndexedMutation, LeaseGuard,
-    LogMutationDelta, MembusError, MutationOp, SearchLogOp, SignalEvent, SignalKind, VersionGuard,
+    sanitize_search_log_op, validate_key, validate_namespace, validate_value, Ack, AtomicKvOp,
+    AtomicKvResult, CommitResult, ExpectedVersion, IdempotencyContext, IndexMutations,
+    IndexedMutation, LeaseGuard, LogMutationDelta, MembusError, MutationOp, SearchLogOp,
+    SignalEvent, SignalKind, VersionGuard,
 };
 
 /// Parameters for a single-key transactional mutation.
@@ -82,11 +83,7 @@ impl RocksDbStorage {
         let _permit = self.admission.try_acquire(validated.estimated_bytes)?;
 
         let kv_cf = self.cf(CF_KV)?;
-        let log_cf = self.cf(CF_LOG)?;
         let meta_cf = self.cf(CF_META)?;
-        let idx_ord_cf = self.cf(CF_IDX_ORD)?;
-        let idx_edge_cf = self.cf(CF_IDX_EDGE)?;
-        let idx_rev_cf = self.cf(CF_IDX_REV)?;
         let enc_key = encode_kv_key(req.namespace, req.key);
         let idem_lookup_key = req.idempotency.map(encode_idempotency_key);
 
@@ -102,6 +99,7 @@ impl RocksDbStorage {
             1
         };
 
+        let key_guard = self.lock_kv(&enc_key);
         for attempt in 0..max_attempts {
             let tx = self.db.transaction_opt(&write_opts, &tx_opts);
             {
@@ -117,7 +115,7 @@ impl RocksDbStorage {
                     idem_lookup_key.as_deref(),
                     req.ack,
                 )? {
-                    return Ok((replayed, true));
+                    return Ok((replayed.into_commit(), true));
                 }
 
                 if needs_check {
@@ -129,24 +127,6 @@ impl RocksDbStorage {
                         None => None,
                     };
                     verify_expected_version(req.namespace, req.key, req.expected, actual_version)?;
-                }
-
-                if !req.preserve_indexes {
-                    let applied_indexes = match &req.op {
-                        MutationOp::Put { .. } => req.indexes,
-                        MutationOp::Remove => None,
-                    };
-                    let idx_cfs = IndexCfHandles {
-                        ord: &idx_ord_cf,
-                        edge: &idx_edge_cf,
-                        rev: &idx_rev_cf,
-                    };
-                    let target = IndexTarget {
-                        namespace: req.namespace,
-                        pk: req.key,
-                        enc_pk: &enc_key,
-                    };
-                    apply_index_mutations_in_tx(&tx, &read_opts, &idx_cfs, &target, applied_indexes)?;
                 }
             }
 
@@ -162,48 +142,24 @@ impl RocksDbStorage {
                 seq,
                 ts_ms,
             };
-            let (kind, value_hint) = self.stage_kv_mutation(&write_ctx, &enc_key, &req.op)?;
-
-            let event = SignalEvent {
-                seq,
-                epoch: self.epoch,
-                namespace: req.namespace.to_owned(),
-                key: req.key.to_vec(),
-                version: seq,
-                kind,
-                value_hint,
-            };
-            let events = vec![event];
-            let delta = LogMutationDelta {
-                namespace: req.namespace.to_owned(),
-                key: req.key.to_vec(),
-                op: req.op.clone(),
-                flags: req.flags,
-                preserve_indexes: req.preserve_indexes,
-                is_tier_swap: false,
-                indexes: match &req.op {
-                    MutationOp::Put { .. } => req.indexes.cloned(),
-                    MutationOp::Remove => None,
-                },
-                search_op: validated.sanitized_search_op.clone(),
-                origin_stamp: None,
-            };
-            let encoded_log =
-                encode_log_entry_v4(self.epoch, seq, ts_ms, false, &events, &[], &[delta], None);
-            tx.put_cf(&log_cf, encode_log_seq(seq), &encoded_log)
-                .map_err(map_tx_err)?;
-
+            let events = self.stage_single_write(
+                &write_ctx,
+                &enc_key,
+                &req,
+                validated.sanitized_search_op.clone(),
+            )?;
             self.stage_idempotency_record(
                 &tx,
                 &meta_cf,
-                req.idempotency,
-                idem_lookup_key.as_deref(),
+                req.idempotency.zip(idem_lookup_key.as_deref()),
                 seq,
                 vec![seq],
+                None,
             )?;
 
             match tx.commit().map_err(map_tx_err) {
                 Ok(()) => {
+                    drop(key_guard);
                     ticket.commit(events);
                     self.record_idempotency_commit(req.idempotency.is_some());
                     return Ok((
@@ -227,6 +183,199 @@ impl RocksDbStorage {
         Err(MembusError::TxConflict(
             "unconditional write exceeded optimistic retry limit under contention".to_owned(),
         ))
+    }
+
+    fn stage_single_write(
+        &self,
+        ctx: &KvStageCtx<'_>,
+        enc_key: &[u8],
+        req: &SingleMutationReq<'_>,
+        search_op: Option<SearchLogOp>,
+    ) -> Result<Vec<SignalEvent>, MembusError> {
+        let seq = ctx.seq;
+        let ts_ms = ctx.ts_ms;
+        let snapshot = ctx.tx.snapshot();
+        let mut read_opts = ReadOptions::default();
+        read_opts.set_snapshot(&snapshot);
+        if !req.preserve_indexes {
+            let applied_indexes = match &req.op {
+                MutationOp::Put { .. } => req.indexes,
+                MutationOp::Remove => None,
+            };
+            let idx_cfs = IndexCfHandles {
+                ord: &self.cf(CF_IDX_ORD)?,
+                edge: &self.cf(CF_IDX_EDGE)?,
+                rev: &self.cf(CF_IDX_REV)?,
+            };
+            let target = IndexTarget {
+                namespace: req.namespace,
+                pk: req.key,
+                enc_pk: enc_key,
+            };
+            apply_index_mutations_in_tx(ctx.tx, &read_opts, &idx_cfs, &target, applied_indexes)?;
+        }
+        let (kind, value_hint) = self.stage_kv_mutation(ctx, enc_key, &req.op)?;
+
+        let event = SignalEvent {
+            seq,
+            epoch: self.epoch,
+            namespace: req.namespace.to_owned(),
+            key: req.key.to_vec(),
+            version: seq,
+            kind,
+            value_hint,
+        };
+        let events = vec![event];
+        let delta = LogMutationDelta {
+            namespace: req.namespace.to_owned(),
+            key: req.key.to_vec(),
+            op: req.op.clone(),
+            flags: req.flags,
+            preserve_indexes: req.preserve_indexes,
+            is_tier_swap: false,
+            indexes: match &req.op {
+                MutationOp::Put { .. } => req.indexes.cloned(),
+                MutationOp::Remove => None,
+            },
+            search_op,
+            origin_stamp: None,
+        };
+        let encoded_log =
+            encode_log_entry_v4(self.epoch, seq, ts_ms, false, &events, &[], &[delta], None);
+        ctx.tx
+            .put_cf(&self.cf(CF_LOG)?, encode_log_seq(seq), &encoded_log)
+            .map_err(map_tx_err)?;
+
+        Ok(events)
+    }
+
+    pub(super) fn atomic_kv_impl(
+        &self,
+        namespace: &str,
+        key: &[u8],
+        operation: &AtomicKvOp,
+        ack: Ack,
+        idempotency: Option<&IdempotencyContext>,
+    ) -> Result<(AtomicKvResult, bool), MembusError> {
+        validate_namespace(namespace)?;
+        validate_key(key)?;
+        if let Some(idem) = idempotency {
+            validate_idempotency_context(idem)?;
+        }
+        let input_bytes = operation.input_size(self.config.max_value_bytes)?;
+        let enc_key = encode_kv_key(namespace, key);
+        let _permit = self
+            .admission
+            .try_acquire(enc_key.len() + input_bytes + 64)?;
+        let kv_cf = self.cf(CF_KV)?;
+        let meta_cf = self.cf(CF_META)?;
+        let idem_key = idempotency.map(encode_idempotency_key);
+        let mut writes = WriteOptions::default();
+        writes.set_sync(ack == Ack::Flush);
+        let mut options = OptimisticTransactionOptions::default();
+        options.set_snapshot(true);
+        let key_guard = self.lock_kv(&enc_key);
+        // Non-single-key transactions and replication can also modify this key.
+        // RocksDB validates the read at commit even for writers outside our stripe.
+        for _ in 0..32 {
+            let tx = self.db.transaction_opt(&writes, &options);
+            let (actual_version, actual, replacement) = {
+                let snapshot = tx.snapshot();
+                let mut reads = ReadOptions::default();
+                reads.set_snapshot(&snapshot);
+                if let Some(saved) = self.check_idempotency_in_tx(
+                    &tx,
+                    &meta_cf,
+                    &reads,
+                    idempotency,
+                    idem_key.as_deref(),
+                    ack,
+                )? {
+                    let result = saved
+                        .atomic_result
+                        .ok_or_else(|| MembusError::Corruption("atomic receipt missing".into()))?;
+                    return Ok((result, true));
+                }
+                let raw = tx
+                    .get_pinned_for_update_cf_opt(&kv_cf, &enc_key, true, &reads)
+                    .map_err(map_tx_err)?;
+                let current = raw.as_deref().map(decode_record_parts).transpose()?;
+                let version = current.map(|(meta, _)| meta.version);
+                let bytes = current.map(|(_, bytes)| bytes);
+                let next = operation.replacement(bytes, version)?;
+                (version, bytes.map(<[u8]>::to_vec), next)
+            };
+            let Some(value) = replacement else {
+                return Ok((
+                    AtomicKvResult {
+                        swapped: false,
+                        actual,
+                        actual_version,
+                        value: None,
+                        version: actual_version,
+                        commit_ts_ms: None,
+                    },
+                    false,
+                ));
+            };
+            validate_value(&value, self.config.max_value_bytes)?;
+            let ticket = self.sequencer.reserve();
+            let seq = ticket.seq();
+            let ts_ms = self.hlc.tick();
+            let req = SingleMutationReq {
+                namespace,
+                key,
+                op: MutationOp::Put {
+                    value: value.clone(),
+                },
+                ack,
+                expected: ExpectedVersion::Any,
+                flags: 0,
+                preserve_indexes: false,
+                indexes: None,
+                search_op: None,
+                idempotency,
+            };
+            let ctx = KvStageCtx {
+                tx: &tx,
+                kv_cf: &kv_cf,
+                meta_cf: &meta_cf,
+                flags: 0,
+                seq,
+                ts_ms,
+            };
+            let events = self.stage_single_write(&ctx, &enc_key, &req, None)?;
+            let result = AtomicKvResult {
+                swapped: true,
+                actual,
+                actual_version,
+                value: Some(value),
+                version: Some(seq),
+                commit_ts_ms: Some(ts_ms),
+            };
+            self.stage_idempotency_record(
+                &tx,
+                &meta_cf,
+                idempotency.zip(idem_key.as_deref()),
+                seq,
+                vec![seq],
+                Some(&result),
+            )?;
+            match tx.commit().map_err(map_tx_err) {
+                Ok(()) => {
+                    drop(key_guard);
+                    ticket.commit(events);
+                    self.record_idempotency_commit(idempotency.is_some());
+                    return Ok((result, false));
+                }
+                Err(MembusError::TxConflict(_)) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(MembusError::Busy {
+            retry_after_ms: self.config.admission.retry_after_ms,
+            reason: "concurrent transactional modifications to atomic KV key".into(),
+        })
     }
 
     pub(crate) fn commit_indexed_tx_idempotent_impl(
@@ -292,7 +441,7 @@ impl RocksDbStorage {
                     idem_lookup_key.as_deref(),
                     ack,
                 )? {
-                    return Ok((replayed, true));
+                    return Ok((replayed.into_commit(), true));
                 }
 
                 if !lease_guards.is_empty() {
@@ -344,10 +493,10 @@ impl RocksDbStorage {
             self.stage_idempotency_record(
                 &tx,
                 &meta_cf,
-                idempotency,
-                idem_lookup_key.as_deref(),
+                idempotency.zip(idem_lookup_key.as_deref()),
                 seq,
                 staged.versions.clone(),
+                None,
             )?;
 
             match tx.commit().map_err(map_tx_err) {
@@ -507,7 +656,7 @@ impl RocksDbStorage {
         idempotency: Option<&IdempotencyContext>,
         idem_lookup_key: Option<&[u8]>,
         ack: Ack,
-    ) -> Result<Option<CommitResult>, MembusError> {
+    ) -> Result<Option<StoredIdempotencyRecord>, MembusError> {
         let (Some(idem), Some(ik)) = (idempotency, idem_lookup_key) else {
             return Ok(None);
         };
@@ -517,7 +666,7 @@ impl RocksDbStorage {
         else {
             return Ok(None);
         };
-        let commit = decode_idempotent_commit(raw.as_ref(), idem)?;
+        let commit = decode_idempotency_record(raw.as_ref(), idem)?;
         if ack == Ack::Flush {
             self.db.flush_wal(true).map_err(map_rocksdb_err)?;
         }
@@ -528,15 +677,16 @@ impl RocksDbStorage {
         &self,
         tx: &Transaction<'_, OptimisticTransactionDB>,
         meta_cf: &Arc<BoundColumnFamily<'_>>,
-        idempotency: Option<&IdempotencyContext>,
-        idem_lookup_key: Option<&[u8]>,
+        idempotency: Option<(&IdempotencyContext, &[u8])>,
         seq: u64,
         versions: Vec<u64>,
+        atomic_result: Option<&AtomicKvResult>,
     ) -> Result<(), MembusError> {
-        let (Some(idem), Some(ik)) = (idempotency, idem_lookup_key) else {
+        let Some((idem, ik)) = idempotency else {
             return Ok(());
         };
         let rec = StoredIdempotencyRecord {
+            atomic_result: atomic_result.cloned(),
             request_fingerprint_sha256: idem.request_fingerprint_sha256,
             committed_seq: seq,
             committed_epoch: self.epoch,
@@ -555,24 +705,33 @@ impl RocksDbStorage {
         if !had_idempotency {
             return;
         }
-        let new_count = self
+        let mut count = self
             .idempotency_entry_count
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
-        if new_count > self.config.max_idempotency_entries {
-            self.prune_idempotency_records();
+        while count > self.config.max_idempotency_entries {
+            if self.pruning.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let completed = self.prune_idempotency_records();
+            // Acquire the increments of writers that observed an active pruner, then
+            // recheck after releasing ownership so the last writer cannot miss cleanup.
+            self.pruning.swap(false, Ordering::AcqRel);
+            if !completed {
+                return;
+            }
+            count = self.idempotency_entry_count.load(Ordering::Acquire);
         }
     }
 
-    fn prune_idempotency_records(&self) {
-        let _guard = self.idem_prune_lock.lock();
+    fn prune_idempotency_records(&self) -> bool {
         let max_entries = self.config.max_idempotency_entries;
         let current = self.idempotency_entry_count.load(Ordering::Acquire);
         if current <= max_entries {
-            return;
+            return true;
         }
         let Ok(meta_cf) = self.cf(CF_META) else {
-            return;
+            return false;
         };
         let to_remove = current.saturating_sub(max_entries);
         let mut ro = ReadOptions::default();
@@ -603,7 +762,12 @@ impl RocksDbStorage {
             };
             batch.delete_cf(&meta_cf, &ord_k);
             if let (Some(seq), Ok(Some(raw_rec))) = (ord_seq, self.db.get_cf(&meta_cf, &lookup_k)) {
-                if let Ok(rec) = serde_json::from_slice::<StoredIdempotencyRecord>(&raw_rec) {
+                // Pruning needs only the sequence. Skip decoding potentially large exchange receipts.
+                #[derive(serde::Deserialize)]
+                struct RetainedCommit {
+                    committed_seq: u64,
+                }
+                if let Ok(rec) = serde_json::from_slice::<RetainedCommit>(&raw_rec) {
                     if rec.committed_seq == seq {
                         batch.delete_cf(&meta_cf, &lookup_k);
                     }
@@ -623,7 +787,9 @@ impl RocksDbStorage {
             ) {
                 cur = next;
             }
+            return true;
         }
+        false
     }
 
     fn stage_kv_mutation(

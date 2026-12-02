@@ -33,16 +33,31 @@ struct EphemeralSlot {
 
 impl EphemeralSlot {
     async fn start(node_id: &str, initial_role: SlotRole, auth: AuthConfig) -> Self {
+        Self::start_with_storage(
+            node_id,
+            initial_role,
+            auth,
+            StorageConfig {
+                bg_sync_interval: None,
+                ..StorageConfig::default()
+            },
+        )
+        .await
+    }
+
+    async fn start_with_storage(
+        node_id: &str,
+        initial_role: SlotRole,
+        auth: AuthConfig,
+        config: StorageConfig,
+    ) -> Self {
         let dir = TempDir::new().expect("tempdir");
         let signal_cfg = SignalConfig::default();
         let ring = Arc::new(SignalRing::new(signal_cfg));
         let storage = Arc::new(
             RocksDbStorage::open(
                 dir.path(),
-                StorageConfig {
-                    bg_sync_interval: None,
-                    ..StorageConfig::default()
-                },
+                config,
                 Arc::clone(&ring) as Arc<dyn SignalPublisher>,
             )
             .expect("open rocksdb"),
@@ -1495,4 +1510,177 @@ async fn ab_router_live_concurrent_writes_survive_cutover_and_rollback_with_zero
     router.shutdown().await;
     slot_a.shutdown().await;
     slot_b.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn atomic_quota_and_unconditional_put_under_100_clients_match_shadow() {
+    use serde_json::json;
+    use tokio::sync::Barrier;
+    use tokio::task::JoinSet;
+
+    let a = EphemeralSlot::start_with_storage(
+        "a",
+        SlotRole::Active,
+        test_slot_auth(),
+        StorageConfig {
+            max_idempotency_entries: 8,
+            ..StorageConfig::default()
+        },
+    )
+    .await;
+    let b = EphemeralSlot::start("b", SlotRole::Shadow, test_slot_auth()).await;
+    let router = start_drain_router(a.http_addr, b.http_addr, Duration::from_secs(5)).await;
+    let addr = router.data_addr();
+    let mut applied = 0;
+    for (method, key, body, expected_writes) in [
+        (
+            Method::PUT,
+            "plain",
+            json!({"ack":"Flush","value_utf8":"payload"}),
+            100,
+        ),
+        (
+            Method::POST,
+            "quota",
+            json!({"op":"INC","ack":"Flush","max_cap":23}),
+            23,
+        ),
+        (
+            Method::POST,
+            "quota",
+            json!({"op":"DEC","ack":"Flush","min_floor":0}),
+            23,
+        ),
+    ] {
+        let mut tasks = JoinSet::new();
+        let barrier = Arc::new(Barrier::new(100));
+        for i in 0..100 {
+            let barrier = barrier.clone();
+            let method = method.clone();
+            let mut body = body.clone();
+            if method == Method::PUT {
+                body["value_utf8"] = json!(i.to_string());
+            }
+            tasks.spawn(async move {
+                barrier.wait().await;
+                let start = std::time::Instant::now();
+                let (status, _, reply) = http_json(
+                    addr,
+                    method,
+                    &format!("/v2/kv/test/{key}"),
+                    Some("tok-client"),
+                    &[],
+                    Some(body),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{reply}");
+                (reply, start.elapsed())
+            });
+        }
+        let mut latencies = Vec::new();
+        let mut versions = std::collections::BTreeSet::new();
+        let mut observations = std::collections::BTreeSet::new();
+        while let Some(task) = tasks.join_next().await {
+            let (reply, elapsed) = task.unwrap();
+            latencies.push(elapsed);
+            if method == Method::PUT {
+                assert!(versions.insert(reply["seq"].as_u64().unwrap()));
+            } else if reply["swapped"] == true {
+                assert!(versions.insert(reply["version"].as_u64().unwrap()));
+                assert!(observations.insert(reply["actual_b64"].as_str().map(str::to_owned)));
+            } else {
+                assert_eq!(reply["swapped"], false);
+                assert_eq!(
+                    reply["actual_b64"],
+                    if body["op"] == "INC" { "MjM=" } else { "MA==" }
+                );
+            }
+        }
+        assert_eq!(versions.len(), expected_writes);
+        latencies.sort();
+        eprintln!(
+            "100 concurrent {method} {}: applied={} p50={:?} p95={:?} max={:?}",
+            body["op"],
+            versions.len(),
+            latencies[49],
+            latencies[94],
+            latencies[99]
+        );
+        applied += expected_writes;
+        wait_for_status(router.admin_addr(), "adm-drain", |s| {
+            s["shadow_applied_total"] == applied && s["shadow_queue_depth"] == 0
+        })
+        .await;
+        let primary = a.storage.get("test", key.as_bytes()).unwrap().unwrap();
+        let shadow = b.storage.get("test", key.as_bytes()).unwrap().unwrap();
+        assert_eq!(shadow.value, primary.value);
+        assert_eq!(shadow.meta.ts_ms, primary.meta.ts_ms);
+    }
+    assert_eq!(a.storage.meta_scan_prefix(b"idem:ord:").unwrap().len(), 8);
+    let request = json!({"op":"CAS","expected_value_utf8":"0","value_b64":"AP8="});
+    let (_, _, first) = http_json(
+        addr,
+        Method::POST,
+        "/v2/kv/test/quota",
+        Some("tok-client"),
+        &[("x-membus-idempotency-key", "exchange")],
+        Some(request.clone()),
+    )
+    .await;
+    assert_eq!(first["swapped"], true);
+    let (status, _, swapped) = http_json(
+        addr,
+        Method::POST,
+        "/v2/kv/test/quota",
+        Some("tok-client"),
+        &[],
+        Some(json!({"op":"swap","value_utf8":"last"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(swapped["actual_b64"], "AP8=");
+    let (_, headers, replay) = http_json(
+        addr,
+        Method::POST,
+        "/v2/kv/test/quota",
+        Some("tok-client"),
+        &[("x-membus-idempotency-key", "exchange")],
+        Some(request),
+    )
+    .await;
+    assert_eq!(headers["x-membus-idempotent-replay"], "true");
+    assert_eq!(first, replay);
+    let (status, _, miss) = http_json(
+        addr,
+        Method::POST,
+        "/v2/kv/test/quota",
+        Some("tok-client"),
+        &[],
+        Some(json!({"op":"cas","expected_seq":first["version"],"value_utf8":"stale"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(miss["swapped"], false);
+    assert_eq!(miss["version"], swapped["version"]);
+    let (status, _, _) = http_json(
+        addr,
+        Method::POST,
+        "/v2/kv/test/quota",
+        Some("tok-client"),
+        &[],
+        Some(json!({"op":"inc","max_capp":1})),
+    )
+    .await;
+    assert!(status.is_client_error());
+    wait_for_status(router.admin_addr(), "adm-drain", |s| {
+        s["shadow_applied_total"] == applied + 2 && s["shadow_queue_depth"] == 0
+    })
+    .await;
+    assert_eq!(
+        b.storage.get("test", b"quota").unwrap().unwrap().value,
+        b"last"
+    );
+    router.shutdown().await;
+    a.shutdown().await;
+    b.shutdown().await;
 }

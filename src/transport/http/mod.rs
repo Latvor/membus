@@ -1,5 +1,6 @@
 mod admin;
 mod anchor;
+mod atomic_kv;
 mod blobs;
 mod catalog;
 mod graph_batch;

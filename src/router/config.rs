@@ -91,6 +91,11 @@ pub struct RouterConfig {
     pub max_in_flight: usize,
     pub allow_insecure_non_loopback: bool,
     pub shutdown_drain_timeout: Duration,
+    /// Treat a CAS comparison that cannot list a slot's inventory (an older binary) as a match
+    /// while no blob copy has failed. Off by default: the router cannot see blobs written before
+    /// it started, so the operator asserts that the shadow was seeded from a checkpoint of the
+    /// primary taken while this router process was already fronting it.
+    pub accept_unverified_cas: bool,
 }
 
 impl Default for RouterConfig {
@@ -111,6 +116,7 @@ impl Default for RouterConfig {
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             allow_insecure_non_loopback: false,
             shutdown_drain_timeout: DEFAULT_ROUTER_DRAIN_TIMEOUT,
+            accept_unverified_cas: false,
         }
     }
 }
@@ -164,6 +170,9 @@ OPTIONS:
     --shadow-catchup-interval-ms <MS>   Background catch-up retry interval in ms (default: 5000)
     --max-in-flight <N>                 Maximum concurrent data-plane requests (default: 1024)
     --allow-insecure-non-loopback       Explicit override allowing non-loopback binds without auth
+    --accept-unverified-cas             Accept CAS parity for a slot whose binary cannot list its
+                                        CAS inventory, while no blob copy has failed (assert the
+                                        shadow was seeded after this router began fronting the primary)
     -h, --help                          Print this help message and exit 0"
 }
 
@@ -308,6 +317,9 @@ where
             }
             "--allow-insecure-non-loopback" => {
                 cfg.allow_insecure_non_loopback = true;
+            }
+            "--accept-unverified-cas" => {
+                cfg.accept_unverified_cas = true;
             }
             other => {
                 return Err(MembusError::InvalidArgument(format!(

@@ -7,7 +7,8 @@ use sha2::{Digest, Sha256};
 
 use crate::storage::codec::{
     decode_log_entry, decode_log_entry_delta, decode_log_entry_full, decode_log_seq,
-    encode_cas_blob_key, encode_log_entry_v4, encode_log_seq, encode_raw_blob_key,
+    encode_cas_blob_key, encode_cas_blob_prefix, encode_log_entry_v4, encode_log_seq,
+    encode_raw_blob_key,
 };
 use crate::storage::constants::{CF_BLOB, CF_LEASE, CF_LOG, CF_META};
 use crate::storage::mesh_replication::META_PREFIX_MESH_PEER;
@@ -17,6 +18,7 @@ use crate::storage::rocksdb_kv::helpers::{
     META_KEY_BACKUP_LAST_SEQ, META_KEY_LOG_HORIZON, META_KEY_MESH_PUB_SEQ,
     META_KEY_SEARCH_CHECKPOINT,
 };
+use crate::storage::rocksdb_kv::key_directory::prefix_successor;
 use crate::storage::rocksdb_kv::state::RocksDbStorage;
 use crate::types::{
     sanitize_search_log_op, validate_key, validate_namespace, validate_value, Ack, CommitResult,
@@ -90,6 +92,53 @@ impl RocksDbStorage {
             .put_cf_opt(&blob_cf, &key, data, &wo)
             .map_err(map_rocksdb_err)?;
         Ok(digest)
+    }
+
+    /// Up to `limit` CAS digests of `namespace` in ascending byte order, strictly after `after`.
+    ///
+    /// Placed blobs keep their RocksDB copy, so this inventory covers tiered blobs too. RocksDB
+    /// iterators load each visited value, so a page costs the bytes of the blobs it lists.
+    pub(crate) fn list_cas_blobs_impl(
+        &self,
+        namespace: &str,
+        after: Option<&[u8; 32]>,
+        limit: usize,
+    ) -> Result<Vec<[u8; 32]>, MembusError> {
+        let prefix = encode_cas_blob_prefix(namespace)?;
+        let blob_cf = self.cf(CF_BLOB)?;
+        let mut opts = ReadOptions::default();
+        opts.fill_cache(false);
+        if let Some(end) = prefix_successor(&prefix) {
+            opts.set_iterate_upper_bound(end);
+        }
+        let mut iter = self.db.raw_iterator_cf_opt(&blob_cf, opts);
+        match after {
+            Some(digest) => {
+                let mut start = prefix.clone();
+                start.extend_from_slice(digest);
+                iter.seek(&start);
+                if iter.key() == Some(start.as_slice()) {
+                    iter.next();
+                }
+            }
+            None => iter.seek(&prefix),
+        }
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let Some(key) = iter.key() else {
+                break;
+            };
+            let Some(rest) = key.strip_prefix(prefix.as_slice()) else {
+                break;
+            };
+            let digest: [u8; 32] = rest
+                .try_into()
+                .map_err(|_| MembusError::Corruption("malformed CAS blob key".to_owned()))?;
+            out.push(digest);
+            iter.next();
+        }
+        iter.status().map_err(map_rocksdb_err)?;
+        Ok(out)
     }
 
     pub(crate) fn get_cas_blob_impl(

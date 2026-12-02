@@ -1,3 +1,4 @@
+mod atomic_kv;
 mod control_mesh;
 mod core;
 mod index_search;
@@ -5,6 +6,7 @@ pub mod read_cut;
 pub mod routing;
 pub mod scan_cursor;
 
+pub use atomic_kv::{AtomicKvOp, AtomicKvResult, CasExpected};
 pub(crate) use control_mesh::base64_bytes;
 pub use control_mesh::{
     AclGrant, AuthMode, CollectionDescriptor, CompatibilityMode, DeltaLogPage, HealthStatus,

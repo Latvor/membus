@@ -28,10 +28,11 @@ pub use config::{
     SlotId, DEFAULT_MAX_IN_FLIGHT, DEFAULT_ROUTER_DRAIN_TIMEOUT,
 };
 pub use shadow_queue::{
-    CatchupReport, NamespaceParityResult, ParityCheckReport, RouterMetricsSnapshot, RouterRuntime,
-    ShadowEnqueueStatus, VerifiedParityRecord,
+    CasParityResult, CasParityStatus, CasSyncReport, CatchupReport, NamespaceParityResult,
+    ParityCheckReport, RouterMetricsSnapshot, RouterRuntime, ShadowBlob, ShadowEnqueueStatus,
+    VerifiedParityRecord,
 };
-pub use upstream::{UpstreamClient, UpstreamResponse};
+pub use upstream::{CasBlobPage, UpstreamClient, UpstreamResponse};
 
 /// Running handle to a live [`AbRouterServer`] exposing separate data and admin listeners.
 pub struct RouterHandle {

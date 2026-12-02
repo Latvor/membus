@@ -560,15 +560,41 @@ async fn drain_and_verify_post_fence_parity(
         .runtime
         .discover_namespaces(namespaces, &touched_tail)
         .await;
+
+    // `CF_LOG` replay carries records only. Copy CAS blobs (artifact chunks) the candidate
+    // lacks before verifying, so promotion never strands records that name missing chunks.
+    if let Err(err) = ctx
+        .runtime
+        .sync_cas_blobs(&all_namespaces, ctx.timeout)
+        .await
+    {
+        ctx.runtime.mark_cas_dirty();
+        return Err(compensate_restore_primary(ctx, map_membus_error(err)).await);
+    }
+
     match ctx.runtime.verify_parity(&all_namespaces, mode, None).await {
         Ok(report) if report.matched => Ok(()),
-        Ok(_) => {
+        Ok(report) => {
             ctx.runtime.mark_parity_dirty();
+            let failed: Vec<String> = report
+                .namespaces
+                .iter()
+                .filter(|n| !n.matched)
+                .map(|n| match &n.cas {
+                    Some(cas) if !cas.matched => format!(
+                        "{} (cas {:?}, {} missing on candidate)",
+                        n.namespace, cas.status, cas.missing_on_shadow
+                    ),
+                    _ => format!("{} (kv digest)", n.namespace),
+                })
+                .collect();
             let err = admin_error(
                 StatusCode::CONFLICT,
                 "parity_mismatch",
-                "swap aborted after fencing: post-fence parity digest mismatch; restored outgoing primary"
-                    .to_owned(),
+                format!(
+                    "swap aborted after fencing: post-fence parity mismatch in {}; restored outgoing primary",
+                    failed.join(", ")
+                ),
             );
             Err(compensate_restore_primary(ctx, err).await)
         }

@@ -12,6 +12,10 @@ pub(super) fn authorize_request(
     }
     match req {
         Request::Authenticate { .. } => Ok(()),
+        Request::AtomicKv { namespace, key, .. } => {
+            auth.authorize(principal, namespace, key, Permission::Read)?;
+            auth.authorize(principal, namespace, key, Permission::Write)
+        }
         Request::Get { .. }
         | Request::GetMany { .. }
         | Request::Put { .. }

@@ -1,4 +1,5 @@
-use std::collections::BTreeSet;
+use std::collections::{hash_map::RandomState, BTreeSet};
+use std::hash::BuildHasher;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::Arc;
@@ -31,7 +32,9 @@ pub struct RocksDbStorage {
     pub(crate) epoch: u64,
     pub(crate) log_horizon: AtomicU64,
     pub(crate) trim_lock: FastMutex<()>,
-    pub(crate) idem_prune_lock: FastMutex<()>,
+    pub(crate) pruning: std::sync::atomic::AtomicBool,
+    pub(crate) kv_hash: RandomState,
+    pub(crate) kv_stripes: Box<[FastMutex<()>]>,
     pub(crate) lease_stripes: Vec<FastMutex<()>>,
     pub(crate) boot_wall_ms: u64,
     pub(crate) boot_instant: Instant,
@@ -115,6 +118,10 @@ impl RocksDbStorage {
     pub(crate) fn monotonic_now_ms_impl(&self) -> u64 {
         let elapsed_ms = u64::try_from(self.boot_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.boot_wall_ms.saturating_add(elapsed_ms)
+    }
+
+    pub(super) fn lock_kv(&self, encoded: &[u8]) -> FastMutexGuard<'_, ()> {
+        self.kv_stripes[self.kv_hash.hash_one(encoded) as usize % self.kv_stripes.len()].lock()
     }
 
     pub(crate) fn lease_stripe_index(encoded_lease_key: &[u8]) -> usize {

@@ -9,7 +9,10 @@ use super::admin::{
     handle_admin_role_transition, handle_checkpoint, handle_cold_checkpoint, handle_health,
     handle_namespace_digest, AdminRoleTransitionReq, CheckpointReq, ColdCheckpointReq, HttpNamespaceDigestReq,
 };
-use super::blobs::{handle_blob_get, handle_blob_head, handle_blob_place, handle_blob_put};
+use super::blobs::{
+    handle_blob_get, handle_blob_head, handle_blob_list, handle_blob_place, handle_blob_put,
+    handle_replicated_blob_put,
+};
 use super::catalog::{
     handle_catalog_get, handle_catalog_get_version, handle_catalog_list, handle_catalog_register,
     handle_migration_abort, handle_migration_advance, handle_migration_begin,
@@ -74,6 +77,7 @@ pub(super) fn data_routes() -> Router<HttpState> {
         .route(
             "/v2/kv/{ns}/{*key}",
             get(handle_kv_get)
+                .post(super::atomic_kv::handle_atomic_kv)
                 .put(observed!(handle_kv_put, HttpKvPutReq))
                 .delete(observed!(handle_kv_delete, HttpKvDeleteReq)),
         )
@@ -118,7 +122,7 @@ pub(super) fn data_routes() -> Router<HttpState> {
             "/v2/index/graph/bfs",
             post(observed!(handle_graph_bfs, HttpBfsReq)),
         )
-        .route("/v2/blobs/{ns}", put(handle_blob_put))
+        .route("/v2/blobs/{ns}", put(handle_blob_put).get(handle_blob_list))
         .route(
             "/v2/blobs/{ns}/{sha256}",
             get(handle_blob_get).head(handle_blob_head),
@@ -189,6 +193,10 @@ pub(super) fn data_routes() -> Router<HttpState> {
         .route(
             "/v2/replication/apply",
             post(observed!(handle_replication_apply, HttpReplicationApplyReq)),
+        )
+        .route(
+            "/v2/replication/blobs/{ns}",
+            put(handle_replicated_blob_put),
         )
         .route("/v2/updates", get(handle_updates_scan))
         .route(

@@ -32,13 +32,20 @@ pub fn encode_raw_blob_key(digest: &[u8]) -> Vec<u8> {
 
 /// Encode a namespace-scoped CAS blob key `[0x02][u32_be ns_len][ns][sha256: 32B]`.
 pub fn encode_cas_blob_key(namespace: &str, sha256: &[u8; 32]) -> Result<Vec<u8>, MembusError> {
+    let mut out = encode_cas_blob_prefix(namespace)?;
+    out.extend_from_slice(sha256);
+    Ok(out)
+}
+
+/// Encode the key prefix `[0x02][u32_be ns_len][ns]` shared by every CAS blob of one namespace.
+/// The length prefix keeps one namespace from matching as a prefix of another.
+pub fn encode_cas_blob_prefix(namespace: &str) -> Result<Vec<u8>, MembusError> {
     validate_namespace(namespace)?;
     let ns_b = namespace.as_bytes();
     let mut out = Vec::with_capacity(1 + 4 + ns_b.len() + 32);
     out.push(BLOB_DOMAIN_CAS);
     out.extend_from_slice(&(ns_b.len() as u32).to_be_bytes());
     out.extend_from_slice(ns_b);
-    out.extend_from_slice(sha256);
     Ok(out)
 }
 

@@ -699,6 +699,107 @@ impl UpstreamClient {
         )
         .await
     }
+
+    /// Read one page of the namespace's CAS inventory via `GET /v2/blobs/{ns}`.
+    ///
+    /// Returns `Ok(None)` when the slot's binary has no inventory route (HTTP 404 or 405), so
+    /// callers can tell an older resident from an empty inventory.
+    pub async fn list_cas_blobs(
+        &self,
+        namespace: &str,
+        after: Option<&str>,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<Option<CasBlobPage>, MembusError> {
+        let encoded_ns = percent_encode_segment(namespace);
+        let path = match after {
+            Some(a) => format!("/v2/blobs/{encoded_ns}?limit={limit}&after={a}"),
+            None => format!("/v2/blobs/{encoded_ns}?limit={limit}"),
+        };
+        let resp = self
+            .send_json::<serde_json::Value>(Method::GET, &path, &[], None, timeout)
+            .await?;
+        if matches!(
+            resp.status,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            return Ok(None);
+        }
+        decode_json_response(self.slot, &path, resp).map(Some)
+    }
+
+    /// Fetch one CAS blob's bytes via `GET /v2/blobs/{ns}/{sha256}`. `Ok(None)` when absent.
+    pub async fn get_cas_blob(
+        &self,
+        namespace: &str,
+        sha256_hex: &str,
+        timeout: Duration,
+    ) -> Result<Option<Bytes>, MembusError> {
+        let encoded_ns = percent_encode_segment(namespace);
+        let path = format!("/v2/blobs/{encoded_ns}/{sha256_hex}");
+        let resp = self
+            .send_http_with_timeout(
+                Method::GET,
+                &path,
+                HeaderMap::new(),
+                Bytes::new(),
+                true,
+                timeout,
+            )
+            .await?;
+        if resp.status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status.is_success() {
+            let msg = String::from_utf8_lossy(&resp.body);
+            return Err(MembusError::Io(format!(
+                "upstream {} GET {path} returned HTTP {}: {}",
+                self.slot,
+                resp.status.as_u16(),
+                msg.trim()
+            )));
+        }
+        Ok(Some(resp.body))
+    }
+
+    /// Copy one CAS blob onto this slot via `PUT /v2/replication/blobs/{ns}`. The slot checks
+    /// the body against `sha256_hex` before storing it.
+    pub async fn put_replicated_cas_blob(
+        &self,
+        namespace: &str,
+        sha256_hex: &str,
+        data: Bytes,
+        route_origin: &str,
+        role_epoch: Option<u64>,
+        timeout: Duration,
+    ) -> Result<UpstreamResponse, MembusError> {
+        let encoded_ns = percent_encode_segment(namespace);
+        let path = format!("/v2/replication/blobs/{encoded_ns}?ack=Fast&sha256={sha256_hex}");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        let origin = HeaderValue::from_str(route_origin).map_err(|err| {
+            MembusError::InvalidArgument(format!("invalid route origin '{route_origin}': {err}"))
+        })?;
+        headers.insert(HeaderName::from_static("x-membus-route-origin"), origin);
+        if let Some(ep) = role_epoch {
+            headers.insert(
+                HeaderName::from_static("x-membus-role-epoch"),
+                HeaderValue::from(ep),
+            );
+        }
+        self.send_http_with_timeout(Method::PUT, &path, headers, data, true, timeout)
+            .await
+    }
+}
+
+/// One page of a slot's CAS inventory, as returned by `GET /v2/blobs/{ns}`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct CasBlobPage {
+    pub sha256_hex: Vec<String>,
+    pub next_after: Option<String>,
 }
 
 fn decode_json_response<T: DeserializeOwned>(

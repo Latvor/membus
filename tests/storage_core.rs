@@ -591,3 +591,94 @@ fn fresh_databases_initialize_unique_non_constant_epochs() {
     assert_ne!(e2, e3);
     assert_ne!(e1, e3);
 }
+
+#[test]
+fn atomic_exchange_receipts_survive_reopen_and_rejected_arithmetic_writes_nothing() {
+    use membus::{AtomicKvOp as Op, CasExpected, IdempotencyContext};
+    let dir = TempDir::new().unwrap();
+    let open = || open_test_storage(&dir, StorageConfig::default());
+    let db = open();
+    let create = Op::Cas {
+        expected: CasExpected::Absent,
+        value: vec![0, 255],
+    };
+    let first = db
+        .atomic_kv("ns", b"k", &create, Ack::Flush, None)
+        .unwrap()
+        .0;
+    assert!(first.swapped);
+    assert_eq!(first.actual_version, None);
+    let fail = db
+        .atomic_kv("ns", b"k", &create, Ack::Fast, None)
+        .unwrap()
+        .0;
+    assert!(!fail.swapped);
+    assert_eq!(fail.actual.as_deref(), Some(&[0, 255][..]));
+    let exchange = Op::Cas {
+        expected: CasExpected::Version(first.version.unwrap()),
+        value: i64::MAX.to_string().into_bytes(),
+    };
+    let id = IdempotencyContext {
+        scope_namespace: "ns".into(),
+        principal_id: None,
+        is_tx: false,
+        key: "change".into(),
+        request_fingerprint_sha256: [1; 32],
+    };
+    let (saved, replay) = db
+        .atomic_kv("ns", b"k", &exchange, Ack::Flush, Some(&id))
+        .unwrap();
+    assert!(saved.swapped && !replay);
+    assert_eq!(saved.actual, fail.actual);
+    drop(db);
+    let db = open();
+    let ceiling = Op::FetchAdd {
+        amount: 1,
+        max_cap: Some(i64::MAX),
+    };
+    assert!(
+        !db.atomic_kv("ns", b"k", &ceiling, Ack::Flush, None)
+            .unwrap()
+            .0
+            .swapped
+    );
+    let overflow = Op::FetchAdd {
+        amount: 1,
+        max_cap: None,
+    };
+    assert!(matches!(
+        db.atomic_kv("ns", b"k", &overflow, Ack::Fast, None),
+        Err(MembusError::InvalidArgument(_))
+    ));
+    assert_eq!(db.latest_seq(), saved.version.unwrap());
+    let floor = Op::FetchSub {
+        amount: 1,
+        min_floor: Some(0),
+    };
+    let miss = db
+        .atomic_kv("ns", b"absent", &floor, Ack::Fast, None)
+        .unwrap()
+        .0;
+    assert!(!miss.swapped && miss.version.is_none());
+    assert!(db.get("ns", b"absent").unwrap().is_none());
+    let original = db
+        .atomic_kv("ns", b"k", &exchange, Ack::Flush, Some(&id))
+        .unwrap();
+    assert_eq!(original, (saved, true));
+    let page = db.scan_deltas_after(0, 10).unwrap();
+    assert_eq!(page.entries.len(), 2);
+    assert_eq!(
+        page.entries[1].mutations[0].op,
+        MutationOp::Put {
+            value: i64::MAX.to_string().into_bytes()
+        }
+    );
+    db.put("ns", b"k", b"bad", Ack::Flush, ExpectedVersion::Any)
+        .unwrap();
+    let seq = db.latest_seq();
+    assert!(matches!(
+        db.atomic_kv("ns", b"k", &floor, Ack::Fast, None),
+        Err(MembusError::InvalidArgument(_))
+    ));
+    assert_eq!(db.latest_seq(), seq);
+}

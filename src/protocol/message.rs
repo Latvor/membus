@@ -21,6 +21,12 @@ use crate::types::{
 /// Strongly-typed RPC request carried in `FrameKind::Request`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
+    AtomicKv {
+        namespace: String,
+        key: Vec<u8>,
+        op: crate::types::AtomicKvOp,
+        ack: Ack,
+    },
     Get {
         namespace: String,
         key: Vec<u8>,
@@ -266,6 +272,7 @@ pub enum Request {
 /// Strongly-typed RPC response carried in `FrameKind::Response`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Response {
+    AtomicKv(crate::types::AtomicKvResult),
     Get(Option<StoredRecord>),
     GetMany(Vec<Option<StoredRecord>>),
     Commit(CommitResult),

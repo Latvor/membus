@@ -13,7 +13,8 @@ use crate::types::MembusError;
 pub(super) async fn dispatch_kv_rw(conn: &Arc<ConnectionState>, req: Request) -> Response {
     match req {
         Request::Get { .. } | Request::GetMany { .. } => dispatch_kv_read(conn, req).await,
-        Request::Put { .. }
+        Request::AtomicKv { .. }
+        | Request::Put { .. }
         | Request::PutIndexed { .. }
         | Request::Remove { .. }
         | Request::RemoveIndexed { .. } => dispatch_kv_write(conn, req).await,
@@ -75,6 +76,23 @@ async fn dispatch_kv_read(conn: &Arc<ConnectionState>, req: Request) -> Response
 async fn dispatch_kv_write(conn: &Arc<ConnectionState>, req: Request) -> Response {
     let storage = Arc::clone(&conn.ctx.storage);
     match req {
+        Request::AtomicKv {
+            namespace,
+            key,
+            op,
+            ack,
+        } => {
+            let ctx = conn.ctx.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = ctx.acquire_client_write_fence(None)?;
+                storage
+                    .atomic_kv(&namespace, &key, &op, ack, None)
+                    .map(|(res, _)| Response::AtomicKv(res))
+            })
+            .await
+            .unwrap_or_else(|e| Err(MembusError::Storage(format!("atomic KV task failed: {e}"))))
+            .unwrap_or_else(Response::Error)
+        }
         Request::Put {
             namespace,
             key,

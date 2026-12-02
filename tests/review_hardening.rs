@@ -1048,6 +1048,14 @@ impl StorageEngine for SpyStorage {
     ) -> Result<Option<Vec<u8>>, MembusError> {
         self.inner.get_cas_blob(namespace, sha256)
     }
+    fn list_cas_blobs(
+        &self,
+        namespace: &str,
+        after: Option<&[u8; 32]>,
+        limit: usize,
+    ) -> Result<Vec<[u8; 32]>, MembusError> {
+        self.inner.list_cas_blobs(namespace, after, limit)
+    }
     fn has_cas_blob(&self, namespace: &str, sha256: &[u8; 32]) -> Result<bool, MembusError> {
         self.inner.has_cas_blob(namespace, sha256)
     }
