@@ -118,9 +118,8 @@ impl AuthConfig {
         match self.mode {
             AuthMode::Disabled => Ok(None),
             AuthMode::Enforced => {
-                let candidate = token.ok_or_else(|| {
-                    MembusError::Unauthorized("missing bearer token".to_owned())
-                })?;
+                let candidate = token
+                    .ok_or_else(|| MembusError::Unauthorized("missing bearer token".to_owned()))?;
                 if candidate.is_empty() {
                     return Err(MembusError::Unauthorized(
                         "empty bearer token".to_owned(),
@@ -153,9 +152,8 @@ impl AuthConfig {
         if self.mode == AuthMode::Disabled {
             return Ok(());
         }
-        let principal = principal.ok_or_else(|| {
-            MembusError::Unauthorized("authentication required".to_owned())
-        })?;
+        let principal = principal
+            .ok_or_else(|| MembusError::Unauthorized("authentication required".to_owned()))?;
         for grant in &principal.grants {
             if !namespace_matches(&grant.namespace_pattern, namespace) {
                 continue;
@@ -243,9 +241,9 @@ impl LeaseManager {
 
     fn generate_lease_token(&self) -> Result<String, MembusError> {
         let mut raw = [0u8; 32];
-        self.rng
-            .fill(&mut raw)
-            .map_err(|_| MembusError::Storage("CSPRNG failure generating lease token".to_owned()))?;
+        self.rng.fill(&mut raw).map_err(|_| {
+            MembusError::Storage("CSPRNG failure generating lease token".to_owned())
+        })?;
         Ok(hex_encode(&raw))
     }
 
@@ -262,6 +260,17 @@ impl LeaseManager {
         holder: &str,
         ttl_ms: u64,
     ) -> Result<LeaseGrant, MembusError> {
+        self.acquire_lease_with_recovery(namespace, resource, holder, ttl_ms, None)
+    }
+
+    pub(crate) fn acquire_lease_with_recovery(
+        &self,
+        namespace: &str,
+        resource: &str,
+        holder: &str,
+        ttl_ms: u64,
+        recovery_digest: Option<[u8; 32]>,
+    ) -> Result<LeaseGrant, MembusError> {
         validate_lease_inputs(namespace, resource, holder, ttl_ms)?;
         let key = encode_kv_key(namespace, resource.as_bytes());
 
@@ -275,6 +284,20 @@ impl LeaseManager {
 
             if let Some(rec) = &prev {
                 if !rec.released && rec.expires_at_ms > now {
+                    let matches = rec
+                        .recovery_digest
+                        .zip(recovery_digest)
+                        .is_some_and(|(stored, supplied)| bool::from(stored.ct_eq(&supplied)));
+                    if matches && rec.holder == holder {
+                        return Ok(LeaseGrant {
+                            namespace: namespace.to_owned(),
+                            resource: resource.to_owned(),
+                            holder: rec.holder.clone(),
+                            generation: rec.generation,
+                            token: rec.token.clone(),
+                            expires_at_ms: rec.expires_at_ms,
+                        });
+                    }
                     return Err(MembusError::LeaseHeld {
                         resource: resource.to_owned(),
                         holder: rec.holder.clone(),
@@ -293,6 +316,7 @@ impl LeaseManager {
                 token: token.clone(),
                 expires_at_ms,
                 released: false,
+                recovery_digest,
             };
             let encoded = encode_lease_record(&next)?;
 
@@ -368,6 +392,7 @@ impl LeaseManager {
                 token: prev.token.clone(),
                 expires_at_ms,
                 released: false,
+                recovery_digest: prev.recovery_digest,
             };
             let encoded = encode_lease_record(&next)?;
 
@@ -443,6 +468,7 @@ impl LeaseManager {
                 token: String::new(),
                 expires_at_ms: 0,
                 released: true,
+                recovery_digest: None,
             };
             let encoded = encode_lease_record(&next)?;
 

@@ -864,6 +864,50 @@ async fn inspect_lease_omits_secret_token_and_acquire_blocks_holder_echo_hijack(
     let err_json: serde_json::Value = serde_json::from_str(&body).expect("json");
     assert_eq!(err_json["error"], "not_found");
 
+    let acquire = |secret: Option<&str>| {
+        let mut request = serde_json::json!({
+            "namespace": "jobs",
+            "resource": "lost-reply",
+            "holder": "worker-a",
+            "ttl_ms": 60_000
+        });
+        if let Some(secret) = secret {
+            request["recovery_secret"] = serde_json::json!(secret);
+        }
+        http1_call(
+            http_addr,
+            Method::POST,
+            "/v2/leases/acquire",
+            None,
+            Some(request.to_string()),
+        )
+    };
+    let secret = "47".repeat(32);
+    let (status, lost_response) = acquire(Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK);
+    // The retry only has the request, because the first committed response was lost.
+    assert_eq!(acquire(None).await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        acquire(Some(&"52".repeat(32))).await.0,
+        StatusCode::CONFLICT
+    );
+    let (status, recovered) = acquire(Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(recovered, lost_response);
+    let recovered: serde_json::Value = serde_json::from_str(&recovered).unwrap();
+    assert_eq!(recovered["generation"], 1);
+    assert_ne!(recovered["token"], secret);
+    client
+        .release_lease(
+            "jobs",
+            "lost-reply",
+            "worker-a",
+            1,
+            recovered["token"].as_str().unwrap(),
+        )
+        .await
+        .expect("the recovered token releases the committed generation");
+
     drop(client);
     tcp_handle.shutdown().await;
     http_handle.shutdown().await;

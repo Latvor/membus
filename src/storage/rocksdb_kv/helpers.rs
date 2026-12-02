@@ -27,12 +27,14 @@ pub(crate) fn estimate_search_op_bytes(op: &SearchLogOp) -> usize {
                 .saturating_add(doc.body.len())
                 .saturating_add(64)
         }
-        SearchLogOp::Delete { namespace, doc_id } => {
-            namespace.len().saturating_add(doc_id.len()).saturating_add(32)
-        }
-        SearchLogOp::RevokePrefix { namespace, prefix } => {
-            namespace.len().saturating_add(prefix.len()).saturating_add(32)
-        }
+        SearchLogOp::Delete { namespace, doc_id } => namespace
+            .len()
+            .saturating_add(doc_id.len())
+            .saturating_add(32),
+        SearchLogOp::RevokePrefix { namespace, prefix } => namespace
+            .len()
+            .saturating_add(prefix.len())
+            .saturating_add(32),
     }
 }
 
@@ -126,6 +128,8 @@ pub(crate) struct LeaseRecord {
     pub(crate) token: String,
     pub(crate) expires_at_ms: u64,
     pub(crate) released: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recovery_digest: Option<[u8; 32]>,
 }
 
 pub(crate) fn encode_lease_record(rec: &LeaseRecord) -> Result<Vec<u8>, MembusError> {

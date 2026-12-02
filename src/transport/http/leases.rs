@@ -8,13 +8,14 @@ use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::{Extension, Json};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 use super::pressure::Meter;
 use crate::transport::http::state::{
     authenticate_http, parse_role_epoch_header, HttpError, HttpState,
 };
-use crate::types::{LeaseGrant, MembusError, Permission};
+use crate::types::{LeaseGrant, MembusError, Permission, Principal};
 
 use super::request_fields::RequestFields;
 
@@ -92,9 +93,38 @@ pub(super) struct LeaseAcquireReq {
     resource: String,
     holder: String,
     ttl_ms: u64,
+    // Retain a fresh 32-byte random secret at the caller until the grant is received.
+    recovery_secret: Option<String>,
 }
 
 impl RequestFields for LeaseAcquireReq {}
+
+fn recovery_digest(
+    secret: &str,
+    principal: Option<&Principal>,
+    ttl_ms: u64,
+) -> Result<[u8; 32], MembusError> {
+    if secret.len() != 64
+        || !secret
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(MembusError::InvalidArgument(
+            "recovery_secret must contain 64 lowercase hex digits".into(),
+        ));
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"membus:lease:acquire-recovery:v1\0");
+    hash.update(secret.as_bytes());
+    hash.update(ttl_ms.to_be_bytes());
+    if let Some(principal) = principal {
+        hash.update([1]);
+        hash.update(principal.id.as_bytes());
+    } else {
+        hash.update([0]);
+    }
+    Ok(hash.finalize().into())
+}
 
 pub(super) async fn handle_lease_acquire(
     State(state): State<HttpState>,
@@ -110,11 +140,22 @@ pub(super) async fn handle_lease_acquire(
     )?;
     let role_epoch = parse_role_epoch_header(&headers)?;
     state.ctx.check_client_write_allowed(role_epoch)?;
+    let recovery = req
+        .recovery_secret
+        .as_deref()
+        .map(|secret| recovery_digest(secret, principal.as_ref(), req.ttl_ms))
+        .transpose()?;
     let ctx = state.ctx.clone();
     let leases = Arc::clone(&state.ctx.leases);
     let grant = tokio::task::spawn_blocking(move || {
         let _fence = ctx.acquire_client_write_fence(role_epoch)?;
-        leases.acquire_lease(&req.namespace, &req.resource, &req.holder, req.ttl_ms)
+        leases.acquire_lease_with_recovery(
+            &req.namespace,
+            &req.resource,
+            &req.holder,
+            req.ttl_ms,
+            recovery,
+        )
     })
     .await
     .map_err(|e| MembusError::Storage(format!("acquire_lease failed: {e}")))??;
