@@ -1,4 +1,4 @@
-//! Partition-aware read executors over replica groups.
+//! Partition-aware storage over replica groups.
 //!
 //! * [`reader`]: per-group read traits (`GroupScanner`, `GroupGraphReader`) and their requests.
 //! * [`pins`]: retained MVCC views so multi-page reads stay on one cut.
@@ -6,6 +6,7 @@
 //! * [`traversal`]: frontier expansion batched by destination group.
 //! * [`local`]: groups backed by in-process storage engines.
 
+pub mod commit;
 pub mod local;
 pub mod pins;
 pub mod reader;
