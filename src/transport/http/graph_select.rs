@@ -271,17 +271,30 @@ impl ReadPage<'_> {
         scope_sha256: String,
         budget: &mut ProofBudget,
     ) -> Result<Page, MembusError> {
-        let snap = snapshot(self.state.ctx.storage.as_ref())?;
-        let cut = snap.cut;
-        // A publication watermark can move independently of RocksDB. Only the
-        // resident epoch and RocksDB sequence establish exact snapshot identity.
-        for expected in self.cut.iter().chain(cursor.iter().map(|c| &c.cut)) {
+        let storage = self.state.ctx.storage.as_ref();
+        let snap = snapshot(storage)?;
+        // Keep the first page's cut for the whole traversal. Rebasing the
+        // cursor every page would renew its allowance indefinitely.
+        let cut = cursor.as_ref().map_or(snap.cut, |c| c.cut);
+        let expired = || MembusError::TxConflict("graph selection cut expired".to_owned());
+        if cut.storage_epoch != snap.cut.storage_epoch
+            || (cut.rocksdb_seq != snap.cut.rocksdb_seq
+                && !storage.only_foreign_leases_since(
+                    self.namespace,
+                    cut.rocksdb_seq,
+                    snap.cut.rocksdb_seq,
+                ))
+        {
+            return Err(expired());
+        }
+        // A standalone cut pins an exact snapshot. Alongside a continuation
+        // it can also name the verified original cut.
+        if let Some(expected) = self.cut {
             if expected.storage_epoch != cut.storage_epoch
-                || expected.rocksdb_seq != cut.rocksdb_seq
+                || (expected.rocksdb_seq != cut.rocksdb_seq
+                    && expected.rocksdb_seq != snap.cut.rocksdb_seq)
             {
-                return Err(MembusError::TxConflict(
-                    "graph selection cut expired".to_owned(),
-                ));
+                return Err(expired());
             }
         }
         let candidates = self.collect(&snap, source, cursor.map(|c| c.after), budget)?;

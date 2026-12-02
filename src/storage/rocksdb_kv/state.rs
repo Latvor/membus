@@ -1,4 +1,4 @@
-use std::collections::{hash_map::RandomState, BTreeSet};
+use std::collections::{hash_map::RandomState, BTreeSet, VecDeque};
 use std::hash::BuildHasher;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
@@ -24,6 +24,37 @@ use crate::types::MembusError;
 /// lease-guarded transactions (`T_L`) in canonical ascending stripe order.
 pub(crate) const LEASE_LOCK_STRIPES: usize = 64;
 
+/// Each successful lease CAS consumes exactly one RocksDB sequence. Concurrent
+/// commits can widen its observed interval, so only count intervals wholly
+/// contained in the requested cut. A missing observation makes the proof fail.
+#[derive(Default)]
+pub(super) struct RecentLeaseWrites(VecDeque<(u64, u64, String)>);
+
+impl RecentLeaseWrites {
+    const LIMIT: usize = 64;
+
+    pub(super) fn record(&mut self, before: u64, after: u64, namespace: &str) {
+        if self.0.len() == Self::LIMIT {
+            self.0.pop_front();
+        }
+        self.0.push_back((before, after, namespace.to_owned()));
+    }
+
+    pub(super) fn covers(&self, namespace: &str, before: u64, after: u64) -> bool {
+        let Some(gap) = after.checked_sub(before) else {
+            return false;
+        };
+        if gap > self.0.len() as u64 {
+            return false;
+        }
+        let certified = self
+            .0
+            .iter()
+            .filter(|(start, end, owner)| *start >= before && *end <= after && owner != namespace);
+        certified.count() as u64 == gap
+    }
+}
+
 /// Multi-threaded RocksDB storage engine backed by `OptimisticTransactionDB`.
 pub struct RocksDbStorage {
     pub(crate) data_dir: PathBuf,
@@ -36,6 +67,7 @@ pub struct RocksDbStorage {
     pub(crate) kv_hash: RandomState,
     pub(crate) kv_stripes: Box<[FastMutex<()>]>,
     pub(crate) lease_stripes: Vec<FastMutex<()>>,
+    pub(super) recent_lease_writes: FastMutex<RecentLeaseWrites>,
     pub(crate) boot_wall_ms: u64,
     pub(crate) boot_instant: Instant,
     pub(crate) idempotency_entry_count: AtomicUsize,
@@ -152,5 +184,22 @@ impl RocksDbStorage {
             .into_iter()
             .map(|idx| self.lease_stripes[idx].lock())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RecentLeaseWrites;
+
+    #[test]
+    fn overlapping_commit_intervals_must_account_for_every_sequence() {
+        let mut writes = RecentLeaseWrites::default();
+        writes.record(8, 10, "left");
+        writes.record(8, 10, "right");
+        assert!(writes.covers("reader", 8, 10));
+        assert!(!writes.covers("reader", 9, 10));
+        assert!(!writes.covers("left", 8, 10));
+        assert!(!writes.covers("reader", 8, 11));
+        assert!(!writes.covers("reader", 10, 8));
     }
 }

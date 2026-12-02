@@ -570,10 +570,12 @@ embedded digest are ordinary optional projections.
 
 `complete` describes source enumeration, including candidates filtered out.
 Continue an incomplete prefix or posting page with its `continuation` and
-identical selection scope. A changed resident epoch or RocksDB sequence returns
-a conflict, so callers must start a fresh read to produce a complete result.
-An optional `cut` from an earlier reply pins these same cut coordinates on a
-fresh read. Use the `scope_sha256` echo to check that pages share the same scope.
+identical selection scope. A continuation keeps its original cut across at most
+64 RocksDB sequence increments when the resident can account for every increment
+as a committed lease write in another namespace. A changed epoch, a lease in the
+selected namespace, any other write, or incomplete history returns HTTP 409.
+Start a fresh read on conflict. An optional `cut` on a fresh read pins the exact
+snapshot. Use the `scope_sha256` echo to check that pages share the same scope.
 The byte limits cap key/value and posting payload processed and serialized
 witness bytes. A prefix or posting page ends after the last witness that fits
 whole, and its `continuation` resumes strictly after it. If the first entry

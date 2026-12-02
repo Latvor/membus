@@ -681,7 +681,15 @@ impl RocksDbStorage {
             }
         }
         tx.put_cf(&lease_cf, key, new_value).map_err(map_tx_err)?;
-        tx.commit().map_err(map_tx_err)
+        let before = self.db.latest_sequence_number();
+        tx.commit().map_err(map_tx_err)?;
+        let after = self.db.latest_sequence_number();
+        if let Ok((namespace, _)) = crate::storage::codec::decode_kv_key(key) {
+            self.recent_lease_writes
+                .lock()
+                .record(before, after, namespace);
+        }
+        Ok(())
     }
 
     pub(crate) fn create_checkpoint_impl(&self, dest_dir: &Path) -> Result<u64, MembusError> {

@@ -378,3 +378,117 @@ async fn graph_select_pages_carry_whole_proofs_and_never_repeat_a_continuation()
     assert_eq!(seen, [STANDARD.encode("own2"), STANDARD.encode("own3")]);
     handle.shutdown().await;
 }
+
+fn prefix_page(namespace: &str) -> Value {
+    json!({
+        "capability": "graph-plan/1", "namespace": namespace,
+        "source": {"kind": "prefix", "prefix_b64": STANDARD.encode("records/")},
+        "projection": {"fields": ["/id", "/kind"]}, "limit": 1,
+        "max_stored_bytes": 4194304, "max_proof_bytes": 1048576,
+    })
+}
+
+async fn acquire(addr: SocketAddr, namespace: &str, resource: &str) {
+    let (status, body) = post(
+        addr,
+        "/v2/leases/acquire",
+        json!({
+            "namespace": namespace, "resource": resource, "holder": "reader-test", "ttl_ms": 30000
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+fn seed_prefix(storage: &dyn StorageEngine, namespace: &str) {
+    for id in ["a", "b", "c"] {
+        let key = format!("records/{id}");
+        let value = json!({"id": id, "kind": namespace}).to_string();
+        storage
+            .put(
+                namespace,
+                key.as_bytes(),
+                value.as_bytes(),
+                Ack::Fast,
+                ExpectedVersion::Any,
+            )
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn graph_cut_distinguishes_lease_namespaces_and_rejects_changed_data() {
+    const PATH: &str = "/v2/graph/select";
+    let dir = TempDir::new().unwrap();
+    let (handle, addr, storage) = start(&dir).await;
+    let a = "managed-ai-coordination-work";
+    let b = "oulipoly-ecosystem";
+    for ns in [a, b] {
+        seed_prefix(storage.as_ref(), ns);
+    }
+    for (reading, other) in [(a, b), (b, a)] {
+        let req = prefix_page(reading);
+        let (status, first) = post(addr, PATH, req.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["records"][0]["fields"]["/kind"], reading);
+        let mut resume = req.clone();
+        resume["continuation"] = first["continuation"].as_str().unwrap().into();
+        let (status, control) = post(addr, PATH, resume.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{control}");
+        assert_eq!(control["records"][0]["fields"]["/id"], "b");
+        acquire(addr, other, "foreign").await;
+        let (status, page) = post(addr, PATH, resume.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page, control);
+        resume["cut"] = first["cut"].clone();
+        assert_eq!(
+            post(addr, PATH, resume.clone()).await,
+            (status, control.clone())
+        );
+        let mut exact = req.clone();
+        exact["cut"] = first["cut"].clone();
+        assert_eq!(post(addr, PATH, exact).await.0, StatusCode::CONFLICT);
+        acquire(addr, reading, "local").await;
+        assert_eq!(post(addr, PATH, resume).await.0, StatusCode::CONFLICT);
+        let (status, fresh) = post(addr, PATH, req.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{fresh}");
+        assert_eq!(fresh["cut"]["snapshot_seq"], first["cut"]["snapshot_seq"]);
+        assert_ne!(fresh["cut"]["rocksdb_seq"], first["cut"]["rocksdb_seq"]);
+        storage
+            .put(
+                reading,
+                b"records/c",
+                br#"{"id":"changed"}"#,
+                Ack::Fast,
+                ExpectedVersion::Any,
+            )
+            .unwrap();
+        let mut stale = req;
+        stale["continuation"] = fresh["continuation"].as_str().unwrap().into();
+        assert_eq!(post(addr, PATH, stale).await.0, StatusCode::CONFLICT);
+    }
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn graph_cut_budget_spans_all_continuation_pages() {
+    let dir = TempDir::new().unwrap();
+    let (handle, addr, storage) = start(&dir).await;
+    seed_prefix(storage.as_ref(), "reader");
+    let path = "/v2/graph/select";
+    let mut req = prefix_page("reader");
+    let (status, first) = post(addr, path, req.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    for n in 0..64 {
+        acquire(addr, "other", &format!("lease-{n}")).await;
+    }
+    req["continuation"] = first["continuation"].as_str().unwrap().into();
+    let (status, second) = post(addr, path, req.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["cut"], first["cut"]);
+    assert_eq!(second["records"][0]["fields"]["/id"], "b");
+    req["continuation"] = second["continuation"].as_str().unwrap().into();
+    acquire(addr, "other", "one-more").await;
+    assert_eq!(post(addr, path, req).await.0, StatusCode::CONFLICT);
+    handle.shutdown().await;
+}

@@ -50,6 +50,11 @@ pub trait StorageEngine: Send + Sync {
     }
     fn log_horizon_seq(&self) -> u64;
     fn rocksdb_latest_sequence(&self) -> u64;
+    /// Certify that every sequence in (before, after] was a lease write outside
+    /// the selected namespace. Engines without this evidence require an exact cut.
+    fn only_foreign_leases_since(&self, _namespace: &str, before: u64, after: u64) -> bool {
+        before == after
+    }
     fn in_flight_ops(&self) -> usize;
     fn in_flight_bytes(&self) -> usize;
     /// Number of currently pinned MVCC snapshots held against this storage instance.

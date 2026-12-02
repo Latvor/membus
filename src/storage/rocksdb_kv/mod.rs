@@ -91,6 +91,7 @@ impl RocksDbStorage {
             lease_stripes: (0..LEASE_LOCK_STRIPES)
                 .map(|_| FastMutex::new(()))
                 .collect(),
+            recent_lease_writes: Default::default(),
             boot_wall_ms: crate::types::now_unix_ms(),
             boot_instant: Instant::now(),
             idempotency_entry_count: AtomicUsize::new(metadata.idem_count),
@@ -144,6 +145,12 @@ impl StorageEngine for RocksDbStorage {
 
     fn rocksdb_latest_sequence(&self) -> u64 {
         self.db.latest_sequence_number()
+    }
+
+    fn only_foreign_leases_since(&self, namespace: &str, before: u64, after: u64) -> bool {
+        self.recent_lease_writes
+            .lock()
+            .covers(namespace, before, after)
     }
 
     fn in_flight_ops(&self) -> usize {
