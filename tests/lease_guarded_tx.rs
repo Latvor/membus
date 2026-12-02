@@ -353,6 +353,113 @@ async fn send_http_json(
 }
 
 #[tokio::test]
+async fn guarded_pack_installs_fence_only_their_own_pack_and_replay_the_receipt() {
+    let (_dir, storage, _leases) = open_test_storage();
+    let signal_cfg = SignalConfig::default();
+    let engine = Arc::clone(&storage) as Arc<dyn StorageEngine>;
+    let broker = Arc::new(SignalBroker::new(
+        Arc::clone(&engine),
+        Arc::new(SignalRing::new(signal_cfg)),
+        signal_cfg,
+    ));
+    let handle = MembusServer::new(engine, broker, ServerConfig::default())
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected HTTP endpoint")
+    };
+
+    for (ns, same_pack, reverse) in [
+        ("shared-forward", true, false),
+        ("shared-reverse", true, true),
+        ("disjoint-forward", false, false),
+        ("disjoint-reverse", false, true),
+    ] {
+        let mut protected = Vec::new();
+        for key in [b"source/manifest".as_slice(), b"source/topology".as_slice()] {
+            let version = storage
+                .put(ns, key, b"source", Ack::Flush, ExpectedVersion::Absent)
+                .unwrap()
+                .versions[0];
+            protected.push(VersionGuard {
+                namespace: ns.into(),
+                key: key.to_vec(),
+                expected: ExpectedVersion::Version(version),
+            });
+        }
+        let mut requests = Vec::new();
+        for (writer, pack) in [("a", "a"), ("b", if same_pack { "a" } else { "b" })] {
+            let catalog = format!("packs/{pack}/catalog");
+            let head = format!("packs/{pack}/release");
+            let receipt = format!("receipts/{writer}");
+            let mut guards = protected.clone();
+            guards.extend(
+                [&catalog, &head, &receipt]
+                    .into_iter()
+                    .map(|key| VersionGuard {
+                        namespace: ns.into(),
+                        key: key.as_bytes().to_vec(),
+                        expected: ExpectedVersion::Absent,
+                    }),
+            );
+            let mutations: Vec<_> = [&catalog, &head, &receipt]
+                .into_iter()
+                .map(|key| put_mutation(ns, key.as_bytes(), writer.as_bytes()))
+                .collect();
+            let body =
+                serde_json::json!({"ack": "Flush", "guards": guards, "mutations": mutations});
+            requests.push((writer, catalog, head, receipt, body));
+        }
+        if reverse {
+            requests.reverse();
+        }
+        for guard in 0..protected.len() {
+            let mut stale = requests[0].4.clone();
+            stale["guards"][guard]["expected"] = serde_json::json!("Absent");
+            let (status, _, _) = send_http_json(addr, Method::POST, "/v2/tx", None, stale).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            let (_, catalog, head, receipt, _) = &requests[0];
+            for key in [catalog, head, receipt] {
+                assert!(storage.get(ns, key.as_bytes()).unwrap().is_none());
+            }
+        }
+        for (index, (writer, catalog, head, receipt, body)) in requests.iter().enumerate() {
+            let (status, _, committed) =
+                send_http_json(addr, Method::POST, "/v2/tx", Some(writer), body.clone()).await;
+            if same_pack && index == 1 {
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert!(storage.get(ns, receipt.as_bytes()).unwrap().is_none());
+                let winner = requests[0].0.as_bytes();
+                for key in [catalog, head] {
+                    assert_eq!(
+                        storage.get(ns, key.as_bytes()).unwrap().unwrap().value,
+                        winner
+                    );
+                }
+                continue;
+            }
+            assert_eq!(status, StatusCode::OK);
+            let (status, replay, replayed) =
+                send_http_json(addr, Method::POST, "/v2/tx", Some(writer), body.clone()).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(replay.as_deref(), Some("true"));
+            let mut first: serde_json::Value = serde_json::from_slice(&committed).unwrap();
+            let replayed: serde_json::Value = serde_json::from_slice(&replayed).unwrap();
+            assert_eq!(first["idempotent_replay"], false);
+            first["idempotent_replay"] = true.into();
+            assert_eq!(first, replayed);
+            for key in [catalog, head, receipt] {
+                let row = storage.get(ns, key.as_bytes()).unwrap().unwrap();
+                assert_eq!(row.value, writer.as_bytes());
+                assert_eq!(row.meta.version, first["seq"].as_u64().unwrap());
+            }
+        }
+    }
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn http_v2_tx_lease_guards_idempotency_and_rejection() {
     let dir = tempfile::tempdir().expect("tempdir");
     let signal_cfg = SignalConfig::default();

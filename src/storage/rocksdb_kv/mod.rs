@@ -542,6 +542,14 @@ impl StorageEngine for RocksDbStorage {
         self.get_cas_blob_impl(namespace, sha256)
     }
 
+    fn get_cas_blob_with_source(
+        &self,
+        namespace: &str,
+        sha256: &[u8; 32],
+    ) -> Result<Option<(Vec<u8>, crate::storage::contract::CasReadSource)>, MembusError> {
+        self.get_placed_cas_blob(namespace, sha256)
+    }
+
     fn has_cas_blob(&self, namespace: &str, sha256: &[u8; 32]) -> Result<bool, MembusError> {
         self.has_cas_blob_impl(namespace, sha256)
     }

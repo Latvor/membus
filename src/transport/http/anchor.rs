@@ -105,6 +105,7 @@ pub(super) struct ManifestReq {
     namespace: String,
     artifact: String,
     revision: String,
+    expected_digest: Option<Digest>,
 }
 
 pub(super) async fn handle_manifest(
@@ -115,14 +116,23 @@ pub(super) async fn handle_manifest(
     authorize(&state, &headers, &req.namespace, Permission::Read)?;
     let store = store(&state, &req.namespace)?;
     let manifest = blocking("anchor manifest", move || {
-        store
+        let manifest = store
             .manifest(&req.artifact, &req.revision)?
             .ok_or_else(|| {
                 MembusError::NotFound(format!(
                     "revision {}@{} is not committed",
                     req.artifact, req.revision
                 ))
-            })
+            })?;
+        if req
+            .expected_digest
+            .is_some_and(|pin| pin != manifest.digest)
+        {
+            return Err(MembusError::TxConflict(
+                "anchor manifest digest moved".into(),
+            ));
+        }
+        Ok(manifest)
     })
     .await?;
     Ok(Json(manifest))

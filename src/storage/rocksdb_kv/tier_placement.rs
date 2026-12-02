@@ -1,4 +1,5 @@
 use crate::storage::codec::encode_cas_blob_key;
+use crate::storage::contract::CasReadSource;
 use crate::storage::metadata::MetaCasGuard;
 use crate::storage::os_cache::OsCacheStats;
 use crate::storage::rocksdb_kv::RocksDbStorage;
@@ -93,19 +94,21 @@ impl RocksDbStorage {
         &self,
         namespace: &str,
         digest: &[u8; 32],
-    ) -> Result<Option<Vec<u8>>, MembusError> {
+    ) -> Result<Option<(Vec<u8>, CasReadSource)>, MembusError> {
         if let Some(tiers) = &self.tiered_blobs {
             if let Some(raw) = self.meta_get_impl(&placement_key(namespace, digest)?)? {
                 if let Ok(n) = <[u8; 8]>::try_from(raw) {
                     if let Ok(size) = usize::try_from(u64::from_be_bytes(n)) {
                         if size <= self.config.max_value_bytes {
                             return tiers
-                                .read(digest, size, || self.get_hot_cas_blob(namespace, digest));
+                                .read(digest, size, || self.get_hot_cas_blob(namespace, digest))
+                                .map(Some);
                         }
                     }
                 }
             }
         }
         self.get_hot_cas_blob(namespace, digest)
+            .map(|value| value.map(|bytes| (bytes, CasReadSource::Hot)))
     }
 }

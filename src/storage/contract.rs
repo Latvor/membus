@@ -20,6 +20,16 @@ pub use crate::storage::config::StorageConfig;
 pub use crate::storage::metadata::{MetaCasGuard, RawKeyValue};
 pub use crate::storage::publisher::{NoopPublisher, SignalPublisher};
 
+/// The source that supplied the bytes for one CAS read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CasReadSource {
+    Unreported,
+    Hot,
+    Cold,
+    OsCache,
+    HotFallback,
+}
+
 /// Core storage engine contract implemented by [`crate::storage::RocksDbStorage`].
 pub trait StorageEngine: Send + Sync {
     fn data_dir(&self) -> Option<&Path>;
@@ -394,6 +404,16 @@ pub trait StorageEngine: Send + Sync {
         namespace: &str,
         sha256: &[u8; 32],
     ) -> Result<Option<Vec<u8>>, MembusError>;
+
+    /// Return the blob with its per-read provenance when the engine reports it.
+    fn get_cas_blob_with_source(
+        &self,
+        namespace: &str,
+        sha256: &[u8; 32],
+    ) -> Result<Option<(Vec<u8>, CasReadSource)>, MembusError> {
+        self.get_cas_blob(namespace, sha256)
+            .map(|value| value.map(|bytes| (bytes, CasReadSource::Unreported)))
+    }
     fn has_cas_blob(&self, namespace: &str, sha256: &[u8; 32]) -> Result<bool, MembusError>;
 
     /// List up to `limit` CAS blob digests of `namespace` in ascending byte order, strictly

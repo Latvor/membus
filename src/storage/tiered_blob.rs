@@ -7,6 +7,7 @@ use std::time::Instant;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
+use crate::storage::contract::CasReadSource;
 use crate::storage::os_cache::{OsCacheGuard, OsCacheStats};
 use crate::storage::tier_config::StorageTierConfig;
 use crate::storage::tier_routing::ReadRouter;
@@ -97,7 +98,7 @@ impl TieredBlobs {
         digest: &[u8; 32],
         size: usize,
         primary: impl FnOnce() -> Result<Option<Vec<u8>>, MembusError>,
-    ) -> Result<Option<Vec<u8>>, MembusError> {
+    ) -> Result<(Vec<u8>, CasReadSource), MembusError> {
         let started = Instant::now();
         if let Some(root) = &self.config.cold_blob_root {
             if self.router.begin_cold(size, started) {
@@ -111,7 +112,7 @@ impl TieredBlobs {
                 );
                 if let Ok(data) = result {
                     self.stats.lock().cold_hits += 1;
-                    return Ok(Some(data));
+                    return Ok((data, CasReadSource::Cold));
                 }
                 self.stats.lock().cold_failures += 1;
             } else {
@@ -124,7 +125,7 @@ impl TieredBlobs {
             if let Some(_permit) = os.try_read(Instant::now(), size) {
                 if let Ok(data) = read_verified(&object_path(root, digest), digest, size) {
                     self.stats.lock().os_hits += 1;
-                    return Ok(Some(data));
+                    return Ok((data, CasReadSource::OsCache));
                 }
             }
         }
@@ -142,7 +143,7 @@ impl TieredBlobs {
         match result? {
             Some(data) if data.len() == size => {
                 verify(&data, digest)?;
-                Ok(Some(data))
+                Ok((data, CasReadSource::HotFallback))
             }
             _ => Err(MembusError::Corruption(
                 "placed blob has no available verified copy".to_owned(),
@@ -290,7 +291,8 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, data).unwrap();
         let hot = || Ok(Some(data.to_vec()));
-        assert_eq!(tiers.read(&digest, data.len(), hot).unwrap().unwrap(), data);
+        let fallback = (data.to_vec(), CasReadSource::HotFallback);
+        assert_eq!(tiers.read(&digest, data.len(), hot).unwrap(), fallback);
         assert_eq!(tiers.stats().os_hits, 0);
         let now = Instant::now();
         let guard = tiers.os.as_ref().unwrap();
@@ -302,15 +304,14 @@ mod tests {
                 .read(&digest, data.len(), || panic!(
                     "verified OS copy should win"
                 ))
-                .unwrap()
                 .unwrap(),
-            data
+            (data.to_vec(), CasReadSource::OsCache)
         );
         assert_eq!(tiers.stats().os_hits, 1);
-        assert_eq!(tiers.read(&digest, data.len(), hot).unwrap().unwrap(), data);
+        assert_eq!(tiers.read(&digest, data.len(), hot).unwrap(), fallback);
         assert_eq!(tiers.os_stats().rate_limited, 1);
         guard.observe(Instant::now(), 10.0, 0.0);
-        assert_eq!(tiers.read(&digest, data.len(), hot).unwrap().unwrap(), data);
+        assert_eq!(tiers.read(&digest, data.len(), hot).unwrap(), fallback);
         assert_eq!(tiers.os_stats().admitted, 1);
     }
 }

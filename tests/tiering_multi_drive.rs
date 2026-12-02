@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use membus::storage::contract::CasReadSource;
 use membus::{
     create_cold_backup, restore_clean_room, verify_backup_dir, Ack, ExpectedVersion, NoopPublisher,
     RocksDbStorage, StorageConfig, StorageEngine, StorageTierConfig,
@@ -53,6 +54,10 @@ fn legacy_store_can_enable_and_disable_tiers_without_conversion() {
     assert_eq!(record.meta.version, commit.versions[0]);
     assert_eq!(db.get_cas_blob("ns", &hash).unwrap().unwrap(), data);
     assert!(db.place_cas_blob("ns", &hash).is_err());
+    assert_eq!(
+        db.get_cas_blob_with_source("ns", &hash).unwrap().unwrap().1,
+        CasReadSource::Hot,
+    );
     assert_eq!(db.os_cache_stats().admitted, 0);
     drop(db);
 
@@ -85,7 +90,9 @@ fn explicit_placement_retains_hot_wal_and_verified_namespace_fallback() {
     assert!(db.place_cas_blob("ns", &hash).unwrap());
     let path = object_path(&cold, &hash);
     assert_eq!(fs::read(&path).unwrap(), payload);
-    assert_eq!(db.get_cas_blob("ns", &hash).unwrap().unwrap(), payload);
+    let (restored, source) = db.get_cas_blob_with_source("ns", &hash).unwrap().unwrap();
+    assert_eq!(restored, payload);
+    assert_eq!(source, CasReadSource::Cold);
     assert_eq!(db.tier_read_stats().cold_hits, 1);
     assert!(db.get_cas_blob("other", &hash).unwrap().is_none());
     assert_eq!(fs::read_dir(&cold).unwrap().count(), 1);
@@ -95,7 +102,9 @@ fn explicit_placement_retains_hot_wal_and_verified_namespace_fallback() {
     // scoped to the namespace and verified primary is an authoritative fallback.
     fs::write(&path, vec![0x20; payload.len()]).unwrap();
     let db = RocksDbStorage::open_tiered(tiers.clone(), cfg(), Arc::new(NoopPublisher)).unwrap();
-    assert_eq!(db.get_cas_blob("ns", &hash).unwrap().unwrap(), payload);
+    let (restored, source) = db.get_cas_blob_with_source("ns", &hash).unwrap().unwrap();
+    assert_eq!(restored, payload);
+    assert_eq!(source, CasReadSource::HotFallback);
     assert_eq!(db.tier_read_stats().cold_failures, 1);
     assert_eq!(db.tier_read_stats().hot_fallbacks, 1);
     assert!(db.place_cas_blob("ns", &hash).is_err());

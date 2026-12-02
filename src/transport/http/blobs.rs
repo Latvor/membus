@@ -8,7 +8,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::storage::encode_sha256_hex;
+use crate::storage::{contract::CasReadSource, encode_sha256_hex};
 use crate::transport::http::state::{
     authenticate_http, parse_ack_param, parse_role_epoch_header, HttpError, HttpState,
 };
@@ -199,16 +199,25 @@ pub(super) async fn handle_blob_get(
         .authorize(principal.as_ref(), &ns, b"", Permission::Read)?;
     let digest = parse_sha256_hex(&sha256_hex)?;
     let storage = Arc::clone(&state.ctx.storage);
-    let data = tokio::task::spawn_blocking(move || storage.get_cas_blob(&ns, &digest))
+    let data = tokio::task::spawn_blocking(move || storage.get_cas_blob_with_source(&ns, &digest))
         .await
         .map_err(|e| MembusError::Storage(format!("get_cas_blob failed: {e}")))??;
     match data {
-        Some(bytes) => Ok((
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/octet-stream")],
-            bytes,
-        )
-            .into_response()),
+        Some((bytes, source)) => {
+            let source = match source {
+                CasReadSource::Unreported => "unreported",
+                CasReadSource::Hot => "hot",
+                CasReadSource::Cold => "cold",
+                CasReadSource::OsCache => "os-cache",
+                CasReadSource::HotFallback => "hot-fallback",
+            };
+            Ok((
+                StatusCode::OK,
+                [(header::CONTENT_TYPE.as_str(), "application/octet-stream"),
+                 ("x-membus-cas-read-source", source)],
+                bytes,
+            ).into_response())
+        }
         None => Err(HttpError(MembusError::NotFound("blob not found".to_owned()))),
     }
 }

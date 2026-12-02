@@ -147,6 +147,7 @@ impl RocksDbStorage {
         sha256: &[u8; 32],
     ) -> Result<Option<Vec<u8>>, MembusError> {
         self.get_placed_cas_blob(namespace, sha256)
+            .map(|value| value.map(|(bytes, _)| bytes))
     }
 
     pub(super) fn get_hot_cas_blob(

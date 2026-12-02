@@ -2,19 +2,21 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::header::CONTENT_TYPE;
-use hyper::{Method, Request, StatusCode};
+use hyper::{HeaderMap, Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use membus::{
     Endpoint, MembusServer, RocksDbStorage, ServerConfig, ServerHandle, SignalBroker, SignalConfig,
     SignalPublisher, SignalRing, StorageConfig, StorageEngine,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 
@@ -51,6 +53,19 @@ async fn start(dir: &TempDir) -> (ServerHandle, SocketAddr) {
 }
 
 async fn post(addr: SocketAddr, path: &str, body: Value) -> (StatusCode, Value) {
+    let (status, _, bytes) = request(addr, Method::POST, path, body.to_string().into()).await;
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn request(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    body: Bytes,
+) -> (StatusCode, HeaderMap, Bytes) {
     let stream = TcpStream::connect(addr).await.expect("connect");
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -59,19 +74,17 @@ async fn post(addr: SocketAddr, path: &str, body: Value) -> (StatusCode, Value) 
         let _ = conn.await;
     });
     let req = Request::builder()
-        .method(Method::POST)
+        .method(method)
         .uri(path)
         .header("host", addr.to_string())
         .header(CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(body.to_string())).boxed())
+        .body(Full::new(body).boxed())
         .expect("request");
     let resp = sender.send_request(req).await.expect("send");
     let status = resp.status();
+    let headers = resp.headers().clone();
     let bytes = resp.into_body().collect().await.expect("body").to_bytes();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
+    (status, headers, bytes)
 }
 
 const LIB_V1: &str =
@@ -107,15 +120,61 @@ async fn link_and_resolve_code_span_over_http() {
     assert_eq!(status, StatusCode::OK, "{m1}");
     assert_eq!(m1["format"], "membus.anchor.manifest/1");
     let chunk = m1["chunks"][0]["digest"].as_str().unwrap().to_owned();
+    let native = b"separately pinned native rendition";
+    let native_pin = format!("{:x}", Sha256::digest(native));
+    let (status, _, stored) = request(
+        addr,
+        Method::PUT,
+        &format!("/v2/blobs/{NS}?ack=Flush"),
+        Bytes::from_static(native),
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    let stored: Value = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(stored["sha256_hex"], native_pin);
 
+    let started = Instant::now();
     let (status, manifest) = post(
         addr,
         "/v2/anchor/manifest",
-        json!({"namespace": NS, "artifact": "http-codebase", "revision": "r1"}),
+        json!({"namespace": NS, "artifact": "http-codebase", "revision": "r1",
+               "expected_digest": m1["digest"]}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(manifest, m1);
+    let (status, headers, restored) = request(
+        addr,
+        Method::GET,
+        &format!("/v2/blobs/{NS}/{chunk}"),
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-membus-cas-read-source"], "hot");
+    assert_eq!(format!("{:x}", Sha256::digest(&restored)), chunk);
+    assert_eq!(&restored[..], LIB_V1.as_bytes());
+    let (status, headers, rendition) = request(
+        addr,
+        Method::GET,
+        &format!("/v2/blobs/{NS}/{native_pin}"),
+        Bytes::new(),
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-membus-cas-read-source"], "hot");
+    assert_eq!(format!("{:x}", Sha256::digest(&rendition)), native_pin);
+    assert_eq!(&rendition[..], native);
+    eprintln!(
+        "verified manifest, selected chunk and native rendition restore: {} us",
+        started.elapsed().as_micros()
+    );
+    let (status, _) = post(
+        addr,
+        "/v2/anchor/manifest",
+        json!({"namespace": NS, "artifact": "http-codebase", "revision": "r1",
+               "expected_digest": "0".repeat(64)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
 
     let start = LIB_V1.find("    let base").unwrap();
     let end = LIB_V1.find("    base + bump").unwrap();
