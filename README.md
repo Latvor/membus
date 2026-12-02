@@ -122,6 +122,11 @@ configured, or `--allow-insecure-non-loopback` is explicitly supplied.
   bidirectional labeled graph edges (`idx_edge`, forward + reverse + bounded
   multi-hop BFS up to 8 hops), atomic reverse-posting retraction (`idx_rev`),
   and namespace-scoped CAS blobs (`blob`).
+- `src/anchor/` — Coarse-chunk artifact manifests with typed fine logical
+  selectors (`CodeAstSpan`, `SceneTimecodeRoi`, `MeshNodeCamera`,
+  `ImageMaskLayer`, `ManuscriptPassageAnchor`), deterministic
+  `Exact` / `Reanchored` / `Stale` resolution across revisions, and
+  `AnchorStore` persistence over CAS blobs and KV records.
 - `src/auth/` — `AuthConfig` (`Disabled` | `Enforced`) with constant-time
   bearer token verification, per-namespace and key-prefix ACL grants
   (`Read`/`Write`/`Admin`) enforced across transports, plus atomic per-resource
@@ -507,8 +512,9 @@ The contract lands in two phases:
 
 Only top-level fields are reported. Nested objects, query strings, and
 WebSocket frames are covered in phase 2. `POST /v2/graph/select`,
-`POST /v2/graph/chain`, `POST /v2/index/graph/batch-neighbors` and
-`POST /v2/record/patch` already reject unknown fields. Clients should treat a
+`POST /v2/graph/chain`, `POST /v2/index/graph/batch-neighbors`,
+`POST /v2/record/patch` and the `POST /v2/anchor/*` routes already reject
+unknown fields. Clients should treat a
 non-empty `x-membus-unknown-fields` header as a bug in the client.
 
 ## Longitudinal Architecture & Semantic Profiling
@@ -690,3 +696,92 @@ then show that a recovery write still fits up to `max_bytes`.
 | `conflict` | 409 | `actual` (current version) |
 
 The binary protocol carries the same errors as wire tags 20 to 22.
+
+## Artifact anchors: coarse chunks, fine selectors
+
+Diagrams and agents often need to point at a region inside an artifact: a few
+lines of a function, a frame range and region of a shot, primitives of a model
+node seen through a camera, a masked area of a painting layer, or a quote in a
+chapter. Storing every such region as its own chunk would multiply chunk counts.
+Instead, `membus::anchor` stores each revision as a few coarse
+content-addressed chunks (files, reels, model assets, images, sections) in the
+namespace's CAS blob store. Next to them it keeps a manifest of the typed
+logical units a domain toolkit declares over those chunks.
+
+| Modality | Unit locus | Fine parts | Selector |
+| --- | --- | --- | --- |
+| `code` | byte range in a file | (bytes are searched) | `CodeAstSpan` |
+| `manuscript` | byte range in a section | (bytes are searched) | `ManuscriptPassageAnchor` |
+| `scene` | frame range on a reel | frame-block fingerprints | `SceneTimecodeRoi` |
+| `mesh` | scene-graph parent and ordinal | primitive fingerprints | `MeshNodeCamera` |
+| `image` | z-order and pixel bounds | row-major tile fingerprints | `ImageMaskLayer` |
+
+Membus hashes textual units itself. Non-textual units carry a fingerprint from
+the toolkit, and may carry ordered fine parts (`frames_per_part` and `tile_px`
+in the manifest settings fix their meaning). A manifest is verified on every
+read: its units are in canonical order and its digest covers every field.
+Revisions are immutable. Recommitting identical content is a no-op; different
+content under an existing revision id is a `409 conflict`.
+
+A selector records the artifact, revision and manifest digest, the chunk
+digests and unit fingerprints it was made from, typed coordinates (byte and
+line span, frames with non-drop-frame timecodes and a ROI in parts per million,
+primitive range and camera, layer-relative rectangle and optional mask digest)
+and a logical anchor hash of the selected content. Its id is the SHA-256 of its
+canonical JSON. Stored selectors are indexed by chunk digest and by artifact.
+
+### Resolution
+
+`resolve` maps a selector onto another revision and returns one of three
+outcomes:
+
+- `exact`: the same content is at the same coordinates under the same unit
+  key and chunk label. Edits elsewhere in the unit or chunk do not matter.
+- `reanchored`: the same content was found elsewhere. The rebased selector is
+  returned with a `shift_summary` that gives, for each anchor, the method, the
+  old and new key and chunk, whether the unit was edited outside the region, any
+  locus change, and the delta (`text` bytes and lines, `frames` with
+  timecodes, `primitives`, or canvas `pixels`).
+- `stale`: a `reason` and no region (`unit_missing`, `content_changed`,
+  `ambiguous` with sorted candidates, `settings_changed`, `modality_changed`,
+  `chunk_unavailable`, `verification_failed`).
+
+The search order is fixed:
+
+1. Same key with the same fingerprint.
+2. A unique unit of the same kind with the same fingerprint under another key.
+   When several units match, their neighbors' fingerprints break the tie.
+3. A search for the selected content: first inside the unit that kept the key,
+   then (if `ResolvePolicy` allows it) across all units of that kind. Textual
+   content is matched by bytes. Frame and primitive runs are matched in
+   sequence, and image tiles as a 2-D block.
+
+A search with more than one match is reported as `ambiguous` and never guessed.
+Wide searches need at least 32 bytes or 2 parts by default. A rebased selector
+is rebuilt from the new revision's own bytes or fingerprints. It is returned
+only if its anchor hash equals the original's, so no outcome can carry a shifted
+or wrong region.
+
+### HTTP
+
+All requests are `POST` with JSON bodies that reject unknown fields. Access is
+authorized against the `anchor/` key prefix of the namespace. Committing
+inline chunks also needs namespace blob write access.
+
+| Route | Body | Returns |
+| --- | --- | --- |
+| `/v2/anchor/revision` | `namespace`, `revision` (`artifact`, `revision`, `modality`, `settings`, `chunks`, `units`), `ack` | manifest |
+| `/v2/anchor/manifest` | `namespace`, `artifact`, `revision` | manifest |
+| `/v2/anchor/select` | `namespace`, `artifact`, `revision`, `request`, `store`, `ack` | `selector_id`, `stored`, `selector` |
+| `/v2/anchor/resolve` | `namespace`, `revision`, `selector_id` or `selector`, optional `policy` | outcome, plus `selector_id` unless stale |
+| `/v2/anchor/selectors` | `namespace`, `chunk` or `artifact` | `selector_ids` |
+
+A chunk is `{"label": ..., "data": {"type": "inline", "bytes": <base64>}}`, or
+`{"type": "stored", "digest": <hex>}` for a blob uploaded with
+`PUT /v2/blobs/{ns}`.
+
+```json
+{"namespace": "docs", "artifact": "service-code", "revision": "r1", "store": true,
+ "request": {"selector": "code_ast_span", "node": "src/lib.rs::alpha",
+             "bytes": {"start": 20, "end": 55}}}
+```

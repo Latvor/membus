@@ -1,0 +1,216 @@
+//! `/v2/anchor/*` over HTTP: commit revisions, link a code span, resolve it across edits.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::header::CONTENT_TYPE;
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use membus::{
+    Endpoint, MembusServer, RocksDbStorage, ServerConfig, ServerHandle, SignalBroker, SignalConfig,
+    SignalPublisher, SignalRing, StorageConfig, StorageEngine,
+};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::net::TcpStream;
+
+const NS: &str = "anchor-http";
+
+async fn start(dir: &TempDir) -> (ServerHandle, SocketAddr) {
+    let signal_cfg = SignalConfig::default();
+    let ring = Arc::new(SignalRing::new(signal_cfg));
+    let storage = Arc::new(
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+        )
+        .expect("open storage"),
+    );
+    let broker = Arc::new(SignalBroker::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        ring,
+        signal_cfg,
+    ));
+    let handle = MembusServer::new(
+        storage as Arc<dyn StorageEngine>,
+        broker,
+        ServerConfig::default(),
+    )
+    .bind_http("127.0.0.1:0".parse().expect("addr"))
+    .await
+    .expect("bind http");
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected http endpoint");
+    };
+    (handle, addr)
+}
+
+async fn post(addr: SocketAddr, path: &str, body: Value) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(addr).await.expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header("host", addr.to_string())
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body.to_string())).boxed())
+        .expect("request");
+    let resp = sender.send_request(req).await.expect("send");
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+const LIB_V1: &str =
+    "fn alpha() -> u32 {\n    let base = 40;\n    let bump = 2;\n    base + bump\n}\n";
+
+fn revision(name: &str, src: &str) -> Value {
+    let end = src.find("}\n").unwrap() + 1;
+    json!({
+        "artifact": "http-codebase",
+        "revision": name,
+        "modality": "code",
+        "chunks": [{"label": "src/lib.rs", "data": {"type": "inline", "bytes": STANDARD.encode(src)}}],
+        "units": [{
+            "key": "src/lib.rs::alpha",
+            "kind": "fn",
+            "chunk": 0,
+            "locus": {"type": "text", "start_byte": src.find("fn alpha").unwrap(), "end_byte": end}
+        }]
+    })
+}
+
+#[tokio::test]
+async fn link_and_resolve_code_span_over_http() {
+    let dir = TempDir::new().unwrap();
+    let (handle, addr) = start(&dir).await;
+
+    let (status, m1) = post(
+        addr,
+        "/v2/anchor/revision",
+        json!({"namespace": NS, "revision": revision("r1", LIB_V1)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{m1}");
+    assert_eq!(m1["format"], "membus.anchor.manifest/1");
+    let chunk = m1["chunks"][0]["digest"].as_str().unwrap().to_owned();
+
+    let (status, manifest) = post(
+        addr,
+        "/v2/anchor/manifest",
+        json!({"namespace": NS, "artifact": "http-codebase", "revision": "r1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(manifest, m1);
+
+    let start = LIB_V1.find("    let base").unwrap();
+    let end = LIB_V1.find("    base + bump").unwrap();
+    let (status, linked) = post(
+        addr,
+        "/v2/anchor/select",
+        json!({
+            "namespace": NS, "artifact": "http-codebase", "revision": "r1", "store": true,
+            "request": {"selector": "code_ast_span", "node": "src/lib.rs::alpha",
+                        "bytes": {"start": start, "end": end}}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{linked}");
+    assert_eq!(linked["stored"], true);
+    assert_eq!(linked["selector"]["target"]["selector"], "code_ast_span");
+    assert_eq!(linked["selector"]["target"]["span"]["start_line"], 2);
+    let id = linked["selector_id"].as_str().unwrap().to_owned();
+
+    let (status, listed) = post(
+        addr,
+        "/v2/anchor/selectors",
+        json!({"namespace": NS, "chunk": chunk}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["selector_ids"], json!([id]));
+
+    // r2 adds a doc comment above the function: reanchored by two lines.
+    let v2 = format!("/// Adds the bump.\n/// Always 42.\n{LIB_V1}");
+    let (status, _) = post(
+        addr,
+        "/v2/anchor/revision",
+        json!({"namespace": NS, "revision": revision("r2", &v2)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, out) = post(
+        addr,
+        "/v2/anchor/resolve",
+        json!({"namespace": NS, "selector_id": id, "revision": "r2"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["outcome"], "reanchored");
+    assert_eq!(out["selector"]["target"]["span"]["start_line"], 4);
+    assert_eq!(
+        out["shift_summary"]["anchors"][0]["delta"],
+        json!({"type": "text", "bytes": 34, "lines": 2})
+    );
+    assert!(out["selector_id"].is_string());
+
+    // r3 edits the selected lines: stale with a reason and no region.
+    let v3 = LIB_V1.replace("let bump = 2;", "let bump = 3;");
+    let (status, _) = post(
+        addr,
+        "/v2/anchor/revision",
+        json!({"namespace": NS, "revision": revision("r3", &v3)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, out) = post(
+        addr,
+        "/v2/anchor/resolve",
+        json!({"namespace": NS, "selector_id": id, "revision": "r3"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(out["outcome"], "stale");
+    assert_eq!(out["reason"]["kind"], "content_changed");
+    assert!(out.get("selector").is_none());
+    assert!(out.get("selector_id").is_none());
+
+    // Strict request contract and typed errors.
+    let (status, _) = post(
+        addr,
+        "/v2/anchor/resolve",
+        json!({"namespace": NS, "selector_id": id, "revision": "r3", "typo": 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, err) = post(
+        addr,
+        "/v2/anchor/resolve",
+        json!({"namespace": NS, "selector_id": id, "revision": "r9"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{err}");
+    let (status, _) = post(
+        addr,
+        "/v2/anchor/revision",
+        json!({"namespace": NS, "revision": revision("r1", &v3)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    handle.shutdown().await;
+}

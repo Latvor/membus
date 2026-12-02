@@ -1,4 +1,5 @@
 mod admin;
+mod anchor;
 mod blobs;
 mod catalog;
 mod graph_batch;

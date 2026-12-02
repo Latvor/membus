@@ -37,12 +37,13 @@ use super::request_fields::observe;
 use super::signals::handle_signals_sse;
 use super::ws::handle_ws_upgrade;
 use super::HttpState;
-use super::{graph_batch, graph_chain, graph_select, record_patch};
+use super::{anchor, graph_batch, graph_chain, graph_select, record_patch};
 
 use super::transaction::{handle_tx, HttpTxReq};
 
 /// Report unknown top-level JSON fields of `$req` bodies sent to `$handler` (strict request
-/// contract, phase 1). graph/select, graph/chain and record/patch already reject unknown fields.
+/// contract, phase 1). graph/select, graph/chain, record/patch and anchor/* already reject
+/// unknown fields.
 macro_rules! observed {
     ($handler:expr, $req:ty) => {
         $handler.layer(from_fn(observe::<$req>))
@@ -78,6 +79,11 @@ pub(super) fn data_routes() -> Router<HttpState> {
         )
         .route("/v2/tx", post(observed!(handle_tx, HttpTxReq)))
         .route("/v2/record/patch", post(record_patch::handle_record_patch))
+        .route("/v2/anchor/revision", post(anchor::handle_revision))
+        .route("/v2/anchor/manifest", post(anchor::handle_manifest))
+        .route("/v2/anchor/select", post(anchor::handle_select))
+        .route("/v2/anchor/resolve", post(anchor::handle_resolve))
+        .route("/v2/anchor/selectors", post(anchor::handle_selectors))
         .route(
             "/v2/graph/capabilities",
             get(graph_select::handle_graph_capabilities),

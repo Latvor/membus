@@ -4,6 +4,7 @@
 //! embedded Zenoh multi-node mesh, zero-downtime backup/restore, hot/warm/cold tiering,
 //! sharded in-memory signal ring, and unified HTTP2/WS/SSE + TCP/mTLS/Named-Pipe transports.
 
+pub mod anchor;
 pub mod auth;
 pub mod backup;
 pub mod catalog;
