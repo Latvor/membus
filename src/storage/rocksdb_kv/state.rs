@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::Arc;
 use std::time::Instant;
 
-use parking_lot::{Mutex as FastMutex, MutexGuard as FastMutexGuard};
+use parking_lot::{Mutex as FastMutex, MutexGuard as FastMutexGuard, RwLock};
 use rocksdb::{BoundColumnFamily, OptimisticTransactionDB};
 
 use crate::storage::admission::AdmissionGate;
@@ -62,7 +62,8 @@ pub struct RocksDbStorage {
     pub(crate) config: StorageConfig,
     pub(crate) epoch: u64,
     pub(crate) log_horizon: AtomicU64,
-    pub(crate) trim_lock: FastMutex<()>,
+    pub(super) trim_lock: RwLock<()>,
+    pub(super) compaction_lock: FastMutex<()>,
     pub(crate) pruning: std::sync::atomic::AtomicBool,
     pub(crate) kv_hash: RandomState,
     pub(crate) kv_stripes: Box<[FastMutex<()>]>,
@@ -103,8 +104,9 @@ impl RocksDbStorage {
             .map_or(0, BackgroundWalSync::error_count)
     }
 
-    /// Trigger manual RocksDB flush + full range compaction across `CF_KV` and `CF_LOG`.
+    /// Trigger manual RocksDB flush and full range compaction for KV, log and indexes.
     pub fn compact_all(&self) -> Result<(), MembusError> {
+        let _guard = self.compaction_lock.lock();
         for cf_name in [CF_KV, CF_LOG, CF_IDX_ORD, CF_IDX_EDGE, CF_IDX_REV] {
             let cf = self.cf(cf_name)?;
             self.db

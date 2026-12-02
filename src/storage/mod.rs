@@ -44,5 +44,8 @@ pub use parity::{
     compute_namespace_parity_digest, compute_namespace_parity_digest_with_timeout,
     compute_namespace_xor_digest, compute_namespace_xor_digest_with_mode, encode_sha256_hex,
 };
-pub use rocksdb_kv::{KeyDirectoryOpen, RocksDbStorage};
+pub use rocksdb_kv::{
+    KeyDirectoryOpen, LogCompactionReceipt, LogFlushReceipt, LogReclamationReceipt, LogTrimReceipt,
+    RocksDbStorage,
+};
 pub use snapshot::OwnedSnapshot;

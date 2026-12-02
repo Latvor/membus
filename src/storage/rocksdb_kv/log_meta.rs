@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use rocksdb::checkpoint::Checkpoint;
 use rocksdb::{Direction, IteratorMode, OptimisticTransactionOptions, ReadOptions, WriteOptions};
@@ -25,6 +26,8 @@ use crate::types::{
     DeltaLogPage, ExpectedVersion, LogScanPage, LogWatermark, MembusError, SearchLogOp,
     SearchLogPage, SearchLogRecord, WalBatch,
 };
+
+use super::log_reclamation::LogTrimReceipt;
 
 impl RocksDbStorage {
     pub(crate) fn put_blob_impl(
@@ -184,6 +187,8 @@ impl RocksDbStorage {
     }
 
     fn check_log_horizon(&self, after_seq: u64) -> Result<(), MembusError> {
+        // The batch installs the tombstone before the atomic horizon is published.
+        let _trim_guard = self.trim_lock.read();
         let horizon = self.log_horizon.load(Ordering::Acquire);
         if after_seq < horizon {
             return Err(MembusError::Gap {
@@ -419,10 +424,8 @@ impl RocksDbStorage {
         })
     }
 
-    pub(crate) fn trim_log_before_locked(&self, keep_from_seq: u64) -> Result<(), MembusError> {
-        if keep_from_seq <= 1 {
-            return Ok(());
-        }
+    fn trim_log_before_locked(&self, keep_from_seq: u64) -> Result<LogTrimReceipt, MembusError> {
+        let started = Instant::now();
         let max_keep_from = self.sequencer.published_seq().saturating_add(1);
         if keep_from_seq > max_keep_from {
             return Err(MembusError::InvalidArgument(format!(
@@ -431,38 +434,42 @@ impl RocksDbStorage {
         }
         let new_horizon = keep_from_seq.saturating_sub(1);
         let current_horizon = self.log_horizon.load(Ordering::Acquire);
-        if new_horizon <= current_horizon {
-            return Ok(());
-        }
-
-        let meta_cf = self.cf(CF_META)?;
-        let mut sync_wo = WriteOptions::default();
-        sync_wo.set_sync(true);
-        self.db
-            .put_cf_opt(
-                &meta_cf,
-                META_KEY_LOG_HORIZON,
-                new_horizon.to_be_bytes(),
-                &sync_wo,
-            )
-            .map_err(map_rocksdb_err)?;
-        self.log_horizon.store(new_horizon, Ordering::Release);
-
-        let log_cf = self.cf(CF_LOG)?;
-        self.db
-            .delete_range_cf_opt(
-                &log_cf,
-                encode_log_seq(0),
-                encode_log_seq(keep_from_seq),
-                &sync_wo,
-            )
-            .map_err(map_rocksdb_err)?;
-        Ok(())
+        let (horizon_seq, batch_bytes) = if new_horizon > current_horizon {
+            let meta_cf = self.cf(CF_META)?;
+            let log_cf = self.cf(CF_LOG)?;
+            let horizon_bytes = new_horizon.to_be_bytes();
+            let begin = encode_log_seq(0);
+            let end = encode_log_seq(keep_from_seq);
+            let mut sync_wo = WriteOptions::default();
+            sync_wo.set_sync(true);
+            // OptimisticTransactionDB::write_opt rejects DeleteRange inside a WriteBatch.
+            // Persist the durable horizon first under `trim_lock.write()` so any crash before
+            // the range delete fails closed and is repaired on reclamation, then install the
+            // CF_LOG range tombstone before releasing the lock to readers.
+            self.db
+                .put_cf_opt(&meta_cf, META_KEY_LOG_HORIZON, horizon_bytes, &sync_wo)
+                .map_err(map_rocksdb_err)?;
+            self.log_horizon.store(new_horizon, Ordering::Release);
+            self.db
+                .delete_range_cf_opt(&log_cf, begin, end, &sync_wo)
+                .map_err(map_rocksdb_err)?;
+            let written_bytes =
+                META_KEY_LOG_HORIZON.len() + horizon_bytes.len() + begin.len() + end.len();
+            (new_horizon, written_bytes)
+        } else {
+            (current_horizon, 0)
+        };
+        Ok(LogTrimReceipt {
+            previous_horizon_seq: current_horizon,
+            horizon_seq,
+            batch_bytes,
+            elapsed: started.elapsed(),
+        })
     }
 
     pub(crate) fn trim_log_before_impl(&self, keep_from_seq: u64) -> Result<(), MembusError> {
-        let _trim_guard = self.trim_lock.lock();
-        self.trim_log_before_locked(keep_from_seq)
+        let _trim_guard = self.trim_lock.write();
+        self.trim_log_before_locked(keep_from_seq).map(|_| ())
     }
 
     pub(crate) fn list_log_watermarks_impl(&self) -> Result<Vec<LogWatermark>, MembusError> {
@@ -515,23 +522,41 @@ impl RocksDbStorage {
         keep_from_seq: u64,
         force: bool,
     ) -> Result<(), MembusError> {
-        let _trim_guard = self.trim_lock.lock();
-        if keep_from_seq <= 1 {
-            return Ok(());
-        }
+        self.trim_log_before_with_receipt(keep_from_seq, force)
+            .map(|_| ())
+    }
+
+    /// Publish a durable logical trim and report the horizon and encoded batch size.
+    /// Use `force = false` to require current consumer watermarks.
+    pub fn trim_log_before_with_receipt(
+        &self,
+        keep_from_seq: u64,
+        force: bool,
+    ) -> Result<LogTrimReceipt, MembusError> {
+        let _trim_guard = self.trim_lock.write();
         if !force {
-            let new_horizon = keep_from_seq.saturating_sub(1);
-            let watermarks = self.list_log_watermarks_impl()?;
-            if let Some(blocking) = watermarks.iter().find(|wm| wm.seq < new_horizon) {
-                return Err(MembusError::Conflict {
-                    namespace: "_log_trim".to_owned(),
-                    key: blocking.name.as_bytes().to_vec(),
-                    expected: ExpectedVersion::Version(new_horizon),
-                    actual: Some(blocking.seq),
-                });
-            }
+            self.check_trim_watermarks(keep_from_seq.saturating_sub(1))?;
         }
         self.trim_log_before_locked(keep_from_seq)
+    }
+
+    pub(super) fn check_trim_watermarks(&self, horizon: u64) -> Result<(), MembusError> {
+        if horizon == 0 {
+            return Ok(());
+        }
+        if let Some(blocking) = self
+            .list_log_watermarks_impl()?
+            .into_iter()
+            .find(|wm| wm.seq < horizon)
+        {
+            return Err(MembusError::Conflict {
+                namespace: "_log_trim".to_owned(),
+                key: blocking.name.into_bytes(),
+                expected: ExpectedVersion::Version(horizon),
+                actual: Some(blocking.seq),
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn meta_get_impl(&self, key: &[u8]) -> Result<Option<Vec<u8>>, MembusError> {

@@ -3,6 +3,7 @@ pub(crate) mod helpers;
 mod index_apply;
 pub(crate) mod key_directory;
 mod log_meta;
+mod log_reclamation;
 mod opening;
 mod query;
 mod replication;
@@ -36,9 +37,12 @@ use crate::types::{
     ReplicatedDelta, ReplicationStamp, ScanOptions, ScanPage, SearchLogOp, SearchLogPage,
     StoredRecord, VersionGuard, WalBatch, WriteMutation,
 };
-use parking_lot::Mutex as FastMutex;
+use parking_lot::{Mutex as FastMutex, RwLock};
 
 pub use key_directory::KeyDirectoryOpen;
+pub use log_reclamation::{
+    LogCompactionReceipt, LogFlushReceipt, LogReclamationReceipt, LogTrimReceipt,
+};
 pub use state::RocksDbStorage;
 use state::LEASE_LOCK_STRIPES;
 
@@ -113,7 +117,8 @@ impl RocksDbStorage {
             config,
             epoch: metadata.epoch,
             log_horizon: AtomicU64::new(metadata.log_horizon_seq),
-            trim_lock: FastMutex::new(()),
+            trim_lock: RwLock::new(()),
+            compaction_lock: FastMutex::new(()),
             pruning: false.into(),
             kv_hash: Default::default(),
             kv_stripes: (0..4096).map(|_| FastMutex::new(())).collect(),
