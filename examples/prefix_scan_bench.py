@@ -3,6 +3,7 @@
 import argparse
 import base64
 from contextlib import closing, contextmanager
+from dataclasses import asdict
 import hashlib
 import http.client
 import json
@@ -10,9 +11,13 @@ import math
 import multiprocessing
 from pathlib import Path
 import subprocess
+import sys
 import threading
 from time import perf_counter_ns, sleep
 from urllib.parse import quote_from_bytes
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "clients" / "python"))
+from membus_v2_client import MembusClient, MembusError
 
 
 NAMESPACE = "prefix-bench"
@@ -93,19 +98,40 @@ class Sample:
         self.stages[name] = self.stages.get(name, 0) + end - self.last
         self.last = end
 
-    def request(self, conn, method, path, body=None):
-        headers = {"Content-Type": "application/json"} if body is not None else {}
+    def request(self, conn, method, path, body=None, *, extra_headers=None, max_response_bytes=None):
+        headers = dict(extra_headers or {})
+        if body is not None:
+            headers["Content-Type"] = "application/json"
         conn.request(method, path, body, headers)
         response = conn.getresponse()
         self.mark("http_headers_ns")
-        raw = response.read()
+        self.response_headers = response.headers
+        raw = response.read(None if max_response_bytes is None else max_response_bytes + 1)
         self.mark("http_payload_ns")
+        if max_response_bytes is not None and len(raw) > max_response_bytes:
+            raise MembusError(response.status, "response_too_large", "scan exceeds wire budget")
         if response.status != 200:
             raise RuntimeError(f"{method} {path}: HTTP {response.status}")
         self.wire_bytes += len(raw)
         result = json.loads(raw)
         self.mark("outer_decode_ns")
         return result
+
+
+class ScanClient(MembusClient):
+    """Use the typed scan API with the benchmark's timed keep-alive transport."""
+
+    def __init__(self, conn, sample, *, pressure=False):
+        super().__init__(f"http://{conn.host}:{conn.port}")
+        self.conn = conn
+        self.sample = sample
+        self.pressure = {PRESSURE: "1"} if pressure else None
+
+    def _request_json(self, method, path, payload=None, *, extra_headers=None, max_response_bytes=None):
+        return self.sample.request(
+            self.conn, method, path, encode(payload), extra_headers=self.pressure or extra_headers,
+            max_response_bytes=max_response_bytes,
+        )
 
 
 def kv_path(key):
@@ -117,23 +143,17 @@ def put(conn, key, raw):
 
 
 def scan(conn, sample, projection):
-    query = dict(namespace=NAMESPACE, prefix_utf8=PREFIX, limit=32, max_bytes=4_000_000)
-    if projection:
-        query["projection"] = projection
-    page = sample.request(conn, "POST", "/v2/scan/prefix", encode(query))
-    assert page.get("projection") == projection
-
-    def compact(value):
-        return base64.b64decode(value, validate=True)
-
-    decode = compact if projection else bytes
-    keys = [decode(row["key"]) for row in page["records"]]
-    cursor = decode(page["next_cursor"]) if page["next_cursor"] is not None else None
-    records = []
-    if projection != KEYS:
-        records = [(key, decode(row["value"]), row["meta"]) for key, row in zip(keys, page["records"], strict=True)]
+    client = ScanClient(conn, sample)
+    if projection == KEYS:
+        page = client.scan_prefix_keys(NAMESPACE, PREFIX, limit=32, max_bytes=4_000_000)
+        keys, records = list(page.records), []
+    else:
+        page = client.scan_prefix(NAMESPACE, PREFIX, limit=32, max_bytes=4_000_000,
+                                  compact=projection == RECORDS)
+        keys = [row.key for row in page.records]
+        records = [(row.key, row.value, asdict(row.meta)) for row in page.records]
     sample.mark("byte_conversion_ns")
-    return (keys, cursor, page["truncated"], page["snapshot_seq"]), records
+    return (keys, page.next_cursor, page.truncated, page.snapshot_seq), records
 
 
 def prove(conn, sample, keys, records, pin, budget):
@@ -234,26 +254,11 @@ def benchmark_enumeration(args, conn):
         put(conn, key, hashlib.shake_256(key).digest(7_500))
 
     def page(sample, max_bytes, after=None):
-        query = dict(namespace=NAMESPACE, prefix_utf8=PREFIX, limit=4096,
-                     max_bytes=max_bytes, projection=KEYS, after_key_b64=after)
-        result = sample.request(conn, "POST", "/v2/scan/prefix", encode(query))
-        projection = result.get("projection")
-        if projection == KEYS:
-            decoded = [base64.b64decode(row["key"], validate=True) for row in result["records"]]
-        else:
-            assert projection is None
-            decoded = [bytes(row["key"]) for row in result["records"]]
-        if result["truncated"]:
-            cursor = result["next_cursor"]
-            assert cursor is not None and decoded
-            if projection is None:
-                cursor = base64.b64encode(bytes(cursor)).decode()
-            assert base64.b64decode(cursor, validate=True) == decoded[-1]
-        else:
-            assert result["next_cursor"] is None
-            cursor = None
+        result = ScanClient(conn, sample).scan_prefix_keys(
+            NAMESPACE, PREFIX, limit=4096, max_bytes=max_bytes, after=after,
+        )
         sample.mark("page_decode_ns")
-        return decoded, cursor, projection
+        return result.records, result.next_cursor
 
     def summarize(sample, rows, sizes, projection):
         return dict(total_ns=sample.last - sample.started, wire_bytes=sample.wire_bytes,
@@ -264,27 +269,31 @@ def benchmark_enumeration(args, conn):
     for _ in range(min(10, args.pairs)):
         sample = Sample()
         try:
-            decoded, _, projection = page(sample, 1_048_576)
+            decoded, _ = page(sample, 1_048_576)
         except TimeoutError:
             single_page.append(dict(timeout_ms=(perf_counter_ns() - sample.started) / 1e6))
             conn.close()
             break
-        assert decoded and decoded == keys[:len(decoded)]
-        single_page.append(summarize(sample, len(decoded), [len(decoded)], projection))
+        assert decoded and decoded == tuple(keys[:len(decoded)])
+        single_page.append(summarize(sample, len(decoded), [len(decoded)], KEYS))
 
     enumerations = []
     for i in range(args.pairs + 2):
         sample = Sample()
-        decoded, after, projection = page(sample, 262_144)
-        sizes = [len(decoded)]
-        while after is not None:
-            batch, after, mode = page(sample, 262_144, after)
-            assert batch and mode == projection and len(decoded) < len(keys)
+        after, sizes, count = None, [], 0
+        while True:
+            batch, after = page(sample, 262_144, after)
+            end = count + len(batch)
+            assert batch and batch == tuple(keys[count:end])
             sizes.append(len(batch))
-            decoded.extend(batch)
-        assert decoded == keys
+            count = end
+            if after is None:
+                break
+            assert count < len(keys)
+            del batch
+        assert count == len(keys)
         if i >= 2:
-            enumerations.append(summarize(sample, len(decoded), sizes, projection))
+            enumerations.append(summarize(sample, count, sizes, KEYS))
     return dict(stored_value_bytes=4_500 * 7_500, samples=args.pairs,
                 p50_enumeration=nearest_rank(enumerations, "total_ns", 0.50),
                 p95_enumeration=nearest_rank(enumerations, "total_ns", 0.95),
@@ -303,27 +312,13 @@ def tail_fixture():
         yield key, hashlib.shake_256(key).digest(45_000 if i % 12 == 0 else 3_400)
 
 
-def cursor_after(raw):
-    """Read `next_cursor` from a default-format page without decoding its records."""
-    tail = raw[raw.rindex(b'"next_cursor":'):]
-    cursor = json.loads(b"{" + tail)["next_cursor"]
-    return base64.b64encode(bytes(cursor)).decode() if cursor else None
-
-
 def load_scanner(port, stop, pages):
     """Whole-namespace default-format scans at 1 MiB pages, the live misuse shape."""
     with connect(port, timeout=120) as conn:
         after = None
+        client = ScanClient(conn, Sample())
         while not stop.is_set():
-            query = dict(namespace=NAMESPACE, limit=256, max_bytes=1_048_576)
-            if after:
-                query["after_key_b64"] = after
-            conn.request("POST", "/v2/scan/prefix", encode(query), {"Content-Type": "application/json"})
-            response = conn.getresponse()
-            raw = response.read()
-            if response.status != 200:
-                raise RuntimeError(f"load scan: HTTP {response.status}")
-            after = cursor_after(raw)
+            after = client.scan_prefix(NAMESPACE, b"", after=after, max_bytes=1_048_576).next_cursor
             with pages.get_lock():
                 pages.value += 1
 
@@ -355,24 +350,15 @@ def background_load(port, scanners):
 
 def tail_page(conn, sample, after):
     """One keys-only page with client clocks and the resident's pressure clocks."""
-    query = dict(namespace=NAMESPACE, prefix_utf8=PREFIX, limit=4096, max_bytes=262_144,
-                 projection=KEYS, after_key_b64=after)
-    conn.request("POST", "/v2/scan/prefix", encode(query), {"Content-Type": "application/json", PRESSURE: "1"})
-    response = conn.getresponse()
-    sample.mark("http_headers_ns")
-    raw = response.read()
-    sample.mark("http_payload_ns")
-    if response.status != 200:
-        raise RuntimeError(f"keys page: HTTP {response.status}")
-    result = json.loads(raw)
-    assert result["projection"] == KEYS
-    keys = [base64.b64decode(row["key"], validate=True) for row in result["records"]]
-    meter = json.loads(response.getheader(PRESSURE))
+    result = ScanClient(conn, sample, pressure=True).scan_prefix_keys(
+        NAMESPACE, PREFIX, limit=4096, max_bytes=262_144, after=after,
+    )
+    meter = json.loads(sample.response_headers[PRESSURE])
     clocks = {name: meter.get(name) for name in ("queue_ns", "snapshot_ns", "storage_ns", "encode_ns", "service_ns")}
     server_ns = (meter["queue_ns"] or 0) + (meter["service_ns"] or 0)
     clocks["transport_ns"] = max(0, sample.stages["http_headers_ns"] - server_ns) + sample.stages["http_payload_ns"]
     sample.stages.clear()
-    return keys, result["next_cursor"], len(raw), clocks
+    return result.records, result.next_cursor, clocks
 
 
 def benchmark_tail(args):
@@ -392,19 +378,21 @@ def benchmark_tail(args):
             with connect(port, timeout=120) as conn:
                 for i in range(args.pairs + 2):
                     sample = Sample()
-                    keys, after, wire, page_clocks = [], None, 0, []
+                    after, count, page_clocks = None, 0, []
                     while True:
-                        batch, after, size, clocks = tail_page(conn, sample, after)
-                        keys += batch
-                        wire += size
+                        batch, after, clocks = tail_page(conn, sample, after)
+                        for key in batch:
+                            if not key.startswith(writer_prefix):
+                                assert count < len(expected) and key == expected[count]
+                                count += 1
                         page_clocks.append(dict(keys=len(batch), **clocks))
                         if after is None:
                             break
+                        del batch
                     total_ns = perf_counter_ns() - sample.started
-                    listed = [key for key in keys if not key.startswith(writer_prefix)]
-                    assert listed == expected and keys == sorted(set(keys)), "enumeration changed"
+                    assert count == len(expected), "enumeration changed"
                     if i >= 2:
-                        enumerations.append(dict(total_ns=total_ns, wire_bytes=wire, pages=page_clocks))
+                        enumerations.append(dict(total_ns=total_ns, wire_bytes=sample.wire_bytes, pages=page_clocks))
         finally:
             stop.set()
             for worker in workers:

@@ -363,24 +363,61 @@ class MembusClient(MembusControlPlaneMixin):
         after: bytes | None = None,
         limit: int = 256,
         max_bytes: int = 256 * 1024,
-    ) -> PrefixScanPage:
-        """Read a prefix page. Pass its next_cursor as after to continue."""
+        compact: bool = False,
+    ) -> PrefixScanPage[StoredRecord]:
+        """Read a prefix page. Pass its next_cursor as after to continue.
+
+        Set compact to request the base64 wire representation. The returned
+        records and cursor use bytes in either representation.
+        """
+        prefix_bytes = _to_bytes(prefix)
+        projection = "records-base64/1" if compact else None
+        data = self._scan_prefix_json(namespace, prefix_bytes, after, limit, max_bytes, projection)
+        return PrefixScanPage.from_json(data, prefix=prefix_bytes, after=after, limit=limit,
+                                        compact=compact)
+
+    def scan_prefix_keys(
+        self,
+        namespace: str,
+        prefix: bytes | str,
+        *,
+        after: bytes | None = None,
+        limit: int = 256,
+        max_bytes: int = 256 * 1024,
+    ) -> PrefixScanPage[bytes]:
+        """Read a keys-only prefix page. Pass its next_cursor as after to continue."""
+        prefix_bytes = _to_bytes(prefix)
+        data = self._scan_prefix_json(namespace, prefix_bytes, after, limit, max_bytes, "keys-base64/1")
+        return PrefixScanPage.keys_from_json(data, prefix=prefix_bytes, after=after, limit=limit)
+
+    def _scan_prefix_json(
+        self, namespace: str, prefix: bytes, after: bytes | None, limit: int,
+        max_bytes: int, projection: str | None,
+    ) -> Any:
         self._check_namespace(namespace)
         if type(limit) is not int or limit < 1:
             raise ValueError("scan limit must be a positive integer")
         if type(max_bytes) is not int or not 1 <= max_bytes < sys.maxsize:
             raise ValueError("scan byte budget must be a positive integer")
-        prefix_bytes = _to_bytes(prefix)
-        payload = {
+        payload: dict[str, Any] = {
             "namespace": namespace,
-            "prefix_b64": base64.b64encode(prefix_bytes).decode("ascii"),
+            "prefix_b64": base64.b64encode(prefix).decode("ascii"),
             "limit": limit,
             "max_bytes": max_bytes,
         }
         if after is not None:
             payload["after_key_b64"] = base64.b64encode(after).decode("ascii")
-        data = self._request_json("POST", "/v2/scan/prefix", payload)
-        return PrefixScanPage.from_json(data, prefix=prefix_bytes, after=after, limit=limit)
+        if projection is not None:
+            payload["projection"] = projection
+        # The server can return one oversized row. Allow its default maximum
+        # value and key, the repeated cursor key, and JSON metadata per row.
+        wire_budget = self._max_response_bytes
+        if wire_budget is None:
+            max_key_bytes = 64 * 1024
+            max_value_bytes = 0 if projection == "keys-base64/1" else 16 * 1024 * 1024
+            row_bytes = max(max_bytes, max_key_bytes + max_value_bytes)
+            wire_budget = min(4 * (row_bytes + max_key_bytes) + 128 * limit + 512, sys.maxsize - 1)
+        return self._request_json("POST", "/v2/scan/prefix", payload, max_response_bytes=wire_budget)
 
     def delete(
         self,

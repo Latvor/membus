@@ -3,6 +3,7 @@ against a live spawned `membus serve --http-listen 127.0.0.1:0` resident."""
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -134,6 +135,8 @@ class MembusPythonTransportTest(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(body)
 
+            do_POST = do_GET
+
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True)
         self.thread.start()
@@ -157,6 +160,12 @@ class MembusPythonTransportTest(unittest.TestCase):
         client = MembusClient(self.endpoint, max_response_bytes=32)
         with self.assertRaises(MembusError) as error:
             client.get("allowed", "large")
+        self.assertEqual(error.exception.code, "response_too_large")
+
+    def test_prefix_scan_honors_the_wire_budget(self) -> None:
+        client = MembusClient(self.endpoint, max_response_bytes=32)
+        with self.assertRaises(MembusError) as error:
+            client.scan_prefix("allowed", "records/")
         self.assertEqual(error.exception.code, "response_too_large")
 
     def test_unavailable_is_distinct_from_conflict_and_absence(self) -> None:
@@ -203,6 +212,30 @@ class MembusPythonTransportTest(unittest.TestCase):
             with self.assertRaises(MembusError) as error:
                 client.scan_prefix("allowed", "records/")
         self.assertEqual(error.exception.code, "protocol")
+
+    def test_prefix_scan_rejects_a_replayed_first_page(self) -> None:
+        client = MembusClient(self.endpoint)
+        key = b"records/a"
+        for compact in (False, True):
+            with self.subTest(compact=compact):
+                if compact:
+                    wire_key, wire_value = base64.b64encode(key).decode(), "dg=="
+                    envelope = {"projection": "records-base64/1"}
+                else:
+                    wire_key, wire_value = list(key), [118]
+                    envelope = {}
+                response = dict(
+                    envelope, next_cursor=wire_key, truncated=True, snapshot_seq=7,
+                    records=[{"key": wire_key, "value": wire_value,
+                              "meta": {"version": 7, "flags": 0, "ts_ms": 0, "crc32": 0}}],
+                )
+                with patch.object(client, "_request_json", return_value=response) as send:
+                    first = client.scan_prefix("allowed", "records/", compact=compact)
+                    with self.assertRaises(MembusError) as error:
+                        client.scan_prefix("allowed", "records/", after=first.next_cursor, compact=compact)
+                self.assertEqual(error.exception.code, "protocol")
+                self.assertEqual(send.call_count, 2)
+                self.assertEqual(send.call_args.args[2]["after_key_b64"], base64.b64encode(key).decode())
 
 
 class MembusPythonClientEndToEndTest(unittest.TestCase):
@@ -873,6 +906,43 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
                                                    max_bytes=1)
         empty = self.client.scan_prefix(namespace, "records/", after=keys[-1])
         self.assertEqual((empty.records, empty.truncated, empty.next_cursor), ((), False, None))
+
+    def test_prefix_scan_sealed_fixture_in_three_requests(self) -> None:
+        namespace, prefix = "py_scan_sealed", b"records/"
+        expected = hashlib.sha256()
+        for start in range(0, 1001, 250):
+            writes = []
+            for i in range(start, min(start + 250, 1001)):
+                key = prefix + f"{i:04}".encode()
+                value = hashlib.sha256(key).digest()
+                expected.update(key + value)
+                writes.append({"namespace": namespace, "key": key, "value": value})
+            self.client.commit_tx(mutations=writes, ack="Flush")
+
+        for compact in (False, True):
+            with self.subTest(compact=compact), patch.object(
+                self.client, "_request_json", wraps=self.client._request_json,
+            ) as send:
+                after, snapshot = None, None
+                received = hashlib.sha256()
+                # A fourth request is impossible even if the resident keeps returning a cursor.
+                for count in (500, 500, 1):
+                    page = self.client.scan_prefix(
+                        namespace, prefix, after=after, limit=500, max_bytes=128 * 1024,
+                        compact=compact,
+                    )
+                    self.assertEqual(len(page.records), count)
+                    if snapshot is None:
+                        snapshot = page.snapshot_seq
+                    self.assertEqual(page.snapshot_seq, snapshot)
+                    for row in page.records:
+                        received.update(row.key + row.value)
+                    self.assertEqual(page.truncated, count == 500)
+                    after = page.next_cursor
+                    del page
+                self.assertIsNone(after)
+                self.assertEqual(send.call_count, 3)
+                self.assertEqual(received.digest(), expected.digest())
 
     def test_indexed_tx_is_atomic_under_native_acl_and_cas(self) -> None:
         namespace, policy = "py_acl_data", "py_acl_policy"

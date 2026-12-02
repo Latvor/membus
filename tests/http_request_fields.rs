@@ -4,6 +4,8 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::header::CONTENT_TYPE;
@@ -183,6 +185,80 @@ async fn scan_prefix_alias_is_reported() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(reported(&headers), None);
     assert_eq!(body["records"].as_array().expect("records").len(), 1);
+}
+
+#[tokio::test]
+async fn scan_prefix_refuses_legacy_cursor_and_honors_canonical_continuation() {
+    let dir = TempDir::new().expect("tempdir");
+    let (_handle, addr) = start(&dir, ServerConfig::default()).await;
+    for key in ["a/1", "a/2"] {
+        let (status, _, _) = send_json(
+            addr,
+            Method::PUT,
+            &format!("/v2/kv/strict/{key}"),
+            json!({"value_utf8": "v"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    for projection in [None, Some("records-base64/1"), Some("keys-base64/1")] {
+        let path = "/v2/scan/prefix";
+        let mut query = json!({"namespace": "strict", "prefix_utf8": "a/", "limit": 1,
+                               "projection": projection});
+        let (status, _, first) = send_json(addr, Method::POST, path, query.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["truncated"], true);
+        let cursor = STANDARD.encode(b"a/1");
+        assert_eq!(
+            first["next_cursor"],
+            if projection.is_some() {
+                json!(cursor)
+            } else {
+                json!(b"a/1")
+            }
+        );
+        for legacy in [
+            first["next_cursor"].clone(),
+            Value::Null,
+            json!({"bad": true}),
+        ] {
+            let mut wrong = query.clone();
+            wrong["cursor"] = legacy;
+            let (status, _, error) = send_json(addr, Method::POST, path, wrong).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(error["error"], "invalid_argument");
+            assert!(error["message"].as_str().unwrap().contains("after_key_b64"));
+            assert!(error.get("records").is_none());
+        }
+        query["after_key_b64"] = json!(cursor);
+        let mut conflicting = query.clone();
+        conflicting["cursor"] = first["next_cursor"].clone();
+        let (status, _, error) = send_json(addr, Method::POST, path, conflicting).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(error.get("records").is_none());
+
+        let (status, _, second) = send_json(addr, Method::POST, path, query.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let later_key = if projection.is_some() {
+            json!(STANDARD.encode(b"a/2"))
+        } else {
+            json!(b"a/2")
+        };
+        assert_eq!(second["records"][0]["key"], later_key);
+        assert_eq!(second["next_cursor"], Value::Null);
+        assert_eq!(second["truncated"], false);
+
+        query["after_key_b64"] = json!(STANDARD.encode(b"a/2"));
+        let (status, _, empty) = send_json(addr, Method::POST, path, query.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(empty["records"], json!([]));
+        assert_eq!(empty["truncated"], false);
+        query["after_key_b64"] = json!("!");
+        let (status, _, error) = send_json(addr, Method::POST, path, query).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(error.get("records").is_none());
+    }
 }
 
 #[tokio::test]

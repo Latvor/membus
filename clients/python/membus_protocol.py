@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import urllib.parse
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Literal, Mapping, Sequence
+from typing import Any, Callable, Generic, Iterator, Literal, Mapping, Sequence, TypeVar
 
 
 class MembusError(RuntimeError):
@@ -49,50 +50,82 @@ class StoredRecord:
         return self.value.decode("utf-8")
 
 
+_ScanRow = TypeVar("_ScanRow")
+
+
 @dataclass(frozen=True)
-class PrefixScanPage:
+class PrefixScanPage(Generic[_ScanRow]):
     """One keyset page and the resident's sequence for this page's snapshot."""
 
-    records: tuple[StoredRecord, ...]
+    records: tuple[_ScanRow, ...]
     next_cursor: bytes | None
     truncated: bool
     snapshot_seq: int
 
     @classmethod
     def from_json(
-        cls, data: Mapping[str, Any], *, prefix: bytes, after: bytes | None, limit: int
-    ) -> PrefixScanPage:
-        try:
-            wire_records = data["records"]
-            if not isinstance(wire_records, list) or len(wire_records) > limit:
-                raise ValueError
-            records = []
-            previous = after
-            for item in wire_records:
-                meta = item["meta"]
-                wire_key = item["key"]
-                wire_value = item["value"]
-                if not isinstance(wire_key, list) or not isinstance(wire_value, list):
-                    raise ValueError
-                key = bytes(wire_key)
-                if not key.startswith(prefix) or (previous is not None and key <= previous):
-                    raise ValueError
-                fields = [meta[name] for name in ("version", "flags", "ts_ms", "crc32")]
-                if any(type(field) is not int or field < 0 for field in fields):
-                    raise ValueError
-                records.append(StoredRecord(key, bytes(wire_value), RecordMeta(*fields)))
-                previous = key
+        cls, data: Mapping[str, Any], *, prefix: bytes, after: bytes | None, limit: int,
+        compact: bool = False,
+    ) -> PrefixScanPage[StoredRecord]:
+        projection = "records-base64/1" if compact else None
+        return _decode_prefix_page(data, prefix, after, limit, projection, _prefix_record)
 
-            cursor, truncated, seq = data["next_cursor"], data["truncated"], data["snapshot_seq"]
-            if type(truncated) is not bool or type(seq) is not int or seq < 0:
+    @classmethod
+    def keys_from_json(
+        cls, data: Mapping[str, Any], *, prefix: bytes, after: bytes | None, limit: int,
+    ) -> PrefixScanPage[bytes]:
+        return _decode_prefix_page(data, prefix, after, limit, "keys-base64/1", _prefix_key)
+
+
+def _prefix_bytes(value: Any, compact: bool) -> bytes:
+    if compact and isinstance(value, str):
+        return base64.b64decode(value, validate=True)
+    if not compact and isinstance(value, list):
+        return bytes(value)
+    raise ValueError
+
+
+def _prefix_key(key: bytes, _row: Mapping[str, Any], _compact: bool) -> bytes:
+    return key
+
+
+def _prefix_record(key: bytes, row: Mapping[str, Any], compact: bool) -> StoredRecord:
+    fields = [row["meta"][name] for name in ("version", "flags", "ts_ms", "crc32")]
+    if any(type(field) is not int or field < 0 for field in fields):
+        raise ValueError
+    return StoredRecord(key, _prefix_bytes(row["value"], compact), RecordMeta(*fields))
+
+
+def _decode_prefix_page(
+    data: Mapping[str, Any], prefix: bytes, after: bytes | None, limit: int,
+    projection: str | None, decode: Callable[[bytes, Mapping[str, Any], bool], _ScanRow],
+) -> PrefixScanPage[_ScanRow]:
+    try:
+        if data.get("projection") != projection:
+            raise ValueError
+        wire_records = data["records"]
+        if not isinstance(wire_records, list) or len(wire_records) > limit:
+            raise ValueError
+        records = []
+        previous = after
+        compact = projection is not None
+        for item in wire_records:
+            key = _prefix_bytes(item["key"], compact)
+            if not key.startswith(prefix) or (previous is not None and key <= previous):
                 raise ValueError
-            if truncated and (not records or not isinstance(cursor, list) or bytes(cursor) != previous):
+            records.append(decode(key, item, compact))
+            previous = key
+        cursor, truncated, seq = data["next_cursor"], data["truncated"], data["snapshot_seq"]
+        if type(truncated) is not bool or type(seq) is not int or seq < 0:
+            raise ValueError
+        if truncated:
+            if not records or _prefix_bytes(cursor, compact) != previous:
                 raise ValueError
-            if not truncated and cursor is not None:
-                raise ValueError
-        except (KeyError, TypeError, ValueError):
-            raise MembusError(500, "protocol", "invalid prefix scan page or continuation") from None
-        return cls(tuple(records), previous if truncated else None, truncated, seq)
+        elif cursor is not None:
+            raise ValueError
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise MembusError(500, "protocol", "invalid prefix scan page or continuation") from None
+    return PrefixScanPage(tuple(records), previous if truncated else None, truncated, seq)
 
 
 @dataclass(frozen=True)

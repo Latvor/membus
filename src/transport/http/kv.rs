@@ -8,7 +8,8 @@ use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::{Extension, Json};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use serde::{Deserialize, Serialize};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::pressure::{elapsed_ns, Meter, Mode, ReadCost};
@@ -287,12 +288,18 @@ pub(super) struct HttpScanPrefixReq {
     prefix_utf8: Option<String>,
     prefix_b64: Option<String>,
     after_key_b64: Option<String>,
+    #[serde(default, rename = "cursor", deserialize_with = "field_present")]
+    legacy_cursor: bool,
     limit: Option<usize>,
     max_bytes: Option<usize>,
     projection: Option<serde_json::Value>,
 }
 
 impl RequestFields for HttpScanPrefixReq {}
+
+fn field_present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    IgnoredAny::deserialize(deserializer).map(|_| true)
+}
 
 #[derive(Serialize)]
 struct HttpPrefixPage<T> {
@@ -351,6 +358,14 @@ pub(super) async fn handle_scan_prefix(
         &prefix,
         Permission::Read,
     )?;
+    if req.legacy_cursor {
+        return Err(MembusError::InvalidArgument(
+            "'cursor' is unsupported for prefix scans. Send only 'after_key_b64' with the previous \
+             page's 'next_cursor' (base64-encode a byte array or copy a compact base64 string)."
+                .to_owned(),
+        )
+        .into());
+    }
     let defaults = ScanOptions::default();
     let options = ScanOptions {
         after_key: decode_opt_bytes_field(None, req.after_key_b64, "after_key")?,
