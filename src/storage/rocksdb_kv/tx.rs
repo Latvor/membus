@@ -115,6 +115,7 @@ impl RocksDbStorage {
                     idem_lookup_key.as_deref(),
                     req.ack,
                 )? {
+                    _permit.record_replay();
                     return Ok((replayed.into_commit(), true));
                 }
 
@@ -294,6 +295,7 @@ impl RocksDbStorage {
                     let result = saved
                         .atomic_result
                         .ok_or_else(|| MembusError::Corruption("atomic receipt missing".into()))?;
+                    _permit.record_replay();
                     return Ok((result, true));
                 }
                 let raw = tx
@@ -441,6 +443,7 @@ impl RocksDbStorage {
                     idem_lookup_key.as_deref(),
                     ack,
                 )? {
+                    _permit.record_replay();
                     return Ok((replayed.into_commit(), true));
                 }
 

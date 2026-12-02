@@ -19,13 +19,13 @@ use crate::index::{
     BatchNeighborOptions, BfsOptions, GraphPostingQueryOptions, NeighborQueryOptions,
     OrderedQueryOptions,
 };
-use crate::storage::admission::AdmissionGate;
+use crate::storage::admission::{AdmissionGate, AdmissionObservation};
 use crate::storage::contract::{MetaCasGuard, RawKeyValue, StorageConfig, StorageEngine};
 use crate::storage::hlc::HlcClock;
 use crate::storage::publisher::SignalPublisher;
 use crate::storage::rocksdb_kv::replication::TierSwapReq;
 use crate::storage::rocksdb_kv::tx::SingleMutationReq;
-use crate::storage::sequencer::PublishSequencer;
+use crate::storage::sequencer::{PublicationObservation, PublishSequencer};
 use crate::storage::snapshot::OwnedSnapshot;
 use crate::storage::snapshot_admission::SnapshotAdmissionGate;
 use crate::storage::wal_sync::BackgroundWalSync;
@@ -48,7 +48,27 @@ impl RocksDbStorage {
         config: StorageConfig,
         publisher: Arc<dyn SignalPublisher>,
     ) -> Result<Self, MembusError> {
-        Self::open_inner(path, config, publisher, None)
+        Self::open_inner(path, config, publisher, None, false)
+    }
+
+    /// Open a store with per-instance write admission and ordered publication
+    /// metrics enabled from the first operation.
+    pub fn open_observed(
+        path: &Path,
+        config: StorageConfig,
+        publisher: Arc<dyn SignalPublisher>,
+    ) -> Result<Self, MembusError> {
+        Self::open_inner(path, config, publisher, None, true)
+    }
+
+    /// Read cumulative counters and occupancy at the write admission gate.
+    pub fn admission_observation(&self) -> Option<AdmissionObservation> {
+        self.admission.observation()
+    }
+
+    /// Read a cut of the contiguous publication queue and callback totals.
+    pub fn publication_observation(&self) -> Option<PublicationObservation> {
+        self.sequencer.observation()
     }
 
     /// Open the unmodified RocksDB hot layout with opt-in immutable replicas.
@@ -59,7 +79,7 @@ impl RocksDbStorage {
     ) -> Result<Self, MembusError> {
         let hot = tiers.hot_wal_root.clone();
         let tiered = crate::storage::tiered_blob::TieredBlobs::new(tiers)?;
-        Self::open_inner(&hot, config, publisher, tiered)
+        Self::open_inner(&hot, config, publisher, tiered, false)
     }
 
     fn open_inner(
@@ -67,6 +87,7 @@ impl RocksDbStorage {
         config: StorageConfig,
         publisher: Arc<dyn SignalPublisher>,
         tiered_blobs: Option<crate::storage::tiered_blob::TieredBlobs>,
+        observe: bool,
     ) -> Result<Self, MembusError> {
         let (db, metadata) = opening::open(path, &config)?;
         let key_directory = key_directory::prepare(&db)?;
@@ -76,10 +97,18 @@ impl RocksDbStorage {
             _ => None,
         };
 
+        let mut sequencer = PublishSequencer::new(metadata.initial_seq, publisher);
+        let admission = if observe {
+            sequencer.enable_observation();
+            AdmissionGate::new_observed(config.admission)
+        } else {
+            AdmissionGate::new(config.admission)
+        };
+
         Ok(Self {
             data_dir: path.to_path_buf(),
             db,
-            admission: AdmissionGate::new(config.admission),
+            admission,
             snapshot_gate: SnapshotAdmissionGate::new(config.max_active_snapshots),
             config,
             epoch: metadata.epoch,
@@ -96,7 +125,7 @@ impl RocksDbStorage {
             boot_instant: Instant::now(),
             idempotency_entry_count: AtomicUsize::new(metadata.idem_count),
             hlc: HlcClock::new(metadata.last_log_ts),
-            sequencer: Arc::new(PublishSequencer::new(metadata.initial_seq, publisher)),
+            sequencer: Arc::new(sequencer),
             bg_sync,
             key_directory,
             tiered_blobs,
