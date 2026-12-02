@@ -910,14 +910,17 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
     def test_prefix_scan_sealed_fixture_in_three_requests(self) -> None:
         namespace, prefix = "py_scan_sealed", b"records/"
         expected = hashlib.sha256()
+        expected_keys = []
         for start in range(0, 1001, 250):
             writes = []
             for i in range(start, min(start + 250, 1001)):
                 key = prefix + f"{i:04}".encode()
                 value = hashlib.sha256(key).digest()
                 expected.update(key + value)
+                expected_keys.append(key)
                 writes.append({"namespace": namespace, "key": key, "value": value})
             self.client.commit_tx(mutations=writes, ack="Flush")
+        self.client.put(namespace, "records-neighbor", "outside prefix", ack="Flush")
 
         for compact in (False, True):
             with self.subTest(compact=compact), patch.object(
@@ -943,6 +946,30 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
                 self.assertIsNone(after)
                 self.assertEqual(send.call_count, 3)
                 self.assertEqual(received.digest(), expected.digest())
+
+        with patch.object(self.client, "_request_json", wraps=self.client._request_json) as send:
+            after = None
+            received_keys = []
+            snapshot = None
+            for count in (500, 500, 1):
+                page = self.client.scan_prefix_keys(
+                    namespace, prefix, after=after, limit=500, max_bytes=128 * 1024,
+                )
+                request = send.call_args.args[2]
+                self.assertNotIn("cursor", request)
+                if after is None:
+                    self.assertNotIn("after_key_b64", request)
+                    snapshot = page.snapshot_seq
+                else:
+                    self.assertEqual(request["after_key_b64"], base64.b64encode(after).decode())
+                self.assertEqual(page.snapshot_seq, snapshot)
+                self.assertEqual(len(page.records), count)
+                self.assertEqual(page.truncated, count == 500)
+                received_keys.extend(page.records)
+                after = page.next_cursor
+            self.assertEqual(send.call_count, 3)
+            self.assertIsNone(after)
+            self.assertEqual(received_keys, expected_keys)
 
     def test_indexed_tx_is_atomic_under_native_acl_and_cas(self) -> None:
         namespace, policy = "py_acl_data", "py_acl_policy"
