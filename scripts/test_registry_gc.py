@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import http.server
+import io
 import json
 import math
 import pathlib
@@ -135,26 +137,31 @@ images:
                 1,
             )
 
-    def test_live_oci_client_link_pagination_and_real_delete(self) -> None:
+    def _start_oci_registry(self) -> tuple[list[str], list[tuple[str, str]]]:
         dig_a = _digest("a")
         dig_b = _digest("b")
         dig_r = _digest("c")
         dig_stale = _digest("e")
 
+        last_modified = "Sat, 01 Jan 2000 00:00:00 GMT"
         tag_map = {
-            "v2.0.0": (dig_a, "Mon, 01 Sep 2026 00:00:00 GMT"),
-            "v2.0.1": (dig_b, "Tue, 02 Sep 2026 00:00:00 GMT"),
-            "router-v2": (dig_r, "Wed, 03 Sep 2026 00:00:00 GMT"),
-            "pr-stale": (dig_stale, "Thu, 04 Sep 2026 00:00:00 GMT"),
+            "v2.0.0": dig_a,
+            "v2.0.1": dig_b,
+            "router-v2": dig_r,
+            "pr-stale": dig_stale,
         }
-        deleted: list[str] = []
+        requests: list[tuple[str, str]] = []
+        repository = "example/app"
+        tags_path = f"/v2/{repository}/tags/list"
+        manifests_path = f"/v2/{repository}/manifests/"
 
         class MockOciHandler(http.server.BaseHTTPRequestHandler):
             def log_message(self, _fmt: str, *_args: object) -> None:
                 pass
 
             def do_GET(self) -> None:  # noqa: N802
-                if self.path.startswith("/v2/oulipoly/membus/tags/list"):
+                requests.append(("GET", self.path))
+                if self.path.startswith(tags_path):
                     if "page=2" in self.path:
                         body = json.dumps({"tags": ["router-v2", "pr-stale"]}).encode()
                         self.send_response(200)
@@ -167,7 +174,7 @@ images:
                         self.send_header("Content-Type", "application/json")
                         self.send_header(
                             "Link",
-                            '</v2/oulipoly/membus/tags/list?page=2>; rel="next"',
+                            f'<{tags_path}?page=2>; rel="next"',
                         )
                         self.end_headers()
                         self.wfile.write(body)
@@ -176,24 +183,21 @@ images:
                 self.end_headers()
 
             def do_HEAD(self) -> None:  # noqa: N802
-                prefix = "/v2/oulipoly/membus/manifests/"
-                if self.path.startswith(prefix):
-                    tag = self.path[len(prefix) :]
+                requests.append(("HEAD", self.path))
+                if self.path.startswith(manifests_path):
+                    tag = self.path[len(manifests_path) :]
                     if tag in tag_map:
-                        dig, last_mod = tag_map[tag]
                         self.send_response(200)
-                        self.send_header("Docker-Content-Digest", dig)
-                        self.send_header("Last-Modified", last_mod)
+                        self.send_header("Docker-Content-Digest", tag_map[tag])
+                        self.send_header("Last-Modified", last_modified)
                         self.end_headers()
                         return
                 self.send_response(404)
                 self.end_headers()
 
             def do_DELETE(self) -> None:  # noqa: N802
-                prefix = "/v2/oulipoly/membus/manifests/"
-                if self.path.startswith(prefix):
-                    dig = self.path[len(prefix) :]
-                    deleted.append(dig)
+                requests.append(("DELETE", self.path))
+                if self.path.startswith(manifests_path):
                     self.send_response(202)
                     self.end_headers()
                     return
@@ -201,43 +205,138 @@ images:
                 self.end_headers()
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockOciHandler)
+        self.addCleanup(server.server_close)
         port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
         thread.start()
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                kust = pathlib.Path(tmp) / "kustomization.yaml"
-                kust.write_text(
-                    f"""
-images:
-  - name: ghcr.io/oulipoly/membus-slot-a
-    digest: {dig_a}
-  - name: ghcr.io/oulipoly/membus-slot-b
-    digest: {dig_b}
-  - name: ghcr.io/oulipoly/membus-ab-router
-    digest: {dig_r}
-""",
-                    encoding="utf-8",
-                )
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return [
+            "--registry-url",
+            f"http://127.0.0.1:{port}",
+            "--repository",
+            repository,
+            "--retain-releases",
+            "0",
+        ], requests
+
+    def _write_kustomization(self, root: pathlib.Path, omit: str = "") -> pathlib.Path:
+        kust = root / "kustomization.yaml"
+        entries = [
+            f"  - name: example/app-{image}\n    digest: {_digest(char)}\n"
+            for image, char in (("slot-a", "a"), ("slot-b", "b"), ("ab-router", "c"))
+            if image != omit
+        ]
+        kust.write_text("images:\n" + "".join(entries), encoding="utf-8")
+        return kust
+
+    def _write_stale_inventory(self, root: pathlib.Path) -> pathlib.Path:
+        inv = root / "inventory.json"
+        inv.write_text(
+            json.dumps([
+                {"digest": _digest("f"), "tags": ["stale"], "pushed_at": "2000-01-01T00:00:00Z"}
+            ]),
+            encoding="utf-8",
+        )
+        return inv
+
+    def test_execute_refuses_offline_inventory_even_with_live_registry_and_pins(self) -> None:
+        live_args, requests = self._start_oci_registry()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            kust = self._write_kustomization(root)
+            inv = self._write_stale_inventory(root)
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()) as stderr,
+            ):
                 rc = registry_gc.main(
-                    [
-                        "--kustomization",
-                        str(kust),
-                        "--registry-url",
-                        f"http://127.0.0.1:{port}",
-                        "--repository",
-                        "oulipoly/membus",
-                        "--retain-releases",
-                        "1",
-                        "--require-dual-slot-pins",
-                        "--execute",
-                    ]
+                    [*live_args, "--kustomization", str(kust), "--inventory-json", str(inv), "--execute"]
                 )
-                self.assertEqual(rc, 0)
-                self.assertEqual(deleted, [dig_stale])
-        finally:
-            server.shutdown()
-            server.server_close()
+        self.assertEqual(requests, [])
+        self.assertEqual(rc, 1)
+        self.assertIn("--inventory-json cannot be used with --execute", stderr.getvalue())
+
+    def test_live_execute_refuses_missing_or_incomplete_pins_by_default(self) -> None:
+        live_args, requests = self._start_oci_registry()
+        with tempfile.TemporaryDirectory() as tmp:
+            for missing in (None, "slot-a", "slot-b", "ab-router"):
+                with self.subTest(missing=missing):
+                    args = [*live_args, "--execute"]
+                    if missing is not None:
+                        kust = self._write_kustomization(pathlib.Path(tmp), omit=missing)
+                        args.extend(["--kustomization", str(kust)])
+                    with (
+                        contextlib.redirect_stdout(io.StringIO()),
+                        contextlib.redirect_stderr(io.StringIO()) as stderr,
+                    ):
+                        rc = registry_gc.main(args)
+                    self.assertEqual(rc, 1)
+                    expected = missing or "slot-a, slot-b, ab-router"
+                    self.assertIn(
+                        f"missing required immutable @sha256: digest pins for {expected}",
+                        stderr.getvalue(),
+                    )
+        self.assertEqual(requests, [])
+
+    def test_live_oci_client_link_pagination_and_real_delete(self) -> None:
+        live_args, requests = self._start_oci_registry()
+        with tempfile.TemporaryDirectory() as tmp:
+            kust = self._write_kustomization(pathlib.Path(tmp))
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                rc = registry_gc.main([*live_args, "--kustomization", str(kust), "--execute"])
+        self.assertEqual(rc, 0)
+        plan = json.loads(stdout.getvalue())
+        self.assertFalse(plan["dry_run"])
+        self.assertEqual(plan["kept_count"], 3)
+        self.assertEqual(plan["deleted_digests"], [_digest("e")])
+        self.assertEqual(
+            requests,
+            [
+                ("GET", "/v2/example/app/tags/list?n=100"),
+                ("GET", "/v2/example/app/tags/list?page=2"),
+                ("HEAD", "/v2/example/app/manifests/v2.0.0"),
+                ("HEAD", "/v2/example/app/manifests/v2.0.1"),
+                ("HEAD", "/v2/example/app/manifests/router-v2"),
+                ("HEAD", "/v2/example/app/manifests/pr-stale"),
+                ("DELETE", f"/v2/example/app/manifests/{_digest('e')}"),
+            ],
+        )
+
+    def test_dry_run_with_live_or_offline_inventory_does_not_require_pins(self) -> None:
+        live_args, requests = self._start_oci_registry()
+        with tempfile.TemporaryDirectory() as tmp:
+            offline_args = ["--inventory-json", str(self._write_stale_inventory(pathlib.Path(tmp)))]
+            for args, candidate in (
+                (offline_args, "f"),
+                ([*live_args, *offline_args], "f"),
+                (live_args, "e"),
+            ):
+                with self.subTest(args=args):
+                    with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                        rc = registry_gc.main(args)
+                    self.assertEqual(rc, 0)
+                    plan = json.loads(stdout.getvalue())
+                    self.assertTrue(plan["dry_run"])
+                    self.assertEqual(plan["deleted_count"], 0)
+                    candidates = [
+                        decision["digest"] for decision in plan["decisions"]
+                        if decision["action"] == "delete"
+                    ]
+                    self.assertIn(_digest(candidate), candidates)
+                    if candidate == "f":
+                        self.assertEqual(requests, [])
+        self.assertNotIn("DELETE", [method for method, _ in requests])
+
+    def test_dry_run_can_still_require_dual_slot_pins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inv = self._write_stale_inventory(pathlib.Path(tmp))
+            with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                rc = registry_gc.main(["--inventory-json", str(inv), "--require-dual-slot-pins"])
+        self.assertEqual(rc, 1)
+        self.assertIn("slot-a, slot-b, ab-router", stderr.getvalue())
 
     def test_update_flux_digest_updates_only_target_slot_atomically(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

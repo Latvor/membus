@@ -9,10 +9,11 @@ Retains:
   5. The most recent `N` tagged release digests
   6. Any manifest younger than `min_age_hours` (protecting in-flight builds)
 
-Defaults to `--dry-run` (deletes NOTHING unless `--execute` is explicitly provided),
-supports real OCI Distribution v2 / GHCR manifest listing (with RFC 8288 `Link` pagination)
-and manifest `DELETE`, and fails closed on missing dual-slot+router pins, malformed digests,
-symlinks/non-regular input files, or `--execute` without a live registry target.
+Defaults to dry-run planning. Supports real OCI Distribution v2 / GHCR manifest listing
+(with RFC 8288 `Link` pagination) and manifest `DELETE` with `--execute`.
+Execution requires live registry inventory and immutable pins for Slot A, Slot B,
+and ab-router. Offline JSON inventory is for dry-run planning only.
+Malformed digests and symlinks/non-regular input files are rejected.
 """
 
 from __future__ import annotations
@@ -678,12 +679,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--require-dual-slot-pins",
         action="store_true",
-        help="Fail closed if Slot A, Slot B, or ab-router immutable digest pins are missing.",
+        help="Require Slot A, Slot B, and ab-router immutable digest pins even in dry-run mode.",
     )
     parser.add_argument(
         "--execute",
         action="store_true",
-        help="Actually delete eligible unreferenced digests via live OCI DELETE (default is dry-run).",
+        help=(
+            "Delete eligible digests using live registry inventory. Requires immutable pins "
+            "for Slot A, Slot B, and ab-router. Incompatible with --inventory-json."
+        ),
     )
     return parser
 
@@ -693,6 +697,13 @@ def main(argv: Iterable[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     try:
+        if args.execute and args.inventory_json is not None:
+            raise ValueError(
+                "--inventory-json cannot be used with --execute; fetch live inventory "
+                "with --registry-url and --repository"
+            )
+        if args.execute and args.registry_url is None:
+            raise ValueError("--execute requires --registry-url <URL> and --repository <REPO>")
         if args.inventory_json is None and args.registry_url is None:
             raise ValueError(
                 "must provide either --inventory-json <FILE> or --registry-url <URL> --repository <REPO>"
@@ -701,17 +712,11 @@ def main(argv: Iterable[str] | None = None) -> int:
             raise ValueError("--registry-url requires --repository <REPO>")
 
         dry_run = not args.execute
-        if not dry_run and args.registry_url is None:
-            raise ValueError(
-                "--execute requires a live OCI registry target (--registry-url and --repository); "
-                "refusing to simulate deletion against --inventory-json"
-            )
-
         pins = load_pins(
             kustomization_paths=args.kustomization,
             rollback_digest_file=args.rollback_digest_file,
             explicit_pins=args.pin_digest,
-            require_dual_slot_pins=args.require_dual_slot_pins,
+            require_dual_slot_pins=args.execute or args.require_dual_slot_pins,
         )
 
         client: OciRegistryClient | None = None
