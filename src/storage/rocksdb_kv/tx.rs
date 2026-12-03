@@ -504,6 +504,7 @@ impl RocksDbStorage {
 
             match tx.commit().map_err(map_tx_err) {
                 Ok(()) => {
+                    drop(_lease_stripe_guards);
                     ticket.commit(staged.events);
                     self.record_idempotency_commit(idempotency.is_some());
                     return Ok((

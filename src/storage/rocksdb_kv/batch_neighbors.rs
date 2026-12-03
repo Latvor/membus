@@ -17,8 +17,11 @@ use crate::storage::rocksdb_kv::state::RocksDbStorage;
 use crate::storage::snapshot::OwnedSnapshot;
 use crate::types::{
     validate_key, validate_namespace, BatchNeighborPage, GraphDirection, LogicalEdge, MembusError,
-    TraversalView,
+    TraversalView, MAX_KEY_BYTES,
 };
+
+const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BATCH_CURSOR_BYTES: usize = 4 * MAX_KEY_BYTES + 64;
 
 type EdgeIdentity = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
 
@@ -201,10 +204,18 @@ impl RocksDbStorage {
                 self.config.max_scan_limit
             )));
         }
-        if options.max_bytes == 0 {
-            return Err(MembusError::InvalidArgument(
-                "batch neighbor max_bytes must be > 0".to_owned(),
-            ));
+        if options.max_bytes == 0 || options.max_bytes > MAX_BATCH_BYTES {
+            return Err(MembusError::InvalidArgument(format!(
+                "batch neighbor max_bytes must be in 1..={MAX_BATCH_BYTES}"
+            )));
+        }
+        if let Some(cursor) = &options.after_cursor {
+            if cursor.len() > MAX_BATCH_CURSOR_BYTES {
+                return Err(MembusError::InvalidArgument(format!(
+                    "batch neighbor cursor length {} exceeds {MAX_BATCH_CURSOR_BYTES}",
+                    cursor.len()
+                )));
+            }
         }
         Ok(())
     }

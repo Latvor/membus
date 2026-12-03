@@ -106,6 +106,13 @@ impl RocksDbStorage {
         after: Option<&[u8; 32]>,
         limit: usize,
     ) -> Result<Vec<[u8; 32]>, MembusError> {
+        if limit == 0 || limit > self.config.max_scan_limit {
+            return Err(MembusError::InvalidArgument(format!(
+                "CAS blob list limit must be in 1..={}",
+                self.config.max_scan_limit
+            )));
+        }
+        let deadline = self.query_deadline();
         let prefix = encode_cas_blob_prefix(namespace)?;
         let blob_cf = self.cf(CF_BLOB)?;
         let mut opts = ReadOptions::default();
@@ -127,6 +134,9 @@ impl RocksDbStorage {
         }
         let mut out = Vec::new();
         while out.len() < limit {
+            if out.len() & 63 == 0 {
+                Self::check_query_deadline(deadline)?;
+            }
             let Some(key) = iter.key() else {
                 break;
             };

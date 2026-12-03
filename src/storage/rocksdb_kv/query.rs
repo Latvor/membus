@@ -425,8 +425,13 @@ impl RocksDbStorage {
         node_id: &[u8],
         options: &NeighborQueryOptions,
     ) -> Result<NeighborPage, MembusError> {
+        let max_bytes = self
+            .config
+            .max_value_bytes
+            .saturating_mul(4)
+            .max(64 * 1024 * 1024);
         let page =
-            self.scan_graph_postings(snapshot, namespace, index_id, node_id, options, usize::MAX)?;
+            self.scan_graph_postings(snapshot, namespace, index_id, node_id, options, max_bytes)?;
         Ok(NeighborPage {
             edges: page
                 .postings
@@ -615,6 +620,7 @@ impl RocksDbStorage {
         let mut visited_set: HashSet<Vec<u8>> = HashSet::new();
         let mut visited_nodes: Vec<Vec<u8>> = Vec::new();
         let mut traversed_edges: Vec<GraphEdgeRecord> = Vec::new();
+        let mut traversed_bytes: usize = 0;
         let mut frontier_set: HashSet<Vec<u8>> = HashSet::new();
         let mut frontier_nodes: Vec<Vec<u8>> = Vec::new();
         let mut queue: VecDeque<(Vec<u8>, u8)> = VecDeque::new();
@@ -676,7 +682,36 @@ impl RocksDbStorage {
                         (second.clone(), first, second, GraphDirection::In)
                     };
 
+                    let edge_bytes = src_id
+                        .len()
+                        .saturating_add(rel_label.len())
+                        .saturating_add(dst_id.len())
+                        .saturating_add(raw_v.len())
+                        .saturating_add(64);
+                    let max_bfs_edges = options.max_nodes.saturating_mul(64).max(1024);
+                    let max_bfs_bytes = self
+                        .config
+                        .max_value_bytes
+                        .saturating_mul(4)
+                        .max(64 * 1024 * 1024);
+                    if traversed_edges.len() >= max_bfs_edges
+                        || (!traversed_edges.is_empty()
+                            && traversed_bytes.saturating_add(edge_bytes) > max_bfs_bytes)
+                    {
+                        truncated = true;
+                        if frontier_set.insert(node.clone()) {
+                            frontier_nodes.push(node.clone());
+                        }
+                        while let Some((queued_node, _)) = queue.pop_front() {
+                            if frontier_set.insert(queued_node.clone()) {
+                                frontier_nodes.push(queued_node);
+                            }
+                        }
+                        break 'bfs;
+                    }
+
                     if visited_set.contains(&neighbor) {
+                        traversed_bytes = traversed_bytes.saturating_add(edge_bytes);
                         traversed_edges.push(GraphEdgeRecord {
                             src_id,
                             rel_label,
@@ -702,6 +737,7 @@ impl RocksDbStorage {
 
                     visited_set.insert(neighbor.clone());
                     visited_nodes.push(neighbor.clone());
+                    traversed_bytes = traversed_bytes.saturating_add(edge_bytes);
                     traversed_edges.push(GraphEdgeRecord {
                         src_id,
                         rel_label,

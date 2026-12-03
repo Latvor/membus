@@ -300,9 +300,10 @@ impl RocksDbStorage {
         ops: &[SearchLogOp],
         ack: Ack,
     ) -> Result<ReplicatedApplyResult, MembusError> {
-        if origin_stamp.origin_node_id.is_empty() {
+        validate_replication_node_id(&origin_stamp.origin_node_id, "origin_node_id")?;
+        if origin_stamp.timestamp_ms == u64::MAX {
             return Err(MembusError::InvalidArgument(
-                "origin_node_id must not be empty".to_owned(),
+                "replicated search ops timestamp_ms must be < u64::MAX".to_owned(),
             ));
         }
         if ops.is_empty() {
@@ -311,8 +312,19 @@ impl RocksDbStorage {
                 local_seq: None,
             });
         }
+        let dedup_key = encode_prefixed_key(
+            META_PREFIX_MESH_SEARCH_SEEN,
+            format!(
+                "{}:{}:{}:{}",
+                origin_stamp.origin_node_id.len(),
+                origin_stamp.origin_node_id,
+                origin_stamp.origin_seq,
+                origin_stamp.timestamp_ms
+            )
+            .as_bytes(),
+        );
         let mut sanitized = Vec::with_capacity(ops.len());
-        let mut total_bytes = 64usize;
+        let mut total_bytes = 64usize.saturating_add(dedup_key.len());
         for op in ops {
             let s = sanitize_search_log_op(op)?;
             total_bytes = total_bytes.saturating_add(estimate_search_op_bytes(&s));
@@ -329,14 +341,6 @@ impl RocksDbStorage {
 
         let log_cf = self.cf(CF_LOG)?;
         let meta_cf = self.cf(CF_META)?;
-        let dedup_key = encode_prefixed_key(
-            META_PREFIX_MESH_SEARCH_SEEN,
-            format!(
-                "{}:{}:{}",
-                origin_stamp.origin_node_id, origin_stamp.origin_seq, origin_stamp.timestamp_ms
-            )
-            .as_bytes(),
-        );
 
         let mut wo = WriteOptions::default();
         wo.set_sync(ack == Ack::Flush);
@@ -401,6 +405,11 @@ impl RocksDbStorage {
     ) -> Result<ValidatedReplicatedDelta, MembusError> {
         validate_namespace(&delta.namespace)?;
         validate_key(&delta.key)?;
+        if delta.stamp.timestamp_ms == u64::MAX {
+            return Err(MembusError::InvalidArgument(
+                "replicated delta timestamp_ms must be < u64::MAX".to_owned(),
+            ));
+        }
         let index_bytes = match &delta.indexes {
             Some(idx_muts) => validate_and_estimate_indexes(idx_muts, self.config.max_value_bytes)?,
             None => 0,
@@ -478,6 +487,11 @@ impl RocksDbStorage {
         })
         .map_err(|err| MembusError::Storage(format!("encode mesh lww record failed: {err}")))?;
         tx.put_cf(cfs.meta, &keys.lww_key, &lww_val)
+            .map_err(map_tx_err)?;
+        // Remove superseded local lineage / tombstone records so CF_META does not accumulate stale stamps.
+        tx.delete_cf(cfs.meta, &keys.local_lww_key)
+            .map_err(map_tx_err)?;
+        tx.delete_cf(cfs.meta, &keys.tomb_key)
             .map_err(map_tx_err)?;
 
         let events = vec![SignalEvent {
