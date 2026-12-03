@@ -10,7 +10,7 @@
 //! The module is a leaf: request types opt in with `impl RequestFields for T {}` next to their
 //! definition, and `routes.rs` attaches [`observe`] to each JSON-body route.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
@@ -35,6 +35,8 @@ const MAX_REPORTED_FIELDS: usize = 16;
 const MAX_FIELD_NAME_BYTES: usize = 64;
 /// Most distinct `METHOD route field` counters kept; later pairs count under the overflow key.
 const MAX_COUNTERS: usize = 256;
+/// Most distinct unknown top-level field names collected from a single request body.
+const MAX_UNKNOWN_FIELDS_PER_REQUEST: usize = MAX_COUNTERS;
 const OVERFLOW_KEY: &str = "<overflow>";
 
 /// Unknown top-level HTTP request fields observed per `METHOD route field`, shared by every
@@ -139,9 +141,13 @@ pub(super) fn unknown_top_level_fields(body: &[u8], is_known: fn(&str) -> bool) 
 
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             let mut unknown: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
             while let Some(key) = map.next_key::<String>()? {
                 map.next_value::<IgnoredAny>()?;
-                if !(self.0)(&key) && !unknown.contains(&key) {
+                if unknown.len() < MAX_UNKNOWN_FIELDS_PER_REQUEST
+                    && !(self.0)(&key)
+                    && seen.insert(key.clone())
+                {
                     unknown.push(key);
                 }
             }
@@ -315,5 +321,20 @@ mod tests {
             3,
             "existing keys keep counting"
         );
+    }
+
+    #[test]
+    fn scanning_caps_distinct_unknown_fields_per_request_in_linear_time() {
+        let mut body = String::from("{");
+        for i in 0..(MAX_UNKNOWN_FIELDS_PER_REQUEST + 500) {
+            if i > 0 {
+                body.push(',');
+            }
+            body.push_str(&format!("\"u{i}\":1"));
+        }
+        body.push('}');
+        let found = unknown_top_level_fields(body.as_bytes(), Put::is_known);
+        assert_eq!(found.len(), MAX_UNKNOWN_FIELDS_PER_REQUEST);
+        assert_eq!(found[0], "u0");
     }
 }

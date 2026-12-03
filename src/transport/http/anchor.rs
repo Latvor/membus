@@ -23,6 +23,7 @@ use crate::anchor::{
     SelectRequest, Selector, DEFAULT_KEY_PREFIX,
 };
 use crate::storage::StorageEngine;
+use crate::transport::helpers::run_blocking_query;
 use crate::transport::http::state::{
     authenticate_http, default_ack, parse_role_epoch_header, HttpError, HttpState,
 };
@@ -115,25 +116,29 @@ pub(super) async fn handle_manifest(
 ) -> Result<Json<ArtifactManifest>, HttpError> {
     authorize(&state, &headers, &req.namespace, Permission::Read)?;
     let store = store(&state, &req.namespace)?;
-    let manifest = blocking("anchor manifest", move || {
-        let manifest = store
-            .manifest(&req.artifact, &req.revision)?
-            .ok_or_else(|| {
-                MembusError::NotFound(format!(
-                    "revision {}@{} is not committed",
-                    req.artifact, req.revision
-                ))
-            })?;
-        if req
-            .expected_digest
-            .is_some_and(|pin| pin != manifest.digest)
-        {
-            return Err(MembusError::TxConflict(
-                "anchor manifest digest moved".into(),
-            ));
-        }
-        Ok(manifest)
-    })
+    let manifest = run_blocking_query(
+        state.ctx.config.query_timeout,
+        "anchor manifest",
+        move || {
+            let manifest = store
+                .manifest(&req.artifact, &req.revision)?
+                .ok_or_else(|| {
+                    MembusError::NotFound(format!(
+                        "revision {}@{} is not committed",
+                        req.artifact, req.revision
+                    ))
+                })?;
+            if req
+                .expected_digest
+                .is_some_and(|pin| pin != manifest.digest)
+            {
+                return Err(MembusError::TxConflict(
+                    "anchor manifest digest moved".into(),
+                ));
+            }
+            Ok(manifest)
+        },
+    )
     .await?;
     Ok(Json(manifest))
 }
@@ -176,21 +181,30 @@ pub(super) async fn handle_select(
     }
     let ctx = state.ctx.clone();
     let store = store(&state, &req.namespace)?;
-    let resp = blocking("anchor select", move || {
-        let selector = store.select(&req.artifact, &req.revision, &req.request)?;
-        let selector_id = if req.store {
+    let resp = if req.store {
+        blocking("anchor select", move || {
+            let selector = store.select(&req.artifact, &req.revision, &req.request)?;
             let _fence = ctx.acquire_client_write_fence(role_epoch)?;
-            store.put_selector(&selector, req.ack)?
-        } else {
-            selector.id()
-        };
-        Ok(SelectResp {
-            selector_id,
-            stored: req.store,
-            selector,
+            let selector_id = store.put_selector(&selector, req.ack)?;
+            Ok(SelectResp {
+                selector_id,
+                stored: true,
+                selector,
+            })
         })
-    })
-    .await?;
+        .await?
+    } else {
+        run_blocking_query(state.ctx.config.query_timeout, "anchor select", move || {
+            let selector = store.select(&req.artifact, &req.revision, &req.request)?;
+            let selector_id = selector.id();
+            Ok(SelectResp {
+                selector_id,
+                stored: false,
+                selector,
+            })
+        })
+        .await?
+    };
     Ok(Json(resp))
 }
 
@@ -227,7 +241,7 @@ pub(super) async fn handle_resolve(
     if let Some(policy) = req.policy {
         store = store.with_policy(policy);
     }
-    let resp = blocking("anchor resolve", move || {
+    let resp = run_blocking_query(state.ctx.config.query_timeout, "anchor resolve", move || {
         let outcome = match (req.selector_id, req.selector) {
             (Some(id), None) => store.resolve_id(&id, &req.revision)?,
             (None, Some(selector)) => store.resolve(&selector, &req.revision)?,
@@ -269,15 +283,17 @@ pub(super) async fn handle_selectors(
 ) -> Result<Json<SelectorsResp>, HttpError> {
     authorize(&state, &headers, &req.namespace, Permission::Read)?;
     let store = store(&state, &req.namespace)?;
-    let selector_ids = blocking("anchor selectors", move || {
-        match (req.chunk, req.artifact) {
+    let selector_ids = run_blocking_query(
+        state.ctx.config.query_timeout,
+        "anchor selectors",
+        move || match (req.chunk, req.artifact) {
             (Some(chunk), None) => store.selectors_for_chunk(&chunk),
             (None, Some(artifact)) => store.selectors_for_artifact(&artifact),
             _ => Err(MembusError::InvalidArgument(
                 "give exactly one of chunk and artifact".into(),
             )),
-        }
-    })
+        },
+    )
     .await?;
     Ok(Json(SelectorsResp { selector_ids }))
 }

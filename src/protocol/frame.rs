@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -6,6 +8,10 @@ use crate::types::MembusError;
 
 const WRITE_BATCH_MAX_FRAMES: usize = 64;
 const WRITE_BATCH_MAX_BYTES: usize = 256 * 1024;
+/// Bound per-batch socket write/flush duration so a stalled peer cannot pin a writer task forever.
+const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound graceful socket half-close duration when tearing down a writer task.
+const FRAME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Multiplexed wire protocol version (`membus/2`).
 pub const WIRE_VERSION: u16 = 2;
@@ -207,7 +213,8 @@ pub async fn run_batched_frame_writer<W: AsyncWrite + Unpin>(
             match rx.try_recv() {
                 Ok(next_frame) => {
                     if encode_frame_into(&next_frame, &mut write_buf, max_body_len).is_err() {
-                        let _ = writer.shutdown().await;
+                        let _ =
+                            tokio::time::timeout(FRAME_SHUTDOWN_TIMEOUT, writer.shutdown()).await;
                         return;
                     }
                     count += 1;
@@ -215,12 +222,20 @@ pub async fn run_batched_frame_writer<W: AsyncWrite + Unpin>(
                 Err(_) => break,
             }
         }
-        if writer.write_all(&write_buf).await.is_err() {
+        let write_ok = matches!(
+            tokio::time::timeout(FRAME_WRITE_TIMEOUT, writer.write_all(&write_buf)).await,
+            Ok(Ok(()))
+        );
+        if !write_ok {
             break;
         }
-        if writer.flush().await.is_err() {
+        let flush_ok = matches!(
+            tokio::time::timeout(FRAME_WRITE_TIMEOUT, writer.flush()).await,
+            Ok(Ok(()))
+        );
+        if !flush_ok {
             break;
         }
     }
-    let _ = writer.shutdown().await;
+    let _ = tokio::time::timeout(FRAME_SHUTDOWN_TIMEOUT, writer.shutdown()).await;
 }

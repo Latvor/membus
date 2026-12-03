@@ -40,7 +40,7 @@ pub async fn serve_connection<S>(
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<Frame>(ctx.config.outbound_queue_capacity);
     let max_frame_body = ctx.config.max_frame_body;
 
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         run_batched_frame_writer(&mut writer, &mut outbound_rx, max_frame_body).await;
     });
 
@@ -87,7 +87,12 @@ pub async fn serve_connection<S>(
 
     conn.close_and_cancel_all_streams();
     drop(conn);
-    let _ = writer_task.await;
+    if tokio::time::timeout(Duration::from_secs(5), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
 }
 
 async fn handle_inbound_frame(

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::storage::{encode_sha256_hex, CasReadSource};
+use crate::transport::helpers::run_blocking_query;
 use crate::transport::http::state::{
     authenticate_http, parse_ack_param, parse_role_epoch_header, HttpError, HttpState,
 };
@@ -118,11 +119,12 @@ pub(super) async fn handle_blob_list(
         .clamp(1, MAX_CAS_LIST_LIMIT);
     let storage = Arc::clone(&state.ctx.storage);
     let list_ns = ns.clone();
-    let mut digests = tokio::task::spawn_blocking(move || {
-        storage.list_cas_blobs(&list_ns, after.as_ref(), limit + 1)
-    })
-    .await
-    .map_err(|e| MembusError::Storage(format!("list_cas_blobs failed: {e}")))??;
+    let mut digests = run_blocking_query(
+        state.ctx.config.query_timeout,
+        "list_cas_blobs",
+        move || storage.list_cas_blobs(&list_ns, after.as_ref(), limit + 1),
+    )
+    .await?;
     let more = digests.len() > limit;
     digests.truncate(limit);
     let sha256_hex: Vec<String> = digests.iter().map(encode_sha256_hex).collect();
@@ -199,9 +201,12 @@ pub(super) async fn handle_blob_get(
         .authorize(principal.as_ref(), &ns, b"", Permission::Read)?;
     let digest = parse_sha256_hex(&sha256_hex)?;
     let storage = Arc::clone(&state.ctx.storage);
-    let data = tokio::task::spawn_blocking(move || storage.get_cas_blob_with_source(&ns, &digest))
-        .await
-        .map_err(|e| MembusError::Storage(format!("get_cas_blob failed: {e}")))??;
+    let data = run_blocking_query(
+        state.ctx.config.query_timeout,
+        "get_cas_blob",
+        move || storage.get_cas_blob_with_source(&ns, &digest),
+    )
+    .await?;
     match data {
         Some((bytes, source)) => {
             let source = match source {
@@ -257,9 +262,12 @@ pub(super) async fn handle_blob_head(
         .authorize(principal.as_ref(), &ns, b"", Permission::Read)?;
     let digest = parse_sha256_hex(&sha256_hex)?;
     let storage = Arc::clone(&state.ctx.storage);
-    let exists = tokio::task::spawn_blocking(move || storage.has_cas_blob(&ns, &digest))
-        .await
-        .map_err(|e| MembusError::Storage(format!("has_cas_blob failed: {e}")))??;
+    let exists = run_blocking_query(
+        state.ctx.config.query_timeout,
+        "has_cas_blob",
+        move || storage.has_cas_blob(&ns, &digest),
+    )
+    .await?;
     if exists {
         Ok(StatusCode::OK)
     } else {
