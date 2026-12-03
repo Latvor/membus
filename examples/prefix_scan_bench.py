@@ -63,13 +63,14 @@ def fixture(path):
 
 
 @contextmanager
-def isolated_resident(binary, state_dir, reopen=False):
+def isolated_resident(binary, state_dir, reopen=False, *, env=None):
     """Start a resident on an OS-assigned loopback port and yield that port."""
     if not reopen:
         state_dir.mkdir()
     with subprocess.Popen(
         [binary.resolve(), "serve", "--data-dir", state_dir.resolve(), "--http-listen", "127.0.0.1:0"],
         stdout=subprocess.PIPE,
+        env=env,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     ) as process:
         try:
