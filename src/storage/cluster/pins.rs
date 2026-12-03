@@ -8,8 +8,8 @@ use parking_lot::Mutex;
 
 use crate::storage::contract::StorageEngine;
 use crate::storage::snapshot::OwnedSnapshot;
+use crate::types::core::GroupId;
 use crate::types::read_cut::ShardPosition;
-use crate::types::routing::GroupId;
 use crate::types::MembusError;
 
 /// Default cap on simultaneously retained views.

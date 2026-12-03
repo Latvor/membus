@@ -6,6 +6,7 @@ mod log_meta;
 mod log_reclamation;
 mod opening;
 mod query;
+mod reclamation_types;
 mod replication;
 pub(crate) mod state;
 mod tier_placement;

@@ -19,18 +19,22 @@
 //!
 //! [`AnchorStore`] persists all of this on any [`crate::storage::StorageEngine`].
 
-mod digest;
 mod manifest;
 mod model;
 mod resolve;
 mod selector;
 mod store;
 
-pub use digest::Digest;
+impl From<model::DigestParseError> for crate::types::MembusError {
+    fn from(err: model::DigestParseError) -> Self {
+        crate::types::MembusError::InvalidArgument(err.0.to_owned())
+    }
+}
+
 pub use manifest::{build_manifest, validate_ident, verify_manifest, BuiltManifest, ChunkSource};
 pub use model::{
-    ArtifactManifest, ChunkData, ChunkRef, ChunkSpec, Locus, LogicalUnit, ManifestSettings,
-    Modality, Rational, RevisionSpec, UnitSpec, MANIFEST_FORMAT,
+    ArtifactManifest, ChunkData, ChunkRef, ChunkSpec, Digest, DigestParseError, Locus, LogicalUnit,
+    ManifestSettings, Modality, Rational, RevisionSpec, UnitSpec, MANIFEST_FORMAT,
 };
 pub use resolve::{
     resolve, verify_selector, AnchorShift, LocusChange, ReanchorMethod, RegionDelta,

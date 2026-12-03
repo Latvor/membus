@@ -9,7 +9,7 @@ use sha2::Digest;
 use tempfile::TempDir;
 
 use super::*;
-use crate::cli::diag::{account_files, account_storage};
+use crate::cli::diag::accounting::{account_files, account_storage};
 use crate::storage::{encode_sha256_hex, CF_LOG};
 use crate::{
     create_full_backup, Ack, ExpectedVersion, GraphEdgeEntry, IndexMutations, SearchConfig,

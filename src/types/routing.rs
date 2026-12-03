@@ -11,12 +11,12 @@
 //! The contract is tenant-agnostic: tenants are opaque identifiers chosen by the embedder.
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub use crate::types::core::GroupId;
 use crate::types::core::{validate_namespace, MembusError, MAX_KEY_BYTES};
 
 /// Version of the routing contract encoded into every [`PartitionMap`] and [`RouteStamp`].
@@ -27,17 +27,6 @@ pub const MAX_TENANT_ID_BYTES: usize = 128;
 
 /// Maximum number of ordered splits or hash buckets in one namespace layout.
 pub const MAX_LAYOUT_ENTRIES: usize = 65_536;
-
-/// Stable identifier of one replica group (shard).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct GroupId(pub u32);
-
-impl fmt::Display for GroupId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "g{}", self.0)
-    }
-}
 
 /// Opaque tenant identifier paired with a namespace.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -4,10 +4,11 @@ use std::sync::Arc;
 use rocksdb::{Direction, IteratorMode, ReadOptions};
 
 use crate::index::{
-    decode_edge_suffix, decode_ordered_suffix, encode_edge_seek_prefix, encode_index_prefix,
-    encode_order_preserving_prefix, validate_bfs_options, validate_index_id, BfsOptions,
-    GraphPostingQueryOptions, NeighborQueryOptions, OrderedKeyFilter, OrderedQueryOptions,
-    EDGE_DIR_FORWARD, EDGE_DIR_REVERSE,
+    build_neighbor_seek_key, decode_edge_suffix, decode_ordered_suffix, direction_tags,
+    encode_edge_seek_prefix, encode_index_prefix, encode_order_preserving_prefix,
+    validate_bfs_options, validate_index_id, BfsOptions, GraphPostingQueryOptions,
+    NeighborQueryOptions, OrderedKeyFilter, OrderedQueryOptions, EDGE_DIR_FORWARD,
+    EDGE_DIR_REVERSE,
 };
 use crate::storage::codec::{decode_kv_key, decode_record, encode_kv_key, next_key_after};
 use crate::storage::constants::{CF_IDX_EDGE, CF_IDX_ORD, CF_KV, CF_META};
@@ -756,14 +757,6 @@ fn decode_multi_get_results(
     Ok(out)
 }
 
-pub(crate) fn direction_tags(direction: GraphDirection) -> &'static [u8] {
-    match direction {
-        GraphDirection::Out => &[EDGE_DIR_FORWARD],
-        GraphDirection::In => &[EDGE_DIR_REVERSE],
-        GraphDirection::Both => &[EDGE_DIR_FORWARD, EDGE_DIR_REVERSE],
-    }
-}
-
 fn parse_neighbor_cursor<'a>(
     options: &'a NeighborQueryOptions,
     dirs: &[u8],
@@ -782,28 +775,5 @@ fn parse_neighbor_cursor<'a>(
             "invalid empty graph neighbor cursor".to_owned(),
         )),
         None => Ok((None, None)),
-    }
-}
-
-pub(crate) fn build_neighbor_seek_key(
-    ns_idx_prefix: &[u8],
-    dir_tag: u8,
-    seek_prefix: &[u8],
-    resume_dir: Option<u8>,
-    resume_suffix: Option<&[u8]>,
-) -> Vec<u8> {
-    if resume_dir != Some(dir_tag) {
-        return seek_prefix.to_vec();
-    }
-    let after = resume_suffix.unwrap_or(&[]);
-    let next_after = next_key_after(after);
-    let mut candidate = Vec::with_capacity(ns_idx_prefix.len() + 1 + next_after.len());
-    candidate.extend_from_slice(ns_idx_prefix);
-    candidate.push(dir_tag);
-    candidate.extend_from_slice(&next_after);
-    if candidate.as_slice() > seek_prefix {
-        candidate
-    } else {
-        seek_prefix.to_vec()
     }
 }

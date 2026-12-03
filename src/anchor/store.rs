@@ -15,9 +15,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::digest::Digest;
 use super::manifest::{build_manifest, validate_ident, verify_manifest, ChunkSource};
-use super::model::{ArtifactManifest, RevisionSpec};
+use super::model::{ArtifactManifest, Digest, RevisionSpec};
 use super::resolve::{resolve, verify_selector, ResolveOutcome, ResolvePolicy};
 use super::selector::{select, SelectRequest, Selector};
 use crate::storage::StorageEngine;
@@ -370,7 +369,7 @@ impl<S: StorageEngine + ?Sized> AnchorStore<S> {
     fn ids(&self, prefix: &[u8]) -> Result<Vec<Digest>, MembusError> {
         self.scan_suffixes(prefix)?
             .iter()
-            .map(|s| Digest::from_hex(s))
+            .map(|s| Digest::from_hex(s).map_err(MembusError::from))
             .collect()
     }
 

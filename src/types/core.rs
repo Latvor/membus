@@ -506,3 +506,14 @@ pub fn encode_sha256_hex(digest: &[u8; 32]) -> String {
     }
     out
 }
+
+/// Stable identifier of one replica group (shard).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct GroupId(pub u32);
+
+impl std::fmt::Display for GroupId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "g{}", self.0)
+    }
+}

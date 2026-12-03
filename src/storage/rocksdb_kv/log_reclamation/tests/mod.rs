@@ -11,7 +11,6 @@ use crate::types::{Ack, ExpectedVersion};
 
 use super::*;
 
-#[path = "benchmark.rs"]
 mod benchmark;
 
 fn open(path: &Path) -> RocksDbStorage {

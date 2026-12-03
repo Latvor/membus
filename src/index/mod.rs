@@ -471,3 +471,36 @@ fn take_slice<'a>(cur: &mut &'a [u8], len: usize) -> Result<&'a [u8], MembusErro
     *cur = tail;
     Ok(head)
 }
+
+/// Direction tag bytes to scan for a graph traversal direction.
+pub fn direction_tags(direction: GraphDirection) -> &'static [u8] {
+    match direction {
+        GraphDirection::Out => &[EDGE_DIR_FORWARD],
+        GraphDirection::In => &[EDGE_DIR_REVERSE],
+        GraphDirection::Both => &[EDGE_DIR_FORWARD, EDGE_DIR_REVERSE],
+    }
+}
+
+/// Build the RocksDB seek key for a resumed or initial neighbor scan.
+pub fn build_neighbor_seek_key(
+    ns_idx_prefix: &[u8],
+    dir_tag: u8,
+    seek_prefix: &[u8],
+    resume_dir: Option<u8>,
+    resume_suffix: Option<&[u8]>,
+) -> Vec<u8> {
+    if resume_dir != Some(dir_tag) {
+        return seek_prefix.to_vec();
+    }
+    let after = resume_suffix.unwrap_or(&[]);
+    let mut candidate = Vec::with_capacity(ns_idx_prefix.len() + 1 + after.len() + 1);
+    candidate.extend_from_slice(ns_idx_prefix);
+    candidate.push(dir_tag);
+    candidate.extend_from_slice(after);
+    candidate.push(0);
+    if candidate.as_slice() > seek_prefix {
+        candidate
+    } else {
+        seek_prefix.to_vec()
+    }
+}

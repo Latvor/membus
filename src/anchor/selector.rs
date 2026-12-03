@@ -4,9 +4,10 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::digest::{Digest, FieldHasher};
 use super::manifest::{load_verified, tile_grid, verify_manifest, ChunkSource};
-use super::model::{ArtifactManifest, Locus, LogicalUnit, ManifestSettings, Modality, Rational};
+use super::model::{
+    ArtifactManifest, Digest, FieldHasher, Locus, LogicalUnit, ManifestSettings, Modality, Rational,
+};
 use crate::types::MembusError;
 
 /// Selector format tag written into every selector.

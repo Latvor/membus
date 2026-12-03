@@ -14,8 +14,8 @@ use crate::storage::cluster::reader::{
     GroupScanner, PinnedPosition, ScanEntry,
 };
 use crate::storage::contract::StorageEngine;
+use crate::types::core::GroupId;
 use crate::types::read_cut::ShardPosition;
-use crate::types::routing::GroupId;
 use crate::types::{BatchNeighborPage, MembusError, ScanOptions};
 
 /// A set of local groups sharing one retained-view table.

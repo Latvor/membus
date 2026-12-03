@@ -27,7 +27,7 @@ use crate::types::{
     SearchLogPage, SearchLogRecord, WalBatch,
 };
 
-use super::log_reclamation::LogTrimReceipt;
+use super::reclamation_types::LogTrimReceipt;
 
 impl RocksDbStorage {
     pub(crate) fn put_blob_impl(

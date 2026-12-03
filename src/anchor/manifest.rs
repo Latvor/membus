@@ -2,10 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::digest::{Digest, FieldHasher};
 use super::model::{
-    ArtifactManifest, ChunkData, ChunkRef, Locus, LogicalUnit, Modality, RevisionSpec,
-    MANIFEST_FORMAT,
+    ArtifactManifest, ChunkData, ChunkRef, Digest, FieldHasher, Locus, LogicalUnit, Modality,
+    RevisionSpec, MANIFEST_FORMAT,
 };
 use crate::types::MembusError;
 

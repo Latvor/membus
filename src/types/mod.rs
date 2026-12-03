@@ -1,6 +1,6 @@
 mod atomic_kv;
 mod control_mesh;
-mod core;
+pub(crate) mod core;
 mod index_search;
 pub mod read_cut;
 pub mod routing;

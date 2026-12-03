@@ -25,6 +25,8 @@
   ],
   "test_globs": [
     "tests/**",
+    "src/**/tests.rs",
+    "src/**/tests/**",
     "scripts/test_*.py",
     "clients/python/test_*.py"
   ],

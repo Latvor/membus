@@ -20,8 +20,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::core::MembusError;
-use crate::types::routing::GroupId;
+use crate::types::core::{GroupId, MembusError};
 
 /// Version of the read-cut contract carried by cuts and tokens.
 pub const READ_CUT_CONTRACT_VERSION: u16 = 1;

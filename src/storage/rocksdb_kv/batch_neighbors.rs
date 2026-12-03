@@ -6,13 +6,13 @@ use std::collections::HashMap;
 use rocksdb::{Direction, IteratorMode, ReadOptions};
 
 use crate::index::{
-    decode_batch_cursor, decode_edge_suffix, encode_batch_cursor, encode_edge_key,
-    encode_edge_seek_prefix, encode_index_prefix, validate_index_id, BatchNeighborOptions,
-    EDGE_DIR_FORWARD, EDGE_DIR_REVERSE, MAX_BATCH_FRONTIER,
+    build_neighbor_seek_key, decode_batch_cursor, decode_edge_suffix, direction_tags,
+    encode_batch_cursor, encode_edge_key, encode_edge_seek_prefix, encode_index_prefix,
+    validate_index_id, BatchNeighborOptions, EDGE_DIR_FORWARD, EDGE_DIR_REVERSE,
+    MAX_BATCH_FRONTIER,
 };
 use crate::storage::constants::CF_IDX_EDGE;
 use crate::storage::rocksdb_kv::helpers::map_rocksdb_err;
-use crate::storage::rocksdb_kv::query::{build_neighbor_seek_key, direction_tags};
 use crate::storage::rocksdb_kv::state::RocksDbStorage;
 use crate::storage::snapshot::OwnedSnapshot;
 use crate::types::{

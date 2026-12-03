@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Barrier;
 use std::thread;
+use std::time::Duration;
 
 use rocksdb::WaitForCompactOptions;
 use serde_json::{json, Value};

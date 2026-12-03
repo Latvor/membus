@@ -1,4 +1,4 @@
-mod accounting;
+pub(crate) mod accounting;
 pub use accounting::{
     account_files, account_storage, ColumnFamilyEstimate, FileAccounting, FileBytes, NamespaceBytes,
     StorageAccounting,
