@@ -86,6 +86,11 @@ impl GroupReader for LocalGroups {
 
 impl GroupScanner for LocalGroups {
     fn scan_group(&self, request: &GroupScanRequest) -> Result<GroupScanPage, MembusError> {
+        if request.limit == 0 || request.max_bytes == 0 {
+            return Err(MembusError::InvalidArgument(
+                "group scan limit and max_bytes must be > 0".to_owned(),
+            ));
+        }
         let group = request.position.group;
         let storage = self.storage(group)?;
         let snapshot = self.pins.resolve(&request.position)?;
@@ -95,8 +100,22 @@ impl GroupScanner for LocalGroups {
         for range in &request.ranges {
             let remaining = request.limit - page.entries.len();
             if remaining == 0 || bytes >= request.max_bytes {
-                page.more = true;
-                break;
+                let probe = storage.scan_range(
+                    &snapshot,
+                    &request.namespace,
+                    &range.start,
+                    range.end.as_deref().unwrap_or_default(),
+                    &ScanOptions {
+                        after_key: None,
+                        limit: 1,
+                        max_bytes: request.max_bytes,
+                    },
+                )?;
+                if !probe.records.is_empty() {
+                    page.more = true;
+                    break;
+                }
+                continue;
             }
             let rows = storage.scan_range(
                 &snapshot,
@@ -109,15 +128,21 @@ impl GroupScanner for LocalGroups {
                     max_bytes: request.max_bytes - bytes,
                 },
             )?;
+            let mut hit_budget = false;
             for record in rows.records {
-                bytes += record.key.len() + record.value.len();
+                let row_bytes = record.key.len() + record.value.len();
+                if !page.entries.is_empty() && bytes.saturating_add(row_bytes) > request.max_bytes {
+                    hit_budget = true;
+                    break;
+                }
+                bytes = bytes.saturating_add(row_bytes);
                 page.entries.push(ScanEntry {
                     key: record.key,
                     value: record.value,
                     version: record.meta.version,
                 });
             }
-            if rows.truncated {
+            if hit_budget || rows.truncated {
                 page.more = true;
                 break;
             }

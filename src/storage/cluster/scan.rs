@@ -182,15 +182,28 @@ pub fn scan_prefix_page(
     req: &PrefixScanRequest,
 ) -> Result<PrefixScanPage, MembusError> {
     validate_request(req)?;
+    let fresh = req.cursor.is_none();
     let state = match &req.cursor {
         Some(token) => resume_cut(maps, reader, req, token)?,
         None => open_cut(maps, reader, req)?,
     };
+    let result = scan_prefix_page_inner(reader, req, &state);
+    if result.is_err() && fresh {
+        state.cut.members.iter().for_each(|m| reader.release_cut(m));
+    }
+    result
+}
+
+fn scan_prefix_page_inner(
+    reader: &dyn GroupScanner,
+    req: &PrefixScanRequest,
+    state: &ScanState,
+) -> Result<PrefixScanPage, MembusError> {
     let GroupRows {
         mut rows,
         bound,
         contacted,
-    } = fetch_group_pages(reader, req, &state)?;
+    } = fetch_group_pages(reader, req, state)?;
     rows.sort_by(|a, b| a.key.cmp(&b.key));
     if rows.windows(2).any(|w| w[0].key == w[1].key) {
         return Err(MembusError::Corruption(
@@ -238,7 +251,7 @@ pub fn scan_prefix_page(
         entries: rows,
         truncated: next_cursor.is_some(),
         next_cursor,
-        cut: state.cut,
+        cut: state.cut.clone(),
         contacted_groups: contacted,
     })
 }

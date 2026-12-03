@@ -9,11 +9,13 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
-use crate::index::{decode_batch_cursor, encode_batch_cursor, BatchCursor};
+use crate::index::{
+    decode_batch_cursor, encode_batch_cursor, validate_index_id, BatchCursor, MAX_BATCH_FRONTIER,
+};
 use crate::storage::cluster::reader::{GroupGraphReader, GroupNeighborRequest};
 use crate::types::{
-    BatchNeighborOptions, GroupId, LogicalEdge, MembusError, PartitionMap, ReadCut, RoutingScope,
-    TraversalView,
+    validate_key, BatchNeighborOptions, GroupId, LogicalEdge, MembusError, PartitionMap, ReadCut,
+    RoutingScope, TraversalView,
 };
 
 /// One frontier expansion request.
@@ -137,6 +139,22 @@ pub fn expand_frontier(
 ) -> Result<FrontierExpansion, MembusError> {
     map.check_epoch(cut.map_epoch)?;
     request.scope.validate()?;
+    validate_index_id(&request.index_id)?;
+    if let Some(rel) = &request.options.rel_filter {
+        validate_key(rel)?;
+    }
+    if request.frontier.len() > MAX_BATCH_FRONTIER {
+        return Err(MembusError::InvalidArgument(format!(
+            "batch neighbor frontier {} exceeds {MAX_BATCH_FRONTIER}",
+            request.frontier.len()
+        )));
+    }
+    request.frontier.iter().try_for_each(|id| validate_key(id))?;
+    if request.options.limit == 0 || request.options.max_bytes == 0 {
+        return Err(MembusError::InvalidArgument(
+            "batch neighbor limit and max_bytes must be > 0".to_owned(),
+        ));
+    }
     let resume = request
         .options
         .after_cursor
