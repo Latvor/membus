@@ -588,3 +588,35 @@ fn compaction_worker() {
         panic!("manual compaction finished before a running compaction was observable");
     });
 }
+
+#[test]
+fn reclamation_sweeps_more_than_one_batch_of_candidates() {
+    let dir = TempDir::new().unwrap();
+    let source = dir.path().join("source");
+    let storage = storage_at(&source);
+    let total = MAX_RECLAMATION_CANDIDATES + 14;
+    let mut candidates = Vec::with_capacity(total);
+    for i in 0..total {
+        let payload = format!("batched-reclaim-payload-{i}");
+        candidates.push(storage.put_cas_blob(NS, payload.as_bytes(), Ack::Flush).unwrap());
+    }
+    let backup = dir.path().join("backup");
+    create_full_backup(&storage, &backup).unwrap();
+    drop(storage);
+
+    let target = dir.path().join("restored");
+    let mut restore = ReclamationRestore::restore(
+        &backup,
+        &target,
+        NS,
+        Duration::from_millis(10),
+        BTreeSet::new(),
+    )
+    .unwrap();
+    let roots = ReclamationRoots::default();
+    assert_eq!(restore.mark(&candidates, &roots, resolve).unwrap(), total);
+    thread::sleep(Duration::from_millis(15));
+    assert_eq!(restore.remark(&roots, resolve).unwrap(), total);
+    assert_eq!(restore.sweep(&roots).unwrap(), total);
+    assert!(candidates.iter().all(|digest| !has(&restore, digest)));
+}

@@ -1,6 +1,6 @@
 //! Typed fine logical selectors over coarse chunks, and how they are created.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -334,24 +334,63 @@ fn invalid(msg: String) -> MembusError {
     MembusError::InvalidArgument(msg)
 }
 
-/// Memoizing verified chunk loader used while selecting and resolving.
+/// Maximum verified chunk payload bytes retained in one [`ChunkCache`].
+const DEFAULT_CHUNK_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum cached digest entries (including negative `None` lookups) in one [`ChunkCache`].
+const DEFAULT_CHUNK_CACHE_MAX_ENTRIES: usize = 4096;
+
+/// Bounded memoizing verified chunk loader used while selecting and resolving.
 pub(crate) struct ChunkCache<'a> {
     source: &'a dyn ChunkSource,
     loaded: HashMap<Digest, Option<Vec<u8>>>,
+    order: VecDeque<Digest>,
+    cached_bytes: usize,
+    max_bytes: usize,
+    max_entries: usize,
 }
 
 impl<'a> ChunkCache<'a> {
     pub(crate) fn new(source: &'a dyn ChunkSource) -> Self {
+        Self::with_limits(
+            source,
+            DEFAULT_CHUNK_CACHE_MAX_BYTES,
+            DEFAULT_CHUNK_CACHE_MAX_ENTRIES,
+        )
+    }
+
+    pub(crate) fn with_limits(
+        source: &'a dyn ChunkSource,
+        max_bytes: usize,
+        max_entries: usize,
+    ) -> Self {
         Self {
             source,
             loaded: HashMap::new(),
+            order: VecDeque::new(),
+            cached_bytes: 0,
+            max_bytes,
+            max_entries: max_entries.max(1),
         }
     }
 
     pub(crate) fn get(&mut self, digest: &Digest) -> Result<Option<&[u8]>, MembusError> {
         if !self.loaded.contains_key(digest) {
             let bytes = load_verified(self.source, digest)?;
+            let entry_bytes = bytes.as_ref().map_or(0, Vec::len);
+            while !self.loaded.is_empty()
+                && (self.loaded.len() >= self.max_entries
+                    || self.cached_bytes.saturating_add(entry_bytes) > self.max_bytes)
+            {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                if let Some(Some(evicted)) = self.loaded.remove(&oldest) {
+                    self.cached_bytes = self.cached_bytes.saturating_sub(evicted.len());
+                }
+            }
             self.loaded.insert(*digest, bytes);
+            self.order.push_back(*digest);
+            self.cached_bytes = self.cached_bytes.saturating_add(entry_bytes);
         }
         Ok(self.loaded.get(digest).and_then(|b| b.as_deref()))
     }
@@ -741,4 +780,49 @@ pub(crate) fn image_anchor_hash(
         }
     }
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingSource {
+        chunks: HashMap<Digest, Vec<u8>>,
+        reads: AtomicUsize,
+    }
+
+    impl ChunkSource for CountingSource {
+        fn get_chunk(&self, digest: &Digest) -> Result<Option<Vec<u8>>, MembusError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(self.chunks.get(digest).cloned())
+        }
+    }
+
+    #[test]
+    fn chunk_cache_evicts_oldest_entries_to_stay_within_byte_budget() {
+        let payloads = [vec![b'a'; 16], vec![b'b'; 16], vec![b'c'; 16]];
+        let digests: Vec<Digest> = payloads.iter().map(|p| Digest::sha256(p)).collect();
+        let source = CountingSource {
+            chunks: digests.iter().copied().zip(payloads).collect(),
+            reads: AtomicUsize::new(0),
+        };
+        let mut cache = ChunkCache::with_limits(&source, 32, 16);
+
+        assert_eq!(cache.get(&digests[0]).unwrap().unwrap().len(), 16);
+        assert_eq!(cache.get(&digests[1]).unwrap().unwrap().len(), 16);
+        assert_eq!(cache.cached_bytes, 32);
+        assert_eq!(source.reads.load(Ordering::Relaxed), 2);
+
+        // Cache hit does not re-read from source.
+        assert_eq!(cache.get(&digests[0]).unwrap().unwrap().len(), 16);
+        assert_eq!(source.reads.load(Ordering::Relaxed), 2);
+
+        // Third chunk exceeds 32-byte budget and evicts oldest (`digests[0]`).
+        assert_eq!(cache.get(&digests[2]).unwrap().unwrap().len(), 16);
+        assert_eq!(cache.cached_bytes, 32);
+        assert_eq!(cache.loaded.len(), 2);
+        assert!(!cache.loaded.contains_key(&digests[0]));
+        assert_eq!(source.reads.load(Ordering::Relaxed), 3);
+    }
 }

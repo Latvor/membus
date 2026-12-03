@@ -1,6 +1,6 @@
 //! Bounded CAS reclamation on a verified clean-room restore.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,7 +15,7 @@ use crate::{
     StorageConfig, StorageEngine,
 };
 
-/// Maximum number of candidate keys handled by one atomic deletion.
+/// Maximum number of tombstone deletes committed in one synchronous RocksDB write batch.
 pub const MAX_RECLAMATION_CANDIDATES: usize = 256;
 
 /// A SHA-256 digest in the namespace selected when opening the restore.
@@ -122,10 +122,14 @@ impl ReclamationRestore {
         &self.storage
     }
 
-    /// Mark a fixed, bounded candidate set. The resolver must enumerate every
+    /// Mark a candidate set. The resolver must enumerate every
     /// reference to the selected CAS namespace encoded in each live KV value,
     /// including cross-namespace references. Unknown root encodings must fail
     /// closed. Use the external inventory for roots outside current KV.
+    ///
+    /// Candidate sets larger than [`MAX_RECLAMATION_CANDIDATES`] are accepted and
+    /// swept in bounded synchronous RocksDB batches of at most
+    /// [`MAX_RECLAMATION_CANDIDATES`] tombstones each.
     pub fn mark(
         &mut self,
         candidates: &[CasDigest],
@@ -134,7 +138,7 @@ impl ReclamationRestore {
     ) -> Result<usize, MembusError> {
         self.mark = None;
         self.remark = None;
-        if candidates.is_empty() || candidates.len() > MAX_RECLAMATION_CANDIDATES {
+        if candidates.is_empty() {
             return Err(invalid(
                 "reclamation candidate count is outside the supported range",
             ));
@@ -177,7 +181,8 @@ impl ReclamationRestore {
         Ok(count)
     }
 
-    /// Commit one synchronous RocksDB tombstone batch. No files are unlinked.
+    /// Commit synchronous RocksDB tombstone batches of at most
+    /// [`MAX_RECLAMATION_CANDIDATES`] entries each. No files are unlinked.
     /// Consumes the re-mark even on failure. An intervening write to any CF,
     /// changed external inventory, or active snapshot invalidates the fence.
     pub fn sweep(&mut self, roots: &ReclamationRoots) -> Result<usize, MembusError> {
@@ -194,13 +199,23 @@ impl ReclamationRestore {
         let count = remark.unreachable.len();
         if count != 0 {
             let cf = self.storage.cf(CF_BLOB)?;
-            let mut batch = WriteBatchWithTransaction::<true>::default();
-            for digest in remark.unreachable {
-                batch.delete_cf(&cf, encode_cas_blob_key(&self.namespace, &digest)?);
-            }
             let mut write = WriteOptions::default();
             write.set_sync(true);
-            self.storage.db.write_opt(batch, &write).map_err(rocks)?;
+            let mut expected_seq = remark.rocks_seq;
+            let digests: Vec<CasDigest> = remark.unreachable.into_iter().collect();
+            for chunk in digests.chunks(MAX_RECLAMATION_CANDIDATES) {
+                if self.storage.active_snapshots() != 0
+                    || self.storage.db.latest_sequence_number() != expected_seq
+                {
+                    return Err(invalid("reclamation fence changed during sweep"));
+                }
+                let mut batch = WriteBatchWithTransaction::<true>::default();
+                for digest in chunk {
+                    batch.delete_cf(&cf, encode_cas_blob_key(&self.namespace, digest)?);
+                }
+                self.storage.db.write_opt(batch, &write).map_err(rocks)?;
+                expected_seq = self.storage.db.latest_sequence_number();
+            }
         }
         self.mark = None;
         Ok(count)
@@ -260,6 +275,7 @@ impl ReclamationRestore {
     fn check_watermarks(&self, mark: &Mark) -> Result<(), MembusError> {
         let watermarks = self.watermarks()?;
         let required_seq = self.storage.latest_seq().max(mark.commit_seq);
+        let mut present: HashSet<&str> = HashSet::with_capacity(watermarks.len());
         for wm in &watermarks {
             if wm.seq < required_seq {
                 return Err(invalid(&format!(
@@ -267,9 +283,10 @@ impl ReclamationRestore {
                     wm.name
                 )));
             }
+            present.insert(wm.name.as_str());
         }
         for name in mark.consumers.union(&self.required_watermarks) {
-            if !watermarks.iter().any(|wm| wm.name == *name) {
+            if !present.contains(name.as_str()) {
                 return Err(invalid(&format!(
                     "reclamation watermark '{name}' is missing"
                 )));
@@ -280,10 +297,9 @@ impl ReclamationRestore {
 
     fn watermarks(&self) -> Result<Vec<LogWatermark>, MembusError> {
         let watermarks = self.storage.list_log_watermarks()?;
+        let present: HashSet<&str> = watermarks.iter().map(|wm| wm.name.as_str()).collect();
         for name in ["search:checkpoint", "backup:last_seq", "mesh:pub_seq"] {
-            if self.storage.meta_get(name.as_bytes())?.is_some()
-                && !watermarks.iter().any(|wm| wm.name == name)
-            {
+            if self.storage.meta_get(name.as_bytes())?.is_some() && !present.contains(name) {
                 return Err(invalid(&format!(
                     "reclamation watermark '{name}' is unavailable"
                 )));
@@ -297,7 +313,7 @@ impl ReclamationRestore {
         {
             let name = String::from_utf8(key)
                 .map_err(|_| MembusError::Corruption("invalid peer watermark key".to_owned()))?;
-            if !watermarks.iter().any(|wm| wm.name == name) {
+            if !present.contains(name.as_str()) {
                 return Err(invalid(&format!(
                     "reclamation outbound watermark '{name}' is unavailable"
                 )));
