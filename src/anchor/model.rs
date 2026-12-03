@@ -4,6 +4,7 @@
 use std::fmt;
 
 use base64::Engine as _;
+use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 
@@ -131,19 +132,29 @@ impl FieldHasher {
 pub const MANIFEST_FORMAT: &str = "membus.anchor.manifest/1";
 
 /// The kind of artifact a manifest describes. Each modality fixes which [`Locus`] its units
-/// use and which typed selector addresses regions inside it.
+/// use and which typed selector addresses regions inside it. Parsing accepts aliases, and
+/// serialization uses the canonical name for manifest digest stability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Modality {
     /// Source code: chunks are files, units are AST nodes over byte ranges.
     Code,
     /// Video: chunks are reels or segments, units are shots over frame ranges.
+    #[serde(alias = "video")]
     Scene,
     /// 3D models: chunks are assets, units are scene-graph nodes and cameras.
+    #[serde(alias = "model", alias = "model3d", alias = "3d")]
     Mesh,
     /// Images and paintings: chunks are images, units are layers with pixel bounds.
+    #[serde(alias = "texture")]
     Image,
     /// Long-form text: chunks are sections (chapters), units are passages over byte ranges.
+    #[serde(
+        alias = "novel",
+        alias = "passage",
+        alias = "narrative",
+        alias = "writing"
+    )]
     Manuscript,
 }
 
@@ -161,6 +172,14 @@ impl Modality {
             Modality::Image => "image",
             Modality::Manuscript => "manuscript",
         }
+    }
+}
+
+impl std::str::FromStr for Modality {
+    type Err = serde::de::value::Error;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::deserialize(raw.into_deserializer())
     }
 }
 
@@ -447,3 +466,6 @@ pub struct RevisionSpec {
     pub chunks: Vec<ChunkSpec>,
     pub units: Vec<UnitSpec>,
 }
+
+#[cfg(test)]
+mod tests;

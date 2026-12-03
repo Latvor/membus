@@ -710,13 +710,19 @@ content-addressed chunks (files, reels, model assets, images, sections) in the
 namespace's CAS blob store. Next to them it keeps a manifest of the typed
 logical units a domain toolkit declares over those chunks.
 
-| Modality | Unit locus | Fine parts | Selector |
-| --- | --- | --- | --- |
-| `code` | byte range in a file | (bytes are searched) | `CodeAstSpan` |
-| `manuscript` | byte range in a section | (bytes are searched) | `ManuscriptPassageAnchor` |
-| `scene` | frame range on a reel | frame-block fingerprints | `SceneTimecodeRoi` |
-| `mesh` | scene-graph parent and ordinal | primitive fingerprints | `MeshNodeCamera` |
-| `image` | z-order and pixel bounds | row-major tile fingerprints | `ImageMaskLayer` |
+| Canonical modality | Accepted aliases | Unit locus | Fine parts | Selector |
+| --- | --- | --- | --- | --- |
+| `code` | | byte range in a file | (bytes are searched) | `CodeAstSpan` |
+| `manuscript` | `novel`, `passage`, `narrative`, `writing` | byte range in a section | (bytes are searched) | `ManuscriptPassageAnchor` |
+| `scene` | `video` | frame range on a reel | frame-block fingerprints | `SceneTimecodeRoi` |
+| `mesh` | `model`, `model3d`, `3d` | scene-graph parent and ordinal | primitive fingerprints | `MeshNodeCamera` |
+| `image` | `texture` | z-order and pixel bounds | row-major tile fingerprints | `ImageMaskLayer` |
+
+`membus.anchor.manifest/1` accepts these exact lowercase spellings. Each alias
+uses its canonical modality's locus, settings, and selector. Membus writes the
+canonical name to JSON and hashes it into the manifest digest. Submitting the
+same revision with an alias produces the same manifest and digest. A new
+modality needs a defined locus, settings, and selector before it can be accepted.
 
 Membus hashes textual units itself. Non-textual units carry a fingerprint from
 the toolkit, and may carry ordered fine parts (`frames_per_part` and `tile_px`
