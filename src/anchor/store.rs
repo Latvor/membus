@@ -15,10 +15,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::manifest::{build_manifest, validate_ident, verify_manifest, ChunkSource};
-use super::model::{ArtifactManifest, Digest, RevisionSpec};
-use super::resolve::{resolve, verify_selector, ResolveOutcome, ResolvePolicy};
-use super::selector::{select, SelectRequest, Selector};
+use super::{
+    build_manifest, resolve, select, validate_ident, verify_manifest, verify_selector,
+    ArtifactManifest, ChunkSource, Digest, ResolveOutcome, ResolvePolicy, RevisionSpec,
+    SelectRequest, Selector,
+};
 use crate::storage::StorageEngine;
 use crate::types::{
     validate_namespace, Ack, ExpectedVersion, MembusError, MutationOp, ScanOptions, VersionGuard,

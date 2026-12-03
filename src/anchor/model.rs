@@ -354,6 +354,11 @@ pub struct ChunkSpec {
     pub data: ChunkData,
 }
 
+pub(crate) fn tile_grid(width: u32, height: u32, tile: u32) -> (u64, u64) {
+    let t = u64::from(tile.max(1));
+    (u64::from(width).div_ceil(t), u64::from(height).div_ceil(t))
+}
+
 impl ChunkSpec {
     /// A chunk whose bytes are supplied inline.
     pub fn inline(label: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {

@@ -4,9 +4,11 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::manifest::{load_verified, tile_grid, verify_manifest, ChunkSource};
+use super::manifest::load_verified;
+pub(super) use super::manifest::{verify_manifest, ChunkSource};
 use super::model::{
-    ArtifactManifest, Digest, FieldHasher, Locus, LogicalUnit, ManifestSettings, Modality, Rational,
+    tile_grid, ArtifactManifest, Digest, FieldHasher, Locus, LogicalUnit, ManifestSettings,
+    Modality, Rational,
 };
 use crate::types::MembusError;
 

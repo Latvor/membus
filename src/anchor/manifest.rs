@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::model::{
-    ArtifactManifest, ChunkData, ChunkRef, Digest, FieldHasher, Locus, LogicalUnit, Modality,
-    RevisionSpec, MANIFEST_FORMAT,
+    tile_grid, ArtifactManifest, ChunkData, ChunkRef, Digest, FieldHasher, Locus, LogicalUnit,
+    Modality, RevisionSpec, MANIFEST_FORMAT,
 };
 use crate::types::MembusError;
 
@@ -334,11 +334,6 @@ fn validate_parts(
         Locus::Graph { .. } | Locus::Text { .. } => {}
     }
     Ok(())
-}
-
-pub(crate) fn tile_grid(width: u32, height: u32, tile: u32) -> (u64, u64) {
-    let t = u64::from(tile.max(1));
-    (u64::from(width).div_ceil(t), u64::from(height).div_ceil(t))
 }
 
 fn assign_context(units: &mut [LogicalUnit]) {

@@ -16,11 +16,11 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::manifest::{tile_grid, verify_manifest, ChunkSource};
-use super::model::{ArtifactManifest, Digest, Locus, LogicalUnit, Modality};
+use super::model::{tile_grid, ArtifactManifest, Digest, Locus, LogicalUnit, Modality};
 use super::selector::{
-    covered_frame_parts, covered_tiles, select_cached, ByteRange, ChunkCache, FrameRange, PartSpan,
-    PixelRect, SelectRequest, Selector, Target, UnitAnchor, SELECTOR_FORMAT,
+    covered_frame_parts, covered_tiles, select_cached, verify_manifest, ByteRange, ChunkCache,
+    ChunkSource, FrameRange, PartSpan, PixelRect, SelectRequest, Selector, Target, UnitAnchor,
+    SELECTOR_FORMAT,
 };
 use crate::types::MembusError;
 

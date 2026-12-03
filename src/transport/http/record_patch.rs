@@ -29,7 +29,6 @@ use crate::transport::http::state::{
     authenticate_http, decode_bytes_field, default_ack, parse_role_epoch_header, HttpError,
     HttpState,
 };
-use crate::transport::ServerContext;
 use crate::types::{
     encode_sha256_hex, validate_key, validate_namespace, Ack, ExpectedVersion, MembusError,
     Permission, RecordBudgetReport, StoredRecord,
@@ -241,7 +240,7 @@ fn load(record: Option<&StoredRecord>) -> Result<(Value, Option<u64>, u64), Memb
 }
 
 struct Patch<'a> {
-    ctx: &'a ServerContext,
+    state: &'a HttpState,
     namespace: &'a str,
     key: &'a [u8],
     req: &'a PatchReq,
@@ -250,8 +249,12 @@ struct Patch<'a> {
 
 impl Patch<'_> {
     fn run(&self) -> Result<PatchReceipt, MembusError> {
-        let storage = &self.ctx.storage;
-        let _turn = self.ctx.record_patch_locks.lock(self.namespace, self.key);
+        let storage = &self.state.ctx.storage;
+        let _turn = self
+            .state
+            .ctx
+            .record_patch_locks
+            .lock(self.namespace, self.key);
         for attempt in 1..=PATCH_ATTEMPTS {
             let current = storage.get(self.namespace, self.key)?;
             let (mut doc, version, before_bytes) = load(current.as_ref())?;
@@ -310,7 +313,7 @@ impl Patch<'_> {
                 }
             }
             let expected = version.map_or(ExpectedVersion::Absent, ExpectedVersion::Version);
-            let _fence = self.ctx.acquire_client_write_fence(self.role_epoch)?;
+            let _fence = self.state.ctx.acquire_client_write_fence(self.role_epoch)?;
             // Indexes describe the record's entity, not its bytes, so keep them.
             match storage.put_with_flags(
                 self.namespace,
@@ -421,10 +424,9 @@ pub(super) async fn handle_record_patch(
     if !req.dry_run {
         state.ctx.check_client_write_allowed(role_epoch)?;
     }
-    let ctx = state.ctx.clone();
     let receipt = tokio::task::spawn_blocking(move || {
         Patch {
-            ctx: &ctx,
+            state: &state,
             namespace: &req.namespace,
             key: &key,
             req: &req,
