@@ -26,15 +26,15 @@ use std::sync::Arc;
 
 use rocksdb::{
     BoundColumnFamily, DBRawIteratorWithThreadMode, OptimisticTransactionDB, ReadOptions,
-    Transaction, WriteBatchWithTransaction, WriteOptions,
+    WriteBatchWithTransaction, WriteOptions,
 };
 
-use crate::storage::constants::{encode_prefixed_key, CF_KV, CF_META};
-use crate::storage::rocksdb_kv::helpers::{map_rocksdb_err, map_tx_err};
+use crate::storage::constants::{CF_KV, CF_META};
+use crate::storage::rocksdb_kv::helpers::{
+    directory_key, map_rocksdb_err, prefix_successor, KEY_DIRECTORY_PREFIX,
+};
 use crate::types::MembusError;
 
-/// `CF_META` prefix of directory entries: `kdir:` followed by the `CF_KV` key.
-pub(crate) const KEY_DIRECTORY_PREFIX: &[u8] = b"kdir:";
 /// `CF_META` key of the clean-close seal. It sorts before every directory entry.
 const KEY_DIRECTORY_SEAL: &[u8] = b"kdir-seal";
 const SEAL_FORMAT: u8 = 1;
@@ -51,43 +51,6 @@ pub struct KeyDirectoryOpen {
     pub inserted: u64,
     /// Stale directory entries removed by reconciliation.
     pub removed: u64,
-}
-
-/// Directory key for one encoded `CF_KV` key.
-pub(crate) fn directory_key(enc_kv_key: &[u8]) -> Vec<u8> {
-    encode_prefixed_key(KEY_DIRECTORY_PREFIX, enc_kv_key)
-}
-
-/// Stage the directory entry for a record written in `tx`.
-pub(crate) fn stage_put(
-    tx: &Transaction<'_, OptimisticTransactionDB>,
-    meta_cf: &Arc<BoundColumnFamily<'_>>,
-    enc_kv_key: &[u8],
-) -> Result<(), MembusError> {
-    tx.put_cf(meta_cf, directory_key(enc_kv_key), [])
-        .map_err(map_tx_err)
-}
-
-/// Stage removal of the directory entry for a record deleted in `tx`.
-pub(crate) fn stage_delete(
-    tx: &Transaction<'_, OptimisticTransactionDB>,
-    meta_cf: &Arc<BoundColumnFamily<'_>>,
-    enc_kv_key: &[u8],
-) -> Result<(), MembusError> {
-    tx.delete_cf(meta_cf, directory_key(enc_kv_key))
-        .map_err(map_tx_err)
-}
-
-/// Smallest byte string greater than every string that starts with `prefix`, if any.
-pub(crate) fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
-    let mut out = prefix.to_vec();
-    while let Some(last) = out.pop() {
-        if last != u8::MAX {
-            out.push(last + 1);
-            return Some(out);
-        }
-    }
-    None
 }
 
 /// Make the directory current, then remove the seal before the store serves.
@@ -262,17 +225,4 @@ fn synced() -> WriteOptions {
     let mut wo = WriteOptions::default();
     wo.set_sync(true);
     wo
-}
-
-#[cfg(test)]
-mod tests {
-    use super::prefix_successor;
-
-    #[test]
-    fn prefix_successor_skips_saturated_bytes() {
-        assert_eq!(prefix_successor(b"kdir:"), Some(b"kdir;".to_vec()));
-        assert_eq!(prefix_successor(&[1, 0xFF, 0xFF]), Some(vec![2]));
-        assert_eq!(prefix_successor(&[0xFF, 0xFF]), None);
-        assert_eq!(prefix_successor(b""), None);
-    }
 }

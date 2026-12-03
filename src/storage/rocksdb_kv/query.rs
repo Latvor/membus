@@ -12,9 +12,8 @@ use crate::index::{
 };
 use crate::storage::codec::{decode_kv_key, decode_record, encode_kv_key, next_key_after};
 use crate::storage::constants::{CF_IDX_EDGE, CF_IDX_ORD, CF_KV, CF_META};
-use crate::storage::rocksdb_kv::helpers::{map_rocksdb_err, validate_scan_options};
-use crate::storage::rocksdb_kv::key_directory::{
-    directory_key, prefix_successor, KEY_DIRECTORY_PREFIX,
+use crate::storage::rocksdb_kv::helpers::{
+    directory_key, map_rocksdb_err, prefix_successor, validate_scan_options, KEY_DIRECTORY_PREFIX,
 };
 use crate::storage::rocksdb_kv::state::RocksDbStorage;
 use crate::storage::snapshot::OwnedSnapshot;

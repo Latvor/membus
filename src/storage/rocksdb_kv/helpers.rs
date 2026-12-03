@@ -1,8 +1,11 @@
-use rocksdb::ErrorKind;
+use std::sync::Arc;
+
+use rocksdb::{BoundColumnFamily, ErrorKind, OptimisticTransactionDB, Transaction};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::storage::constants::encode_prefixed_key;
 use crate::types::{
     ExpectedVersion, LeaseGuard, MembusError, ScanOptions, SearchLogOp,
 };
@@ -13,6 +16,8 @@ pub(crate) const META_KEY_SEARCH_CHECKPOINT: &[u8] = b"search:checkpoint";
 pub(crate) const META_KEY_BACKUP_LAST_SEQ: &[u8] = b"backup:last_seq";
 pub(crate) const META_KEY_MESH_PUB_SEQ: &[u8] = b"mesh:pub_seq";
 pub(crate) const META_PREFIX_IDEM_ORD: &[u8] = b"idem:ord:";
+/// `CF_META` prefix of directory entries: `kdir:` followed by the `CF_KV` key.
+pub(crate) const KEY_DIRECTORY_PREFIX: &[u8] = b"kdir:";
 
 pub(crate) fn estimate_search_op_bytes(op: &SearchLogOp) -> usize {
     match op {
@@ -198,4 +203,54 @@ pub(crate) fn verify_lease_guard_bytes(
         });
     }
     Ok(())
+}
+
+/// Directory key for one encoded `CF_KV` key.
+pub(crate) fn directory_key(enc_kv_key: &[u8]) -> Vec<u8> {
+    encode_prefixed_key(KEY_DIRECTORY_PREFIX, enc_kv_key)
+}
+
+/// Stage the directory entry for a record written in `tx`.
+pub(crate) fn stage_key_directory_put(
+    tx: &Transaction<'_, OptimisticTransactionDB>,
+    meta_cf: &Arc<BoundColumnFamily<'_>>,
+    enc_kv_key: &[u8],
+) -> Result<(), MembusError> {
+    tx.put_cf(meta_cf, directory_key(enc_kv_key), [])
+        .map_err(map_tx_err)
+}
+
+/// Stage removal of the directory entry for a record deleted in `tx`.
+pub(crate) fn stage_key_directory_delete(
+    tx: &Transaction<'_, OptimisticTransactionDB>,
+    meta_cf: &Arc<BoundColumnFamily<'_>>,
+    enc_kv_key: &[u8],
+) -> Result<(), MembusError> {
+    tx.delete_cf(meta_cf, directory_key(enc_kv_key))
+        .map_err(map_tx_err)
+}
+
+/// Smallest byte string greater than every string that starts with `prefix`, if any.
+pub(crate) fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut out = prefix.to_vec();
+    while let Some(last) = out.pop() {
+        if last != u8::MAX {
+            out.push(last + 1);
+            return Some(out);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefix_successor;
+
+    #[test]
+    fn prefix_successor_skips_saturated_bytes() {
+        assert_eq!(prefix_successor(b"kdir:"), Some(b"kdir;".to_vec()));
+        assert_eq!(prefix_successor(&[1, 0xFF, 0xFF]), Some(vec![2]));
+        assert_eq!(prefix_successor(&[0xFF, 0xFF]), None);
+        assert_eq!(prefix_successor(b""), None);
+    }
 }

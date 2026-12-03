@@ -1,6 +1,5 @@
 use crate::storage::codec::encode_cas_blob_key;
-use crate::storage::contract::CasReadSource;
-use crate::storage::metadata::MetaCasGuard;
+use crate::storage::contract::{CasReadSource, MetaCasGuard};
 use crate::storage::os_cache::OsCacheStats;
 use crate::storage::rocksdb_kv::RocksDbStorage;
 use crate::storage::tier_config::StorageTierConfig;

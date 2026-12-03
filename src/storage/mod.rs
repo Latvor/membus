@@ -26,10 +26,7 @@ pub use tiered_blob::TierReadStats;
 pub(crate) use tiered_blob::ensure_cold_dirs;
 
 /// Compatibility re-export module preserving `membus::storage::rocksdb_engine::*` paths.
-pub mod rocksdb_engine {
-    pub use super::rocksdb_kv::RocksDbStorage;
-    pub use super::snapshot::OwnedSnapshot;
-}
+pub mod rocksdb_engine;
 
 pub use admission::{AdmissionConfig, AdmissionGate, AdmissionPermit};
 pub use constants::{

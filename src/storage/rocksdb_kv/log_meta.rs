@@ -15,11 +15,10 @@ use crate::storage::constants::{CF_BLOB, CF_LEASE, CF_LOG, CF_META};
 use crate::storage::mesh_replication::META_PREFIX_MESH_PEER;
 use crate::storage::metadata::{MetaCasGuard, RawKeyValue};
 use crate::storage::rocksdb_kv::helpers::{
-    decode_epoch_seq_meta, estimate_search_op_bytes, map_rocksdb_err, map_tx_err,
+    decode_epoch_seq_meta, estimate_search_op_bytes, map_rocksdb_err, map_tx_err, prefix_successor,
     META_KEY_BACKUP_LAST_SEQ, META_KEY_LOG_HORIZON, META_KEY_MESH_PUB_SEQ,
     META_KEY_SEARCH_CHECKPOINT,
 };
-use crate::storage::rocksdb_kv::key_directory::prefix_successor;
 use crate::storage::rocksdb_kv::state::RocksDbStorage;
 use crate::types::{
     sanitize_search_log_op, validate_key, validate_namespace, validate_value, Ack, CommitResult,
