@@ -13,10 +13,8 @@ use crate::storage::cluster::reader::{
     GroupGraphReader, GroupNeighborRequest, GroupReader, GroupScanPage, GroupScanRequest,
     GroupScanner, PinnedPosition, ScanEntry,
 };
-use crate::storage::contract::StorageEngine;
-use crate::types::core::GroupId;
-use crate::types::read_cut::ShardPosition;
-use crate::types::{BatchNeighborPage, MembusError, ScanOptions};
+use crate::storage::StorageEngine;
+use crate::types::{BatchNeighborPage, GroupId, MembusError, ScanOptions, ShardPosition};
 
 /// A set of local groups sharing one retained-view table.
 pub struct LocalGroups {

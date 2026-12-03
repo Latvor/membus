@@ -6,11 +6,8 @@ use std::time::Instant;
 
 use parking_lot::Mutex;
 
-use crate::storage::contract::StorageEngine;
-use crate::storage::snapshot::OwnedSnapshot;
-use crate::types::core::GroupId;
-use crate::types::read_cut::ShardPosition;
-use crate::types::MembusError;
+use crate::storage::{OwnedSnapshot, StorageEngine};
+use crate::types::{GroupId, MembusError, ShardPosition};
 
 /// Default cap on simultaneously retained views.
 pub const DEFAULT_MAX_CUT_PINS: usize = 64;

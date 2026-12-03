@@ -152,6 +152,32 @@ pub struct TraversalView {
     pub position: Vec<u8>,
 }
 
+/// Budgeted options for expanding a whole frontier in one call at one read cut.
+///
+/// Frontier IDs are deduplicated and visited in byte order; per node `Out` views (forward
+/// postings) precede `In` views (reverse postings). `limit` bounds the postings examined and
+/// `max_bytes` the bytes returned, so a page has a deterministic end and continuation cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchNeighborOptions {
+    pub direction: GraphDirection,
+    pub rel_filter: Option<Vec<u8>>,
+    pub after_cursor: Option<Vec<u8>>,
+    pub limit: usize,
+    pub max_bytes: usize,
+}
+
+impl Default for BatchNeighborOptions {
+    fn default() -> Self {
+        Self {
+            direction: GraphDirection::Both,
+            rel_filter: None,
+            after_cursor: None,
+            limit: 256,
+            max_bytes: 1024 * 1024,
+        }
+    }
+}
+
 /// A budgeted page of one-hop expansions for a deduplicated frontier at one read cut.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchNeighborPage {

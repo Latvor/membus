@@ -1,9 +1,8 @@
 //! Per-group read interfaces used by the partition-aware executors.
 
-use crate::index::BatchNeighborOptions;
-use crate::types::read_cut::ShardPosition;
-use crate::types::routing::{GroupId, KeyRange};
-use crate::types::{BatchNeighborPage, MembusError};
+use crate::types::{
+    BatchNeighborOptions, BatchNeighborPage, GroupId, KeyRange, MembusError, ShardPosition,
+};
 
 /// Retains MVCC views so a multi-call read observes one cut.
 pub trait GroupReader: Send + Sync {

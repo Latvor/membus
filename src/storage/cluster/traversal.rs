@@ -9,11 +9,12 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
-use crate::index::{decode_batch_cursor, encode_batch_cursor, BatchCursor, BatchNeighborOptions};
+use crate::index::{decode_batch_cursor, encode_batch_cursor, BatchCursor};
 use crate::storage::cluster::reader::{GroupGraphReader, GroupNeighborRequest};
-use crate::types::read_cut::ReadCut;
-use crate::types::routing::{GroupId, PartitionMap, RoutingScope};
-use crate::types::{LogicalEdge, MembusError, TraversalView};
+use crate::types::{
+    BatchNeighborOptions, GroupId, LogicalEdge, MembusError, PartitionMap, ReadCut, RoutingScope,
+    TraversalView,
+};
 
 /// One frontier expansion request.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -23,7 +23,8 @@ pub use core::{
     DEFAULT_MAX_VALUE_BYTES, MAX_IDEMPOTENCY_KEY_BYTES, MAX_KEY_BYTES, MAX_NAMESPACE_BYTES,
 };
 pub use index_search::{
-    sanitize_score, sanitize_search_log_op, validate_search_document, BatchNeighborPage, BfsResult,
+    sanitize_score, sanitize_search_log_op, validate_search_document, BatchNeighborOptions,
+    BatchNeighborPage, BfsResult,
     CoordinatedCommit, GraphDirection, GraphEdgeEntry, GraphEdgeRecord, GraphPosting, GraphPostingPage,
     IndexMutations, IndexedMutation, LogicalEdge, NeighborPage, OrderedIndexEntry, OrderedIndexHit,
     OrderedIndexPage, SearchDocument, SearchHit, SearchLogOp, SearchLogPage, SearchLogRecord,
