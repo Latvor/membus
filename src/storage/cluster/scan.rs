@@ -197,7 +197,7 @@ pub fn scan_prefix_page(
 fn scan_prefix_page_inner(
     reader: &dyn GroupScanner,
     req: &PrefixScanRequest,
-    state: &ScanState,
+    state: &CutState,
 ) -> Result<PrefixScanPage, MembusError> {
     let GroupRows {
         mut rows,

@@ -793,7 +793,7 @@ mod tests {
     }
 
     impl ChunkSource for CountingSource {
-        fn get_chunk(&self, digest: &Digest) -> Result<Option<Vec<u8>>, MembusError> {
+        fn load_chunk(&self, digest: &Digest) -> Result<Option<Vec<u8>>, MembusError> {
             self.reads.fetch_add(1, Ordering::Relaxed);
             Ok(self.chunks.get(digest).cloned())
         }
@@ -802,7 +802,7 @@ mod tests {
     #[test]
     fn chunk_cache_evicts_oldest_entries_to_stay_within_byte_budget() {
         let payloads = [vec![b'a'; 16], vec![b'b'; 16], vec![b'c'; 16]];
-        let digests: Vec<Digest> = payloads.iter().map(|p| Digest::sha256(p)).collect();
+        let digests: Vec<Digest> = payloads.iter().map(|p| Digest::of(p)).collect();
         let source = CountingSource {
             chunks: digests.iter().copied().zip(payloads).collect(),
             reads: AtomicUsize::new(0),

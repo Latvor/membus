@@ -521,7 +521,7 @@ impl UpstreamClient {
                         _ => {
                             stale_idle_probes += 1;
                             if stale_idle_probes >= MAX_IDLE_READY_PROBES {
-                                self.idle.lock().clear();
+                                self.idle.lock().unwrap_or_else(|e| e.into_inner()).clear();
                                 allow_pooled = false;
                             }
                             continue;

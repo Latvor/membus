@@ -2286,3 +2286,78 @@ async fn graph_plan_projects_posting_owners_and_guards_the_complete_write_set() 
     );
     handle.shutdown().await;
 }
+
+#[test]
+fn hardening_bounds_reject_unbounded_replication_cas_list_and_batch_options() {
+    let dir = TempDir::new().unwrap();
+    let cfg = StorageConfig {
+        bg_sync_interval: None,
+        ..StorageConfig::default()
+    };
+    let max_scan_limit = cfg.max_scan_limit;
+    let storage = RocksDbStorage::open(dir.path(), cfg, Arc::new(NoopPublisher)).unwrap();
+
+    // 1. Replication rejects u64::MAX HLC-pinning timestamps and malformed node IDs.
+    let bad_ts_delta = ReplicatedDelta {
+        stamp: ReplicationStamp {
+            timestamp_ms: u64::MAX,
+            origin_node_id: "peer-a".to_owned(),
+            origin_seq: 1,
+            value_sha256: [0u8; 32],
+        },
+        namespace: "ns".to_owned(),
+        key: b"k".to_vec(),
+        op: membus::MutationOp::Put {
+            value: b"v".to_vec(),
+        },
+        indexes: None,
+        search_op: None,
+    };
+    assert!(matches!(
+        storage.apply_replicated_delta("local-node", &bad_ts_delta, Ack::Fast),
+        Err(MembusError::InvalidArgument(_))
+    ));
+
+    let bad_node_stamp = ReplicationStamp {
+        timestamp_ms: 100,
+        origin_node_id: "bad\0node".to_owned(),
+        origin_seq: 2,
+        value_sha256: [0u8; 32],
+    };
+    assert!(matches!(
+        storage.append_replicated_search_ops(&bad_node_stamp, &[], Ack::Fast),
+        Err(MembusError::InvalidArgument(_))
+    ));
+
+    let max_ts_stamp = ReplicationStamp {
+        timestamp_ms: u64::MAX,
+        origin_node_id: "peer-a".to_owned(),
+        origin_seq: 3,
+        value_sha256: [0u8; 32],
+    };
+    assert!(matches!(
+        storage.append_replicated_search_ops(&max_ts_stamp, &[], Ack::Fast),
+        Err(MembusError::InvalidArgument(_))
+    ));
+
+    // 2. CAS inventory listing rejects limit == 0 and limit > max_scan_limit.
+    assert!(matches!(
+        storage.list_cas_blobs("ns", None, 0),
+        Err(MembusError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        storage.list_cas_blobs("ns", None, max_scan_limit + 1),
+        Err(MembusError::InvalidArgument(_))
+    ));
+
+    // 3. Batch neighbor queries cap max_bytes above 64 MiB.
+    let snap = storage.open_snapshot().unwrap();
+    let huge_opts = membus::BatchNeighborOptions {
+        max_bytes: 128 * 1024 * 1024,
+        ..membus::BatchNeighborOptions::default()
+    };
+    assert!(matches!(
+        storage.batch_neighbors(&snap, "ns", "idx", &[b"n1".to_vec()], &huge_opts, &|_| true),
+        Err(MembusError::InvalidArgument(_))
+    ));
+}
