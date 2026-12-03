@@ -666,3 +666,394 @@ async fn evicted_idle_namespace_channel_preserves_watermark_and_catches_up_via_l
     assert_eq!(ev2.seq, second.seq);
     assert_eq!(ev2.key, b"k2");
 }
+
+mod durable_delivery {
+    //! Run the paired qualification with `--nocapture` to print both monotonic traces.
+
+    use std::net::SocketAddr;
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Bytes;
+    use hyper::client::conn::http1::{self, SendRequest};
+    use hyper::{Method, Request, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use membus::storage::sequencer::PublicationTotals;
+    use membus::{
+        Ack, AtomicKvResult, Client, Endpoint, MembusServer, RocksDbStorage, ServerConfig,
+        SignalBroker, SignalConfig, SignalEvent, SignalKind, SignalPublisher, SignalRing,
+        StorageConfig, StorageEngine, StoredRecord,
+    };
+    use serde::de::DeserializeOwned;
+    use serde_json::{json, Value};
+    use tempfile::TempDir;
+    use tokio::net::TcpStream;
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    const NAMESPACE: &str = "delivery";
+    const FIRST: &str = "a";
+    const SECOND: &str = "b";
+    const WATCHDOG: Duration = Duration::from_secs(15);
+
+    struct Callback {
+        event: SignalEvent,
+        entered: Instant,
+        release: Option<(Instant, Instant)>,
+        returned: Instant,
+    }
+
+    struct Publisher {
+        ring: Arc<SignalRing>,
+        first_entered: Mutex<Option<oneshot::Sender<()>>>,
+        release_first: Option<Mutex<mpsc::Receiver<Instant>>>,
+        callbacks: Mutex<Vec<Callback>>,
+    }
+
+    impl SignalPublisher for Publisher {
+        fn publish_ordered(&self, events: &[SignalEvent]) {
+            let entered = Instant::now();
+            let [event] = events else {
+                panic!("expected one event per SWAP")
+            };
+            let release = if event.key == FIRST.as_bytes() {
+                self.first_entered
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .send(())
+                    .unwrap();
+                Some(match &self.release_first {
+                    Some(gate) => {
+                        let released = gate
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(WATCHDOG)
+                            .expect("release callback A");
+                        (released, Instant::now())
+                    }
+                    None => (entered, entered),
+                })
+            } else {
+                None
+            };
+            self.ring.publish_ordered(events);
+            let returned = Instant::now();
+            self.callbacks.lock().unwrap().push(Callback {
+                event: event.clone(),
+                entered,
+                release,
+                returned,
+            });
+        }
+    }
+
+    type Http = SendRequest<Full<Bytes>>;
+
+    async fn connect_http(addr: SocketAddr) -> Http {
+        let stream = TcpStream::connect(addr).await.expect("connect HTTP writer");
+        let (sender, connection) = http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("HTTP handshake");
+        tokio::spawn(async move { connection.await.expect("HTTP connection") });
+        sender
+    }
+
+    struct HttpReceipt<T> {
+        requested: Instant,
+        headers: Instant,
+        completed: Instant,
+        body: T,
+    }
+
+    async fn request<T: DeserializeOwned>(
+        http: &mut Http,
+        key: &str,
+        method: Method,
+        body: Bytes,
+    ) -> HttpReceipt<T> {
+        let req = Request::builder()
+            .method(method)
+            .uri(format!("/v2/kv/{NAMESPACE}/{key}"))
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .body(Full::new(body))
+            .unwrap();
+        let requested = Instant::now();
+        let response = http.send_request(req).await.expect("HTTP response");
+        let headers = Instant::now();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("complete HTTP response")
+            .to_bytes();
+        let completed = Instant::now();
+        let body = serde_json::from_slice(&bytes).expect("decode HTTP response");
+        HttpReceipt {
+            requested,
+            headers,
+            completed,
+            body,
+        }
+    }
+
+    async fn swap(http: &mut Http, key: &str, value: &str) -> HttpReceipt<AtomicKvResult> {
+        let body = json!({ "op": "SWAP", "ack": Ack::Flush, "value_utf8": value });
+        let receipt: HttpReceipt<AtomicKvResult> =
+            request(http, key, Method::POST, body.to_string().into()).await;
+        assert!(receipt.body.swapped);
+        assert_eq!(receipt.body.actual, None);
+        assert_eq!(receipt.body.actual_version, None);
+        assert_eq!(receipt.body.value.as_deref(), Some(value.as_bytes()));
+        assert!(receipt.body.commit_ts_ms.is_some());
+        receipt
+    }
+
+    fn offset_ns(origin: Instant, point: Instant) -> i128 {
+        (point.saturating_duration_since(origin).as_nanos() as i128)
+            - (origin.saturating_duration_since(point).as_nanos() as i128)
+    }
+
+    fn trace_event(
+        origin: Instant,
+        http: &HttpReceipt<AtomicKvResult>,
+        callback: &Callback,
+        receipt: &(Instant, SignalEvent),
+        earliest_grant: Instant,
+        ready_wait: Duration,
+        reservation_wait: Duration,
+    ) -> Value {
+        assert_eq!(http.body.version, Some(callback.event.seq));
+        assert_eq!(callback.event, receipt.1);
+        assert_eq!(callback.event.version, callback.event.seq);
+        assert_eq!(callback.event.namespace, NAMESPACE);
+        assert_eq!(callback.event.kind, SignalKind::Put);
+        assert_eq!(callback.event.value_hint, http.body.value);
+        assert!(receipt.0 >= callback.entered);
+
+        // The sequencer samples its ready timestamp just before insertion. The
+        // grant follows the insertion and prior callback. RocksDB commits before
+        // the ready timestamp, after reservation.
+        let ns = |at| offset_ns(origin, at);
+        let ready_min = ns(http.requested).max(ns(earliest_grant) - ready_wait.as_nanos() as i128);
+        let insert_max = ns(http.headers).min(ns(callback.entered));
+        let ready_max = insert_max.min(ns(callback.entered) - ready_wait.as_nanos() as i128);
+        let reservation_to_ready = reservation_wait.checked_sub(ready_wait).unwrap();
+        let commit_min =
+            ns(http.requested).max(ready_min - reservation_to_ready.as_nanos() as i128);
+        assert!(ready_min <= ready_max);
+        json!({
+            "key": std::str::from_utf8(&callback.event.key).unwrap(),
+            "seq": callback.event.seq,
+            "request_ns": ns(http.requested),
+            "commit_bounds_ns": [commit_min, ready_max],
+            "ready_mark_bounds_ns": [ready_min, ready_max],
+            "ready_insertion_bounds_ns": [ready_min, insert_max],
+            "ready_wait_ns": ready_wait.as_nanos(),
+            "http_headers_ns": ns(http.headers),
+            "http_complete_ns": ns(http.completed),
+            "callback_enter_ns": ns(callback.entered),
+            "callback_return_ns": ns(callback.returned),
+            "callback_duration_ns": offset_ns(callback.entered, callback.returned),
+            "subscriber_receipt_ns": ns(receipt.0),
+            "ack_to_receipt_ns": offset_ns(http.completed, receipt.0),
+            "callback_return_to_receipt_ns": offset_ns(callback.returned, receipt.0),
+        })
+    }
+
+    async fn run_pair(hold: bool) -> Value {
+        let dir = TempDir::new().expect("isolated storage");
+        let config = SignalConfig::default();
+        let ring = Arc::new(SignalRing::new(config));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let publisher = Arc::new(Publisher {
+            ring: Arc::clone(&ring),
+            first_entered: Mutex::new(Some(entered_tx)),
+            release_first: hold.then(|| Mutex::new(release_rx)),
+            callbacks: Mutex::new(Vec::new()),
+        });
+        let storage = Arc::new(
+            RocksDbStorage::open_observed(dir.path(), StorageConfig::default(), publisher.clone())
+                .unwrap(),
+        );
+        let broker = Arc::new(SignalBroker::new(storage.clone(), ring, config));
+        let server = MembusServer::new(storage.clone(), broker.clone(), ServerConfig::default());
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let http = server
+            .bind_http(addr)
+            .await
+            .expect("bind isolated HTTP listener");
+        let tcp = server
+            .bind_tcp(addr)
+            .await
+            .expect("bind isolated subscriber listener");
+        let Endpoint::Http(http_addr) = *http.endpoint() else {
+            panic!("expected HTTP endpoint")
+        };
+        let (mut http_a, mut http_b) =
+            tokio::join!(connect_http(http_addr), connect_http(http_addr));
+        let client = Client::connect(tcp.endpoint())
+            .await
+            .expect("subscriber connection");
+
+        let origin = Instant::now();
+        let mut subscriber = client
+            .subscribe_live(NAMESPACE, b"", Some(2))
+            .await
+            .expect("live subscription");
+        let admitted = Instant::now();
+        let epoch = subscriber.epoch();
+        let start_seq = subscriber.start_seq();
+        assert_eq!(start_seq, storage.latest_seq());
+        assert_eq!(broker.active_subscriptions(), 1);
+        assert_eq!(server.context().active_streams(), 1);
+        assert_eq!(
+            storage.publication_observation().unwrap().totals,
+            PublicationTotals::default()
+        );
+
+        let (polling_tx, polling_rx) = oneshot::channel();
+        let receiver = tokio::spawn(async move {
+            let first = {
+                let pending = subscriber.next_event();
+                tokio::pin!(pending);
+                assert!(futures_util::poll!(&mut pending).is_pending());
+                polling_tx.send(Instant::now()).unwrap();
+                let event = pending.await.expect("signal A result").expect("signal A");
+                (Instant::now(), event)
+            };
+            let event = subscriber
+                .next_event()
+                .await
+                .expect("signal B result")
+                .expect("signal B");
+            let second = (Instant::now(), event);
+            subscriber.cancel().await.expect("close subscription");
+            [first, second]
+        });
+        let polling = polling_rx.await.unwrap();
+
+        let writer_a = tokio::spawn(async move { swap(&mut http_a, FIRST, "value-a").await });
+        entered_rx.await.expect("callback A entered");
+        let first = storage.publication_observation().unwrap();
+        assert_eq!(first.reserved, 1);
+        assert_eq!(first.published_seq, start_seq + 1);
+        assert_eq!(first.totals.callbacks_started, 1);
+        let b = swap(&mut http_b, SECOND, "value-b").await;
+        let held_cut = hold.then(|| {
+            let cut = storage.publication_observation().unwrap();
+            assert!(cut.callback_active);
+            assert_eq!(cut.published_seq, start_seq + 1);
+            assert_eq!(cut.ready_commits_pending(), 1);
+            assert_eq!(cut.settled_pending, 1);
+            assert_eq!(cut.totals.callbacks_returned, 0);
+            assert!(!writer_a.is_finished());
+            assert!(!receiver.is_finished());
+            cut.observed_at
+        });
+        let readback =
+            request::<StoredRecord>(&mut http_b, SECOND, Method::GET, Bytes::new()).await;
+        if hold {
+            release_tx
+                .send(Instant::now())
+                .expect("send release to callback A");
+        }
+        drop(http_b);
+        let a = writer_a.await.expect("join writer A");
+        let [received_a, received_b] = receiver.await.expect("join subscriber");
+        assert_eq!(readback.body.key, SECOND.as_bytes());
+        assert_eq!(
+            Some(readback.body.value.as_slice()),
+            b.body.value.as_deref()
+        );
+        assert_eq!(Some(readback.body.meta.version), b.body.version);
+        assert_eq!(Some(readback.body.meta.ts_ms), b.body.commit_ts_ms);
+
+        let last = storage.publication_observation().unwrap();
+        assert_eq!((last.reserved, last.settled_pending), (2, 0));
+        assert_eq!(last.published_seq, start_seq + 2);
+        assert_eq!(last.totals.committed_ready, 2);
+        assert_eq!(last.totals.callbacks_started, 2);
+        assert_eq!(last.totals.callbacks_returned, 2);
+        assert_eq!(last.totals.aborted, 0);
+        assert_eq!(last.totals.callbacks_panicked, 0);
+        assert!(!last.callback_active);
+
+        let trace = {
+            let callbacks = publisher.callbacks.lock().unwrap();
+            let [callback_a, callback_b] = callbacks.as_slice() else {
+                panic!("expected exactly two callbacks")
+            };
+            assert_eq!(callback_a.event.key, FIRST.as_bytes());
+            assert_eq!(callback_b.event.key, SECOND.as_bytes());
+            assert_eq!(
+                (callback_a.event.seq, callback_b.event.seq),
+                (start_seq + 1, start_seq + 2)
+            );
+            assert_eq!(
+                (callback_a.event.epoch, callback_b.event.epoch),
+                (epoch, epoch)
+            );
+            assert!(polling <= a.requested && callback_a.entered <= b.requested);
+            assert!(callback_a.returned <= callback_b.entered && received_a.0 <= received_b.0);
+            let (released, resumed) = callback_a.release.expect("callback A release timestamps");
+            assert!(
+                callback_a.entered <= released
+                    && released <= resumed
+                    && resumed <= callback_a.returned
+            );
+            if let Some(ready_observed) = held_cut {
+                assert!(b.completed <= ready_observed && ready_observed <= readback.requested);
+                assert!(readback.completed <= released && released <= received_a.0);
+            }
+            json!({
+                "arm": if hold { "held" } else { "immediate" },
+                "subscriber_admission_ns": offset_ns(origin, admitted),
+                "receiver_polling_ns": offset_ns(origin, polling),
+                "a_released_ns": offset_ns(origin, released),
+                "a_resumed_ns": offset_ns(origin, resumed),
+                "release_to_resume_ns": offset_ns(released, resumed),
+                "a_entry_to_b_request_ns": offset_ns(callback_a.entered, b.requested),
+                "a_return_to_b_entry_ns": offset_ns(callback_a.returned, callback_b.entered),
+                "peak_callbacks": 1,
+                "b_observed_queued_ns": held_cut.map(|at| offset_ns(origin, at)),
+                "b_readback": {
+                    "request_ns": offset_ns(origin, readback.requested),
+                    "completed_ns": offset_ns(origin, readback.completed),
+                    "key": SECOND,
+                    "version": readback.body.meta.version,
+                    "value": std::str::from_utf8(&readback.body.value).unwrap(),
+                },
+                "events": [
+                    trace_event(origin, &a, callback_a, &received_a, a.requested, first.totals.ready_wait, first.totals.reservation_wait),
+                    trace_event(origin, &b, callback_b, &received_b, b.requested.max(callback_a.returned),
+                        last.totals.ready_wait - first.totals.ready_wait,
+                        last.totals.reservation_wait - first.totals.reservation_wait),
+                ],
+            })
+        };
+        drop(client);
+        tcp.shutdown_with_timeout(WATCHDOG)
+            .await
+            .expect("stop subscriber listener");
+        http.shutdown_with_timeout(WATCHDOG)
+            .await
+            .expect("stop HTTP listener");
+        trace
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flush_swap_acknowledgement_and_live_receipt_have_distinct_traces() {
+        for hold in [true, false] {
+            let trace = timeout(WATCHDOG, run_pair(hold)).await.unwrap_or_else(|_| {
+                panic!("inconclusive delivery trace: held={hold} exceeded the watchdog")
+            });
+            println!("{trace}");
+        }
+    }
+}
