@@ -138,6 +138,35 @@ impl MeshNode {
         )))
     }
 
+    async fn local_digest_async(
+        &self,
+        namespace: &str,
+        key_prefix: &[u8],
+    ) -> Result<DigestResponse, MembusError> {
+        let storage = Arc::clone(&self.storage);
+        let node_id = self.node_id.clone();
+        let ns = namespace.to_owned();
+        let prefix = key_prefix.to_vec();
+        let timeout = self.query_timeout;
+        match tokio::time::timeout(
+            timeout,
+            tokio::task::spawn_blocking(move || {
+                compute_namespace_xor_digest(storage.as_ref(), &node_id, &ns, &prefix)
+            }),
+        )
+        .await
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(join_err)) => Err(MembusError::Storage(format!(
+                "local digest task failed: {join_err}"
+            ))),
+            Err(_) => Err(MembusError::Busy {
+                retry_after_ms: 50,
+                reason: format!("local digest timeout exceeded ({timeout:?})"),
+            }),
+        }
+    }
+
     /// Compare local and remote XOR support-digests (AND `entry_count`); if divergent, run gap
     /// catch-up from `peer_id` and re-query remote digest to verify accurate convergence.
     pub async fn reconcile_with_peer(
@@ -146,7 +175,7 @@ impl MeshNode {
         namespace: &str,
         key_prefix: &[u8],
     ) -> Result<ReconcileReport, MembusError> {
-        let local_before = self.local_digest(namespace, key_prefix)?;
+        let local_before = self.local_digest_async(namespace, key_prefix).await?;
         let remote_before = self.query_peer_digest(peer_id, namespace, key_prefix).await?;
         let was_divergent = local_before.xor_digest != remote_before.xor_digest
             || local_before.entry_count != remote_before.entry_count;
@@ -157,7 +186,7 @@ impl MeshNode {
             CatchupStats::default()
         };
 
-        let local_after = self.local_digest(namespace, key_prefix)?;
+        let local_after = self.local_digest_async(namespace, key_prefix).await?;
         let remote_after = if was_divergent {
             self.query_peer_digest(peer_id, namespace, key_prefix)
                 .await

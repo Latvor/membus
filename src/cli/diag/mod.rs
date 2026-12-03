@@ -414,36 +414,30 @@ pub fn verify_data_dir(data_dir: &Path) -> Result<DiagVerifyReport, MembusError>
         }
     }
 
-    let mut actual_ord: HashSet<Vec<u8>> = HashSet::new();
     let mut idx_ord_checked = 0u64;
     for item in db.iterator_cf(&ord_cf, IteratorMode::Start) {
         let (k, _v) = item.map_err(|err| MembusError::Storage(err.into_string()))?;
         idx_ord_checked = idx_ord_checked.saturating_add(1);
-        let key_vec = k.to_vec();
-        if !expected_ord.contains(&key_vec) {
+        if !expected_ord.remove(k.as_ref()) {
             errors.push("orphan idx_ord posting not referenced by idx_rev".to_owned());
         }
-        actual_ord.insert(key_vec);
     }
-    for missing_ord in expected_ord.difference(&actual_ord) {
+    for missing_ord in &expected_ord {
         errors.push(format!(
             "idx_rev references missing idx_ord key ({} bytes)",
             missing_ord.len()
         ));
     }
 
-    let mut actual_edge: HashSet<Vec<u8>> = HashSet::new();
     let mut idx_edge_checked = 0u64;
     for item in db.iterator_cf(&edge_cf, IteratorMode::Start) {
         let (k, _v) = item.map_err(|err| MembusError::Storage(err.into_string()))?;
         idx_edge_checked = idx_edge_checked.saturating_add(1);
-        let key_vec = k.to_vec();
-        if !expected_edge.contains(&key_vec) {
+        if !expected_edge.remove(k.as_ref()) {
             errors.push("orphan idx_edge posting not referenced by idx_rev".to_owned());
         }
-        actual_edge.insert(key_vec);
     }
-    for missing_edge in expected_edge.difference(&actual_edge) {
+    for missing_edge in &expected_edge {
         errors.push(format!(
             "idx_rev references missing idx_edge key ({} bytes)",
             missing_edge.len()

@@ -507,6 +507,8 @@ impl UpstreamClient {
             || path_and_query == "/v2/replication/apply";
 
         let mut allow_pooled = true;
+        const MAX_IDLE_READY_PROBES: usize = 3;
+        let mut stale_idle_probes = 0usize;
         loop {
             let pooled = if allow_pooled { self.take_idle() } else { None };
             let reused = pooled.is_some();
@@ -514,8 +516,16 @@ impl UpstreamClient {
                 Some(mut s) => {
                     match tokio::time::timeout(IDLE_READY_PROBE, s.ready()).await {
                         Ok(Ok(())) => s,
-                        // Not ready or closed underneath us: drop it and try the next one.
-                        _ => continue,
+                        // Not ready or closed underneath us: drop it; after a few stale hits,
+                        // purge the rest of the pool and dial a fresh socket directly.
+                        _ => {
+                            stale_idle_probes += 1;
+                            if stale_idle_probes >= MAX_IDLE_READY_PROBES {
+                                self.idle.lock().clear();
+                                allow_pooled = false;
+                            }
+                            continue;
+                        }
                     }
                 }
                 None => self.connect_new().await?,

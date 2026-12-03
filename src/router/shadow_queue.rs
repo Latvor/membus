@@ -26,6 +26,10 @@ const CATCHUP_PAGE_LIMIT: usize = 256;
 /// Page size for reading a slot's CAS inventory (`GET /v2/blobs/{ns}`). The resident reads
 /// each listed blob's value, so a page stays small enough to finish within one request timeout.
 const CAS_INVENTORY_PAGE: usize = 256;
+/// Maximum CAS inventory pages fetched per slot/namespace comparison to bound memory and RPC loops.
+const MAX_CAS_INVENTORY_PAGES: usize = 4096;
+/// Maximum distinct namespaces cached in `RouteTopologyState::touched_namespaces`.
+const MAX_TOUCHED_NAMESPACES: usize = 4096;
 /// Missing digests listed by name in a parity report; the rest are only counted.
 const CAS_MISSING_SAMPLE: usize = 8;
 
@@ -399,7 +403,11 @@ impl RouterRuntime {
     pub fn record_touched_namespace(&self, ns: &str) {
         if !ns.trim().is_empty() {
             let mut topo = self.topology.write();
-            topo.touched_namespaces.insert(ns.to_owned());
+            if topo.touched_namespaces.len() < MAX_TOUCHED_NAMESPACES
+                || topo.touched_namespaces.contains(ns)
+            {
+                topo.touched_namespaces.insert(ns.to_owned());
+            }
         }
     }
 
@@ -916,7 +924,11 @@ impl RouterRuntime {
                 t.min_failed_seq = None;
             }
             for ns in &touched_namespaces {
-                t.touched_namespaces.insert(ns.clone());
+                if t.touched_namespaces.len() < MAX_TOUCHED_NAMESPACES
+                    || t.touched_namespaces.contains(ns)
+                {
+                    t.touched_namespaces.insert(ns.clone());
+                }
             }
         }
 
@@ -1216,7 +1228,7 @@ async fn list_cas_inventory(
 ) -> Result<Option<BTreeSet<String>>, MembusError> {
     let mut out = BTreeSet::new();
     let mut after: Option<String> = None;
-    loop {
+    for _ in 0..MAX_CAS_INVENTORY_PAGES {
         let Some(CasBlobPage {
             sha256_hex,
             next_after,
@@ -1228,11 +1240,20 @@ async fn list_cas_inventory(
         };
         out.extend(sha256_hex);
         match next_after {
-            Some(next) if after.as_deref() != Some(next.as_str()) => after = Some(next),
-            _ => break,
+            Some(next) if after.as_deref().is_none_or(|prev| next.as_str() > prev) => {
+                after = Some(next);
+            }
+            Some(_) => {
+                return Err(MembusError::Protocol(format!(
+                    "non-monotonic CAS inventory cursor for namespace '{namespace}'"
+                )));
+            }
+            None => return Ok(Some(out)),
         }
     }
-    Ok(Some(out))
+    Err(MembusError::Io(format!(
+        "CAS inventory for namespace '{namespace}' exceeded max page limit ({MAX_CAS_INVENTORY_PAGES})"
+    )))
 }
 
 pub(crate) fn mutation_value_sha256(op: &MutationOp) -> [u8; 32] {

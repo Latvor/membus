@@ -1,8 +1,8 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use parking_lot::RwLock;
 
-use crate::search::trigram::contains_exact_substring;
 use crate::types::{
     sanitize_score, SearchDocument, SearchHit, SearchLogOp, SearchMode, SearchQuery,
     SearchVisibility,
@@ -34,39 +34,41 @@ pub struct SanitizedDoc {
     pub tags: Vec<String>,
     pub tags_joined: String,
     pub body: String,
+    title_tf: HashMap<String, u32>,
+    tags_tf: HashMap<String, u32>,
+    body_tf: HashMap<String, u32>,
 }
 
 impl SanitizedDoc {
     pub fn from_document(doc: &SearchDocument) -> Option<Self> {
-        match doc.visibility {
-            SearchVisibility::Sealed => None,
-            SearchVisibility::MetadataOnly => Some(Self {
-                doc_key: make_doc_key(&doc.namespace, &doc.doc_id),
-                namespace: doc.namespace.clone(),
-                doc_id: doc.doc_id.clone(),
-                kind: doc.kind.clone(),
-                title: doc.title.clone(),
-                tags: doc.tags.clone(),
-                tags_joined: doc.tags.join(" "),
-                body: String::new(),
-            }),
-            SearchVisibility::Public => Some(Self {
-                doc_key: make_doc_key(&doc.namespace, &doc.doc_id),
-                namespace: doc.namespace.clone(),
-                doc_id: doc.doc_id.clone(),
-                kind: doc.kind.clone(),
-                title: doc.title.clone(),
-                tags: doc.tags.clone(),
-                tags_joined: doc.tags.join(" "),
-                body: doc.body.clone(),
-            }),
-        }
+        let body = match doc.visibility {
+            SearchVisibility::Sealed => return None,
+            SearchVisibility::MetadataOnly => String::new(),
+            SearchVisibility::Public => doc.body.clone(),
+        };
+        let tags_joined = doc.tags.join(" ");
+        let title_tf = count_tokens_lower(&doc.title);
+        let tags_tf = count_tokens_lower(&tags_joined);
+        let body_tf = count_tokens_lower(&body);
+        Some(Self {
+            doc_key: make_doc_key(&doc.namespace, &doc.doc_id),
+            namespace: doc.namespace.clone(),
+            doc_id: doc.doc_id.clone(),
+            kind: doc.kind.clone(),
+            title: doc.title.clone(),
+            tags: doc.tags.clone(),
+            tags_joined,
+            body,
+            title_tf,
+            tags_tf,
+            body_tf,
+        })
     }
 }
 
 #[derive(Clone, Debug)]
 pub enum OverlayEntryState {
-    Live(SanitizedDoc),
+    Live(Arc<SanitizedDoc>),
     Tombstone,
 }
 
@@ -83,25 +85,28 @@ impl OverlayEntry {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct PrefixRevocation {
-    pub namespace: String,
-    pub prefix: String,
-    pub seq: u64,
-    pub op_idx: u32,
-}
+/// Deduplicated prefix revocations grouped by namespace (`namespace -> (prefix -> max version)`).
+type RevocationMap = HashMap<String, HashMap<String, OpVersion>>;
 
-impl PrefixRevocation {
-    pub fn version(&self) -> OpVersion {
-        (self.seq, self.op_idx)
-    }
+fn is_revoked_after(
+    revocations: &RevocationMap,
+    namespace: &str,
+    doc_id: &str,
+    ver: OpVersion,
+) -> bool {
+    let Some(by_prefix) = revocations.get(namespace) else {
+        return false;
+    };
+    by_prefix
+        .iter()
+        .any(|(prefix, &rev_ver)| rev_ver > ver && doc_id.starts_with(prefix.as_str()))
 }
 
 /// Point-in-time snapshot of the Tier-0 RAM live delta overlay used during query merge.
 #[derive(Clone, Debug)]
 pub struct OverlaySnapshot {
     pub entries: HashMap<String, OverlayEntry>,
-    pub revocations: Vec<PrefixRevocation>,
+    revocations: RevocationMap,
 }
 
 impl OverlaySnapshot {
@@ -125,9 +130,7 @@ impl OverlaySnapshot {
                 return true;
             }
         }
-        self.revocations.iter().any(|rev| {
-            rev.namespace == namespace && doc_id.starts_with(&rev.prefix) && rev.version() > hit_ver
-        })
+        is_revoked_after(&self.revocations, namespace, doc_id, hit_ver)
     }
 
     /// Evaluate matching live Tier-0 RAM documents for 0 ms search-your-writes recall.
@@ -156,26 +159,18 @@ impl OverlaySnapshot {
                     continue;
                 }
             }
-            if self.revocations.iter().any(|rev| {
-                rev.namespace == doc.namespace
-                    && doc.doc_id.starts_with(&rev.prefix)
-                    && rev.version() > entry.version()
-            }) {
+            if is_revoked_after(
+                &self.revocations,
+                &doc.namespace,
+                &doc.doc_id,
+                entry.version(),
+            ) {
                 continue;
             }
 
             let score = sanitize_score(match query.mode {
                 SearchMode::Bm25 => score_bm25_overlay(doc, &bm25_terms),
-                SearchMode::LiteralSubstring => {
-                    if contains_exact_substring(
-                        &query.query,
-                        &[&doc.title, &doc.tags_joined, &doc.body],
-                    ) {
-                        score_literal_overlay(doc, &query.query)
-                    } else {
-                        0.0
-                    }
-                }
+                SearchMode::LiteralSubstring => score_literal_overlay(doc, &query.query),
             });
 
             if score > 0.0 {
@@ -200,7 +195,8 @@ struct OverlayInner {
     epoch: u64,
     max_entries: usize,
     entries: HashMap<String, OverlayEntry>,
-    revocations: Vec<PrefixRevocation>,
+    revocations: RevocationMap,
+    revocation_count: usize,
 }
 
 /// Bounded in-RAM Tier-0 live delta overlay providing 0 ms search-your-writes
@@ -216,7 +212,8 @@ impl Tier0Overlay {
                 epoch,
                 max_entries: max_entries.max(64),
                 entries: HashMap::new(),
-                revocations: Vec::new(),
+                revocations: HashMap::new(),
+                revocation_count: 0,
             }),
         }
     }
@@ -231,7 +228,7 @@ impl Tier0Overlay {
 
     pub fn is_over_budget(&self) -> bool {
         let guard = self.inner.read();
-        guard.entries.len() >= guard.max_entries
+        guard.entries.len().saturating_add(guard.revocation_count) >= guard.max_entries
     }
 
     /// Apply a search op tagged with strict `(seq, op_idx)` ordering; out-of-order lower
@@ -245,11 +242,7 @@ impl Tier0Overlay {
         match op {
             SearchLogOp::Index(doc) => {
                 let doc_key = make_doc_key(&doc.namespace, &doc.doc_id);
-                if guard.revocations.iter().any(|rev| {
-                    rev.namespace == doc.namespace
-                        && doc.doc_id.starts_with(&rev.prefix)
-                        && rev.version() > ver
-                }) {
+                if is_revoked_after(&guard.revocations, &doc.namespace, &doc.doc_id, ver) {
                     return;
                 }
                 if guard
@@ -260,7 +253,7 @@ impl Tier0Overlay {
                     return;
                 }
                 let state = match SanitizedDoc::from_document(doc) {
-                    Some(sanitized) => OverlayEntryState::Live(sanitized),
+                    Some(sanitized) => OverlayEntryState::Live(Arc::new(sanitized)),
                     None => OverlayEntryState::Tombstone,
                 };
                 guard.entries.insert(
@@ -299,12 +292,18 @@ impl Tier0Overlay {
                     }
                     OverlayEntryState::Tombstone => true,
                 });
-                guard.revocations.push(PrefixRevocation {
-                    namespace: namespace.clone(),
-                    prefix: prefix.clone(),
-                    seq,
-                    op_idx,
-                });
+                let by_prefix = guard.revocations.entry(namespace.clone()).or_default();
+                match by_prefix.get_mut(prefix) {
+                    Some(existing_ver) => {
+                        if ver > *existing_ver {
+                            *existing_ver = ver;
+                        }
+                    }
+                    None => {
+                        by_prefix.insert(prefix.clone(), ver);
+                        guard.revocation_count = guard.revocation_count.saturating_add(1);
+                    }
+                }
             }
         }
     }
@@ -321,7 +320,13 @@ impl Tier0Overlay {
     pub fn prune_committed(&self, committed_seq: u64) {
         let mut guard = self.inner.write();
         guard.entries.retain(|_k, entry| entry.seq > committed_seq);
-        guard.revocations.retain(|rev| rev.seq > committed_seq);
+        let mut remaining = 0usize;
+        guard.revocations.retain(|_ns, by_prefix| {
+            by_prefix.retain(|_prefix, ver| ver.0 > committed_seq);
+            remaining = remaining.saturating_add(by_prefix.len());
+            !by_prefix.is_empty()
+        });
+        guard.revocation_count = remaining;
     }
 }
 
@@ -332,19 +337,28 @@ fn tokenize_lower(text: &str) -> Vec<String> {
         .collect()
 }
 
+fn count_tokens_lower(text: &str) -> HashMap<String, u32> {
+    let mut tf: HashMap<String, u32> = HashMap::new();
+    for tok in text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+    {
+        let entry = tf.entry(tok.to_lowercase()).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+    tf
+}
+
 fn score_bm25_overlay(doc: &SanitizedDoc, terms: &[String]) -> f32 {
     if terms.is_empty() {
         return 0.0;
     }
-    let title_tokens = tokenize_lower(&doc.title);
-    let tag_tokens = tokenize_lower(&doc.tags_joined);
-    let body_tokens = tokenize_lower(&doc.body);
 
     let mut score = 0.0f32;
     for term in terms {
-        let t_hits = title_tokens.iter().filter(|t| *t == term).count() as f32;
-        let g_hits = tag_tokens.iter().filter(|t| *t == term).count() as f32;
-        let b_hits = body_tokens.iter().filter(|t| *t == term).count() as f32;
+        let t_hits = doc.title_tf.get(term).copied().unwrap_or(0) as f32;
+        let g_hits = doc.tags_tf.get(term).copied().unwrap_or(0) as f32;
+        let b_hits = doc.body_tf.get(term).copied().unwrap_or(0) as f32;
         if t_hits > 0.0 {
             score += 3.0 * (1.0 + t_hits.ln());
         }
@@ -370,4 +384,45 @@ fn score_literal_overlay(doc: &SanitizedDoc, needle: &str) -> f32 {
         score += 1.0;
     }
     score
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_deduplicates_revocations_and_counts_them_in_budget() {
+        let overlay = Tier0Overlay::new(1, 64);
+        // Repeated revocations of the same (namespace, prefix) deduplicate to 1 slot.
+        for seq in 1..=100 {
+            overlay.apply(
+                seq,
+                0,
+                1,
+                &SearchLogOp::RevokePrefix {
+                    namespace: "ns".to_owned(),
+                    prefix: "same/".to_owned(),
+                },
+            );
+        }
+        assert!(!overlay.is_over_budget());
+
+        // Distinct revocations count toward the budget ceiling and trigger backpressure.
+        for seq in 101..=164 {
+            overlay.apply(
+                seq,
+                0,
+                1,
+                &SearchLogOp::RevokePrefix {
+                    namespace: "ns".to_owned(),
+                    prefix: format!("p{seq}/"),
+                },
+            );
+        }
+        assert!(overlay.is_over_budget());
+
+        overlay.prune_committed(200);
+        assert!(!overlay.is_over_budget());
+        assert!(overlay.snapshot().is_empty());
+    }
 }
