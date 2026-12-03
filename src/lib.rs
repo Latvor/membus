@@ -40,7 +40,8 @@ pub use index::{
 };
 pub use mesh::{
     CatchupRequest, CatchupResponse, CatchupStats, DigestReply, DigestRequest, DigestResponse,
-    MeshConfig, MeshDeltaEnvelope, MeshNode, MeshPeerWatermark, ReconcileReport,
+    MeshConfig, MeshDeltaEnvelope, MeshNode, MeshPeerWatermark, PublisherWakeStats,
+    ReconcileReport,
 };
 pub use search::{SearchConfig, SearchEngine};
 pub use signals::{

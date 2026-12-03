@@ -2,7 +2,8 @@ pub mod node;
 pub mod protocol;
 
 pub use node::{
-    validate_mesh_listen_endpoints, CatchupStats, MeshConfig, MeshNode, ReconcileReport,
+    validate_mesh_listen_endpoints, CatchupStats, MeshConfig, MeshNode, PublisherWakeStats,
+    ReconcileReport,
 };
 pub use protocol::{
     validate_cluster_prefix, validate_node_id, CatchupRequest, CatchupResponse, DigestReply,

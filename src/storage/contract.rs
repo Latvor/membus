@@ -37,6 +37,12 @@ pub trait StorageEngine: Send + Sync {
     fn cold_backup_root(&self) -> Option<&Path> { None }
     fn epoch(&self) -> u64;
     fn latest_seq(&self) -> u64;
+    /// Subscribe to monotonic updates of [`Self::latest_seq`] whenever a contiguous
+    /// commit becomes visible. Engines without push notification return `None` and
+    /// callers fall back to bounded polling.
+    fn subscribe_published_seq(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
     /// Timestamp attached to an already committed log entry, used for shadow ordering.
     fn commit_timestamp(&self, seq: u64) -> Option<u64> {
         if seq == 0 {

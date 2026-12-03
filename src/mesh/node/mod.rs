@@ -23,10 +23,11 @@ use crate::types::MembusError;
 /// keys in `(namespace, key_prefix)` under an O(1) MVCC snapshot.
 pub use crate::storage::compute_namespace_xor_digest;
 pub use config::{sanitize_for_mesh, validate_mesh_listen_endpoints, MeshConfig};
+pub use publisher::PublisherWakeStats;
 
 use catchup::{spawn_catchup_queryable_task, CatchupQueryableContext};
 use config::{build_zenoh_config, validate_mesh_config};
-use publisher::{spawn_publisher_task, PublisherContext};
+use publisher::{spawn_publisher_task, PublisherContext, PublisherMetrics};
 use reconcile::{spawn_digest_queryable_task, DigestQueryableContext};
 use subscriber::{spawn_subscriber_task, SubscriberContext};
 use watermarks::{read_or_init_published_seq, read_peer_watermark};
@@ -70,6 +71,7 @@ pub struct MeshNode {
     session: zenoh::Session,
     published_seq: Arc<AtomicU64>,
     publish_lock: Arc<AsyncMutex<()>>,
+    publisher_metrics: Arc<PublisherMetrics>,
     watermark_lock: Arc<FastMutex<()>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
@@ -84,6 +86,11 @@ impl MeshNode {
     pub fn published_seq(&self) -> u64 {
         self.published_seq.load(Ordering::Acquire)
     }
+
+    /// Snapshot cumulative wakeup and drain counts for the off-path mesh publisher.
+    pub fn publisher_wake_stats(&self) -> PublisherWakeStats {
+        self.publisher_metrics.snapshot()
+    }
 }
 
 struct MeshTaskHandles {
@@ -91,6 +98,7 @@ struct MeshTaskHandles {
     search: Option<Arc<SearchEngine>>,
     published_seq: Arc<AtomicU64>,
     publish_lock: Arc<AsyncMutex<()>>,
+    publisher_metrics: Arc<PublisherMetrics>,
     watermark_lock: Arc<FastMutex<()>>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -117,6 +125,7 @@ impl MeshNode {
             search,
             published_seq: Arc::new(AtomicU64::new(initial_pub_seq)),
             publish_lock: Arc::new(AsyncMutex::new(())),
+            publisher_metrics: Arc::new(PublisherMetrics::default()),
             watermark_lock: Arc::new(FastMutex::new(())),
             shutdown_rx,
         };
@@ -142,6 +151,7 @@ impl MeshNode {
             session,
             published_seq: handles.published_seq,
             publish_lock: handles.publish_lock,
+            publisher_metrics: handles.publisher_metrics,
             watermark_lock: handles.watermark_lock,
             shutdown_tx,
             shutdown_rx: handles.shutdown_rx,
@@ -237,6 +247,7 @@ async fn spawn_mesh_tasks(
             storage: Arc::clone(&handles.storage),
             published_seq: Arc::clone(&handles.published_seq),
             publish_lock: Arc::clone(&handles.publish_lock),
+            metrics: Arc::clone(&handles.publisher_metrics),
             max_batch: config.max_batch_entries,
             max_payload_bytes: config.max_mesh_payload_bytes,
             shutdown_rx: handles.shutdown_rx.clone(),

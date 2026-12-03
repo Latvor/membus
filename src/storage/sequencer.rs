@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex as FastMutex;
+use tokio::sync::watch;
 
 use crate::storage::publisher::SignalPublisher;
 use crate::types::{MembusError, SignalEvent};
@@ -123,11 +124,13 @@ pub(crate) struct PublishSequencer {
     published_seq: AtomicU64,
     state: FastMutex<SequencerState>,
     publisher: Arc<dyn SignalPublisher>,
+    published_tx: watch::Sender<u64>,
     observed_first_seq: Option<u64>,
 }
 
 impl PublishSequencer {
     pub(crate) fn new(initial_seq: u64, publisher: Arc<dyn SignalPublisher>) -> Self {
+        let (published_tx, _) = watch::channel(initial_seq);
         Self {
             next_seq: AtomicU64::new(initial_seq.saturating_add(1)),
             published_seq: AtomicU64::new(initial_seq),
@@ -138,8 +141,32 @@ impl PublishSequencer {
                 observation: None,
             }),
             publisher,
+            published_tx,
             observed_first_seq: None,
         }
+    }
+
+    /// Subscribe to monotonic updates of `published_seq` whenever a contiguous commit
+    /// becomes visible. Synchronized with `state` so concurrent settlements cannot
+    /// observe `receiver_count() == 0` after the subscriber establishes its baseline.
+    pub(crate) fn subscribe_published_seq(&self) -> watch::Receiver<u64> {
+        let _guard = self.state.lock();
+        let mut rx = self.published_tx.subscribe();
+        let current = self.published_seq.load(Ordering::Acquire);
+        self.notify_published_seq(current);
+        let _ = rx.borrow_and_update();
+        rx
+    }
+
+    fn notify_published_seq(&self, seq: u64) {
+        self.published_tx.send_if_modified(|current| {
+            if seq > *current {
+                *current = seq;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub(super) fn enable_observation(&mut self) {
@@ -203,14 +230,25 @@ impl PublishSequencer {
             return;
         }
         guard.draining = true;
+        let mut pending_notify_seq: Option<u64> = None;
         loop {
             let current = guard.next_publish_seq;
             let Some(events) = guard.ready.remove(&current) else {
                 guard.draining = false;
+                let notify = pending_notify_seq
+                    .take()
+                    .filter(|_| self.published_tx.receiver_count() > 0);
+                drop(guard);
+                if let Some(notify_seq) = notify {
+                    self.notify_published_seq(notify_seq);
+                }
                 break;
             };
             guard.next_publish_seq = current.saturating_add(1);
             self.published_seq.store(current, Ordering::Release);
+            if events.is_some() || pending_notify_seq.is_some() {
+                pending_notify_seq = Some(current);
+            }
             let granted_at = guard.observation.as_mut().map(|metrics| {
                 let timing = metrics
                     .ready_timing
@@ -232,7 +270,19 @@ impl PublishSequencer {
                 (now, timing.reserved_at)
             });
             if let Some(committed_events) = events {
+                // Coalesce contiguous ready commits into a single wake when another
+                // settled slot is already waiting right behind `current`.
+                let notify_now = if !guard.ready.contains_key(&guard.next_publish_seq)
+                    && self.published_tx.receiver_count() > 0
+                {
+                    pending_notify_seq.take()
+                } else {
+                    None
+                };
                 drop(guard);
+                if let Some(notify_seq) = notify_now {
+                    self.notify_published_seq(notify_seq);
+                }
                 let delivered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     self.publisher.publish_ordered(&committed_events);
                 }));
@@ -257,6 +307,13 @@ impl PublishSequencer {
                 }
                 if let Err(panic) = delivered {
                     guard.draining = false;
+                    let notify = pending_notify_seq
+                        .take()
+                        .filter(|_| self.published_tx.receiver_count() > 0);
+                    drop(guard);
+                    if let Some(notify_seq) = notify {
+                        self.notify_published_seq(notify_seq);
+                    }
                     std::panic::resume_unwind(panic);
                 }
             }
@@ -407,5 +464,109 @@ mod tests {
 
         assert_eq!(seq.published_seq(), 3);
         assert_eq!(*publisher.0.lock().unwrap(), vec![1, 3]);
+    }
+
+    #[test]
+    fn published_seq_watch_coalesces_contiguous_commits_behind_a_hole() {
+        let publisher = Arc::new(VecPublisher(Mutex::new(Vec::new())));
+        let seq = Arc::new(PublishSequencer::new(0, publisher.clone()));
+        let mut rx = seq.subscribe_published_seq();
+        assert_eq!(*rx.borrow(), 0);
+        assert!(!rx.has_changed().unwrap());
+
+        let t1 = seq.reserve();
+        let t2 = seq.reserve();
+        let t3 = seq.reserve();
+        let t4 = seq.reserve();
+
+        // Commits behind an unresolved hole must not advance or notify.
+        t4.commit(vec![dummy_event(4)]);
+        t3.commit(vec![dummy_event(3)]);
+        t2.commit(vec![dummy_event(2)]);
+        assert_eq!(seq.published_seq(), 0);
+        assert!(!rx.has_changed().unwrap());
+
+        // Dropping the hole releases 2..=4 in one coalesced notification.
+        drop(t1);
+        assert_eq!(seq.published_seq(), 4);
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), 4);
+        assert!(!rx.has_changed().unwrap());
+    }
+
+    #[test]
+    fn abort_only_settlement_does_not_spuriously_notify_watch() {
+        let publisher = Arc::new(VecPublisher(Mutex::new(Vec::new())));
+        let seq = Arc::new(PublishSequencer::new(0, publisher));
+        let mut rx = seq.subscribe_published_seq();
+
+        let aborted = seq.reserve();
+        drop(aborted);
+        assert_eq!(seq.published_seq(), 1);
+        assert!(!rx.has_changed().unwrap());
+
+        let committed = seq.reserve();
+        committed.commit(vec![dummy_event(2)]);
+        assert_eq!(seq.published_seq(), 2);
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), 2);
+    }
+
+    #[test]
+    fn panic_in_signal_publisher_still_notifies_visible_commit_and_recovers_drain() {
+        struct PanicOnFirst(Mutex<Vec<u64>>);
+        impl SignalPublisher for PanicOnFirst {
+            fn publish_ordered(&self, events: &[SignalEvent]) {
+                let seq = events[0].seq;
+                if seq == 1 {
+                    panic!("simulated signal publisher panic");
+                }
+                self.0.lock().unwrap().push(seq);
+            }
+        }
+
+        let publisher = Arc::new(PanicOnFirst(Mutex::new(Vec::new())));
+        let seq = Arc::new(PublishSequencer::new(0, publisher.clone()));
+        let mut rx = seq.subscribe_published_seq();
+
+        let t1 = seq.reserve();
+        let t2 = seq.reserve();
+        t2.commit(vec![dummy_event(2)]);
+
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t1.commit(vec![dummy_event(1)]);
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(seq.published_seq(), 1);
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), 1);
+
+        // Next settlement must recover the drain lock and publish both 2 and 3.
+        let t3 = seq.reserve();
+        t3.commit(vec![dummy_event(3)]);
+        assert_eq!(seq.published_seq(), 3);
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), 3);
+        assert_eq!(*publisher.0.lock().unwrap(), vec![2, 3]);
+    }
+
+    #[test]
+    fn late_subscriber_syncs_baseline_and_receives_next_commit() {
+        let publisher = Arc::new(VecPublisher(Mutex::new(Vec::new())));
+        let seq = Arc::new(PublishSequencer::new(0, publisher));
+
+        let t1 = seq.reserve();
+        t1.commit(vec![dummy_event(1)]);
+        let t2 = seq.reserve();
+        t2.commit(vec![dummy_event(2)]);
+
+        let mut rx = seq.subscribe_published_seq();
+        assert_eq!(*rx.borrow(), 2);
+        assert!(!rx.has_changed().unwrap());
+
+        let t3 = seq.reserve();
+        t3.commit(vec![dummy_event(3)]);
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), 3);
     }
 }

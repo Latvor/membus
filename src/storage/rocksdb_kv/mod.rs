@@ -155,6 +155,10 @@ impl StorageEngine for RocksDbStorage {
         self.sequencer.published_seq()
     }
 
+    fn subscribe_published_seq(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.sequencer.subscribe_published_seq())
+    }
+
     fn commit_timestamp(&self, seq: u64) -> Option<u64> {
         // A concurrent earlier ticket may still be settling. The point lookup sees our
         // committed record even when a published-range scan cannot reach it yet.

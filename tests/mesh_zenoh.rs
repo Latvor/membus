@@ -1007,18 +1007,8 @@ async fn catchup_batch_byte_budget_and_outbound_ack_first_no_spurious_epoch_mism
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // 1. Byte-budgeted multi-round catchup from Node A under strict 4096-byte payload cap.
-    let stats_b = node_b.catchup_from_peer("node-a", Some(0)).await.unwrap();
-    assert_eq!(stats_b.deltas_applied, 6);
-    for i in 0..6u8 {
-        let rec = storage_b
-            .get("bud", format!("k{i}").as_bytes())
-            .unwrap()
-            .unwrap();
-        assert_eq!(rec.value, vec![b'A' + i; 1200]);
-    }
-
-    // Also test oversized since_origin_seq clamping in `record_peer_outbound_ack` on Node A.
+    // 1. Test oversized since_origin_seq clamping in `record_peer_outbound_ack` on Node A
+    //    before Node B has emitted any inbound Pub/Sub envelopes (sentinel `remote_epoch == 0`).
     let _ = node_b.catchup_from_peer("node-a", Some(999_999)).await.unwrap();
     let wm_on_a_before = node_a
         .peer_watermark("node-b")
@@ -1042,6 +1032,17 @@ async fn catchup_batch_byte_budget_and_outbound_ack_first_no_spurious_epoch_mism
     let wm_on_a_after = node_a.peer_watermark("node-b").unwrap().unwrap();
     assert_eq!(wm_on_a_after.remote_epoch, storage_b.epoch());
     assert!(wm_on_a_after.last_origin_seq >= 1);
+
+    // 3. Byte-budgeted multi-round catchup from Node A under strict 4096-byte payload cap.
+    let stats_b = node_b.catchup_from_peer("node-a", Some(0)).await.unwrap();
+    assert_eq!(stats_b.deltas_applied, 6);
+    for i in 0..6u8 {
+        let rec = storage_b
+            .get("bud", format!("k{i}").as_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.value, vec![b'A' + i; 1200]);
+    }
 
     node_a.shutdown().await.unwrap();
     node_b.shutdown().await.unwrap();
