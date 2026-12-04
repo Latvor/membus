@@ -183,9 +183,10 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
     }
 
     let pre_commit_ts_ms = now_unix_ms();
+    let first_possible_seq = topo.last_shadowed_seq.saturating_add(1);
 
     let primary_client = state.runtime.client_for(primary_slot);
-    let upstream_resp = match primary_client
+    let upstream_resp = primary_client
         .forward_client_raw(
             method,
             &path_and_query,
@@ -193,8 +194,24 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
             body.clone(),
             state.runtime.primary_timeout(),
         )
-        .await
+        .await;
+
+    // A missing response or server error can follow a commit. Use the watermark from
+    // before forwarding, since faster writes could already have advanced it.
+    if topo.shadow_enabled && !matches!(&upstream_resp, Ok(resp) if !resp.status.is_server_error())
     {
+        let stored = extract_blobs(route_kind, &path, &body);
+        if let Some(ns) = &stored.namespace {
+            state.runtime.record_touched_namespace(ns);
+        }
+        state.runtime.mark_primary_write_unmirrored(
+            primary_slot,
+            first_possible_seq,
+            stored.complete || stored.uncertain || !stored.blobs.is_empty(),
+        );
+    }
+
+    let upstream_resp = match upstream_resp {
         Ok(resp) => resp,
         Err(err) => {
             return proxy_error(
@@ -205,7 +222,7 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
         }
     };
 
-    // Only mirror to Shadow upon authoritative Primary 2xx commit (and NEVER on idempotent replay).
+    // Only tee authoritative Primary commits. Idempotent replays use log catch-up.
     let shadow_sync = if upstream_resp.status.is_success() {
         handle_primary_write_shadow(
             &state.runtime,
@@ -217,6 +234,7 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
                 resp_headers: &upstream_resp.headers,
                 resp_body: &upstream_resp.body,
                 fallback_ts_ms: pre_commit_ts_ms,
+                first_possible_seq,
             },
         )
     } else {
@@ -303,6 +321,7 @@ struct PrimaryWriteContext<'a> {
     resp_headers: &'a HeaderMap,
     resp_body: &'a [u8],
     fallback_ts_ms: u64,
+    first_possible_seq: u64,
 }
 
 fn handle_primary_write_shadow(
@@ -313,15 +332,7 @@ fn handle_primary_write_shadow(
         return Some(ShadowEnqueueStatus::Disabled);
     }
 
-    // Never enqueue shadow replication on idempotent replays (prevents LWW resurrection).
-    if is_idempotent_replay(ctx.resp_headers) {
-        return Some(if runtime.is_parity_dirty() {
-            ShadowEnqueueStatus::Deferred
-        } else {
-            ShadowEnqueueStatus::Queued
-        });
-    }
-
+    let replayed = is_idempotent_replay(ctx.resp_headers);
     // Only the primary evaluates a compare or counter guard. The shadow gets the
     // exact bytes, version and clock stamp from the successful exchange.
     let (delta_body, delta_kind, origin_seq) = if ctx.route_kind == RouteKind::KvAtomic {
@@ -339,7 +350,8 @@ fn handle_primary_write_shadow(
                 value_b64: Some(_),
             }) if seq > 0 => (ctx.resp_body, RouteKind::KvPut, seq),
             _ => {
-                runtime.mark_parity_dirty();
+                let rewind_seq = if replayed { 1 } else { ctx.first_possible_seq };
+                runtime.mark_primary_write_unmirrored(ctx.primary_slot, rewind_seq, false);
                 return Some(ShadowEnqueueStatus::Deferred);
             }
         }
@@ -350,6 +362,14 @@ fn handle_primary_write_shadow(
             parse_commit_seq(ctx.resp_body),
         )
     };
+
+    if replayed {
+        // A retry may be the first response the router saw. Recover from the original log
+        // entry, including its stamp, so reconstructing an old receipt cannot resurrect data.
+        runtime.mark_primary_write_unmirrored(ctx.primary_slot, origin_seq.max(1), false);
+        return Some(ShadowEnqueueStatus::Deferred);
+    }
+
     let commit_ts_ms = parse_commit_ts_ms(ctx.resp_headers).unwrap_or(ctx.fallback_ts_ms);
 
     // CAS blobs the request stored. They are not in `CF_LOG`, so they are copied by digest.
@@ -375,7 +395,12 @@ fn handle_primary_write_shadow(
             // Any 2xx mutating request we cannot mirror (e.g., catalog/lease/search/anchor
             // OtherWrite, or parse mismatch) MUST invalidate parity rather than drifting
             // silently. `CF_LOG` catch-up restores its records; its blobs still go out below.
-            runtime.mark_parity_dirty();
+            let rewind_seq = if origin_seq > 0 {
+                origin_seq
+            } else {
+                ctx.first_possible_seq
+            };
+            runtime.mark_primary_write_unmirrored(ctx.primary_slot, rewind_seq, false);
             if !stored.blobs.is_empty() {
                 let _ = runtime.enqueue_shadow(blob_item(ctx, stored.blobs));
             }

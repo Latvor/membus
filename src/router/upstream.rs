@@ -496,15 +496,10 @@ impl UpstreamClient {
         body: Bytes,
         attach_control_auth: bool,
     ) -> Result<UpstreamResponse, MembusError> {
-        // A request that already reached a peer which then dropped a reused keep-alive socket is
-        // replayed only when replay cannot double-apply: methods that are idempotent by
-        // definition, requests carrying an idempotency key, and LWW replication deltas. A request
-        // that was never written (`is_canceled` / `is_closed`) is always safe to replay.
-        let replay_safe = matches!(
-            method,
-            Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS
-        ) || headers.contains_key("x-membus-idempotency-key")
-            || path_and_query == "/v2/replication/apply";
+        let path = path_and_query
+            .split_once('?')
+            .map_or(path_and_query, |(path, _)| path);
+        let replay_safe = route_allows_replay(&method, path, &headers);
 
         let mut allow_pooled = true;
         const MAX_IDLE_READY_PROBES: usize = 3;
@@ -539,18 +534,18 @@ impl UpstreamClient {
                 attach_control_auth,
             )?;
 
-            let resp = match sender.send_request(req).await {
+            let resp = match sender.try_send_request(req).await {
                 Ok(resp) => resp,
                 Err(err) => {
-                    let never_sent = err.is_canceled() || err.is_closed();
-                    if reused && (never_sent || replay_safe) {
-                        // Stale keep-alive socket: retry exactly once on a fresh connection.
+                    // Hyper returns the request only if serialization never started.
+                    if reused && (err.message().is_some() || replay_safe) {
                         allow_pooled = false;
                         continue;
                     }
                     return Err(MembusError::Io(format!(
-                        "upstream {} request failed: {err}",
-                        self.slot
+                        "upstream {} request failed: {}",
+                        self.slot,
+                        err.error()
                     )));
                 }
             };
@@ -805,6 +800,26 @@ impl UpstreamClient {
     }
 }
 
+fn route_allows_replay(method: &Method, path: &str, headers: &HeaderMap) -> bool {
+    match *method {
+        Method::GET | Method::HEAD | Method::OPTIONS => true,
+        Method::POST if path == "/v2/replication/apply" => true,
+        Method::PUT
+            if path.starts_with("/v2/blobs/") || path.starts_with("/v2/replication/blobs/") =>
+        {
+            true
+        }
+        Method::PUT | Method::DELETE | Method::POST => {
+            // PUT and DELETE of KV records can also allocate new versions or evaluate guards.
+            // Only the KV, transaction and graph-chain handlers deduplicate by this key.
+            (path.starts_with("/v2/kv/")
+                || (*method == Method::POST && matches!(path, "/v2/tx" | "/v2/graph/chain")))
+                && headers.contains_key("x-membus-idempotency-key")
+        }
+        _ => false,
+    }
+}
+
 /// One page of a slot's CAS inventory, as returned by `GET /v2/blobs/{ns}`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct CasBlobPage {
@@ -876,6 +891,42 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn write_replay_requires_a_route_that_honors_the_key() {
+        let mut headers = HeaderMap::new();
+        assert!(!route_allows_replay(
+            &Method::PUT,
+            "/v2/kv/ns/key",
+            &headers
+        ));
+        headers.insert(
+            "x-membus-idempotency-key",
+            HeaderValue::from_static("test-key"),
+        );
+        for (method, path) in [
+            (Method::PUT, "/v2/kv/ns/key"),
+            (Method::DELETE, "/v2/kv/ns/key"),
+            (Method::POST, "/v2/kv/ns/key"),
+            (Method::POST, "/v2/tx"),
+            (Method::POST, "/v2/graph/chain"),
+        ] {
+            assert!(
+                route_allows_replay(&method, path, &headers),
+                "{method} {path}"
+            );
+        }
+        assert!(!route_allows_replay(
+            &Method::POST,
+            "/v2/leases/acquire",
+            &headers
+        ));
+        assert!(!route_allows_replay(
+            &Method::DELETE,
+            "/v2/unknown",
+            &headers
+        ));
+    }
 
     /// Minimal HTTP/1.1 peer that counts accepted TCP connections.
     async fn spawn_peer(

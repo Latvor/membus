@@ -201,11 +201,16 @@ pub(crate) struct RouteTopologyState {
     /// Conservative lowest sequence that was dropped or failed shadow delivery;
     /// catch-up always starts at or before `min_failed_seq - 1`.
     pub min_failed_seq: Option<u64>,
+    dirty_generation: u64,
     pub touched_namespaces: BTreeSet<String>,
     pub last_verified_parity: Option<VerifiedParityRecord>,
 }
 
 impl RouteTopologyState {
+    fn rewind_from(&mut self, seq: u64) {
+        self.min_failed_seq = Some(self.min_failed_seq.map_or(seq, |prev| prev.min(seq)));
+    }
+
     pub(crate) fn catchup_start_seq(&self) -> u64 {
         match self.min_failed_seq {
             Some(failed_seq) => self
@@ -256,7 +261,6 @@ pub struct RouterRuntime {
     /// failed, was dropped, or was cleared from the queue). Cleared only by a verified
     /// inventory comparison or a verified swap.
     cas_dirty: AtomicBool,
-    dirty_generation: AtomicU64,
     shadow_lag_ops: AtomicU64,
     shadow_applied_total: AtomicU64,
     shadow_dropped_total: AtomicU64,
@@ -293,6 +297,7 @@ impl RouterRuntime {
                 shadow_role_epoch: 0,
                 last_shadowed_seq: 0,
                 min_failed_seq: None,
+                dirty_generation: 0,
                 touched_namespaces: BTreeSet::new(),
                 last_verified_parity: None,
             }),
@@ -301,7 +306,6 @@ impl RouterRuntime {
             drain_notify: Notify::new(),
             parity_dirty: AtomicBool::new(false),
             cas_dirty: AtomicBool::new(false),
-            dirty_generation: AtomicU64::new(0),
             shadow_lag_ops: AtomicU64::new(0),
             shadow_applied_total: AtomicU64::new(0),
             shadow_dropped_total: AtomicU64::new(0),
@@ -386,8 +390,25 @@ impl RouterRuntime {
     /// Mark parity dirty and advance `dirty_generation` so any concurrent catch-up cannot
     /// race and clear `parity_dirty` after a newer unmirrored write or drop occurred.
     pub fn mark_parity_dirty(&self) {
-        self.dirty_generation.fetch_add(1, Ordering::AcqRel);
+        self.mark_parity_dirty_locked(&mut self.topology.write());
+    }
+
+    fn mark_parity_dirty_locked(&self, topo: &mut RouteTopologyState) {
+        topo.dirty_generation = topo.dirty_generation.wrapping_add(1);
         self.parity_dirty.store(true, Ordering::Release);
+        self.queue_notify.notify_one();
+    }
+
+    /// Remember the earliest possible missing Primary commit for log catch-up.
+    pub(crate) fn mark_primary_write_unmirrored(&self, primary: SlotId, seq: u64, cas: bool) {
+        let mut topo = self.topology.write();
+        if topo.shadow_enabled && topo.primary_slot == primary {
+            topo.rewind_from(seq);
+            if cas {
+                self.cas_dirty.store(true, Ordering::Release);
+            }
+            self.mark_parity_dirty_locked(&mut topo);
+        }
     }
 
     pub fn is_cas_dirty(&self) -> bool {
@@ -396,8 +417,9 @@ impl RouterRuntime {
 
     /// Record that a Primary CAS blob may be missing on the Shadow, and mark parity dirty.
     pub fn mark_cas_dirty(&self) {
+        let mut topo = self.topology.write();
         self.cas_dirty.store(true, Ordering::Release);
-        self.mark_parity_dirty();
+        self.mark_parity_dirty_locked(&mut topo);
     }
 
     pub fn record_touched_namespace(&self, ns: &str) {
@@ -610,17 +632,11 @@ impl RouterRuntime {
         }
         self.shadow_dropped_total.fetch_add(1, Ordering::AcqRel);
         self.shadow_lag_ops.fetch_add(1, Ordering::AcqRel);
-        self.mark_parity_dirty();
-
-        if origin_seq > 0 {
-            let mut topo = self.topology.write();
-            if topo.primary_slot == origin_slot {
-                topo.min_failed_seq = Some(match topo.min_failed_seq {
-                    Some(prev) => prev.min(origin_seq),
-                    None => origin_seq,
-                });
-            }
+        let mut topo = self.topology.write();
+        if origin_seq > 0 && topo.primary_slot == origin_slot {
+            topo.rewind_from(origin_seq);
         }
+        self.mark_parity_dirty_locked(&mut topo);
     }
 
     /// Wait up to `timeout` for queued and in-flight shadow items to drain to zero.
@@ -641,9 +657,16 @@ impl RouterRuntime {
 
     /// Drop queued deltas, which catch-up replays from `CF_LOG`. Blob copies stay queued:
     /// blobs are not logged, so nothing else would deliver them.
-    fn clear_queued_items(&self) {
+    fn clear_queued_items(&self) -> RouteTopologyState {
         let mut q = self.queue.lock();
+        let mut topo = self.topology.write();
+        let mut min_dropped_seq = None::<u64>;
         q.items.retain_mut(|item| {
+            if !item.deltas.is_empty() && item.origin_slot == topo.primary_slot {
+                // Sequence zero means the delta had no usable commit receipt.
+                let seq = item.origin_seq.max(1);
+                min_dropped_seq = Some(min_dropped_seq.map_or(seq, |prev| prev.min(seq)));
+            }
             item.deltas.clear();
             // The deltas that carried this sequence are gone; a failed blob copy marks
             // `cas_dirty` instead of rewinding catch-up.
@@ -652,9 +675,14 @@ impl RouterRuntime {
             !item.blobs.is_empty()
         });
         q.queued_bytes = q.items.iter().map(|item| item.approx_bytes).sum();
+        if let Some(seq) = min_dropped_seq {
+            topo.rewind_from(seq);
+            self.mark_parity_dirty_locked(&mut topo);
+        }
         if q.depth() == 0 {
             self.drain_notify.notify_waiters();
         }
+        topo.clone()
     }
 
     /// Discover all namespaces requiring parity verification across explicit arguments,
@@ -875,8 +903,7 @@ impl RouterRuntime {
         mode: ParityDigestMode,
         from_seq: Option<u64>,
     ) -> Result<CatchupReport, MembusError> {
-        let topo = self.topology_snapshot();
-        let primary_slot = topo.primary_slot;
+        let primary_slot = self.primary_slot();
         let shadow_slot = primary_slot.other();
         let primary = self.client_for(primary_slot);
         let shadow = self.client_for(shadow_slot);
@@ -886,16 +913,16 @@ impl RouterRuntime {
         let shadow_health = shadow.health(timeout).await?;
         self.update_role_epochs(primary_health.role_epoch, shadow_health.role_epoch);
 
-        // Snapshot dirty_generation BEFORE draining/replaying so any concurrent drop or
-        // unmirrored write during catch-up prevents clearing parity_dirty.
-        let gen_before = self.dirty_generation.load(Ordering::Acquire);
-
-        self.clear_queued_items();
+        // Capture the rewind and generation after recording the cleared deltas. Any failure
+        // during the drain or replay then prevents this catch-up from declaring parity clean.
+        let topo = self.clear_queued_items();
         let _ = self
             .wait_shadow_queue_drain(Duration::from_millis(self.shadow_cfg.timeout_ms))
             .await;
 
-        let start_seq = from_seq.unwrap_or_else(|| topo.catchup_start_seq());
+        let start_seq = from_seq
+            .filter(|seq| topo.min_failed_seq.is_none_or(|failed| *seq < failed))
+            .unwrap_or_else(|| topo.catchup_start_seq());
         let (
             replayed_entries,
             replayed_mutations,
@@ -916,12 +943,6 @@ impl RouterRuntime {
             let mut t = self.topology.write();
             if t.primary_slot == primary_slot && cursor > t.last_shadowed_seq {
                 t.last_shadowed_seq = cursor;
-            }
-            if t.primary_slot == primary_slot
-                && t.min_failed_seq
-                    .is_some_and(|failed| start_seq < failed && cursor >= failed)
-            {
-                t.min_failed_seq = None;
             }
             for ns in &touched_namespaces {
                 if t.touched_namespaces.len() < MAX_TOUCHED_NAMESPACES
@@ -963,15 +984,28 @@ impl RouterRuntime {
         let post_primary = primary.health(timeout).await?;
         let queue_empty = self.shadow_queue_depth() == 0;
         let caught_up = post_primary.latest_seq <= cursor && queue_empty;
-        let no_concurrent_dirty = self.dirty_generation.load(Ordering::Acquire) == gen_before;
-
-        if caught_up && parity_verified && cas_clean && no_concurrent_dirty {
+        let mut current = self.topology.write();
+        let no_concurrent_dirty = current.dirty_generation == topo.dirty_generation;
+        // After a lost response a Primary write can still be running. Hold the rewind until
+        // the Primary has settled so that a late commit can be included on the next pass.
+        let primary_settled = current.min_failed_seq.is_none() || post_primary.in_flight_ops == 0;
+        if caught_up && parity_verified && cas_clean && no_concurrent_dirty && primary_settled {
+            current.min_failed_seq = None;
             self.shadow_lag_ops.store(0, Ordering::Release);
             self.cas_dirty.store(false, Ordering::Release);
             self.parity_dirty.store(false, Ordering::Release);
         } else {
+            if no_concurrent_dirty
+                && primary_settled
+                && current
+                    .min_failed_seq
+                    .is_some_and(|failed| start_seq < failed && cursor >= failed)
+            {
+                current.min_failed_seq = None;
+            }
             self.parity_dirty.store(true, Ordering::Release);
         }
+        drop(current);
 
         Ok(CatchupReport {
             caught_up,

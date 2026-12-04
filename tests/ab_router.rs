@@ -1,5 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::Command as StdCommand;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,15 +15,18 @@ use hyper::{HeaderMap, Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use membus::router::{
     parse_router_args, validate_router_bind_security, validate_router_config, AbRouterServer,
-    RouterCliCommand, RouterConfig, RouterHandle, ShadowQueueConfig, SlotEndpointConfig, SlotId,
+    RouterCliCommand, RouterConfig, RouterHandle, RouterRuntime, ShadowQueueConfig,
+    SlotEndpointConfig, SlotId, UpstreamClient,
 };
 use membus::{
-    AclGrant, AuthConfig, Endpoint, MembusServer, Permission, Principal, RocksDbStorage,
-    ServerConfig, ServerHandle, SignalBroker, SignalConfig, SignalPublisher, SignalRing, SlotRole,
-    StorageConfig, StorageEngine, TokenBinding,
+    AclGrant, AuthConfig, Endpoint, MembusServer, ParityDigestMode, Permission, Principal,
+    RocksDbStorage, ServerConfig, ServerHandle, SignalBroker, SignalConfig, SignalPublisher,
+    SignalRing, SlotRole, StorageConfig, StorageEngine, TokenBinding,
 };
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Notify};
+use tower::ServiceExt;
 
 struct EphemeralSlot {
     _dir: TempDir,
@@ -670,12 +674,277 @@ async fn forward_slot_request(addr: SocketAddr, req: AxumRequest) -> AxumRespons
         .await
         .unwrap();
     let st = resp.status();
+    let headers = resp.headers().clone();
     let resp_bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    AxumResponse::builder()
+    let mut reply = AxumResponse::builder()
         .status(st)
         .header(CONTENT_TYPE, "application/json")
         .body(axum::body::Body::from(resp_bytes))
+        .unwrap();
+    for name in ["x-membus-commit-ts-ms", "x-membus-idempotent-replay"] {
+        if let Some(value) = headers.get(name) {
+            reply.headers_mut().insert(name, value.clone());
+        }
+    }
+    reply
+}
+
+#[derive(Default)]
+struct RequestGate {
+    entered: Notify,
+    release: Notify,
+}
+
+impl RequestGate {
+    async fn pause(&self) {
+        self.entered.notify_one();
+        self.release.notified().await;
+    }
+
+    async fn wait_until_entered(&self) {
+        tokio::time::timeout(Duration::from_secs(5), self.entered.notified())
+            .await
+            .expect("request reached the gate");
+    }
+}
+
+const PARITY_TEST_BODY_LIMIT: usize = 64 * 1024;
+
+async fn parity_test_runtime(primary: SocketAddr, shadow: SocketAddr) -> Arc<RouterRuntime> {
+    let cfg = RouterConfig {
+        max_body_bytes: PARITY_TEST_BODY_LIMIT,
+        shadow: ShadowQueueConfig {
+            catchup_interval_ms: 60_000,
+            ..ShadowQueueConfig::default()
+        },
+        ..RouterConfig::default()
+    };
+    let upstream = |slot, addr| {
+        let mut endpoint = SlotEndpointConfig::new(format!("http://{addr}"));
+        endpoint.inline_token = Some("tok-router-admin".to_owned());
+        Arc::new(UpstreamClient::new(slot, &endpoint, cfg.max_body_bytes).unwrap())
+    };
+    let runtime = Arc::new(
+        RouterRuntime::new(
+            upstream(SlotId::SlotA, primary),
+            upstream(SlotId::SlotB, shadow),
+            &cfg,
+            None,
+        )
+        .unwrap(),
+    );
+    runtime.reconcile_startup_slots(false).await.unwrap();
+    runtime
+}
+
+async fn parity_test_put(runtime: Arc<RouterRuntime>, key: &str) -> AxumResponse {
+    let req = AxumRequest::builder()
+        .method(Method::PUT)
+        .uri(format!("/v2/kv/orders/{key}"))
+        .header(AUTHORIZATION, "Bearer tok-client")
+        .header(CONTENT_TYPE, "application/json")
+        .header("x-membus-idempotency-key", key)
+        .body(axum::body::Body::from(
+            r#"{"value_utf8":"committed","ack":"Flush"}"#,
+        ))
+        .unwrap();
+    membus::router::proxy::build_data_router(runtime, PARITY_TEST_BODY_LIMIT)
+        .oneshot(req)
+        .await
         .unwrap()
+}
+
+async fn mirror_later_write(runtime: &Arc<RouterRuntime>, slot: &EphemeralSlot) -> u64 {
+    assert_eq!(
+        parity_test_put(Arc::clone(runtime), "later").await.status(),
+        StatusCode::OK
+    );
+    let seq = slot
+        .storage
+        .get("orders", b"later")
+        .unwrap()
+        .unwrap()
+        .meta
+        .version;
+    assert!(
+        runtime
+            .wait_shadow_queue_drain(Duration::from_secs(5))
+            .await
+    );
+    assert_eq!(runtime.metrics_snapshot().last_shadowed_seq, seq);
+    seq
+}
+
+#[tokio::test]
+async fn lost_primary_response_and_idempotent_retry_rewind_shadow_catchup() {
+    let primary = EphemeralSlot::start("slot-a", SlotRole::Active, test_slot_auth()).await;
+    let shadow = EphemeralSlot::start("slot-b", SlotRole::Shadow, test_slot_auth()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let primary_addr = primary.http_addr;
+    let response_gate = Arc::new(RequestGate::default());
+    let first = Arc::new(AtomicBool::new(true));
+    let proxy = AxumRouter::new().fallback({
+        let gate = Arc::clone(&response_gate);
+        move |req: AxumRequest| {
+            let gate = Arc::clone(&gate);
+            let lose_response =
+                req.uri().path() == "/v2/kv/orders/lost" && first.swap(false, Ordering::AcqRel);
+            async move {
+                let response = forward_slot_request(primary_addr, req).await;
+                if lose_response {
+                    assert_eq!(response.status(), StatusCode::OK);
+                    gate.pause().await;
+                    return vec![b'x'; PARITY_TEST_BODY_LIMIT + 1].into_response();
+                }
+                response
+            }
+        }
+    });
+    let proxy_task = tokio::spawn(async move { axum::serve(listener, proxy).await.unwrap() });
+    let runtime = parity_test_runtime(addr, shadow.http_addr).await;
+    let (shutdown, rx) = watch::channel(false);
+    let worker = membus::router::shadow_queue::spawn_shadow_worker(Arc::clone(&runtime), rx);
+
+    let lost = tokio::spawn(parity_test_put(Arc::clone(&runtime), "lost"));
+    response_gate.wait_until_entered().await;
+    let seq = primary
+        .storage
+        .get("orders", b"lost")
+        .unwrap()
+        .unwrap()
+        .meta
+        .version;
+    assert!(mirror_later_write(&runtime, &primary).await > seq);
+    response_gate.release.notify_one();
+    assert_eq!(lost.await.unwrap().status(), StatusCode::BAD_GATEWAY);
+    assert!(runtime.is_parity_dirty());
+    assert!(shadow.storage.get("orders", b"lost").unwrap().is_none());
+
+    let report = runtime
+        .run_catchup(&["orders".to_owned()], ParityDigestMode::Full, None)
+        .await
+        .unwrap();
+    assert!(report.parity_verified && !report.parity_dirty, "{report:?}");
+    assert_eq!(
+        shadow
+            .storage
+            .get("orders", b"lost")
+            .unwrap()
+            .unwrap()
+            .value,
+        b"committed"
+    );
+
+    let retry = parity_test_put(Arc::clone(&runtime), "lost").await;
+    assert_eq!(retry.status(), StatusCode::OK);
+    assert_eq!(retry.headers()["x-membus-idempotent-replay"], "true");
+    assert_eq!(retry.headers()["x-route-shadow-sync"], "deferred");
+    assert!(runtime.is_parity_dirty());
+    let report = runtime
+        .run_catchup(&["orders".to_owned()], ParityDigestMode::Full, None)
+        .await
+        .unwrap();
+    assert!(
+        report.replayed_entries >= 2 && report.parity_verified && !report.parity_dirty,
+        "{report:?}"
+    );
+
+    shutdown.send(true).unwrap();
+    worker.await.unwrap();
+    proxy_task.abort();
+    primary.shutdown().await;
+    shadow.shutdown().await;
+}
+
+#[tokio::test]
+async fn catchup_rewinds_for_delayed_write_queued_during_health_probe() {
+    let primary = EphemeralSlot::start("slot-a", SlotRole::Active, test_slot_auth()).await;
+    let shadow = EphemeralSlot::start("slot-b", SlotRole::Shadow, test_slot_auth()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let primary_addr = primary.http_addr;
+    let health_armed = Arc::new(AtomicBool::new(false));
+    let health_gate = Arc::new(RequestGate::default());
+    let write_gate = Arc::new(RequestGate::default());
+    let proxy = AxumRouter::new().fallback({
+        let armed = Arc::clone(&health_armed);
+        let health = Arc::clone(&health_gate);
+        let write = Arc::clone(&write_gate);
+        move |req: AxumRequest| {
+            let health = Arc::clone(&health);
+            let write = Arc::clone(&write);
+            let block_health =
+                req.uri().path() == "/v2/health" && armed.swap(false, Ordering::AcqRel);
+            let block_write = req.uri().path() == "/v2/kv/orders/delayed";
+            async move {
+                let response = forward_slot_request(primary_addr, req).await;
+                if block_health {
+                    health.pause().await;
+                }
+                if block_write {
+                    assert_eq!(response.status(), StatusCode::OK);
+                    write.pause().await;
+                }
+                response
+            }
+        }
+    });
+    let proxy_task = tokio::spawn(async move { axum::serve(listener, proxy).await.unwrap() });
+    let runtime = parity_test_runtime(addr, shadow.http_addr).await;
+    let (shutdown, rx) = watch::channel(false);
+    let worker = membus::router::shadow_queue::spawn_shadow_worker(Arc::clone(&runtime), rx);
+
+    let delayed = tokio::spawn(parity_test_put(Arc::clone(&runtime), "delayed"));
+    write_gate.wait_until_entered().await;
+    let seq = primary
+        .storage
+        .get("orders", b"delayed")
+        .unwrap()
+        .unwrap()
+        .meta
+        .version;
+    assert!(mirror_later_write(&runtime, &primary).await > seq);
+    shutdown.send(true).unwrap();
+    worker.await.unwrap();
+    runtime.mark_parity_dirty();
+
+    health_armed.store(true, Ordering::Release);
+    let catchup = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        async move {
+            runtime
+                .run_catchup(&["orders".to_owned()], ParityDigestMode::Full, None)
+                .await
+                .unwrap()
+        }
+    });
+    health_gate.wait_until_entered().await;
+    write_gate.release.notify_one();
+    assert_eq!(delayed.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(runtime.shadow_queue_depth(), 1);
+    assert!(shadow.storage.get("orders", b"delayed").unwrap().is_none());
+    health_gate.release.notify_one();
+
+    let report = catchup.await.unwrap();
+    assert!(
+        report.caught_up && report.parity_verified && !report.parity_dirty,
+        "{report:?}"
+    );
+    assert_eq!(runtime.shadow_queue_depth(), 0);
+    assert_eq!(
+        shadow
+            .storage
+            .get("orders", b"delayed")
+            .unwrap()
+            .unwrap()
+            .value,
+        b"committed"
+    );
+
+    proxy_task.abort();
+    primary.shutdown().await;
+    shadow.shutdown().await;
 }
 
 #[tokio::test]
