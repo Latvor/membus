@@ -2,6 +2,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+pub(crate) const STORAGE_OP_LIMIT: &str = "in-flight op limit";
+pub(crate) const STORAGE_BYTE_LIMIT: &str = "in-flight byte budget";
+
 use crate::types::MembusError;
 
 pub use crate::storage::admission_config::AdmissionConfig;
@@ -99,7 +102,7 @@ impl AdmissionGate {
                 return Err(MembusError::Busy {
                     retry_after_ms: self.inner.config.retry_after_ms,
                     reason: format!(
-                        "in-flight op limit reached ({}/{})",
+                        "{STORAGE_OP_LIMIT} reached ({}/{})",
                         ops, self.inner.config.max_in_flight_ops
                     ),
                 });
@@ -128,7 +131,7 @@ impl AdmissionGate {
                 return Err(MembusError::Busy {
                     retry_after_ms: self.inner.config.retry_after_ms,
                     reason: format!(
-                        "in-flight byte budget reached ({}+{bytes} > {})",
+                        "{STORAGE_BYTE_LIMIT} reached ({}+{bytes} > {})",
                         cur_bytes, self.inner.config.max_in_flight_bytes
                     ),
                 });

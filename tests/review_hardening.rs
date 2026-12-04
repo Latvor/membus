@@ -764,6 +764,10 @@ type StoragePause = (tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>);
 
 fn pause_storage_call(slot: &Mutex<Option<StoragePause>>) {
     let pause = slot.lock().unwrap().take();
+    wait_on_storage_pause(pause);
+}
+
+fn wait_on_storage_pause(pause: Option<StoragePause>) {
     if let Some((entered, resume)) = pause {
         entered.send(()).expect("storage test receiver alive");
         resume
@@ -778,7 +782,7 @@ struct SpyStorage {
     fail_wal_flush: bool,
     get_barrier: Option<Arc<Barrier>>,
     scan_pause: Mutex<Option<StoragePause>>,
-    write_pause: Mutex<Option<StoragePause>>,
+    write_pauses: Mutex<Vec<StoragePause>>,
 }
 
 impl StorageEngine for SpyStorage {
@@ -903,7 +907,8 @@ impl StorageEngine for SpyStorage {
         search_op: Option<&SearchLogOp>,
     ) -> Result<CommitResult, MembusError> {
         if ack == Ack::Flush {
-            pause_storage_call(&self.write_pause);
+            let pause = self.write_pauses.lock().unwrap().pop();
+            wait_on_storage_pause(pause);
         }
         self.inner
             .put_indexed(namespace, key, value, ack, expected, indexes, search_op)
@@ -943,6 +948,24 @@ impl StorageEngine for SpyStorage {
         ack: Ack,
     ) -> Result<CommitResult, MembusError> {
         self.inner.commit_indexed_tx(guards, mutations, ack)
+    }
+    fn commit_indexed_tx_idempotent_with_leases(
+        &self,
+        guards: &[VersionGuard],
+        lease_guards: &[membus::LeaseGuard],
+        mutations: &[IndexedMutation],
+        ack: Ack,
+        idempotency: Option<&membus::IdempotencyContext>,
+    ) -> Result<(CommitResult, bool), MembusError> {
+        let pause = self.write_pauses.lock().unwrap().pop();
+        wait_on_storage_pause(pause);
+        self.inner.commit_indexed_tx_idempotent_with_leases(
+            guards,
+            lease_guards,
+            mutations,
+            ack,
+            idempotency,
+        )
     }
     fn open_snapshot(&self) -> Result<OwnedSnapshot, MembusError> {
         self.inner.open_snapshot()
@@ -1191,7 +1214,7 @@ async fn resident_shutdown_propagates_flush_errors_and_completes_clean_shutdown(
             fail_wal_flush: false,
             get_barrier: None,
             scan_pause: Mutex::new(None),
-            write_pause: Mutex::new(None),
+            write_pauses: Mutex::default(),
         });
         let search = Arc::new(
             SearchEngine::open(
@@ -1236,7 +1259,7 @@ async fn resident_shutdown_propagates_flush_errors_and_completes_clean_shutdown(
             fail_wal_flush: true,
             get_barrier: None,
             scan_pause: Mutex::new(None),
-            write_pause: Mutex::new(None),
+            write_pauses: Mutex::default(),
         });
         let search = Arc::new(
             SearchEngine::open(
@@ -1297,7 +1320,7 @@ async fn router_parity_uses_one_snapshot_for_kv_and_catalogue() {
             fail_wal_flush: false,
             get_barrier: None,
             scan_pause: Mutex::new(None),
-            write_pause: Mutex::new(None),
+            write_pauses: Mutex::default(),
         });
         storage
             .put("orders", b"key", b"value", Ack::Flush, ExpectedVersion::Any)
@@ -1753,7 +1776,7 @@ async fn global_snapshot_stream_http_and_scan_admission_limits_enforce_caps() {
             fail_wal_flush: false,
             get_barrier: Some(Arc::clone(&barrier)),
             scan_pause: Mutex::new(None),
-            write_pause: Mutex::new(None),
+            write_pauses: Mutex::default(),
         });
         let signal_cfg = SignalConfig::default();
         let ring = Arc::new(SignalRing::new(signal_cfg));
@@ -1811,6 +1834,274 @@ async fn global_snapshot_stream_http_and_scan_admission_limits_enforce_caps() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_write_dispatch_refuses_without_mutation_and_drains_after_disconnect() {
+    use membus::{GraphEdgeEntry, MutationOp};
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    let dir = TempDir::new().unwrap();
+    let storage = Arc::new(
+        RocksDbStorage::open_observed(
+            dir.path(),
+            StorageConfig {
+                admission: membus::storage::AdmissionConfig {
+                    max_in_flight_bytes: 4 * 1024,
+                    retry_after_ms: 7,
+                    ..Default::default()
+                },
+                ..StorageConfig::default()
+            },
+            Arc::new(NoopPublisher),
+        )
+        .unwrap(),
+    );
+    let (first_entered, first_ready) = oneshot::channel();
+    let (second_entered, second_ready) = oneshot::channel();
+    let (release_first, first_barrier) = mpsc::channel();
+    let (release_second, second_barrier) = mpsc::channel();
+    let spy: Arc<dyn StorageEngine> = Arc::new(SpyStorage {
+        inner: Arc::clone(&storage),
+        wal_flush_called: Arc::new(AtomicBool::new(false)),
+        fail_wal_flush: false,
+        get_barrier: None,
+        scan_pause: Mutex::default(),
+        write_pauses: Mutex::new(vec![
+            (second_entered, second_barrier),
+            (first_entered, first_barrier),
+        ]),
+    });
+    let signals = SignalConfig::default();
+    let broker = Arc::new(SignalBroker::new(
+        Arc::clone(&spy),
+        Arc::new(SignalRing::new(signals)),
+        signals,
+    ));
+    let server = MembusServer::new(
+        spy,
+        broker,
+        ServerConfig {
+            max_http_write_workers: 2,
+            ..ServerConfig::default()
+        },
+    );
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected HTTP");
+    };
+    let initial_seq = storage.latest_seq();
+    let initial_admission = storage.admission_observation().unwrap();
+    let mutation = |key: &[u8]| IndexedMutation {
+        mutation: WriteMutation {
+            namespace: "dispatch".into(),
+            key: key.to_vec(),
+            op: MutationOp::Put {
+                value: b"value".to_vec(),
+            },
+        },
+        indexes: None,
+        search_op: None,
+    };
+    let body = json!({"ack": "Flush", "mutations": [mutation(b"once")]});
+    let raw_body = body.to_string();
+    let mut disconnected = TcpStream::connect(addr).await.unwrap();
+    disconnected
+        .write_all(
+            format!(
+                "POST /v2/tx HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+             X-Membus-Idempotency-Key: once\r\nContent-Length: {}\r\n\r\n{raw_body}",
+                raw_body.len(),
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), first_ready)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let peer = tokio::spawn(http1_call(
+        addr,
+        Method::POST,
+        "/v2/tx",
+        Some(body.clone()),
+        Some("once"),
+    ));
+    timeout(Duration::from_secs(5), second_ready)
+        .await
+        .unwrap()
+        .unwrap();
+    let assert_refused = |method, path, body| {
+        let storage = &storage;
+        async move {
+            let (status, headers, reply) = timeout(
+                Duration::from_millis(100),
+                http1_call(addr, method, path, Some(body), None),
+            )
+            .await
+            .expect("saturated write must be refused without waiting for a worker");
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(headers["retry-after"], "1");
+            assert_eq!(headers["x-membus-retry-after-ms"], "10");
+            let reply: Value = serde_json::from_slice(&reply).unwrap();
+            assert_eq!(reply["error"], "busy");
+            assert_eq!(
+                reply["detail"],
+                json!({"gate": "write_dispatch", "retry_after_ms": 10})
+            );
+            assert!(storage.get("dispatch", b"refused").unwrap().is_none());
+            assert_eq!(storage.latest_seq(), initial_seq);
+        }
+    };
+    assert_refused(
+        Method::POST,
+        "/v2/tx",
+        json!({"ack": "Flush", "mutations": [mutation(b"refused")]}),
+    )
+    .await;
+    drop(disconnected);
+    // Hold both workers beyond the queue deadline. The disconnected one still owns its slot.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_refused(
+        Method::PUT,
+        "/v2/kv/dispatch/refused",
+        json!({"ack": "Flush", "value_utf8": "forbidden"}),
+    )
+    .await;
+    assert_eq!(
+        http1_call_with_headers(addr, Method::GET, "/v2/health", None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        http1_call_with_headers(addr, Method::GET, "/v2/kv/dispatch/once", None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+
+    release_first.send(()).unwrap();
+    let original_seq = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(record) = storage.get("dispatch", b"once").unwrap() {
+                break record.meta.version;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the disconnected worker must finish its Flush commit");
+    release_second.send(()).unwrap();
+    let (status, headers, result) = timeout(Duration::from_secs(5), peer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-membus-idempotent-replay"], "true");
+    let result: Value = serde_json::from_slice(&result).unwrap();
+    assert_eq!(result["seq"], original_seq);
+    assert_eq!(original_seq, initial_seq + 1);
+    let gate = timeout(Duration::from_secs(5), async {
+        loop {
+            let cut = storage.admission_observation().unwrap();
+            if cut.in_flight_ops == 0 && cut.in_flight_bytes == 0 {
+                break cut;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("both workers must release their storage permits");
+    assert_eq!(gate.granted - initial_admission.granted, 2);
+    assert_eq!(gate.released - initial_admission.released, 2);
+    assert_eq!(gate.idempotent_replays - initial_admission.idempotent_replays, 1);
+    assert_eq!(storage.latest_seq(), original_seq);
+    assert_eq!(
+        storage
+            .scan_deltas_after(initial_seq, 4)
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    assert!(storage.get("dispatch", b"refused").unwrap().is_none());
+
+    let (status, headers, _) = http1_call(
+        addr,
+        Method::POST,
+        "/v2/tx",
+        Some(json!({"ack": "Flush", "mutations": [mutation(b"different")]})),
+        Some("once"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(!headers.contains_key("retry-after"));
+
+    let (status, headers, reply) = http1_call_with_headers(
+        addr,
+        Method::PUT,
+        "/v2/kv/dispatch/too-large",
+        Some(json!({"ack": "Flush", "value_utf8": "x".repeat(4096)})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["retry-after"], "1");
+    assert_eq!(headers["x-membus-retry-after-ms"], "7");
+    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(
+        reply["detail"],
+        json!({"gate": "storage_bytes", "retry_after_ms": 7})
+    );
+    assert_eq!(storage.latest_seq(), original_seq);
+
+    let mut mixed = mutation(b"mixed");
+    mixed.indexes = Some(IndexMutations {
+        ordered: vec![],
+        edges: vec![GraphEdgeEntry {
+            index_id: "edges".into(),
+            src_id: b"mixed".to_vec(),
+            rel_label: b"links".to_vec(),
+            dst_id: b"once".to_vec(),
+            meta: vec![],
+        }],
+    });
+    mixed.search_op = Some(SearchLogOp::Index(SearchDocument {
+        namespace: "dispatch".into(),
+        doc_id: "mixed".into(),
+        kind: "fixture".into(),
+        title: "dispatch".into(),
+        body: "follow up".into(),
+        tags: vec![],
+        visibility: SearchVisibility::Public,
+    }));
+    let (status, _, reply) = http1_call(
+        addr,
+        Method::POST,
+        "/v2/tx",
+        Some(json!({"ack": "Flush", "mutations": [mixed]})),
+        Some("follow-up"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply:?}");
+    let result: Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(result["seq"], original_seq + 1);
+    let delta = storage.scan_deltas_after(original_seq, 1).unwrap();
+    assert_eq!(delta.entries[0].mutations.len(), 1);
+    assert_eq!(result["search_sync"], "deferred");
+    let change = &delta.entries[0].mutations[0];
+    assert_eq!(change.key, b"mixed");
+    assert_eq!(change.indexes.as_ref().unwrap().edges[0].dst_id, b"once");
+    assert!(matches!(change.search_op, Some(SearchLogOp::Index(_))));
+    assert_eq!((storage.in_flight_ops(), storage.in_flight_bytes()), (0, 0));
+    handle.shutdown().await;
+}
+
 #[test]
 fn http_lease_renewal_stays_responsive_during_prefix_and_flush_saturation() {
     use serde_json::{json, Value};
@@ -1854,7 +2145,7 @@ fn http_lease_renewal_stays_responsive_during_prefix_and_flush_saturation() {
                 fail_wal_flush: false,
                 get_barrier: None,
                 scan_pause: Mutex::new(Some((scan_entered, scan_pause))),
-                write_pause: Mutex::new(Some((write_entered, write_pause))),
+                write_pauses: Mutex::new(vec![(write_entered, write_pause)]),
             });
             let signals = SignalConfig::default();
             let broker = Arc::new(SignalBroker::new(

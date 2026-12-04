@@ -11,7 +11,9 @@ use base64::Engine as _;
 use serde::Serialize;
 use tokio::sync::watch;
 
+use super::write_dispatch::{WRITE_LIMIT_REASON, WRITE_START_TIMEOUT_REASON};
 use crate::signals::{EachChangeSubscription, LiveCoalescedSubscription};
+use crate::storage::admission::{STORAGE_BYTE_LIMIT, STORAGE_OP_LIMIT};
 use crate::transport::ServerContext;
 use crate::types::{
     Ack, CommitResult, CoordinatedCommit, ExpectedVersion, MembusError, Principal,
@@ -27,6 +29,8 @@ pub(super) const HEADER_IDEMPOTENT_REPLAY: HeaderName =
 pub(super) const HEADER_COMMIT_TS_MS: HeaderName = HeaderName::from_static("x-membus-commit-ts-ms");
 pub(super) const HEADER_ROUTE_ORIGIN: HeaderName = HeaderName::from_static("x-membus-route-origin");
 pub(super) const HEADER_ECHO_LOOP: HeaderName = HeaderName::from_static("x-membus-echo-loop");
+const HEADER_RETRY_AFTER_MS: HeaderName = HeaderName::from_static("x-membus-retry-after-ms");
+const HTTP_REQUEST_LIMIT: &str = "global HTTP in-flight request limit";
 
 #[derive(Clone)]
 pub(crate) struct HttpState {
@@ -43,7 +47,7 @@ pub(super) async fn enforce_http_concurrency_limit(
         return HttpError(MembusError::Busy {
             retry_after_ms: 10,
             reason: format!(
-                "global HTTP in-flight request limit reached ({})",
+                "{HTTP_REQUEST_LIMIT} reached ({})",
                 state.ctx.config.max_http_in_flight.max(1)
             ),
         })
@@ -107,8 +111,44 @@ struct ErrorBody {
     detail: Option<serde_json::Value>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BusyGate {
+    HttpRequests,
+    WriteDispatch,
+    WriteStartTimeout,
+    StorageOps,
+    StorageBytes,
+    Other,
+}
+
+impl BusyGate {
+    // Busy keeps its existing wire shape across transports; classify the reasons at HTTP egress.
+    fn from_reason(reason: &str) -> Self {
+        for (prefix, gate) in [
+            (HTTP_REQUEST_LIMIT, Self::HttpRequests),
+            (WRITE_LIMIT_REASON, Self::WriteDispatch),
+            (WRITE_START_TIMEOUT_REASON, Self::WriteStartTimeout),
+            (STORAGE_OP_LIMIT, Self::StorageOps),
+            (STORAGE_BYTE_LIMIT, Self::StorageBytes),
+        ] {
+            if reason.starts_with(prefix) {
+                return gate;
+            }
+        }
+        Self::Other
+    }
+}
+
 fn error_detail(err: &MembusError) -> Option<serde_json::Value> {
     match err {
+        MembusError::Busy {
+            retry_after_ms,
+            reason,
+        } => Some(serde_json::json!({
+            "retry_after_ms": retry_after_ms,
+            "gate": BusyGate::from_reason(reason),
+        })),
         MembusError::SizeBudgetTooSmall {
             budget,
             required_bytes,
@@ -181,7 +221,7 @@ impl IntoResponse for HttpError {
             }
             MembusError::PointerConflict { .. } => (StatusCode::CONFLICT, "pointer_conflict"),
         };
-        (
+        let mut response = (
             status,
             Json(ErrorBody {
                 error: code,
@@ -189,7 +229,17 @@ impl IntoResponse for HttpError {
                 detail: error_detail(&self.0),
             }),
         )
-            .into_response()
+            .into_response();
+        if let MembusError::Busy { retry_after_ms, .. } = self.0 {
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from(retry_after_ms.div_ceil(1_000)),
+            );
+            response
+                .headers_mut()
+                .insert(HEADER_RETRY_AFTER_MS, HeaderValue::from(retry_after_ms));
+        }
+        response
     }
 }
 

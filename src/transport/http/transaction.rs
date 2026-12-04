@@ -21,6 +21,7 @@ use crate::types::{
 };
 
 use super::request_fields::RequestFields;
+use super::write_dispatch::dispatch_write;
 
 fn tx_namespace_scope(
     guards: &[VersionGuard],
@@ -165,9 +166,7 @@ pub(super) async fn handle_tx(
     let search = state.ctx.search.clone();
     let meter = meter.map(|Extension(meter)| meter).unwrap_or_default();
     meter.mode(Mode::Full);
-    meter.queued();
-    let (coord, commit_ts_ms) = tokio::task::spawn_blocking(move || {
-        meter.started();
+    let (coord, commit_ts_ms) = dispatch_write(&state.ctx.http_write_sem, "tx", meter, move || {
         let _fence = ctx.acquire_client_write_fence(role_epoch)?;
         let coord = coordinated_commit_indexed_tx_idempotent_with_leases(
             &storage,
@@ -181,7 +180,6 @@ pub(super) async fn handle_tx(
         let ts_ms = lookup_commit_ts_ms(storage.as_ref(), coord.commit.seq);
         Ok::<_, MembusError>((coord, ts_ms))
     })
-    .await
-    .map_err(|e| MembusError::Storage(format!("tx task failed: {e}")))??;
+    .await?;
     Ok(coordinated_commit_response_with_ts(coord, commit_ts_ms))
 }

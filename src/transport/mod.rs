@@ -51,6 +51,8 @@ pub struct ServerConfig {
     pub checkpoint_root: Option<PathBuf>,
     /// Global maximum concurrent in-flight HTTP/REST data-plane requests.
     pub max_http_in_flight: usize,
+    /// Maximum queued and running HTTP KV and transaction write workers.
+    pub max_http_write_workers: usize,
     /// Global maximum concurrent active SSE, WebSocket, and binary subscription streams.
     pub max_active_streams: usize,
     /// Optional timeout applied to blocking scan, index, graph, and search queries.
@@ -77,6 +79,7 @@ impl Default for ServerConfig {
             outbound_queue_capacity: 4096,
             checkpoint_root: None,
             max_http_in_flight: 1024,
+            max_http_write_workers: 128,
             max_active_streams: 1024,
             query_timeout: Some(Duration::from_secs(30)),
             allow_insecure_non_loopback: false,
@@ -115,6 +118,7 @@ pub struct ServerContext {
     pub(crate) active_streams: Arc<AtomicUsize>,
     pub(crate) stream_sem: Arc<Semaphore>,
     pub(crate) http_in_flight_sem: Arc<Semaphore>,
+    pub(crate) http_write_sem: Arc<Semaphore>,
     pub(crate) unknown_request_fields: Arc<http::UnknownRequestFields>,
     /// Retained MVCC views backing cut-bound continuation cursors.
     pub(crate) cut_pins: Arc<CutPins>,
@@ -132,6 +136,7 @@ impl ServerContext {
         let catalog = Arc::new(CollectionCatalog::new(Arc::clone(&storage)));
         let stream_sem = Arc::new(Semaphore::new(config.max_active_streams.max(1)));
         let http_in_flight_sem = Arc::new(Semaphore::new(config.max_http_in_flight.max(1)));
+        let http_write_sem = Arc::new(Semaphore::new(config.max_http_write_workers.max(1)));
         let node_id = config
             .node_id
             .clone()
@@ -152,6 +157,7 @@ impl ServerContext {
             active_streams: Arc::new(AtomicUsize::new(0)),
             stream_sem,
             http_in_flight_sem,
+            http_write_sem,
             unknown_request_fields: Arc::default(),
             cut_pins: Arc::new(CutPins::default()),
             record_patch_locks: Arc::default(),

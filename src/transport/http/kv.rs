@@ -29,6 +29,7 @@ use crate::types::{
 };
 
 use super::request_fields::RequestFields;
+use super::write_dispatch::dispatch_write;
 
 fn fingerprint_kv_put(
     ns: &str,
@@ -168,27 +169,31 @@ pub(super) async fn handle_kv_put(
     let ctx = state.ctx.clone();
     let storage = Arc::clone(&state.ctx.storage);
     let search = state.ctx.search.clone();
-    let (coord, commit_ts_ms) = tokio::task::spawn_blocking(move || {
-        let _fence = ctx.acquire_client_write_fence(role_epoch)?;
-        let coord = coordinated_put_indexed(
-            &storage,
-            search.as_ref(),
-            CoordinatedPutArgs {
-                namespace: &ns,
-                key: key.as_bytes(),
-                value: &value,
-                ack: req.ack,
-                expected: req.expected,
-                indexes: req.indexes.as_ref(),
-                search_op: req.search_op,
-                idempotency: idempotency.as_ref(),
-            },
-        )?;
-        let ts_ms = lookup_commit_ts_ms(storage.as_ref(), coord.commit.seq);
-        Ok::<_, MembusError>((coord, ts_ms))
-    })
-    .await
-    .map_err(|e| MembusError::Storage(format!("kv put failed: {e}")))??;
+    let (coord, commit_ts_ms) = dispatch_write(
+        &state.ctx.http_write_sem,
+        "kv put",
+        Meter::default(),
+        move || {
+            let _fence = ctx.acquire_client_write_fence(role_epoch)?;
+            let coord = coordinated_put_indexed(
+                &storage,
+                search.as_ref(),
+                CoordinatedPutArgs {
+                    namespace: &ns,
+                    key: key.as_bytes(),
+                    value: &value,
+                    ack: req.ack,
+                    expected: req.expected,
+                    indexes: req.indexes.as_ref(),
+                    search_op: req.search_op,
+                    idempotency: idempotency.as_ref(),
+                },
+            )?;
+            let ts_ms = lookup_commit_ts_ms(storage.as_ref(), coord.commit.seq);
+            Ok::<_, MembusError>((coord, ts_ms))
+        },
+    )
+    .await?;
     Ok(coordinated_commit_response_with_ts(coord, commit_ts_ms))
 }
 
@@ -260,25 +265,29 @@ pub(super) async fn handle_kv_delete(
     let ctx = state.ctx.clone();
     let storage = Arc::clone(&state.ctx.storage);
     let search = state.ctx.search.clone();
-    let (coord, commit_ts_ms) = tokio::task::spawn_blocking(move || {
-        let _fence = ctx.acquire_client_write_fence(role_epoch)?;
-        let coord = coordinated_remove_indexed(
-            &storage,
-            search.as_ref(),
-            CoordinatedRemoveArgs {
-                namespace: &ns,
-                key: key.as_bytes(),
-                ack: req.ack,
-                expected: req.expected,
-                search_op: req.search_op,
-                idempotency: idempotency.as_ref(),
-            },
-        )?;
-        let ts_ms = lookup_commit_ts_ms(storage.as_ref(), coord.commit.seq);
-        Ok::<_, MembusError>((coord, ts_ms))
-    })
-    .await
-    .map_err(|e| MembusError::Storage(format!("kv delete failed: {e}")))??;
+    let (coord, commit_ts_ms) = dispatch_write(
+        &state.ctx.http_write_sem,
+        "kv delete",
+        Meter::default(),
+        move || {
+            let _fence = ctx.acquire_client_write_fence(role_epoch)?;
+            let coord = coordinated_remove_indexed(
+                &storage,
+                search.as_ref(),
+                CoordinatedRemoveArgs {
+                    namespace: &ns,
+                    key: key.as_bytes(),
+                    ack: req.ack,
+                    expected: req.expected,
+                    search_op: req.search_op,
+                    idempotency: idempotency.as_ref(),
+                },
+            )?;
+            let ts_ms = lookup_commit_ts_ms(storage.as_ref(), coord.commit.seq);
+            Ok::<_, MembusError>((coord, ts_ms))
+        },
+    )
+    .await?;
     Ok(coordinated_commit_response_with_ts(coord, commit_ts_ms))
 }
 

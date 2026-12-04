@@ -9,10 +9,12 @@ use axum::Json;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use super::pressure::Meter;
 use super::state::{
     authenticate_http, decode_opt_bytes_field, default_ack, parse_idempotency_key_header,
     parse_role_epoch_header, HttpError, HttpState, HEADER_COMMIT_TS_MS, HEADER_IDEMPOTENT_REPLAY,
 };
+use super::write_dispatch::dispatch_write;
 use crate::types::{
     Ack, AtomicKvOp, AuthMode, CasExpected, IdempotencyContext, MembusError, Permission,
 };
@@ -148,15 +150,18 @@ pub(super) async fn handle_atomic_kv(
             })
         }
     };
-    let (result, replayed) = tokio::task::spawn_blocking(move || {
-        let _permit = state.ctx.acquire_client_write_fence(epoch)?;
-        state
-            .ctx
-            .storage
-            .atomic_kv(&ns, key.as_bytes(), &operation, req.ack, idem.as_ref())
-    })
-    .await
-    .map_err(|e| MembusError::Storage(format!("atomic KV task failed: {e}")))??;
+    let ctx = state.ctx.clone();
+    let (result, replayed) = dispatch_write(
+        &state.ctx.http_write_sem,
+        "atomic KV",
+        Meter::default(),
+        move || {
+            let _permit = ctx.acquire_client_write_fence(epoch)?;
+            ctx.storage
+                .atomic_kv(&ns, key.as_bytes(), &operation, req.ack, idem.as_ref())
+        },
+    )
+    .await?;
     let ts = result.commit_ts_ms;
     let mut response = Json(result).into_response();
     if let Some(ts) = ts {
