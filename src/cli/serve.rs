@@ -37,6 +37,7 @@ struct ServeOptions {
     max_in_flight_bytes: Option<usize>,
     max_in_flight_per_conn: Option<usize>,
     max_http_in_flight: Option<usize>,
+    strict_request_fields: bool,
     max_active_streams: Option<usize>,
     max_active_snapshots: Option<usize>,
     query_timeout_ms: Option<u64>,
@@ -86,6 +87,7 @@ impl ServeOptions {
                 self.max_in_flight_per_conn = Some(parse_usize(value()?, flag)?);
             }
             "--max-http-in-flight" => self.max_http_in_flight = Some(parse_usize(value()?, flag)?),
+            "--strict-request-fields" => self.strict_request_fields = true,
             "--max-active-streams" => self.max_active_streams = Some(parse_usize(value()?, flag)?),
             "--max-active-snapshots" => {
                 self.max_active_snapshots = Some(parse_usize(value()?, flag)?);
@@ -152,6 +154,7 @@ impl ServeOptions {
             max_in_flight_bytes: self.max_in_flight_bytes,
             max_in_flight_per_conn: self.max_in_flight_per_conn,
             max_http_in_flight: self.max_http_in_flight,
+            strict_request_fields: self.strict_request_fields,
             max_active_streams: self.max_active_streams,
             max_active_snapshots: self.max_active_snapshots,
             query_timeout_ms: self.query_timeout_ms,

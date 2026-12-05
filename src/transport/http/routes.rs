@@ -44,9 +44,8 @@ use super::{anchor, graph_batch, graph_chain, graph_select, record_patch};
 
 use super::transaction::{handle_tx, HttpTxReq};
 
-/// Report unknown top-level JSON fields of `$req` bodies sent to `$handler` (strict request
-/// contract, phase 1). graph/select, graph/chain, record/patch and anchor/* already reject
-/// unknown fields.
+/// Observe unknown top-level JSON fields and reject them when strict mode is enabled.
+/// graph/select, graph/chain, record/patch and anchor/* already reject unknown fields.
 macro_rules! observed {
     ($handler:expr, $req:ty) => {
         $handler.layer(from_fn(observe::<$req>))
@@ -287,7 +286,13 @@ mod tests {
             }
             match fields {
                 Some(fields) if !fields.is_empty() => {
-                    assert!(fields.iter().all(|f| is_known(f)), "{name}");
+                    for field in fields {
+                        assert_eq!(
+                            is_known(field),
+                            !(name == "HttpScanPrefixReq" && *field == "cursor"),
+                            "{name} {field}"
+                        );
+                    }
                     assert!(!is_known("__membus_probe_unknown__"), "{name}");
                 }
                 _ => unobserved.push(name),
@@ -301,17 +306,19 @@ mod tests {
     }
 
     #[test]
-    fn kv_put_and_scan_prefix_report_the_task_misspellings() {
+    fn kv_put_and_scan_prefix_report_unsupported_fields() {
         assert!(HttpKvPutReq::is_known("expected"));
         let unknown = unknown_top_level_fields(
             br#"{"value_utf8":"v","expected_version":{"Version":1},"visibility":"Public"}"#,
             HttpKvPutReq::is_known,
+            usize::MAX,
         );
         assert_eq!(unknown, ["expected_version", "visibility"]);
         let unknown = unknown_top_level_fields(
-            br#"{"namespace":"ns","prefix":"a/","limit":10}"#,
+            br#"{"namespace":"ns","prefix":"a/","cursor":"YQ==","limit":10,"at_seq":1}"#,
             HttpScanPrefixReq::is_known,
+            usize::MAX,
         );
-        assert_eq!(unknown, ["prefix"]);
+        assert_eq!(unknown, ["prefix", "cursor"]);
     }
 }

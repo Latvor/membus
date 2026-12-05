@@ -29,7 +29,7 @@ use crate::types::{
     RecordMeta, ScanOptions, ScanPage, SearchLogOp, StoredRecord,
 };
 
-use super::request_fields::RequestFields;
+use super::request_fields::{struct_fields, RequestFields};
 use super::scan_pin::{ScanPinRequest, ScanSnapshot};
 use super::write_dispatch::dispatch_write;
 
@@ -312,7 +312,12 @@ pub(super) struct HttpScanPrefixReq {
     retain_ms: Option<u64>,
 }
 
-impl RequestFields for HttpScanPrefixReq {}
+impl RequestFields for HttpScanPrefixReq {
+    fn is_known(field: &str) -> bool {
+        // The handler recognizes the legacy spelling only to refuse it with migration guidance.
+        field != "cursor" && struct_fields::<Self>().is_some_and(|fields| fields.contains(&field))
+    }
+}
 
 fn field_present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     IgnoredAny::deserialize(deserializer).map(|_| true)

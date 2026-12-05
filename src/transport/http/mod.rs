@@ -37,6 +37,7 @@ use crate::transport::tls::{build_http_tls_acceptor, MAX_CONCURRENT_TLS_HANDSHAK
 use crate::transport::{Endpoint, ServerContext, ServerHandle, TlsServerConfig};
 use crate::types::MembusError;
 
+use request_fields::RequestFieldPolicy;
 use state::{enforce_http_concurrency_limit, wait_shutdown, wait_shutdown_ref};
 
 pub(crate) use request_fields::UnknownRequestFields;
@@ -200,7 +201,10 @@ pub async fn spawn_http_tls_listener(
 
 fn build_router(state: HttpState) -> Result<(Router, leases::RenewalWorkers), MembusError> {
     let max_body = state.ctx.config.max_frame_body;
-    let unknown_fields = Extension(Arc::clone(&state.ctx.unknown_request_fields));
+    let unknown_fields = Extension(RequestFieldPolicy {
+        counters: Arc::clone(&state.ctx.unknown_request_fields),
+        strict: state.ctx.config.strict_request_fields,
+    });
     // Keep `/v2/health` outside the data-plane concurrency gate so liveness/readiness probes
     // and live saturation metrics remain observable even while data-plane traffic is saturated.
     let health_router = routes::health_routes().with_state(state.clone());

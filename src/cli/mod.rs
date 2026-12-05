@@ -65,6 +65,7 @@ pub struct ServeArgs {
     pub max_in_flight_bytes: Option<usize>,
     pub max_in_flight_per_conn: Option<usize>,
     pub max_http_in_flight: Option<usize>,
+    pub strict_request_fields: bool,
     pub max_active_streams: Option<usize>,
     pub max_active_snapshots: Option<usize>,
     pub query_timeout_ms: Option<u64>,
@@ -324,6 +325,8 @@ async fn run_serve(args: ServeArgs) -> Result<(), MembusError> {
     server_cfg.checkpoint_root = args.checkpoint_root;
     server_cfg.allow_insecure_non_loopback = args.allow_insecure_non_loopback;
     server_cfg.public_health_probe = args.public_health_probe;
+    server_cfg.strict_request_fields = args.strict_request_fields
+        || std::env::var("MEMBUS_STRICT_REQUEST_FIELDS").is_ok_and(|value| value == "1");
     server_cfg.initial_slot_role = args.slot_role;
     server_cfg.node_id = args.node_id.clone().or_else(|| args.mesh_node_id.clone());
 
@@ -714,11 +717,11 @@ fn require_arg<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<&'a str
 }
 
 fn usage_text() -> &'static str {
-    "Usage:\n  membus serve --data-dir <PATH> [--http-listen <ADDR> [--http-tls-cert <PEM> --http-tls-key <PEM> [--http-tls-client-ca <PEM>]]] [--tcp <ADDR> [--tls-cert <PEM> --tls-key <PEM> [--tls-client-ca <PEM>]]] [--pipe <PIPE_NAME>] [--auth-config <JSON>] [--allow-insecure-non-loopback] [--public-health-probe] [--slot-role <active|shadow|read_only|draining>] [--node-id <ID>] [--checkpoint-root <DIR>] [--cold-blob-root <DIR>] [--os-cache-root <DIR>] [--os-max-iops <N>] [--os-max-inflight <N>] [--os-busy-cutoff-pct <N>] [--mesh-node-id <ID> [--mesh-cluster <PREFIX>] [--mesh-listen <ENDPOINT>] [--mesh-connect <ENDPOINT>]] [--max-in-flight-ops <N>] [--max-in-flight-bytes <N>] [--max-in-flight-per-conn <N>] [--max-http-in-flight <N>] [--max-active-streams <N>] [--max-active-snapshots <N>] [--query-timeout-ms <N>]\n  membus health (--tcp <ADDR> | --pipe <PIPE_NAME>) [--token <TOKEN>] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]\n  membus checkpoint (--tcp <ADDR> | --pipe <PIPE_NAME>) --dest <RELATIVE_DIR> [--token <TOKEN>] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]\n  membus diag accounting --data-dir <PATH>\n  membus diag inspect --data-dir <PATH>\n  membus diag verify --data-dir <PATH>\n  membus diag restore --backup-dir <DIR> --target-dir <DIR> [--delta <FILE>...]\n  membus --help | -h | help"
+    "Usage:\n  membus serve --data-dir <PATH> [--http-listen <ADDR> [--http-tls-cert <PEM> --http-tls-key <PEM> [--http-tls-client-ca <PEM>]]] [--tcp <ADDR> [--tls-cert <PEM> --tls-key <PEM> [--tls-client-ca <PEM>]]] [--pipe <PIPE_NAME>] [--auth-config <JSON>] [--allow-insecure-non-loopback] [--public-health-probe] [--slot-role <active|shadow|read_only|draining>] [--node-id <ID>] [--checkpoint-root <DIR>] [--cold-blob-root <DIR>] [--os-cache-root <DIR>] [--os-max-iops <N>] [--os-max-inflight <N>] [--os-busy-cutoff-pct <N>] [--mesh-node-id <ID> [--mesh-cluster <PREFIX>] [--mesh-listen <ENDPOINT>] [--mesh-connect <ENDPOINT>]] [--max-in-flight-ops <N>] [--max-in-flight-bytes <N>] [--max-in-flight-per-conn <N>] [--max-http-in-flight <N>] [--strict-request-fields] [--max-active-streams <N>] [--max-active-snapshots <N>] [--query-timeout-ms <N>]\n  membus health (--tcp <ADDR> | --pipe <PIPE_NAME>) [--token <TOKEN>] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]\n  membus checkpoint (--tcp <ADDR> | --pipe <PIPE_NAME>) --dest <RELATIVE_DIR> [--token <TOKEN>] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]\n  membus diag accounting --data-dir <PATH>\n  membus diag inspect --data-dir <PATH>\n  membus diag verify --data-dir <PATH>\n  membus diag restore --backup-dir <DIR> --target-dir <DIR> [--delta <FILE>...]\n  membus --help | -h | help"
 }
 
 fn serve_usage_text() -> &'static str {
-    "Usage:\n  membus serve --data-dir <PATH> [--http-listen <ADDR> [--http-tls-cert <PEM> --http-tls-key <PEM> [--http-tls-client-ca <PEM>]]] [--tcp <ADDR> [--tls-cert <PEM> --tls-key <PEM> [--tls-client-ca <PEM>]]] [--pipe <PIPE_NAME>] [--auth-config <JSON>] [--allow-insecure-non-loopback] [--public-health-probe] [--slot-role <active|shadow|read_only|draining>] [--node-id <ID>] [--checkpoint-root <DIR>] [--cold-blob-root <DIR>] [--os-cache-root <DIR>] [--os-max-iops <N>] [--os-max-inflight <N>] [--os-busy-cutoff-pct <N>] [--mesh-node-id <ID> [--mesh-cluster <PREFIX>] [--mesh-listen <ENDPOINT>] [--mesh-connect <ENDPOINT>]] [--max-in-flight-ops <N>] [--max-in-flight-bytes <N>] [--max-in-flight-per-conn <N>] [--max-http-in-flight <N>] [--max-active-streams <N>] [--max-active-snapshots <N>] [--query-timeout-ms <N>]"
+    "Usage:\n  membus serve --data-dir <PATH> [--http-listen <ADDR> [--http-tls-cert <PEM> --http-tls-key <PEM> [--http-tls-client-ca <PEM>]]] [--tcp <ADDR> [--tls-cert <PEM> --tls-key <PEM> [--tls-client-ca <PEM>]]] [--pipe <PIPE_NAME>] [--auth-config <JSON>] [--allow-insecure-non-loopback] [--public-health-probe] [--slot-role <active|shadow|read_only|draining>] [--node-id <ID>] [--checkpoint-root <DIR>] [--cold-blob-root <DIR>] [--os-cache-root <DIR>] [--os-max-iops <N>] [--os-max-inflight <N>] [--os-busy-cutoff-pct <N>] [--mesh-node-id <ID> [--mesh-cluster <PREFIX>] [--mesh-listen <ENDPOINT>] [--mesh-connect <ENDPOINT>]] [--max-in-flight-ops <N>] [--max-in-flight-bytes <N>] [--max-in-flight-per-conn <N>] [--max-http-in-flight <N>] [--strict-request-fields] [--max-active-streams <N>] [--max-active-snapshots <N>] [--query-timeout-ms <N>]"
 }
 
 fn health_usage_text() -> &'static str {

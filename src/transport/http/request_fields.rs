@@ -1,14 +1,7 @@
-//! Strict HTTP request contract, phase 1: observe unknown top-level JSON request fields.
+//! Observe unknown top-level JSON fields and reject them when strict HTTP validation is enabled.
 //!
-//! Lax serde request structs silently drop fields they do not declare, so a misspelled CAS
-//! guard (`expected_version` instead of `expected`) degrades to an unguarded write and a
-//! misspelled scan prefix (`prefix` instead of `prefix_utf8`) widens to a whole-namespace
-//! scan. Before those structs reject unknown fields (phase 2, `deny_unknown_fields` + 422),
-//! this layer reports them without changing the outcome of any request: the response carries
-//! [`HEADER_UNKNOWN_FIELDS`] and `/v2/health` counts them per route and field.
-//!
-//! The module is a leaf: request types opt in with `impl RequestFields for T {}` next to their
-//! definition, and `routes.rs` attaches [`observe`] to each JSON-body route.
+//! Request types opt in with `RequestFields`. Each observed route shares its field counters
+//! with all listeners of the same server and reports the counts through `/v2/health`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error as StdError;
@@ -25,48 +18,79 @@ use http_body_util::LengthLimitError;
 use parking_lot::Mutex;
 use serde::de::{self, DeserializeOwned, Deserializer, IgnoredAny, MapAccess, Visitor};
 
-/// Response header naming the unknown top-level request fields the server ignored.
+use super::state::HttpError;
+
+/// Response header naming the unknown top-level request fields.
 pub(super) const HEADER_UNKNOWN_FIELDS: HeaderName =
     HeaderName::from_static("x-membus-unknown-fields");
+const HEADER_STRICT_FIELDS: HeaderName = HeaderName::from_static("x-membus-strict-fields");
 
 /// Most field names echoed in one response header; the remainder is summarized as `+N`.
 const MAX_REPORTED_FIELDS: usize = 16;
-/// Longest field name echoed or counted; longer names are truncated.
 const MAX_FIELD_NAME_BYTES: usize = 64;
-/// Most distinct `METHOD route field` counters kept; later pairs count under the overflow key.
-const MAX_COUNTERS: usize = 256;
-/// Most distinct unknown top-level field names collected from a single request body.
-const MAX_UNKNOWN_FIELDS_PER_REQUEST: usize = MAX_COUNTERS;
+const MAX_COUNTERS_PER_ROUTE: usize = 32;
+const MAX_OBSERVED_FIELDS_PER_REQUEST: usize = 256;
 const OVERFLOW_KEY: &str = "<overflow>";
 
-/// Unknown top-level HTTP request fields observed per `METHOD route field`, shared by every
-/// HTTP listener of one server and reported by `/v2/health`.
+#[derive(Clone)]
+pub(super) struct RequestFieldPolicy {
+    pub(super) counters: Arc<UnknownRequestFields>,
+    pub(super) strict: bool,
+}
+
+#[derive(Default)]
+struct FieldCounts {
+    total: u64,
+    overflow: u64,
+    by_route: BTreeMap<String, BTreeMap<String, u64>>,
+}
+
+/// Unknown top-level fields for the router's fixed set of observed method/path pairs.
 #[derive(Default)]
 pub(crate) struct UnknownRequestFields {
-    counts: Mutex<(u64, BTreeMap<String, u64>)>,
+    counts: Mutex<FieldCounts>,
 }
 
 impl UnknownRequestFields {
-    /// Count each already header-safe `field` once for `route` (`METHOD /matched/path`).
-    fn record(&self, route: &str, fields: &[String]) {
+    fn record(&self, route: String, fields: &[String]) {
         let mut guard = self.counts.lock();
-        let (total, by_field) = &mut *guard;
-        for field in fields {
-            *total += 1;
-            let key = format!("{route} {field}");
-            let key = if by_field.len() < MAX_COUNTERS || by_field.contains_key(&key) {
-                key
+        let FieldCounts {
+            total,
+            overflow,
+            by_route,
+        } = &mut *guard;
+        let by_field = by_route.entry(route).or_default();
+        *total += fields.len() as u64;
+        *overflow += fields.len().saturating_sub(MAX_OBSERVED_FIELDS_PER_REQUEST) as u64;
+        for field in fields.iter().take(MAX_OBSERVED_FIELDS_PER_REQUEST) {
+            if field.len() > MAX_FIELD_NAME_BYTES {
+                *overflow += 1;
+            } else if let Some(count) = by_field.get_mut(field) {
+                *count += 1;
+            } else if by_field.len() < MAX_COUNTERS_PER_ROUTE {
+                by_field.insert(field.clone(), 1);
             } else {
-                OVERFLOW_KEY.to_owned()
-            };
-            *by_field.entry(key).or_default() += 1;
+                *overflow += 1;
+            }
         }
     }
 
     /// The total observation count and the per `METHOD route field` counters.
     pub(crate) fn snapshot(&self) -> (u64, BTreeMap<String, u64>) {
         let guard = self.counts.lock();
-        (guard.0, guard.1.clone())
+        let mut counts: BTreeMap<_, _> = guard
+            .by_route
+            .iter()
+            .flat_map(|(route, fields)| {
+                fields
+                    .iter()
+                    .map(move |(field, count)| (format!("{route} {field}"), *count))
+            })
+            .collect();
+        if guard.overflow > 0 {
+            counts.insert(OVERFLOW_KEY.to_owned(), guard.overflow);
+        }
+        (guard.total, counts)
     }
 }
 
@@ -80,35 +104,52 @@ pub(super) trait RequestFields: DeserializeOwned {
     }
 }
 
-/// Middleware for one route: report unknown top-level fields of a `T` JSON body.
-///
-/// The body is buffered under the router's `DefaultBodyLimit` and replayed unchanged, so the
-/// handler's own extractor sees the same bytes and produces the same outcome as before.
+/// Validate a buffered JSON body before dispatching it. Compatible requests replay the original
+/// bytes so the handler applies its own decoding, authentication and validation.
 pub(super) async fn observe<T: RequestFields>(req: Request, next: Next) -> Response {
-    let Some(counters) = req.extensions().get::<Arc<UnknownRequestFields>>().cloned() else {
+    let Some(policy) = req.extensions().get::<RequestFieldPolicy>().cloned() else {
         return next.run(req).await;
     };
-    let route = match req.extensions().get::<MatchedPath>() {
-        Some(path) => format!("{} {}", req.method(), path.as_str()),
-        None => format!("{} unmatched", req.method()),
-    };
+    let strict = policy.strict
+        || req
+            .headers()
+            .get_all(HEADER_STRICT_FIELDS)
+            .iter()
+            .any(|value| {
+                value.to_str().is_ok_and(|value| {
+                    let value = value.trim();
+                    value == "1" || value.eq_ignore_ascii_case("true")
+                })
+            });
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|path| format!("{} {}", req.method(), path.as_str()));
     let (parts, body) = req.with_limited_body().into_parts();
     let bytes = match to_bytes(body, usize::MAX).await {
         Ok(bytes) => bytes,
         Err(err) if is_length_limit(&err) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
-    let unknown: Vec<String> = unknown_top_level_fields(&bytes, T::is_known)
-        .iter()
-        .map(|name| display_field(name))
-        .collect();
-    if !unknown.is_empty() {
-        counters.record(&route, &unknown);
+    let limit = if strict {
+        usize::MAX
+    } else {
+        MAX_OBSERVED_FIELDS_PER_REQUEST
+    };
+    let unknown = unknown_top_level_fields(&bytes, T::is_known, limit);
+    let request = Request::from_parts(parts, Body::from(bytes));
+    if unknown.is_empty() {
+        return next.run(request).await;
     }
-    let mut response = next
-        .run(Request::from_parts(parts, Body::from(bytes)))
-        .await;
-    if let Some(value) = header_value(&unknown) {
+    if let Some(route) = route {
+        policy.counters.record(route, &unknown);
+    }
+    let summary = field_summary(&unknown);
+    if strict {
+        return HttpError::unknown_request_fields(unknown, &summary);
+    }
+    let mut response = next.run(request).await;
+    if let Ok(value) = HeaderValue::from_str(&summary) {
         response.headers_mut().insert(HEADER_UNKNOWN_FIELDS, value);
     }
     response
@@ -129,8 +170,15 @@ fn is_length_limit(err: &axum::Error) -> bool {
 ///
 /// Anything that is not a JSON object yields no names: the handler's extractor reports the
 /// malformed body exactly as it did before this layer existed.
-pub(super) fn unknown_top_level_fields(body: &[u8], is_known: fn(&str) -> bool) -> Vec<String> {
-    struct Keys(fn(&str) -> bool);
+pub(super) fn unknown_top_level_fields(
+    body: &[u8],
+    is_known: fn(&str) -> bool,
+    limit: usize,
+) -> Vec<String> {
+    struct Keys {
+        is_known: fn(&str) -> bool,
+        limit: usize,
+    }
 
     impl<'de> Visitor<'de> for Keys {
         type Value = Vec<String>;
@@ -144,9 +192,7 @@ pub(super) fn unknown_top_level_fields(body: &[u8], is_known: fn(&str) -> bool) 
             let mut seen: HashSet<String> = HashSet::new();
             while let Some(key) = map.next_key::<String>()? {
                 map.next_value::<IgnoredAny>()?;
-                if unknown.len() < MAX_UNKNOWN_FIELDS_PER_REQUEST
-                    && !(self.0)(&key)
-                    && seen.insert(key.clone())
+                if unknown.len() < self.limit && !(self.is_known)(&key) && seen.insert(key.clone())
                 {
                     unknown.push(key);
                 }
@@ -159,10 +205,12 @@ pub(super) fn unknown_top_level_fields(body: &[u8], is_known: fn(&str) -> bool) 
         return Vec::new();
     }
     let mut de = serde_json::Deserializer::from_slice(body);
-    de.deserialize_map(Keys(is_known)).unwrap_or_default()
+    de.deserialize_map(Keys { is_known, limit })
+        .and_then(|names| de.end().map(|()| names))
+        .unwrap_or_default()
 }
 
-/// Header-safe, bounded rendering of a client-chosen field name (header value and counter key).
+/// Render a client-chosen field name for the response header or error summary.
 fn display_field(name: &str) -> String {
     let mut out = String::with_capacity(name.len().min(MAX_FIELD_NAME_BYTES));
     for ch in name.chars() {
@@ -179,21 +227,16 @@ fn display_field(name: &str) -> String {
     out
 }
 
-fn header_value(unknown: &[String]) -> Option<HeaderValue> {
-    if unknown.is_empty() {
-        return None;
-    }
-    let mut names: Vec<&str> = unknown
+fn field_summary(unknown: &[String]) -> String {
+    let mut names: Vec<String> = unknown
         .iter()
         .take(MAX_REPORTED_FIELDS)
-        .map(String::as_str)
+        .map(|name| display_field(name))
         .collect();
-    let more;
     if unknown.len() > MAX_REPORTED_FIELDS {
-        more = format!("+{}", unknown.len() - MAX_REPORTED_FIELDS);
-        names.push(&more);
+        names.push(format!("+{}", unknown.len() - MAX_REPORTED_FIELDS));
     }
-    HeaderValue::from_str(&names.join(",")).ok()
+    names.join(",")
 }
 
 /// Top-level field names serde derives for a struct, or `None` when `T` is not a plain struct.
@@ -275,7 +318,7 @@ mod tests {
     fn scanning_reports_unknown_top_level_names_in_body_order() {
         let body = br#"{"value_utf8":"v","expected_version":{"Version":1},"visibility":"Public"}"#;
         assert_eq!(
-            unknown_top_level_fields(body, Put::is_known),
+            unknown_top_level_fields(body, Put::is_known, MAX_OBSERVED_FIELDS_PER_REQUEST),
             ["expected_version", "visibility"]
         );
     }
@@ -283,58 +326,72 @@ mod tests {
     #[test]
     fn scanning_ignores_nested_values_duplicates_and_non_objects() {
         let body = br#"{"x":{"ack":1,"z":[{"w":2}]},"x":3,"ack":"Fast","expected":null}"#;
-        assert_eq!(unknown_top_level_fields(body, Put::is_known), ["x"]);
-        for body in [&b""[..], b"[]", b"\"s\"", b"{not json", b"null"] {
-            assert!(unknown_top_level_fields(body, Put::is_known).is_empty());
+        assert_eq!(
+            unknown_top_level_fields(body, Put::is_known, MAX_OBSERVED_FIELDS_PER_REQUEST),
+            ["x"]
+        );
+        for body in [
+            &b""[..],
+            b"[]",
+            b"\"s\"",
+            b"{not json",
+            b"null",
+            br#"{"x":1} true"#,
+        ] {
+            assert!(
+                unknown_top_level_fields(body, Put::is_known, MAX_OBSERVED_FIELDS_PER_REQUEST)
+                    .is_empty()
+            );
         }
     }
 
     #[test]
     fn header_rendering_is_bounded_and_header_safe() {
         let names: Vec<String> = (0..20).map(|i| format!("f{i}")).collect();
-        let value = header_value(&names).expect("header");
-        let text = value.to_str().expect("ascii");
+        let text = field_summary(&names);
         assert!(text.starts_with("f0,f1,"));
         assert!(text.ends_with(",+4"));
         assert_eq!(display_field("a,b\nc\u{e9}"), "a?b?c?");
         assert_eq!(display_field(&"x".repeat(200)).len(), MAX_FIELD_NAME_BYTES);
-        assert!(header_value(&[]).is_none());
     }
 
     #[test]
-    fn counters_are_bounded_with_an_overflow_key() {
+    fn counters_are_bounded_per_route_and_preserve_existing_keys() {
         let counters = UnknownRequestFields::default();
-        counters.record("PUT /r", &["a".to_owned(), "b".to_owned()]);
-        counters.record("PUT /r", &["a".to_owned()]);
-        let (total, by_field) = counters.snapshot();
-        assert_eq!(total, 3);
-        assert_eq!(by_field["PUT /r a"], 2);
-        let many: Vec<String> = (0..MAX_COUNTERS + 10).map(|i| format!("f{i}")).collect();
-        counters.record("POST /s", &many);
-        let (total, by_field) = counters.snapshot();
-        assert_eq!(total, 3 + many.len() as u64);
-        assert_eq!(by_field.len(), MAX_COUNTERS + 1);
-        assert_eq!(by_field[OVERFLOW_KEY], 12);
-        counters.record("PUT /r", &["a".to_owned()]);
-        assert_eq!(
-            counters.snapshot().1["PUT /r a"],
-            3,
-            "existing keys keep counting"
+        let many: Vec<String> = (0..MAX_COUNTERS_PER_ROUTE + 10)
+            .map(|i| format!("f{i}"))
+            .collect();
+        counters.record("POST /scan".to_owned(), &many);
+        counters.record("POST /scan".to_owned(), &["f0".to_owned()]);
+        counters.record(
+            "PUT /kv/{ns}/{*key}".to_owned(),
+            &["f0".to_owned(), "x".repeat(MAX_FIELD_NAME_BYTES + 1)],
         );
+
+        let (total, by_field) = counters.snapshot();
+        assert_eq!(total, many.len() as u64 + 3);
+        assert_eq!(by_field.len(), MAX_COUNTERS_PER_ROUTE + 2);
+        assert_eq!(by_field[OVERFLOW_KEY], 11);
+        assert_eq!(by_field["POST /scan f0"], 2);
+        assert_eq!(by_field["PUT /kv/{ns}/{*key} f0"], 1);
     }
 
     #[test]
     fn scanning_caps_distinct_unknown_fields_per_request_in_linear_time() {
         let mut body = String::from("{");
-        for i in 0..(MAX_UNKNOWN_FIELDS_PER_REQUEST + 500) {
+        for i in 0..(MAX_OBSERVED_FIELDS_PER_REQUEST + 500) {
             if i > 0 {
                 body.push(',');
             }
             body.push_str(&format!("\"u{i}\":1"));
         }
         body.push('}');
-        let found = unknown_top_level_fields(body.as_bytes(), Put::is_known);
-        assert_eq!(found.len(), MAX_UNKNOWN_FIELDS_PER_REQUEST);
+        let found = unknown_top_level_fields(
+            body.as_bytes(),
+            Put::is_known,
+            MAX_OBSERVED_FIELDS_PER_REQUEST,
+        );
+        assert_eq!(found.len(), MAX_OBSERVED_FIELDS_PER_REQUEST);
         assert_eq!(found[0], "u0");
     }
 }

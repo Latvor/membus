@@ -493,29 +493,31 @@ meaning of a request without any error. `{"expected_version": ...}` on
 `expected: "Any"`, without a guard. `{"prefix": ...}` on `POST /v2/scan/prefix`
 is ignored, and the scan runs with an empty prefix over the whole namespace.
 
-The contract lands in two phases:
+By default, these routes continue to accept unknown top-level JSON fields and
+report them in the `X-Membus-Unknown-Fields` response header. The header lists
+up to 16 names and summarizes additional names as `+N`. Names in the header
+are limited to 64 bytes, with commas and characters outside printable ASCII
+rendered as `?`.
 
-1. **Report (current).** Every JSON-body route that does not yet reject unknown
-   fields reports them without changing the outcome. The response carries
-   `x-membus-unknown-fields` with the ignored top-level field names,
-   comma-separated. At most 16 names are listed, then `+N`. Each name is
-   truncated to 64 bytes, and characters outside printable ASCII, plus commas,
-   become `?`. `GET /v2/health` reports `unknown_request_fields_total`. It also
-   reports `unknown_request_fields`, a map from `METHOD /route/template field`
-   to a count. The map holds at most 256 keys. Further pairs are counted under
-   `<overflow>`. The map is omitted while it is empty. Counters reset when the
-   resident restarts.
-2. **Reject (after one clean day).** Request structs will carry
-   `#[serde(deny_unknown_fields)]`, and an unknown field will return 422 naming
-   the field, with no write applied. Phase 2 lands only after
-   `unknown_request_fields_total` stays at zero across one day of fleet traffic.
+Send `X-Membus-Strict-Fields: 1` (or `true`) to reject unknown fields for
+one request. Set `membus serve --strict-request-fields` or
+`MEMBUS_STRICT_REQUEST_FIELDS=1` to require the same validation on every
+observed HTTP route. A strict request with unknown fields returns HTTP 400
+with `error: "invalid_argument"` and the exact names in
+`detail.unknown_fields`. The handler does not run.
 
-Only top-level fields are reported. Nested objects, query strings, and
-WebSocket frames are covered in phase 2. `POST /v2/graph/select`,
-`POST /v2/graph/chain`, `POST /v2/index/graph/batch-neighbors`,
-`POST /v2/record/patch` and the `POST /v2/anchor/*` routes already reject
-unknown fields. Clients should treat a
-non-empty `x-membus-unknown-fields` header as a bug in the client.
+`GET /v2/health` reports `unknown_request_fields_total` and the
+`unknown_request_fields` map. The map counts names of up to 64 bytes by
+`METHOD /route/template field`, with 32 named counters per observed route
+and a shared `<overflow>` counter. Both ignored and rejected fields are
+counted. Compatible requests observe up to 256 distinct unknown names per
+request. Strict requests report all rejected names in the error body, and
+names beyond the first 256 contribute to the health overflow count.
+The map appears after the first observation. Counters reset on restart.
+
+This setting covers top-level JSON body fields. Routes with their own strict
+schemas, including graph selection and chains, batch graph neighbors,
+record patches, atomic KV and anchor requests, keep their existing validation.
 
 ## Longitudinal Architecture & Semantic Profiling
 

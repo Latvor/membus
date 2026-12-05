@@ -51,6 +51,8 @@ pub struct ServerConfig {
     pub checkpoint_root: Option<PathBuf>,
     /// Global maximum concurrent in-flight HTTP/REST data-plane requests.
     pub max_http_in_flight: usize,
+    /// Reject unknown top-level JSON fields on observed HTTP routes.
+    pub strict_request_fields: bool,
     /// Maximum queued and running HTTP KV and transaction write workers.
     pub max_http_write_workers: usize,
     /// Global maximum concurrent active SSE, WebSocket, and binary subscription streams.
@@ -79,6 +81,7 @@ impl Default for ServerConfig {
             outbound_queue_capacity: 4096,
             checkpoint_root: None,
             max_http_in_flight: 1024,
+            strict_request_fields: false,
             max_http_write_workers: 128,
             max_active_streams: 1024,
             query_timeout: Some(Duration::from_secs(30)),

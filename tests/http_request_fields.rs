@@ -1,5 +1,4 @@
-//! Strict HTTP request contract, phase 1: unknown top-level JSON request fields are reported in
-//! `x-membus-unknown-fields` and counted in `/v2/health`, without changing request outcomes.
+//! HTTP request field attribution, compatible defaults, and opt-in rejection.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,6 +19,7 @@ use tempfile::TempDir;
 use tokio::net::TcpStream;
 
 const HEADER: &str = "x-membus-unknown-fields";
+const STRICT_FIELDS: &str = "x-membus-strict-fields";
 
 async fn start(dir: &TempDir, config: ServerConfig) -> (ServerHandle, SocketAddr) {
     let signal_cfg = SignalConfig::default();
@@ -54,6 +54,16 @@ async fn send(
     path: &str,
     body: Option<Bytes>,
 ) -> (StatusCode, HeaderMap, Value) {
+    send_with_strict_header(addr, method, path, body, None).await
+}
+
+async fn send_with_strict_header(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    body: Option<Bytes>,
+    strict: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
     let stream = TcpStream::connect(addr).await.expect("connect");
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -61,10 +71,13 @@ async fn send(
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    let builder = Request::builder()
+    let mut builder = Request::builder()
         .method(method)
         .uri(path)
         .header("host", addr.to_string());
+    if let Some(value) = strict {
+        builder = builder.header(STRICT_FIELDS, value);
+    }
     let req = match body {
         Some(body) => builder
             .header(CONTENT_TYPE, "application/json")
@@ -110,8 +123,7 @@ fn unknown_total(health: &Value) -> u64 {
         .expect("unknown_request_fields_total")
 }
 
-/// The task's falsifier: before phase 2, a misspelled CAS guard is still an unguarded write,
-/// but the caller and the operator can now see it.
+/// Compatibility mode reports the misspelled guard and preserves the write outcome.
 #[tokio::test]
 async fn misspelled_cas_guard_is_reported_not_rejected() {
     let dir = TempDir::new().expect("tempdir");
@@ -136,7 +148,7 @@ async fn misspelled_cas_guard_is_reported_not_rejected() {
         json!({"value_utf8": "v2", "expected_version": {"Exact": first + 1000}}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "phase 1 must not reject: {body}");
+    assert_eq!(status, StatusCode::OK, "compatible write failed: {body}");
     assert_eq!(reported(&headers), Some("expected_version"));
     assert!(body["versions"][0].as_u64().expect("version") > first);
 
@@ -172,7 +184,6 @@ async fn scan_prefix_alias_is_reported() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(reported(&headers), Some("prefix"));
-    // Phase 1 leaves the outcome unchanged: the ignored prefix still widens the scan.
     assert_eq!(body["records"].as_array().expect("records").len(), 2);
 
     let (status, headers, body) = send_json(
@@ -225,8 +236,9 @@ async fn scan_prefix_refuses_legacy_cursor_and_honors_canonical_continuation() {
         ] {
             let mut wrong = query.clone();
             wrong["cursor"] = legacy;
-            let (status, _, error) = send_json(addr, Method::POST, path, wrong).await;
+            let (status, headers, error) = send_json(addr, Method::POST, path, wrong).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(reported(&headers), Some("cursor"));
             assert_eq!(error["error"], "invalid_argument");
             assert!(error["message"].as_str().unwrap().contains("after_key_b64"));
             assert!(error.get("records").is_none());
@@ -295,7 +307,7 @@ async fn known_fields_are_silent() {
 /// Integration coverage per observed route: an unknown field is named in the response and
 /// counted under `METHOD route field`, whatever the handler then decides about the body.
 #[tokio::test]
-async fn every_lax_json_route_reports_an_unknown_field() {
+async fn every_observed_json_route_reports_and_rejects_unknown_fields() {
     let dir = TempDir::new().expect("tempdir");
     let (_handle, addr) = start(&dir, ServerConfig::default()).await;
     let routes: &[(Method, &str, &str)] = &[
@@ -392,17 +404,26 @@ async fn every_lax_json_route_reports_an_unknown_field() {
             Some("zz_unknown"),
             "{method} {path} -> {status} {body}"
         );
+        let (status, _, body) = send_with_strict_header(
+            addr,
+            method.clone(),
+            path,
+            Some(Bytes::from_static(br#"{"zz_unknown":1}"#)),
+            Some("1"),
+        )
+        .await;
+        assert_unknown_fields(status, &body, json!(["zz_unknown"]));
     }
 
     let health = health(addr).await;
-    assert_eq!(unknown_total(&health), routes.len() as u64);
+    assert_eq!(unknown_total(&health), 2 * routes.len() as u64);
     let counters = health["unknown_request_fields"]
         .as_object()
         .expect("counters");
     for (method, _, route) in routes {
         assert_eq!(
             counters.get(&format!("{method} {route} zz_unknown")),
-            Some(&json!(1)),
+            Some(&json!(2)),
             "{method} {route}"
         );
     }
@@ -445,4 +466,140 @@ async fn oversized_bodies_keep_the_body_limit() {
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(reported(&headers), None);
     assert_eq!(unknown_total(&health(addr).await), 0);
+}
+
+fn assert_unknown_fields(status: StatusCode, body: &Value, fields: Value) {
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_argument");
+    assert_eq!(body["detail"]["unknown_fields"], fields);
+}
+
+#[tokio::test]
+async fn strict_scan_header_lists_exact_fields_and_preserves_valid_requests() {
+    let dir = TempDir::new().expect("tempdir");
+    let (_handle, addr) = start(&dir, ServerConfig::default()).await;
+    let path = "/v2/scan/prefix";
+    let body = Bytes::from_static(
+        br#"{"namespace":"strict","keys_only":true,"cursor":"YQ==","\u00e9,\nfield":0,"keys_only":false}"#,
+    );
+    let (status, headers, error) =
+        send_with_strict_header(addr, Method::POST, path, Some(body), Some("true")).await;
+    assert_unknown_fields(
+        status,
+        &error,
+        json!(["keys_only", "cursor", "\u{e9},\nfield"]),
+    );
+    assert_eq!(reported(&headers), None);
+    assert!(error["message"].as_str().unwrap().contains("keys_only"));
+
+    let counters = health(addr).await;
+    assert_eq!(unknown_total(&counters), 3);
+    assert_eq!(
+        counters["unknown_request_fields"]["POST /v2/scan/prefix cursor"],
+        1
+    );
+    assert_eq!(
+        counters["unknown_request_fields"]["POST /v2/scan/prefix keys_only"],
+        1
+    );
+
+    let known = Bytes::from_static(
+        br#"{"namespace":"strict","prefix_utf8":"a/","projection":"keys-base64/1"}"#,
+    );
+    let (status, headers, found) =
+        send_with_strict_header(addr, Method::POST, path, Some(known), Some("1")).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(reported(&headers), None);
+
+    let legacy = Bytes::from_static(br#"{"namespace":"strict","keys_only":true}"#);
+    let (status, headers, body) =
+        send_with_strict_header(addr, Method::POST, path, Some(legacy), Some("false")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(reported(&headers), Some("keys_only"));
+}
+
+#[tokio::test]
+async fn strict_config_refuses_writes_even_with_a_false_header() {
+    let dir = TempDir::new().expect("tempdir");
+    let config = ServerConfig {
+        strict_request_fields: true,
+        ..ServerConfig::default()
+    };
+    let (_handle, addr) = start(&dir, config).await;
+    let path = "/v2/kv/strict/missing";
+    let bad_put = Bytes::from_static(
+        br#"{"value_utf8":"must not be written","expected_version":1,"visibility":"Public"}"#,
+    );
+    for header in [None, Some("0")] {
+        let (status, _, body) =
+            send_with_strict_header(addr, Method::PUT, path, Some(bad_put.clone()), header).await;
+        assert_unknown_fields(status, &body, json!(["expected_version", "visibility"]));
+    }
+    let (status, _, _) = send(addr, Method::GET, path, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown_total(&health(addr).await), 4);
+}
+
+#[tokio::test]
+async fn strict_field_names_are_complete_when_the_health_counters_overflow() {
+    let dir = TempDir::new().expect("tempdir");
+    let (_handle, addr) = start(&dir, ServerConfig::default()).await;
+    let path = "/v2/scan/prefix";
+    let long_field = "long".repeat(24);
+    let mut fields: Vec<_> = (0..300).map(|i| format!("unknown_{i:03}")).collect();
+    fields.push(long_field);
+    let mut query = json!({"namespace": "strict"});
+    for field in &fields {
+        query[field] = json!(true);
+    }
+    let (status, _, error) = send_with_strict_header(
+        addr,
+        Method::POST,
+        path,
+        Some(Bytes::from(query.to_string())),
+        Some("1"),
+    )
+    .await;
+    fields.sort();
+    assert_unknown_fields(status, &error, json!(fields));
+
+    let (status, headers, body) = send_json(
+        addr,
+        Method::PUT,
+        "/v2/kv/strict/k",
+        json!({"value_utf8": "v", "unknown_000": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(reported(&headers), Some("unknown_000"));
+
+    let counters = health(addr).await;
+    assert_eq!(unknown_total(&counters), 302);
+    let fields = counters["unknown_request_fields"].as_object().unwrap();
+    assert_eq!(fields.len(), 34);
+    assert_eq!(fields["<overflow>"], 269);
+    assert_eq!(fields["POST /v2/scan/prefix unknown_000"], 1);
+    assert_eq!(fields["PUT /v2/kv/{ns}/{*key} unknown_000"], 1);
+}
+
+#[test]
+fn serve_accepts_the_strict_request_fields_flag() {
+    use membus::cli::{parse_args, Command};
+
+    let mut args = vec![
+        "serve",
+        "--data-dir",
+        "state",
+        "--http-listen",
+        "127.0.0.1:0",
+    ];
+    let Command::Serve(default) = parse_args(args.clone()).unwrap() else {
+        panic!("expected serve command");
+    };
+    assert!(!default.strict_request_fields);
+    args.push("--strict-request-fields");
+    let Command::Serve(strict) = parse_args(args).unwrap() else {
+        panic!("expected serve command");
+    };
+    assert!(strict.strict_request_fields);
 }

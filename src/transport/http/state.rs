@@ -182,6 +182,20 @@ impl From<MembusError> for HttpError {
     }
 }
 
+impl HttpError {
+    pub(super) fn unknown_request_fields(names: Vec<String>, summary: &str) -> AxumResponse {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: "invalid_argument",
+                message: format!("unknown request fields: {summary}"),
+                detail: Some(serde_json::json!({ "unknown_fields": names })),
+            }),
+        )
+            .into_response()
+    }
+}
+
 impl IntoResponse for HttpError {
     fn into_response(self) -> AxumResponse {
         let (status, code) = match &self.0 {
