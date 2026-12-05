@@ -16,7 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from types import ModuleType
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 
 def _load_sibling_module(mod_name: str) -> ModuleType:
@@ -55,6 +55,7 @@ LeaseGrant = _proto.LeaseGrant
 LeaseInfo = _proto.LeaseInfo
 MembusConflictError = _proto.MembusConflictError
 MembusError = _proto.MembusError
+MembusSnapshotExpiredError = _proto.MembusSnapshotExpiredError
 MembusUnavailableError = _proto.MembusUnavailableError
 PrefixScanPage = _proto.PrefixScanPage
 RecordMeta = _proto.RecordMeta
@@ -77,6 +78,7 @@ __all__ = [
     "MembusClient",
     "MembusConflictError",
     "MembusError",
+    "MembusSnapshotExpiredError",
     "MembusUnavailableError",
     "PrefixScanPage",
     "RecordMeta",
@@ -364,17 +366,31 @@ class MembusClient(MembusControlPlaneMixin):
         limit: int = 256,
         max_bytes: int = 256 * 1024,
         compact: bool = False,
+        pin: bool = False,
+        snapshot_seq: int | None = None,
+        snapshot_pin: int | None = None,
+        retain_ms: int | None = None,
     ) -> PrefixScanPage[StoredRecord]:
         """Read a prefix page. Pass its next_cursor as after to continue.
 
         Set compact to request the base64 wire representation. The returned
         records and cursor use bytes in either representation.
+
+        Set pin on the first page to retain its snapshot while pages remain,
+        then pass the page's snapshot_seq and snapshot_pin with each later page
+        to read it from that same snapshot. A continuation whose snapshot is no
+        longer retained raises MembusSnapshotExpiredError. iter_prefix_pages
+        does this threading for you.
         """
         prefix_bytes = _to_bytes(prefix)
         projection = "records-base64/1" if compact else None
-        data = self._scan_prefix_json(namespace, prefix_bytes, after, limit, max_bytes, projection)
-        return PrefixScanPage.from_json(data, prefix=prefix_bytes, after=after, limit=limit,
+        pinning = self._scan_pinning(pin, snapshot_seq, snapshot_pin, retain_ms)
+        data = self._scan_prefix_json(
+            namespace, prefix_bytes, after, limit, max_bytes, projection, pinning
+        )
+        page = PrefixScanPage.from_json(data, prefix=prefix_bytes, after=after, limit=limit,
                                         compact=compact)
+        return self._check_pinned_page(page, pinning)
 
     def scan_prefix_keys(
         self,
@@ -384,15 +400,106 @@ class MembusClient(MembusControlPlaneMixin):
         after: bytes | None = None,
         limit: int = 256,
         max_bytes: int = 256 * 1024,
+        pin: bool = False,
+        snapshot_seq: int | None = None,
+        snapshot_pin: int | None = None,
+        retain_ms: int | None = None,
     ) -> PrefixScanPage[bytes]:
-        """Read a keys-only prefix page. Pass its next_cursor as after to continue."""
+        """Read a keys-only prefix page. Pass its next_cursor as after to continue.
+
+        Pinning works as in scan_prefix.
+        """
         prefix_bytes = _to_bytes(prefix)
-        data = self._scan_prefix_json(namespace, prefix_bytes, after, limit, max_bytes, "keys-base64/1")
-        return PrefixScanPage.keys_from_json(data, prefix=prefix_bytes, after=after, limit=limit)
+        pinning = self._scan_pinning(pin, snapshot_seq, snapshot_pin, retain_ms)
+        data = self._scan_prefix_json(
+            namespace, prefix_bytes, after, limit, max_bytes, "keys-base64/1", pinning
+        )
+        page = PrefixScanPage.keys_from_json(data, prefix=prefix_bytes, after=after, limit=limit)
+        return self._check_pinned_page(page, pinning)
+
+    def iter_prefix_pages(
+        self,
+        namespace: str,
+        prefix: bytes | str,
+        *,
+        keys_only: bool = False,
+        compact: bool = False,
+        limit: int = 256,
+        max_bytes: int = 256 * 1024,
+        retain_ms: int | None = None,
+    ) -> Iterator[PrefixScanPage[Any]]:
+        """Yield every page of a prefix scan, all read from one retained snapshot.
+
+        Every page reports the same snapshot_seq. Writes committed while the
+        scan runs are not visible, and no key is repeated or skipped. If the
+        snapshot expires before the last page, MembusSnapshotExpiredError is
+        raised; restart the scan rather than combining pages from different
+        snapshots.
+        """
+        if keys_only and compact:
+            raise ValueError("keys_only pages are always compact; omit compact")
+        after: bytes | None = None
+        seq: int | None = None
+        handle: int | None = None
+        while True:
+            options: dict[str, Any] = {
+                "after": after, "limit": limit, "max_bytes": max_bytes, "retain_ms": retain_ms,
+            }
+            if seq is None:
+                options["pin"] = True
+            else:
+                options["snapshot_seq"] = seq
+                options["snapshot_pin"] = handle
+            if keys_only:
+                page: PrefixScanPage[Any] = self.scan_prefix_keys(namespace, prefix, **options)
+            else:
+                page = self.scan_prefix(namespace, prefix, compact=compact, **options)
+            yield page
+            if not page.truncated:
+                return
+            seq, handle, after = page.snapshot_seq, page.snapshot_pin, page.next_cursor
+
+    @staticmethod
+    def _scan_pinning(
+        pin: bool, snapshot_seq: int | None, snapshot_pin: int | None, retain_ms: int | None,
+    ) -> dict[str, Any]:
+        if type(pin) is not bool:
+            raise ValueError("pin must be a bool")
+        if (snapshot_seq is None) != (snapshot_pin is None):
+            raise ValueError("snapshot_seq and snapshot_pin must be passed together")
+        for name, value in (("snapshot_seq", snapshot_seq), ("snapshot_pin", snapshot_pin)):
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"{name} must be a non-negative integer")
+        if retain_ms is not None and (type(retain_ms) is not int or retain_ms < 1):
+            raise ValueError("retain_ms must be a positive integer")
+        pinning: dict[str, Any] = {}
+        if pin:
+            pinning["pin"] = True
+        if snapshot_seq is not None:
+            pinning["snapshot_seq"] = snapshot_seq
+            pinning["snapshot_pin"] = snapshot_pin
+        if retain_ms is not None and pinning:
+            pinning["retain_ms"] = retain_ms
+        return pinning
+
+    @staticmethod
+    def _check_pinned_page(page: PrefixScanPage[Any], pinning: Mapping[str, Any]) -> PrefixScanPage[Any]:
+        # A resident without pinned scans ignores these fields. Refuse its pages
+        # rather than continue a scan across different snapshots.
+        expected_seq = pinning.get("snapshot_seq")
+        if expected_seq is not None and page.snapshot_seq != expected_seq:
+            raise MembusError(
+                500, "protocol", "pinned prefix page was read from a different snapshot"
+            )
+        if pinning and page.truncated and page.snapshot_pin is None:
+            raise MembusError(
+                500, "protocol", "Membus did not retain the prefix scan snapshot"
+            )
+        return page
 
     def _scan_prefix_json(
         self, namespace: str, prefix: bytes, after: bytes | None, limit: int,
-        max_bytes: int, projection: str | None,
+        max_bytes: int, projection: str | None, pinning: Mapping[str, Any] | None = None,
     ) -> Any:
         self._check_namespace(namespace)
         if type(limit) is not int or limit < 1:
@@ -409,6 +516,8 @@ class MembusClient(MembusControlPlaneMixin):
             payload["after_key_b64"] = base64.b64encode(after).decode("ascii")
         if projection is not None:
             payload["projection"] = projection
+        if pinning:
+            payload.update(pinning)
         # The server can return one oversized row. Allow its default maximum
         # value and key, the repeated cursor key, and JSON metadata per row.
         wire_budget = self._max_response_bytes

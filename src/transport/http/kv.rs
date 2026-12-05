@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::pressure::{elapsed_ns, Meter, Mode, ReadCost};
+use crate::storage::{OwnedSnapshot, StorageEngine};
 use crate::transport::helpers::run_blocking_query;
 use crate::transport::http::state::{
     authenticate_http, coordinated_commit_response_with_ts, decode_bytes_field,
@@ -25,10 +26,11 @@ use crate::transport::write_coord::{
 };
 use crate::types::{
     Ack, AuthMode, ExpectedVersion, IdempotencyContext, IndexMutations, MembusError, Permission,
-    RecordMeta, ScanOptions, ScanPage, SearchLogOp,
+    RecordMeta, ScanOptions, ScanPage, SearchLogOp, StoredRecord,
 };
 
 use super::request_fields::RequestFields;
+use super::scan_pin::{ScanPinRequest, ScanSnapshot};
 use super::write_dispatch::dispatch_write;
 
 fn fingerprint_kv_put(
@@ -302,6 +304,12 @@ pub(super) struct HttpScanPrefixReq {
     limit: Option<usize>,
     max_bytes: Option<usize>,
     projection: Option<serde_json::Value>,
+    #[serde(default)]
+    pin: bool,
+    #[serde(alias = "at_seq")]
+    snapshot_seq: Option<u64>,
+    snapshot_pin: Option<u64>,
+    retain_ms: Option<u64>,
 }
 
 impl RequestFields for HttpScanPrefixReq {}
@@ -317,11 +325,14 @@ struct HttpPrefixPage<T> {
     next_cursor: Option<String>,
     truncated: bool,
     snapshot_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot_pin: Option<u64>,
 }
 
 impl<T: Serialize> HttpPrefixPage<T> {
     fn response<U>(
         page: ScanPage<U>,
+        snapshot_pin: Option<u64>,
         projection: &'static str,
         encode: impl Fn(U) -> T,
     ) -> AxumResponse {
@@ -331,9 +342,19 @@ impl<T: Serialize> HttpPrefixPage<T> {
             next_cursor: page.next_cursor.map(|cursor| STANDARD.encode(cursor)),
             truncated: page.truncated,
             snapshot_seq: page.snapshot_seq,
+            snapshot_pin,
         })
         .into_response()
     }
+}
+
+/// A native scan page with the handle of the retained snapshot it was read from, if any.
+#[derive(Serialize)]
+pub(super) struct HttpScanPage<T = StoredRecord> {
+    #[serde(flatten)]
+    page: ScanPage<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot_pin: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -351,6 +372,15 @@ struct HttpPrefixRecord {
 enum PrefixScanPage {
     Keys(ScanPage<Vec<u8>>),
     Records(ScanPage),
+}
+
+impl PrefixScanPage {
+    fn truncated(&self) -> bool {
+        match self {
+            Self::Keys(page) => page.truncated,
+            Self::Records(page) => page.truncated,
+        }
+    }
 }
 
 pub(super) async fn handle_scan_prefix(
@@ -381,6 +411,13 @@ pub(super) async fn handle_scan_prefix(
         limit: req.limit.unwrap_or(defaults.limit),
         max_bytes: req.max_bytes.unwrap_or(defaults.max_bytes),
     };
+    let pinning = ScanPinRequest {
+        pin: req.pin,
+        snapshot_seq: req.snapshot_seq,
+        snapshot_pin: req.snapshot_pin,
+        retain_ms: req.retain_ms,
+    };
+    let pins = Arc::clone(&state.ctx.cut_pins);
     let storage = Arc::clone(&state.ctx.storage);
     let meter = meter.map(|Extension(meter)| meter).unwrap_or_default();
     let projection = req.projection.as_ref().and_then(serde_json::Value::as_str);
@@ -392,55 +429,88 @@ pub(super) async fn handle_scan_prefix(
     });
     meter.queued();
     let encode_meter = meter.clone();
-    let page = run_blocking_query(state.ctx.config.query_timeout, "scan_prefix", move || {
-        meter.started();
-        let begin = Instant::now();
-        let snap = storage.open_snapshot()?;
-        let snapshot_ns = elapsed_ns(begin);
-        if keys_only {
-            let page = storage.scan_prefix_keys(&snap, &req.namespace, &prefix, &options)?;
-            meter.storage(snapshot_ns, elapsed_ns(begin).saturating_sub(snapshot_ns));
-            if meter.enabled() {
-                meter.cost(&ReadCost {
-                    reads: page.records.len(),
-                    stored_bytes: page.records.iter().map(Vec::len).sum(),
-                    ..ReadCost::default()
-                });
-            }
-            return Ok(PrefixScanPage::Keys(page));
-        }
-        let page = storage.scan_prefix(&snap, &req.namespace, &prefix, &options)?;
-        meter.storage(snapshot_ns, elapsed_ns(begin).saturating_sub(snapshot_ns));
-        if meter.enabled() {
-            meter.cost(&ReadCost {
-                reads: page.records.len(),
-                stored_bytes: page
-                    .records
-                    .iter()
-                    .map(|r| r.key.len() + r.value.len())
-                    .sum(),
-                ..ReadCost::default()
-            });
-        }
-        Ok(PrefixScanPage::Records(page))
-    })
-    .await?;
+    let (page, snapshot_pin) =
+        run_blocking_query(state.ctx.config.query_timeout, "scan_prefix", move || {
+            meter.started();
+            let begin = Instant::now();
+            let held = ScanSnapshot::acquire(storage.as_ref(), &pins, &pinning)?;
+            let snapshot_ns = elapsed_ns(begin);
+            let page = scan_prefix_page(
+                storage.as_ref(),
+                held.snapshot(),
+                &req.namespace,
+                &prefix,
+                &options,
+                keys_only,
+                &meter,
+                snapshot_ns,
+                begin,
+            );
+            let snapshot_pin =
+                held.settle(&pins, page.as_ref().ok().map(PrefixScanPage::truncated));
+            page.map(|page| (page, snapshot_pin))
+        })
+        .await?;
     let response = encode_meter.encode(|| match (page, projection) {
         (PrefixScanPage::Keys(page), _) => {
-            HttpPrefixPage::response(page, "keys-base64/1", |key| HttpPrefixKey {
+            HttpPrefixPage::response(page, snapshot_pin, "keys-base64/1", |key| HttpPrefixKey {
                 key: STANDARD.encode(key),
             })
         }
         (PrefixScanPage::Records(page), Some("records-base64/1")) => {
-            HttpPrefixPage::response(page, "records-base64/1", |record| HttpPrefixRecord {
-                key: STANDARD.encode(record.key),
-                value: STANDARD.encode(record.value),
-                meta: record.meta,
+            HttpPrefixPage::response(page, snapshot_pin, "records-base64/1", |record| {
+                HttpPrefixRecord {
+                    key: STANDARD.encode(record.key),
+                    value: STANDARD.encode(record.value),
+                    meta: record.meta,
+                }
             })
         }
-        (PrefixScanPage::Records(page), _) => Json(page).into_response(),
+        (PrefixScanPage::Records(page), _) => {
+            Json(HttpScanPage { page, snapshot_pin }).into_response()
+        }
     });
     Ok(response)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_prefix_page(
+    storage: &dyn StorageEngine,
+    snap: &OwnedSnapshot,
+    namespace: &str,
+    prefix: &[u8],
+    options: &ScanOptions,
+    keys_only: bool,
+    meter: &Meter,
+    snapshot_ns: u64,
+    begin: Instant,
+) -> Result<PrefixScanPage, MembusError> {
+    if keys_only {
+        let page = storage.scan_prefix_keys(snap, namespace, prefix, options)?;
+        meter.storage(snapshot_ns, elapsed_ns(begin).saturating_sub(snapshot_ns));
+        if meter.enabled() {
+            meter.cost(&ReadCost {
+                reads: page.records.len(),
+                stored_bytes: page.records.iter().map(Vec::len).sum(),
+                ..ReadCost::default()
+            });
+        }
+        return Ok(PrefixScanPage::Keys(page));
+    }
+    let page = storage.scan_prefix(snap, namespace, prefix, options)?;
+    meter.storage(snapshot_ns, elapsed_ns(begin).saturating_sub(snapshot_ns));
+    if meter.enabled() {
+        meter.cost(&ReadCost {
+            reads: page.records.len(),
+            stored_bytes: page
+                .records
+                .iter()
+                .map(|r| r.key.len() + r.value.len())
+                .sum(),
+            ..ReadCost::default()
+        });
+    }
+    Ok(PrefixScanPage::Records(page))
 }
 
 #[derive(Deserialize)]
@@ -453,6 +523,12 @@ pub(super) struct HttpScanRangeReq {
     after_key_b64: Option<String>,
     limit: Option<usize>,
     max_bytes: Option<usize>,
+    #[serde(default)]
+    pin: bool,
+    #[serde(alias = "at_seq")]
+    snapshot_seq: Option<u64>,
+    snapshot_pin: Option<u64>,
+    retain_ms: Option<u64>,
 }
 
 impl RequestFields for HttpScanRangeReq {}
@@ -461,7 +537,7 @@ pub(super) async fn handle_scan_range(
     State(state): State<HttpState>,
     headers: HeaderMap,
     Json(req): Json<HttpScanRangeReq>,
-) -> Result<Json<ScanPage>, HttpError> {
+) -> Result<Json<HttpScanPage>, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
     let start_key = decode_bytes_field(req.start_key_utf8, req.start_key_b64, "start_key")?;
     let end_key = decode_bytes_field(req.end_key_utf8, req.end_key_b64, "end_key")?;
@@ -478,10 +554,25 @@ pub(super) async fn handle_scan_range(
         limit: req.limit.unwrap_or(defaults.limit),
         max_bytes: req.max_bytes.unwrap_or(defaults.max_bytes),
     };
+    let pinning = ScanPinRequest {
+        pin: req.pin,
+        snapshot_seq: req.snapshot_seq,
+        snapshot_pin: req.snapshot_pin,
+        retain_ms: req.retain_ms,
+    };
+    let pins = Arc::clone(&state.ctx.cut_pins);
     let storage = Arc::clone(&state.ctx.storage);
     let page = run_blocking_query(state.ctx.config.query_timeout, "scan_range", move || {
-        let snap = storage.open_snapshot()?;
-        storage.scan_range(&snap, &req.namespace, &start_key, &end_key, &options)
+        let held = ScanSnapshot::acquire(storage.as_ref(), &pins, &pinning)?;
+        let page = storage.scan_range(
+            held.snapshot(),
+            &req.namespace,
+            &start_key,
+            &end_key,
+            &options,
+        );
+        let snapshot_pin = held.settle(&pins, page.as_ref().ok().map(|page| page.truncated));
+        page.map(|page| HttpScanPage { page, snapshot_pin })
     })
     .await?;
     Ok(Json(page))

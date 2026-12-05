@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,9 +32,11 @@ try:
         MembusClient,
         MembusConflictError,
         MembusError,
+        MembusSnapshotExpiredError,
         MembusUnavailableError,
         PrefixScanPage,
         SearchDocument,
+        _parse_http_error,
     )
 finally:
     if _ADDED_SYS_PATH and _CLIENT_DIR in sys.path:
@@ -236,6 +239,57 @@ class MembusPythonTransportTest(unittest.TestCase):
                 self.assertEqual(error.exception.code, "protocol")
                 self.assertEqual(send.call_count, 2)
                 self.assertEqual(send.call_args.args[2]["after_key_b64"], base64.b64encode(key).decode())
+
+    def test_pinned_prefix_scan_threads_the_snapshot_and_fails_closed(self) -> None:
+        client = MembusClient(self.endpoint)
+
+        def page(key: bytes, *, seq: int = 7, pin: int | None = 3, truncated: bool = True):
+            body = {"projection": "keys-base64/1", "records": [{"key": base64.b64encode(key).decode()}],
+                    "next_cursor": base64.b64encode(key).decode() if truncated else None,
+                    "truncated": truncated, "snapshot_seq": seq}
+            if pin is not None:
+                body["snapshot_pin"] = pin
+            return body
+
+        replies = [page(b"records/a"), page(b"records/b"), page(b"records/c", pin=None, truncated=False)]
+        with patch.object(client, "_request_json", side_effect=replies) as send:
+            pages = list(client.iter_prefix_pages("allowed", "records/", keys_only=True, limit=1))
+        self.assertEqual([p.records for p in pages], [(b"records/a",), (b"records/b",), (b"records/c",)])
+        self.assertEqual([p.snapshot_pin for p in pages], [3, 3, None])
+        requests = [call.args[2] for call in send.call_args_list]
+        self.assertTrue(requests[0]["pin"])
+        self.assertNotIn("snapshot_seq", requests[0])
+        for request in requests[1:]:
+            self.assertEqual((request["snapshot_seq"], request["snapshot_pin"]), (7, 3))
+            self.assertNotIn("pin", request)
+
+        # Without pinning arguments the request and page keep their earlier shape.
+        with patch.object(client, "_request_json", return_value=page(b"records/a", pin=None)) as send:
+            plain = client.scan_prefix_keys("allowed", "records/", limit=1)
+        self.assertIsNone(plain.snapshot_pin)
+        self.assertFalse({"pin", "snapshot_seq", "snapshot_pin", "retain_ms"} & set(send.call_args.args[2]))
+
+        refused = (
+            # A resident without pinned scans ignores the request fields.
+            ({"pin": True}, page(b"records/a", pin=None)),
+            # A continuation answered from another snapshot.
+            ({"snapshot_seq": 7, "snapshot_pin": 3}, page(b"records/b", seq=8)),
+            # A pin on a final page.
+            ({}, page(b"records/a", truncated=False)),
+        )
+        for options, reply in refused:
+            with self.subTest(options=options), patch.object(client, "_request_json", return_value=reply):
+                with self.assertRaises(MembusError) as error:
+                    client.scan_prefix_keys("allowed", "records/", limit=1, **options)
+                self.assertEqual(error.exception.code, "protocol")
+
+        for options in ({"snapshot_seq": 7}, {"snapshot_pin": 3}, {"pin": 1}, {"retain_ms": 0, "pin": True}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                client.scan_prefix("allowed", "records/", **options)
+
+        expired = json.dumps({"error": "cut_expired", "message": "gone"}).encode()
+        self.assertIsInstance(_parse_http_error(410, expired), MembusSnapshotExpiredError)
+        self.assertNotIsInstance(_parse_http_error(410, b'{"error": "gap"}'), MembusSnapshotExpiredError)
 
 
 class MembusPythonClientEndToEndTest(unittest.TestCase):
@@ -906,6 +960,118 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
                                                    max_bytes=1)
         empty = self.client.scan_prefix(namespace, "records/", after=keys[-1])
         self.assertEqual((empty.records, empty.truncated, empty.next_cursor), ((), False, None))
+
+    def test_pinned_prefix_scan_reads_one_snapshot_under_concurrent_writes(self) -> None:
+        namespace, prefix, base = "py_scan_pinned", b"gen/", 40
+
+        def generation(gen: int) -> list[dict[str, object]]:
+            # One atomic write per generation: every key carries it, and the
+            # boundary extras present depend on it.
+            writes: list[dict[str, object]] = [
+                {"namespace": namespace, "key": prefix + b"k%03d" % i, "value": b"%d" % gen}
+                for i in range(base)
+            ]
+            for slot in range(4):
+                key = prefix + b"k%03d-x%d" % ((slot * 11) % base, slot)
+                value = b"%d" % gen if (gen + slot) % 2 == 0 else None
+                writes.append({"namespace": namespace, "key": key, "value": value})
+            return writes
+
+        def expected_keys(gen: int) -> list[bytes]:
+            keys = [prefix + b"k%03d" % i for i in range(base)]
+            keys += [prefix + b"k%03d-x%d" % ((slot * 11) % base, slot)
+                     for slot in range(4) if (gen + slot) % 2 == 0]
+            return sorted(keys)
+
+        self.client.commit_tx(mutations=generation(0), ack="Flush")
+        stop = threading.Event()
+        committed: list[int] = []
+        failures: list[BaseException] = []
+
+        def writer(first: int) -> None:
+            gen = first
+            try:
+                while not stop.is_set():
+                    try:
+                        committed.append(self.client.commit_tx(mutations=generation(gen)).seq)
+                    except (MembusConflictError, MembusUnavailableError):
+                        continue  # writers race on the same keys; retry the generation
+                    gen += 2
+            except BaseException as err:  # surfaced below
+                failures.append(err)
+
+        threads = [threading.Thread(target=writer, args=(start,), daemon=True) for start in (1, 2)]
+        for thread in threads:
+            thread.start()
+        generations = set()
+        try:
+            for scan in range(25):
+                with self.subTest(scan=scan):
+                    rows, seqs = [], []
+                    for page in self.client.iter_prefix_pages(
+                        namespace, prefix, compact=bool(scan % 2), limit=4,
+                    ):
+                        rows.extend(page.records)
+                        seqs.append(page.snapshot_seq)
+                        # Interleave a write to the scanned prefix between pages.
+                        if page.truncated:
+                            self.client.put(namespace, page.next_cursor.decode() + "-late", "late")
+                    self.assertGreaterEqual(len(seqs), 10)
+                    self.assertEqual(set(seqs), {seqs[0]}, "changed across pages")
+                    keys = [row.key for row in rows]
+                    self.assertEqual(keys, sorted(set(keys)), "duplicate or unordered keys")
+                    values = {row.value for row in rows}
+                    self.assertEqual(len(values), 1, "one generation per scan")
+                    gen = int(values.pop())
+                    self.assertEqual(keys, expected_keys(gen), "skipped or extra keys")
+                    generations.add(gen)
+                    # The late keys are visible afresh, never inside the pinned scan.
+                    for key in keys:
+                        self.assertFalse(key.endswith(b"-late"))
+                    for row in self.client.scan_prefix_keys(namespace, prefix + b"k", limit=1000).records:
+                        if row.endswith(b"-late"):
+                            self.client.delete(namespace, row.decode())
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join(timeout=10)
+        self.assertEqual(failures, [])
+        self.assertGreater(len(committed), 5)
+        self.assertGreater(len(generations), 1)
+
+    def test_prefix_scan_without_pin_and_stale_snapshots(self) -> None:
+        namespace = "py_scan_pin_errors"
+        self.client.commit_tx(
+            mutations=[{"namespace": namespace, "key": f"r/{i:02}", "value": b"v"} for i in range(12)],
+            ack="Flush",
+        )
+        # Omitting pinning keeps the fresh snapshot per page.
+        first = self.client.scan_prefix(namespace, "r/", limit=4)
+        self.assertIsNone(first.snapshot_pin)
+        self.client.put(namespace, "r/03-new", "new")
+        fresh = self.client.scan_prefix(namespace, "r/", after=first.next_cursor, limit=4)
+        self.assertGreater(fresh.snapshot_seq, first.snapshot_seq)
+        self.assertEqual(fresh.records[0].key, b"r/03-new")
+
+        pinned = self.client.scan_prefix(namespace, "r/", limit=4, pin=True, retain_ms=60_000)
+        self.assertIsNotNone(pinned.snapshot_pin)
+        future = self.client.health()["latest_seq"] + 1_000_000
+        with self.assertRaises(MembusError) as error:
+            self.client.scan_prefix(namespace, "r/", after=pinned.next_cursor, limit=4,
+                                    snapshot_seq=future, snapshot_pin=pinned.snapshot_pin)
+        self.assertEqual((error.exception.status, error.exception.code), (400, "invalid_argument"))
+        self.assertNotIsInstance(error.exception, MembusSnapshotExpiredError)
+        with self.assertRaises(MembusSnapshotExpiredError):
+            self.client.scan_prefix(namespace, "r/", after=pinned.next_cursor, limit=4,
+                                    snapshot_seq=pinned.snapshot_seq,
+                                    snapshot_pin=pinned.snapshot_pin + 1000)
+
+        short = self.client.scan_prefix_keys(namespace, "r/", limit=4, pin=True, retain_ms=1)
+        time.sleep(0.05)
+        with self.assertRaises(MembusSnapshotExpiredError):
+            self.client.scan_prefix_keys(namespace, "r/", after=short.next_cursor, limit=4,
+                                         snapshot_seq=short.snapshot_seq,
+                                         snapshot_pin=short.snapshot_pin)
 
     def test_prefix_scan_sealed_fixture_in_three_requests(self) -> None:
         namespace, prefix = "py_scan_sealed", b"records/"

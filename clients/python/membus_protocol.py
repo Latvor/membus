@@ -27,6 +27,10 @@ class MembusUnavailableError(MembusError):
     """The endpoint could not serve or acknowledge the request."""
 
 
+class MembusSnapshotExpiredError(MembusError):
+    """A pinned scan snapshot is no longer retained; restart the scan from its first page."""
+
+
 @dataclass(frozen=True)
 class RecordMeta:
     version: int
@@ -55,12 +59,17 @@ _ScanRow = TypeVar("_ScanRow")
 
 @dataclass(frozen=True)
 class PrefixScanPage(Generic[_ScanRow]):
-    """One keyset page and the resident's sequence for this page's snapshot."""
+    """One keyset page and the resident's sequence for this page's snapshot.
+
+    snapshot_pin is set while a pinned scan has pages left. Pass it with snapshot_seq to read
+    the next page from the same retained snapshot.
+    """
 
     records: tuple[_ScanRow, ...]
     next_cursor: bytes | None
     truncated: bool
     snapshot_seq: int
+    snapshot_pin: int | None = None
 
     @classmethod
     def from_json(
@@ -116,7 +125,10 @@ def _decode_prefix_page(
             records.append(decode(key, item, compact))
             previous = key
         cursor, truncated, seq = data["next_cursor"], data["truncated"], data["snapshot_seq"]
+        pin = data.get("snapshot_pin")
         if type(truncated) is not bool or type(seq) is not int or seq < 0:
+            raise ValueError
+        if pin is not None and (type(pin) is not int or pin < 1 or not truncated):
             raise ValueError
         if truncated:
             if not records or _prefix_bytes(cursor, compact) != previous:
@@ -125,7 +137,7 @@ def _decode_prefix_page(
             raise ValueError
     except (AttributeError, KeyError, TypeError, ValueError):
         raise MembusError(500, "protocol", "invalid prefix scan page or continuation") from None
-    return PrefixScanPage(tuple(records), previous if truncated else None, truncated, seq)
+    return PrefixScanPage(tuple(records), previous if truncated else None, truncated, seq, pin)
 
 
 @dataclass(frozen=True)
@@ -287,6 +299,8 @@ def _parse_http_error(status: int, raw: bytes, default_code: str = "http_error")
         return MembusUnavailableError(status, code, message)
     if status in (409, 412):
         return MembusConflictError(status, code, message)
+    if status == 410 and code == "cut_expired":
+        return MembusSnapshotExpiredError(status, code, message)
     return MembusError(status, code, message)
 
 

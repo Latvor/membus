@@ -15,6 +15,7 @@ mod record_patch;
 mod replication;
 mod request_fields;
 mod routes;
+mod scan_pin;
 mod signals;
 mod state;
 mod transaction;
