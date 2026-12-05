@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{MatchedPath, State};
 use axum::http::HeaderMap;
 use axum::response::Response as AxumResponse;
 use axum::{Extension, Json};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use super::graph_write::{normalize_mutations, HttpIndexedMutation, GRAPH_OWNERS_ROUTE};
 use super::pressure::{Meter, Mode};
 use super::state::{
     authenticate_http, coordinated_commit_response_with_ts, default_ack,
@@ -94,13 +95,14 @@ pub(super) struct HttpTxReq {
     guards: Vec<VersionGuard>,
     #[serde(default)]
     lease_guards: Vec<LeaseGuard>,
-    mutations: Vec<IndexedMutation>,
+    mutations: Vec<HttpIndexedMutation>,
 }
 
 impl RequestFields for HttpTxReq {}
 
 pub(super) async fn handle_tx(
     State(state): State<HttpState>,
+    path: MatchedPath,
     headers: HeaderMap,
     meter: Option<Extension<Meter>>,
     Json(req): Json<HttpTxReq>,
@@ -121,7 +123,8 @@ pub(super) async fn handle_tx(
             Permission::Write,
         )?;
     }
-    for m in &req.mutations {
+    let mutations = normalize_mutations(req.mutations, path.as_str() == GRAPH_OWNERS_ROUTE)?;
+    for m in &mutations {
         state.ctx.auth.authorize(
             principal.as_ref(),
             &m.mutation.namespace,
@@ -149,15 +152,11 @@ pub(super) async fn handle_tx(
     };
     let idempotency = match idem_key {
         Some(k) => Some(IdempotencyContext {
-            scope_namespace: tx_namespace_scope(&req.guards, &req.lease_guards, &req.mutations),
+            scope_namespace: tx_namespace_scope(&req.guards, &req.lease_guards, &mutations),
             principal_id,
             is_tx: true,
             key: k,
-            request_fingerprint_sha256: fingerprint_tx(
-                &req.guards,
-                &req.lease_guards,
-                &req.mutations,
-            )?,
+            request_fingerprint_sha256: fingerprint_tx(&req.guards, &req.lease_guards, &mutations)?,
         }),
         None => None,
     };
@@ -173,7 +172,7 @@ pub(super) async fn handle_tx(
             search.as_ref(),
             &req.guards,
             &req.lease_guards,
-            req.mutations,
+            mutations,
             req.ack,
             idempotency.as_ref(),
         )?;

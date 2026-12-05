@@ -429,6 +429,60 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
         self.client.delete("py_kv", "beta")
         self.assertIsNone(self.client.get("py_kv", "beta"))
 
+    def test_graph_owner_pin_and_alias_lookup_across_write_paths(self) -> None:
+        ns, index = "owner-pin", "links"
+        raw, raw_hash, canonical = "records/item", "raw-key-hash", "record-node"
+        aliases = {raw: canonical, raw_hash: canonical}
+
+        def edge(source: str, target: str) -> dict:
+            return {"index_id": index, "src_id": source, "rel_label": "uses", "dst_id": target}
+
+        self.client.put(ns, "historical", b"legacy", graph_edges=[edge(raw_hash, "legacy")])
+        ack = self.client.put(
+            ns, "owner", b"one", ack="Flush", expected="Absent",
+            graph_edges=[edge(raw, "kept"), edge(raw_hash, "old"), edge(canonical, "kept")],
+            graph_owner_pin=b"pin-one", graph_node_aliases=aliases,
+        )
+        result = self.client.query_neighbors(ns, index, canonical)
+        self.assertEqual({(e["dst_id"], e["meta"]) for e in result["edges"]}, {
+            (b"kept", b"pin-one"), (b"old", b"pin-one"),
+        })
+        first = self.client.query_graph_aliases(ns, index, canonical, aliases=[raw, raw_hash], limit=1)
+        self.assertTrue(first["truncated"])
+        edits = [{"namespace": ns, "key": "owner", "value": b"two",
+                  "graph_edges": [edge(raw, "kept"), edge(raw_hash, "new")],
+                  "graph_owner_pin": b"pin-two", "graph_node_aliases": aliases}]
+        self.client.commit_tx(
+            guards=[{"namespace": ns, "key": "owner", "expected": ack.versions[0]}],
+            mutations=edits, ack="Flush",
+        )
+        with self.assertRaises(MembusError):
+            self.client.commit_tx(
+                guards=[{"namespace": ns, "key": "owner", "expected": ack.versions[0]}],
+                mutations=edits, ack="Flush",
+            )
+        rest = self.client.query_graph_aliases(
+            ns, index, canonical, aliases=[raw, raw_hash], after_cursor=first["next_cursor"],
+        )
+        self.assertEqual(rest["read_cut"], first["read_cut"])
+        old_edges = first["edges"] + rest["edges"]
+        self.assertEqual({(e["owner_key"], e["dst_id"], e["meta"]) for e in old_edges}, {
+            (b"historical", b"legacy", b""), (b"owner", b"kept", b"pin-one"),
+            (b"owner", b"old", b"pin-one"),
+        })
+        result = self.client.query_neighbors(ns, index, "new", direction="In")
+        self.assertEqual([(e["src_id"], e["meta"]) for e in result["edges"]], [(b"record-node", b"pin-two")])
+        self.assertEqual(self.client.query_neighbors(ns, index, "old", direction="In")["edges"], [])
+        bfs = self.client.bfs_traverse(ns, index, canonical)
+        self.assertEqual({e["meta"] for e in bfs["traversed_edges"]}, {b"pin-two"})
+        with self.assertRaises(MembusError):
+            self.client.put(ns, "owner", b"bad", graph_edges=[edge(raw, "bad")],
+                            graph_node_aliases={raw: raw_hash, raw_hash: raw})
+        self.assertEqual(self.client.get(ns, "owner").value, b"two")
+        self.client.put(ns, "owner", b"cleared")
+        self.assertEqual(self.client.query_neighbors(ns, index, canonical)["edges"], [])
+        self.assertEqual(len(self.client.query_neighbors(ns, index, raw_hash)["edges"]), 1)
+
     def test_02_ordered_queue_and_graph_bfs(self) -> None:
         self.client.put(
             "py_work",

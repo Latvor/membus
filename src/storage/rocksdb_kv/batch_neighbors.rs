@@ -20,6 +20,8 @@ use crate::types::{
     TraversalView, MAX_KEY_BYTES,
 };
 
+use super::index_apply::GraphMetadata;
+
 const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BATCH_CURSOR_BYTES: usize = 4 * MAX_KEY_BYTES + 64;
 
@@ -36,9 +38,10 @@ struct BatchScope<'a> {
 
 /// Page under construction. `examined` counts every posting read, including redacted ones, so
 /// the page budget bounds work as well as output.
-struct PageBuilder {
+struct PageBuilder<'a> {
     limit: usize,
     max_bytes: usize,
+    metadata: GraphMetadata<'a>,
     examined: usize,
     posting_bytes: usize,
     redacted_views: usize,
@@ -54,11 +57,12 @@ enum Step {
     Stop,
 }
 
-impl PageBuilder {
-    fn new(options: &BatchNeighborOptions) -> Self {
+impl<'a> PageBuilder<'a> {
+    fn new(options: &BatchNeighborOptions, metadata: GraphMetadata<'a>) -> Self {
         Self {
             limit: options.limit,
             max_bytes: options.max_bytes,
+            metadata,
             examined: 0,
             posting_bytes: 0,
             redacted_views: 0,
@@ -75,7 +79,7 @@ impl PageBuilder {
         node: &[u8],
         dir_tag: u8,
         suffix: &[u8],
-        meta: &[u8],
+        inline: &[u8],
         owner_visible: &dyn Fn(&[u8]) -> bool,
     ) -> Result<Step, MembusError> {
         if self.examined >= self.limit {
@@ -85,6 +89,7 @@ impl PageBuilder {
         let (first, rel_label, second, owner_key) = decode_edge_suffix(suffix)?;
         let visible = owner_visible(&owner_key);
         if visible {
+            let meta = self.metadata.resolve(&owner_key, inline)?;
             let bytes = first.len() + rel_label.len() + second.len() + owner_key.len() + meta.len();
             if bytes > self.max_bytes - self.posting_bytes {
                 if self.views.is_empty() {
@@ -111,7 +116,7 @@ impl PageBuilder {
                 src_id.clone()
             };
             let identity = (src_id, rel_label, dst_id, owner_key);
-            let edge = self.edge_index(identity, meta);
+            let edge = Self::edge_index(&mut self.by_identity, &mut self.edges, identity, meta);
             self.views.push(TraversalView {
                 frontier_id: node.to_vec(),
                 direction,
@@ -127,13 +132,18 @@ impl PageBuilder {
         Ok(Step::Continue)
     }
 
-    fn edge_index(&mut self, identity: EdgeIdentity, meta: &[u8]) -> usize {
-        if let Some(&idx) = self.by_identity.get(&identity) {
+    fn edge_index(
+        by_identity: &mut HashMap<EdgeIdentity, usize>,
+        edges: &mut Vec<LogicalEdge>,
+        identity: EdgeIdentity,
+        meta: &[u8],
+    ) -> usize {
+        if let Some(&idx) = by_identity.get(&identity) {
             return idx;
         }
-        let idx = self.edges.len();
+        let idx = edges.len();
         let (src_id, rel_label, dst_id, owner_key) = identity.clone();
-        self.edges.push(LogicalEdge {
+        edges.push(LogicalEdge {
             src_id,
             rel_label,
             dst_id,
@@ -142,7 +152,7 @@ impl PageBuilder {
             out_indexed: false,
             in_indexed: false,
         });
-        self.by_identity.insert(identity, idx);
+        by_identity.insert(identity, idx);
         idx
     }
 }
@@ -258,7 +268,7 @@ impl RocksDbStorage {
             rel_filter: options.rel_filter.as_deref(),
             owner_visible,
         };
-        let mut page = PageBuilder::new(options);
+        let mut page = PageBuilder::new(options, GraphMetadata::new(self, snapshot, namespace)?);
         'nodes: for node in &nodes {
             let Some(start) = node_resume(node, resume.as_ref()) else {
                 continue;
@@ -303,7 +313,7 @@ impl RocksDbStorage {
         node: &[u8],
         dir_tag: u8,
         resume_suffix: Option<&[u8]>,
-        page: &mut PageBuilder,
+        page: &mut PageBuilder<'_>,
     ) -> Result<Step, MembusError> {
         let deadline = self.query_deadline();
         let ns_idx_prefix = encode_index_prefix(scope.namespace, scope.index_id);

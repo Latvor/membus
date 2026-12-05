@@ -795,3 +795,34 @@ A chunk is `{"label": ..., "data": {"type": "inline", "bytes": <base64>}}`, or
  "request": {"selector": "code_ast_span", "node": "src/lib.rs::alpha",
              "bytes": {"start": 20, "end": 55}}}
 ```
+
+### Graph owner updates and alias lookup
+
+Indexed PUT and transaction mutations still supply each owner's complete desired
+posting set. Membus updates the two graph directions by identity and exact value
+inside the same transaction as the owning record. Use an expected version (or
+an owner version guard in a transaction) when publishing a set derived from a
+previous version. A write with no indexes clears that owner's existing postings.
+
+The Python client's `put` accepts `graph_owner_pin` and `graph_node_aliases`.
+`commit_tx` accepts the same keys per mutation. A pin supplies the exact metadata
+for every edge of that owner; omit individual edge metadata in that case. An
+alias mapping gives explicit alternate IDs as keys and their canonical IDs as
+values. Membus rewrites declared aliases in both endpoints before indexing and
+rejects chained or ambiguous aliases. Use `query_graph_aliases` to read the
+canonical ID and selected historical forms together at a retained cut. The
+lookup returns stored endpoint IDs and follows the existing batch neighbor ACL
+and cursor rules. Existing postings keep their IDs until their owner republishes.
+
+The extended HTTP routes are `PUT /v2/index/graph/owner/{ns}/{key}` and
+`POST /v2/index/graph/owners`. They accept the existing PUT and transaction bodies
+with optional `indexes.owner_pin` (bytes, with `meta: []` on each edge) and
+`indexes.node_aliases` (a list of
+`{alias, canonical}` byte pairs). The Python client uses these routes for extended
+writes so an unsupported server rejects the request.
+
+When an owner has several edges with the same nonempty metadata, the local
+RocksDB index stores that value once in the owner manifest. Graph reads hydrate
+the exact bytes from their snapshot. Logical replication carries full inline
+images, so existing replicas can still consume them. Open physical backups and
+checkpoints containing factored postings with a reader that supports the format.

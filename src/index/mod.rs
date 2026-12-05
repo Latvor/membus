@@ -406,8 +406,35 @@ impl ReversePostings {
         out
     }
 
-    pub fn decode(raw: &[u8]) -> Result<Self, MembusError> {
+    pub(crate) fn encode_with_owner_pin(&self, pin: Option<&[u8]>) -> Vec<u8> {
+        let inventory = self.encode();
+        let Some(pin) = pin else { return inventory };
+        let mut out = Vec::with_capacity(8 + pin.len() + inventory.len());
+        out.extend_from_slice(&u32::MAX.to_be_bytes());
+        out.extend_from_slice(&(pin.len() as u32).to_be_bytes());
+        out.extend_from_slice(pin);
+        out.extend_from_slice(&inventory);
+        out
+    }
+
+    /// The leading tag cannot be a valid legacy ordered-posting count.
+    pub(crate) fn split_owner_pin(raw: &[u8]) -> Result<(Option<&[u8]>, &[u8]), MembusError> {
         let mut cur = raw;
+        if take_u32(&mut cur)? != u32::MAX {
+            return Ok((None, raw));
+        }
+        let len = take_u32(&mut cur)? as usize;
+        let pin = take_slice(&mut cur, len)?;
+        if pin.is_empty() || cur.len() < 8 {
+            return Err(MembusError::Corruption(
+                "invalid graph owner manifest".to_owned(),
+            ));
+        }
+        Ok((Some(pin), cur))
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self, MembusError> {
+        let (_, mut cur) = Self::split_owner_pin(raw)?;
         let ord_count = take_u32(&mut cur)? as usize;
         let mut ord_keys = Vec::with_capacity(ord_count.min(cur.len() / 4).min(256));
         for _ in 0..ord_count {

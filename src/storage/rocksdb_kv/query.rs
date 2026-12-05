@@ -23,6 +23,8 @@ use crate::types::{
     ScanPage, StoredRecord,
 };
 
+use super::index_apply::GraphMetadata;
+
 const KEY_SCAN_ROW_OVERHEAD: usize = 16;
 
 /// Column family walked by a keyset scan.
@@ -501,6 +503,7 @@ impl RocksDbStorage {
 
         let idx_edge_cf = self.cf(CF_IDX_EDGE)?;
         let ns_idx_prefix = encode_index_prefix(namespace, index_id);
+        let mut metadata = GraphMetadata::new(self, snapshot, namespace)?;
         let mut postings = Vec::new();
         let mut posting_bytes = 0;
         let mut last_cursor: Option<Vec<u8>> = None;
@@ -548,8 +551,9 @@ impl RocksDbStorage {
                 }
                 let suffix = &raw_k[dir_base_len..];
                 let (first, rel_label, second, owner_key) = decode_edge_suffix(suffix)?;
+                let meta = metadata.resolve(&owner_key, &raw_v)?;
                 let bytes =
-                    first.len() + rel_label.len() + second.len() + owner_key.len() + raw_v.len();
+                    first.len() + rel_label.len() + second.len() + owner_key.len() + meta.len();
                 if bytes > max_bytes - posting_bytes {
                     if postings.is_empty() {
                         return Err(MembusError::SizeBudgetTooSmall {
@@ -578,7 +582,7 @@ impl RocksDbStorage {
                         rel_label,
                         dst_id,
                         direction,
-                        meta: raw_v.into_vec(),
+                        meta: meta.to_vec(),
                     },
                 });
             }
@@ -645,6 +649,7 @@ impl RocksDbStorage {
         let idx_edge_cf = self.cf(CF_IDX_EDGE)?;
         let dir_base_len = encode_index_prefix(namespace, index_id).len() + 1;
         let mut total_steps = 0usize;
+        let mut metadata = GraphMetadata::new(self, snapshot, namespace)?;
 
         'bfs: while let Some((node, hop)) = queue.pop_front() {
             if hop >= options.max_hops {
@@ -674,8 +679,9 @@ impl RocksDbStorage {
                     if !raw_k.starts_with(&seek_prefix) {
                         break;
                     }
-                    let (first, rel_label, second, _owner_pk) =
+                    let (first, rel_label, second, owner) =
                         decode_edge_suffix(&raw_k[dir_base_len..])?;
+                    let meta = metadata.resolve(&owner, &raw_v)?;
                     let (src_id, dst_id, neighbor, direction) = if dir_tag == EDGE_DIR_FORWARD {
                         (first, second.clone(), second, GraphDirection::Out)
                     } else {
@@ -686,7 +692,7 @@ impl RocksDbStorage {
                         .len()
                         .saturating_add(rel_label.len())
                         .saturating_add(dst_id.len())
-                        .saturating_add(raw_v.len())
+                        .saturating_add(meta.len())
                         .saturating_add(64);
                     let max_bfs_edges = options.max_nodes.saturating_mul(64).max(1024);
                     let max_bfs_bytes = self
@@ -717,7 +723,7 @@ impl RocksDbStorage {
                             rel_label,
                             dst_id,
                             direction,
-                            meta: raw_v.to_vec(),
+                            meta: meta.to_vec(),
                         });
                         continue;
                     }
@@ -743,7 +749,7 @@ impl RocksDbStorage {
                         rel_label,
                         dst_id,
                         direction,
-                        meta: raw_v.to_vec(),
+                        meta: meta.to_vec(),
                     });
                     if hop + 1 < options.max_hops {
                         queue.push_back((neighbor, hop + 1));

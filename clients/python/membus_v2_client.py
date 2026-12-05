@@ -96,6 +96,46 @@ __all__ = [
 ]
 
 
+def _encode_indexes(
+    ordered: Sequence[Mapping[str, Any]] | None,
+    edges: Sequence[Mapping[str, Any]] | None,
+    pin: bytes | str | None,
+    aliases: Mapping[bytes | str, bytes | str] | None,
+) -> dict[str, Any] | None:
+    if ordered is None and edges is None and pin is None and aliases is None:
+        return None
+    indexes = {
+        "ordered": [
+            {
+                "index_id": item["index_id"],
+                "sort_key": _to_byte_list(item["sort_key"]),
+                "summary": _to_byte_list(item.get("summary", b"")),
+            }
+            for item in (ordered or ())
+        ],
+        "edges": [
+            {
+                "index_id": edge["index_id"],
+                "src_id": _to_byte_list(edge["src_id"]),
+                "rel_label": _to_byte_list(edge["rel_label"]),
+                "dst_id": _to_byte_list(edge["dst_id"]),
+                "meta": _to_byte_list(edge.get("meta", b"")),
+            }
+            for edge in (edges or ())
+        ],
+    }
+    if pin is not None:
+        if not indexes["edges"] or any(edge["meta"] for edge in indexes["edges"]):
+            raise ValueError("graph_owner_pin requires graph edges without individual metadata")
+        indexes["owner_pin"] = _to_byte_list(pin)
+    if aliases is not None:
+        indexes["node_aliases"] = [
+            {"alias": _to_byte_list(alias), "canonical": _to_byte_list(canonical)}
+            for alias, canonical in aliases.items()
+        ]
+    return indexes
+
+
 class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -263,6 +303,8 @@ class MembusClient(MembusControlPlaneMixin):
         expected: str | int | Mapping[str, Any] = "Any",
         ordered_indexes: Sequence[Mapping[str, Any]] | None = None,
         graph_edges: Sequence[Mapping[str, Any]] | None = None,
+        graph_owner_pin: bytes | str | None = None,
+        graph_node_aliases: Mapping[bytes | str, bytes | str] | None = None,
         search_op: Mapping[str, Any] | None = None,
         search_document: SearchDocument | None = None,
         idempotency_key: str | None = None,
@@ -278,27 +320,11 @@ class MembusClient(MembusControlPlaneMixin):
             body["value_utf8"] = value
         else:
             body["value_b64"] = base64.b64encode(value).decode("ascii")
-        if ordered_indexes is not None or graph_edges is not None:
-            body["indexes"] = {
-                "ordered": [
-                    {
-                        "index_id": item["index_id"],
-                        "sort_key": _to_byte_list(item["sort_key"]),
-                        "summary": _to_byte_list(item.get("summary", b"")),
-                    }
-                    for item in (ordered_indexes or ())
-                ],
-                "edges": [
-                    {
-                        "index_id": edge["index_id"],
-                        "src_id": _to_byte_list(edge["src_id"]),
-                        "rel_label": _to_byte_list(edge["rel_label"]),
-                        "dst_id": _to_byte_list(edge["dst_id"]),
-                        "meta": _to_byte_list(edge.get("meta", b"")),
-                    }
-                    for edge in (graph_edges or ())
-                ],
-            }
+        indexes = _encode_indexes(ordered_indexes, graph_edges, graph_owner_pin, graph_node_aliases)
+        if indexes is not None:
+            body["indexes"] = indexes
+        enhanced = graph_owner_pin is not None or graph_node_aliases is not None
+        route = "/v2/index/graph/owner" if enhanced else "/v2/kv"
         if search_document is not None:
             if search_op is not None:
                 raise ValueError("supply only one search operation")
@@ -308,7 +334,7 @@ class MembusClient(MembusControlPlaneMixin):
             body["search_op"] = dict(search_op)
         res = self._request_json(
             "PUT",
-            f"/v2/kv/{ns_enc}/{key_enc}",
+            f"{route}/{ns_enc}/{key_enc}",
             body,
             extra_headers=self._ab_headers(
                 role_epoch=role_epoch,
@@ -574,7 +600,7 @@ class MembusClient(MembusControlPlaneMixin):
         idempotency_key: str | None = None,
         role_epoch: int | None = None,
     ) -> CommitResult:
-        """Atomically apply mutations with optional read-only and native lease guards."""
+        """Atomically apply guarded mutations, with optional graph pins and aliases per owner."""
         for guard in guards:
             self._check_namespace(guard["namespace"])
         for grant in lease_guards:
@@ -588,6 +614,7 @@ class MembusClient(MembusControlPlaneMixin):
             for g in guards
         ]
         enc_mutations = []
+        enhanced = False
         for m in mutations:
             namespace, key = m["namespace"], m["key"]
             self._check_namespace(namespace)
@@ -607,28 +634,9 @@ class MembusClient(MembusControlPlaneMixin):
                     if tombstone else search_document.to_wire(namespace, key_text)
                 )
             self._check_search_op(search_op)
-            indexes = None
-            if m.get("ordered_indexes") is not None or m.get("graph_edges") is not None:
-                indexes = {
-                    "ordered": [
-                        {
-                            "index_id": item["index_id"],
-                            "sort_key": _to_byte_list(item["sort_key"]),
-                            "summary": _to_byte_list(item.get("summary", b"")),
-                        }
-                        for item in (m.get("ordered_indexes") or ())
-                    ],
-                    "edges": [
-                        {
-                            "index_id": edge["index_id"],
-                            "src_id": _to_byte_list(edge["src_id"]),
-                            "rel_label": _to_byte_list(edge["rel_label"]),
-                            "dst_id": _to_byte_list(edge["dst_id"]),
-                            "meta": _to_byte_list(edge.get("meta", b"")),
-                        }
-                        for edge in (m.get("graph_edges") or ())
-                    ],
-                }
+            pin, aliases = m.get("graph_owner_pin"), m.get("graph_node_aliases")
+            indexes = _encode_indexes(m.get("ordered_indexes"), m.get("graph_edges"), pin, aliases)
+            enhanced = enhanced or pin is not None or aliases is not None
             enc_mutations.append(
                 {
                     "mutation": {
@@ -645,7 +653,7 @@ class MembusClient(MembusControlPlaneMixin):
             payload["lease_guards"] = [grant.to_payload() for grant in lease_guards]
         res = self._request_json(
             "POST",
-            "/v2/tx",
+            "/v2/index/graph/owners" if enhanced else "/v2/tx",
             payload,
             extra_headers=self._ab_headers(
                 role_epoch=role_epoch,
@@ -741,6 +749,52 @@ class MembusClient(MembusControlPlaneMixin):
             "truncated": bool(res["truncated"]),
             "snapshot_seq": int(res["snapshot_seq"]),
         }
+
+    def query_graph_aliases(
+        self,
+        namespace: str,
+        index_id: str,
+        canonical_id: bytes | str,
+        *,
+        aliases: Sequence[bytes | str] = (),
+        direction: str = "Both",
+        rel_filter: bytes | str | None = None,
+        limit: int = 256,
+        max_bytes: int | None = None,
+        after_cursor: str | None = None,
+    ) -> dict[str, Any]:
+        """Read a canonical ID and its historical aliases at one cut.
+
+        Edges and views retain their stored IDs. Continue with the same IDs, direction,
+        and relation filter plus the returned ``next_cursor``.
+        """
+        self._check_namespace(namespace)
+        req: dict[str, Any] = {
+            "namespace": namespace,
+            "index_id": index_id,
+            "frontier": [
+                {"b64": base64.b64encode(node).decode("ascii")}
+                for node in dict.fromkeys(_to_bytes(node) for node in (canonical_id, *aliases))
+            ],
+            "direction": direction,
+            "limit": limit,
+        }
+        if rel_filter is not None:
+            req["rel_filter_b64"] = base64.b64encode(_to_bytes(rel_filter)).decode("ascii")
+        if after_cursor is not None:
+            req["after_cursor"] = after_cursor
+        if max_bytes is not None:
+            req["max_bytes"] = max_bytes
+        page = self._request_json("POST", "/v2/index/graph/batch-neighbors", req)
+        for field in ("frontier", "denied_frontier"):
+            page[field] = [_from_byte_list(node) for node in page[field]]
+        for edge in page["edges"]:
+            for field in ("src_id", "rel_label", "dst_id", "owner_key", "meta"):
+                edge[field] = _from_byte_list(edge[field])
+        for view in page["views"]:
+            for field in ("frontier_id", "neighbor_id"):
+                view[field] = _from_byte_list(view[field])
+        return page
 
     def bfs_traverse(
         self,

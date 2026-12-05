@@ -800,6 +800,8 @@ impl UpstreamClient {
     }
 }
 
+use crate::transport::http::graph_write::{GRAPH_OWNERS_ROUTE, GRAPH_OWNER_PREFIX};
+
 fn route_allows_replay(method: &Method, path: &str, headers: &HeaderMap) -> bool {
     match *method {
         Method::GET | Method::HEAD | Method::OPTIONS => true,
@@ -811,9 +813,11 @@ fn route_allows_replay(method: &Method, path: &str, headers: &HeaderMap) -> bool
         }
         Method::PUT | Method::DELETE | Method::POST => {
             // PUT and DELETE of KV records can also allocate new versions or evaluate guards.
-            // Only the KV, transaction and graph-chain handlers deduplicate by this key.
+            // KV, transaction, graph owner, and graph-chain handlers deduplicate by this key.
             (path.starts_with("/v2/kv/")
-                || (*method == Method::POST && matches!(path, "/v2/tx" | "/v2/graph/chain")))
+                || (*method == Method::PUT && path.starts_with(GRAPH_OWNER_PREFIX))
+                || (*method == Method::POST
+                    && matches!(path, "/v2/tx" | "/v2/graph/chain" | GRAPH_OWNERS_ROUTE)))
                 && headers.contains_key("x-membus-idempotency-key")
         }
         _ => false,
@@ -910,6 +914,8 @@ mod tests {
             (Method::POST, "/v2/kv/ns/key"),
             (Method::POST, "/v2/tx"),
             (Method::POST, "/v2/graph/chain"),
+            (Method::PUT, "/v2/index/graph/owner/ns/key"),
+            (Method::POST, GRAPH_OWNERS_ROUTE),
         ] {
             assert!(
                 route_allows_replay(&method, path, &headers),

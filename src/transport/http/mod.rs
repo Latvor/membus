@@ -7,6 +7,7 @@ mod graph_batch;
 mod graph_chain;
 mod graph_proof;
 mod graph_select;
+pub(crate) mod graph_write;
 mod index_search;
 mod kv;
 mod leases;

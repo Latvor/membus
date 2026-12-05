@@ -21,6 +21,7 @@ use super::catalog::{
     CommitMigrationReq, ContractMigrationReq, RegisterCollectionReq, ReverseShadowReq,
     RollbackMigrationReq,
 };
+use super::graph_write::{GRAPH_OWNERS_ROUTE, GRAPH_OWNER_ROUTE};
 use super::index_search::{
     handle_graph_bfs, handle_graph_neighbors, handle_graph_postings, handle_ordered_query,
     handle_search_delete_doc, handle_search_index_doc, handle_search_query,
@@ -81,6 +82,14 @@ pub(super) fn data_routes() -> Router<HttpState> {
                 .delete(observed!(handle_kv_delete, HttpKvDeleteReq)),
         )
         .route("/v2/tx", post(observed!(handle_tx, HttpTxReq)))
+        .route(
+            GRAPH_OWNER_ROUTE,
+            put(observed!(handle_kv_put, HttpKvPutReq)),
+        )
+        .route(
+            GRAPH_OWNERS_ROUTE,
+            post(observed!(handle_tx, HttpTxReq)),
+        )
         .route("/v2/record/patch", post(record_patch::handle_record_patch))
         .route("/v2/anchor/revision", post(anchor::handle_revision))
         .route("/v2/anchor/manifest", post(anchor::handle_manifest))

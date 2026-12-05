@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{MatchedPath, Path, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::{Extension, Json};
@@ -29,6 +29,7 @@ use crate::types::{
     RecordMeta, ScanOptions, ScanPage, SearchLogOp, StoredRecord,
 };
 
+use super::graph_write::{normalize_indexes, HttpIndexes, GRAPH_OWNER_ROUTE};
 use super::request_fields::{struct_fields, RequestFields};
 use super::scan_pin::{ScanPinRequest, ScanSnapshot};
 use super::write_dispatch::dispatch_write;
@@ -116,7 +117,7 @@ pub(super) struct HttpKvPutReq {
     ack: Ack,
     #[serde(default = "default_expected")]
     expected: ExpectedVersion,
-    indexes: Option<IndexMutations>,
+    indexes: Option<HttpIndexes>,
     search_op: Option<SearchLogOp>,
 }
 
@@ -124,6 +125,7 @@ impl RequestFields for HttpKvPutReq {}
 
 pub(super) async fn handle_kv_put(
     State(state): State<HttpState>,
+    path: MatchedPath,
     headers: HeaderMap,
     Path((ns, key)): Path<(String, String)>,
     Json(req): Json<HttpKvPutReq>,
@@ -133,7 +135,8 @@ pub(super) async fn handle_kv_put(
         .ctx
         .auth
         .authorize(principal.as_ref(), &ns, key.as_bytes(), Permission::Write)?;
-    if let Some(idx) = &req.indexes {
+    let indexes = normalize_indexes(req.indexes, path.as_str() == GRAPH_OWNER_ROUTE)?;
+    if let Some(idx) = &indexes {
         state
             .ctx
             .auth
@@ -162,7 +165,7 @@ pub(super) async fn handle_kv_put(
                 key.as_bytes(),
                 &value,
                 req.expected,
-                req.indexes.as_ref(),
+                indexes.as_ref(),
                 req.search_op.as_ref(),
             )?,
         }),
@@ -186,7 +189,7 @@ pub(super) async fn handle_kv_put(
                     value: &value,
                     ack: req.ack,
                     expected: req.expected,
-                    indexes: req.indexes.as_ref(),
+                    indexes: indexes.as_ref(),
                     search_op: req.search_op,
                     idempotency: idempotency.as_ref(),
                 },

@@ -21,10 +21,11 @@ use crate::router::shadow_queue::{
     mutation_value_sha256, RouterRuntime, ShadowBlob, ShadowEnqueueStatus, ShadowItem,
 };
 use crate::router::slot::SlotId;
-use crate::types::{
-    now_unix_ms, IndexMutations, IndexedMutation, MutationOp, ReplicatedDelta, ReplicationStamp,
-    SearchLogOp,
+use crate::transport::http::graph_write::{
+    normalize_indexes, normalize_mutations, HttpIndexedMutation, HttpIndexes, GRAPH_OWNERS_ROUTE,
+    GRAPH_OWNER_PREFIX,
 };
+use crate::types::{now_unix_ms, MutationOp, ReplicatedDelta, ReplicationStamp, SearchLogOp};
 
 const HEADER_ROUTE_PRIMARY: HeaderName = HeaderName::from_static("x-route-primary");
 const HEADER_ROUTE_SHADOW_SYNC: HeaderName = HeaderName::from_static("x-route-shadow-sync");
@@ -631,13 +632,16 @@ fn classify_route(method: &Method, path: &str, body: &[u8]) -> RouteKind {
     if *method == Method::POST && path.starts_with("/v2/kv/") {
         return RouteKind::KvAtomic;
     }
-    if *method == Method::PUT && path.starts_with("/v2/kv/") {
+    if *method == Method::PUT
+        && (path.starts_with("/v2/kv/") || path.starts_with(GRAPH_OWNER_PREFIX))
+    {
         return RouteKind::KvPut;
     }
     if *method == Method::DELETE && path.starts_with("/v2/kv/") {
         return RouteKind::KvDelete;
     }
-    if *method == Method::POST && matches!(path, "/v2/tx" | "/v2/graph/chain") {
+    if *method == Method::POST && matches!(path, "/v2/tx" | "/v2/graph/chain" | GRAPH_OWNERS_ROUTE)
+    {
         return RouteKind::Tx;
     }
     if matches!(*method, Method::PUT | Method::POST) && path.starts_with("/v2/blobs") {
@@ -740,7 +744,7 @@ fn parse_commit_seq(resp_body: &[u8]) -> u64 {
 struct KvPutShadowBody {
     value_utf8: Option<String>,
     value_b64: Option<String>,
-    indexes: Option<IndexMutations>,
+    indexes: Option<HttpIndexes>,
     search_op: Option<SearchLogOp>,
 }
 
@@ -751,7 +755,7 @@ struct KvDeleteShadowBody {
 
 #[derive(Deserialize)]
 struct TxShadowBody {
-    mutations: Vec<IndexedMutation>,
+    mutations: Vec<HttpIndexedMutation>,
 }
 
 fn extract_deltas(
@@ -785,7 +789,8 @@ fn extract_deltas(
                 namespace,
                 key,
                 op,
-                indexes: parsed.indexes,
+                indexes: normalize_indexes(parsed.indexes, path.starts_with(GRAPH_OWNER_PREFIX))
+                    .map_err(|_| ())?,
                 search_op: parsed.search_op,
             }])
         }
@@ -814,8 +819,10 @@ fn extract_deltas(
         }
         RouteKind::Tx => {
             let parsed: TxShadowBody = serde_json::from_slice(req_body).map_err(|_| ())?;
-            let mut out = Vec::with_capacity(parsed.mutations.len());
-            for item in parsed.mutations {
+            let mutations = normalize_mutations(parsed.mutations, path == GRAPH_OWNERS_ROUTE)
+                .map_err(|_| ())?;
+            let mut out = Vec::with_capacity(mutations.len());
+            for item in mutations {
                 let stamp = ReplicationStamp {
                     timestamp_ms: ts_ms,
                     origin_node_id: origin_node_id.clone(),
@@ -840,7 +847,10 @@ fn extract_deltas(
 }
 
 fn parse_kv_path(path: &str) -> Result<(String, Vec<u8>), ()> {
-    let rest = path.strip_prefix("/v2/kv/").ok_or(())?;
+    let rest = path
+        .strip_prefix("/v2/kv/")
+        .or_else(|| path.strip_prefix(GRAPH_OWNER_PREFIX))
+        .ok_or(())?;
     let (raw_ns, raw_key) = rest.split_once('/').ok_or(())?;
     let ns_bytes = percent_decode(raw_ns)?;
     let namespace = String::from_utf8(ns_bytes).map_err(|_| ())?;
