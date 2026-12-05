@@ -2,6 +2,11 @@
 
 Zero third-party dependencies: built strictly on `urllib`, `http.client`,
 `json`, `base64`, and `dataclasses`.
+
+By default every request opens its own connection through `urllib`. Pass
+``keep_alive=True`` to reuse one persistent HTTP/1.1 connection per thread
+instead; close them with ``close()`` or by using the client as a context
+manager.
 """
 
 from __future__ import annotations
@@ -12,11 +17,13 @@ import importlib.util
 import json
 import pathlib
 import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass, field
 from types import ModuleType
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 
 def _load_sibling_module(mod_name: str) -> ModuleType:
@@ -72,6 +79,9 @@ _to_byte_list = _proto._to_byte_list
 _to_bytes = _proto._to_bytes
 
 __all__ = [
+    "CAS_READ_SOURCE_HEADER",
+    "CasBlobInventoryPage",
+    "CasBlobRead",
     "CommitResult",
     "LeaseGrant",
     "LeaseInfo",
@@ -141,6 +151,60 @@ class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
+CAS_READ_SOURCE_HEADER = "x-membus-cas-read-source"
+"""Response header naming the storage tier that served a CAS blob read."""
+
+_ERROR_BODY_LIMIT = 65_536
+_IDEMPOTENCY_HEADER = "X-Membus-Idempotency-Key"
+# Errors that mean a reused idle keep-alive socket was already closed by the
+# server. RemoteDisconnected is a ConnectionResetError subclass.
+_STALE_CONNECTION_ERRORS = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
+
+
+def _header_map(items: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """Lower-case header names; repeated headers are joined with ``", "``."""
+    headers: dict[str, str] = {}
+    for name, value in items:
+        key = name.lower()
+        headers[key] = f"{headers[key]}, {value}" if key in headers else value
+    return headers
+
+
+@dataclass(frozen=True)
+class CasBlobRead:
+    """A CAS blob read together with its response metadata.
+
+    ``headers`` holds every response header with a lower-case name.
+    ``read_source`` is the ``X-Membus-CAS-Read-Source`` value (the storage
+    tier that served the read, such as ``hot`` or ``cold``), or ``None`` when
+    the server did not report one.
+    """
+
+    data: bytes
+    status: int
+    headers: Mapping[str, str] = field(default_factory=dict)
+
+    @property
+    def read_source(self) -> str | None:
+        return self.headers.get(CAS_READ_SOURCE_HEADER)
+
+
+@dataclass(frozen=True)
+class CasBlobInventoryPage:
+    """One page of a namespace's CAS blob digests (``GET /v2/blobs/{ns}``).
+
+    Pass ``next_after`` as ``after`` to read the next page; it is ``None`` on
+    the last page.
+    """
+
+    sha256_hex: tuple[str, ...]
+    next_after: str | None
+
+    @property
+    def truncated(self) -> bool:
+        return self.next_after is not None
+
+
 class MembusClient(MembusControlPlaneMixin):
     """Synchronous pure-stdlib client targeting the unified Membus v2 HTTP/REST + SSE API."""
 
@@ -152,8 +216,24 @@ class MembusClient(MembusControlPlaneMixin):
         timeout: float = 15.0,
         max_response_bytes: int | None = None,
         allowed_namespaces: Sequence[str] | None = None,
+        keep_alive: bool = False,
     ) -> None:
+        """Create a client for ``base_url``.
+
+        With ``keep_alive=True`` each thread reuses one persistent HTTP/1.1
+        connection (``http.client``) instead of opening one per request.
+        A connection is dropped after any transport error, any error or
+        redirect response, a ``Connection: close`` answer, or a response read
+        that stops at the byte budget. A request that fails on a reused idle
+        connection is resent once on a fresh connection only when it is a
+        ``GET``/``HEAD``, carries an idempotency key, or is replay-safe (CAS
+        uploads and cold placement). Keep-alive connections do not consult
+        proxy environment variables. Release them with ``close()`` or a
+        ``with`` block.
+        """
         self._validate_budget(max_response_bytes)
+        if type(keep_alive) is not bool:
+            raise ValueError("keep_alive must be a bool")
         if isinstance(allowed_namespaces, str) or (
             allowed_namespaces is not None
             and any(not isinstance(ns, str) or not ns for ns in allowed_namespaces)
@@ -167,6 +247,73 @@ class MembusClient(MembusControlPlaneMixin):
             frozenset(allowed_namespaces) if allowed_namespaces is not None else None
         )
         self._opener = urllib.request.build_opener(_RefuseRedirects())
+        self.keep_alive = keep_alive
+        self._pool_lock = threading.Lock()
+        self._pool_local = threading.local()
+        self._pool_generation = 0
+        self._pool_conns: list[http.client.HTTPConnection] = []
+        self._pool_stats = {"connections_opened": 0, "requests": 0, "reused_requests": 0, "resends": 0}
+
+    # --- Connection lifecycle ---
+
+    def __enter__(self) -> "MembusClient":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close every pooled keep-alive connection.
+
+        Safe to call more than once, and a no-op without ``keep_alive``. Call
+        it when no request is in flight; a later request opens a new
+        connection.
+        """
+        with self._pool_lock:
+            conns, self._pool_conns = self._pool_conns, []
+            self._pool_generation += 1
+        for conn in conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def transport_stats(self) -> dict[str, int]:
+        """Return keep-alive counters: connections opened, requests, reused requests, resends."""
+        with self._pool_lock:
+            return dict(self._pool_stats)
+
+    def _pooled_connection(self) -> http.client.HTTPConnection:
+        local = self._pool_local
+        with self._pool_lock:
+            generation = self._pool_generation
+            conn = getattr(local, "conn", None)
+            if conn is not None and getattr(local, "generation", None) == generation:
+                return conn
+            parsed = urllib.parse.urlsplit(self.base_url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                raise MembusError(0, "transport", "keep_alive requires an http(s) base_url")
+            conn_cls = (
+                http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+            )
+            conn = conn_cls(parsed.hostname, parsed.port, timeout=self.timeout)
+            local.conn, local.generation = conn, generation
+            self._pool_conns.append(conn)
+            self._pool_stats["connections_opened"] += 1
+            return conn
+
+    def _drop_pooled_connection(self, conn: http.client.HTTPConnection) -> None:
+        with self._pool_lock:
+            if getattr(self._pool_local, "conn", None) is conn:
+                self._pool_local.conn = None
+            try:
+                self._pool_conns.remove(conn)
+            except ValueError:
+                pass
+        try:
+            conn.close()
+        except OSError:
+            pass
 
     @staticmethod
     def _validate_budget(limit: int | None) -> None:
@@ -205,15 +352,39 @@ class MembusClient(MembusControlPlaneMixin):
         extra_headers: Mapping[str, str] | None = None,
         max_response_bytes: int | None = None,
     ) -> tuple[int, bytes]:
+        status, raw, _headers = self._request_full(
+            method,
+            path,
+            body=body,
+            content_type=content_type,
+            extra_headers=extra_headers,
+            max_response_bytes=max_response_bytes,
+        )
+        return status, raw
+
+    def _request_full(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        content_type: str | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+        max_response_bytes: int | None = None,
+        replay_safe: bool = False,
+    ) -> tuple[int, bytes, dict[str, str]]:
+        """Send one request; return its status, body and lower-cased response headers."""
         budget = self._max_response_bytes
         if max_response_bytes is not None:
             budget = max_response_bytes if budget is None else min(budget, max_response_bytes)
-        url = f"{self.base_url}{path}"
         extra: dict[str, str] = dict(extra_headers) if extra_headers else {}
         if content_type is not None:
             extra["Content-Type"] = content_type
+        if self.keep_alive:
+            replayable = replay_safe or method in ("GET", "HEAD") or _IDEMPOTENCY_HEADER in extra
+            return self._request_pooled(method, path, body, self._headers(extra), budget, replayable)
         req = urllib.request.Request(
-            url,
+            f"{self.base_url}{path}",
             data=body,
             headers=self._headers(extra),
             method=method,
@@ -223,7 +394,7 @@ class MembusClient(MembusControlPlaneMixin):
                 response = self._opener.open(req, timeout=self.timeout)
             except urllib.error.HTTPError as err:
                 with err:
-                    error_budget = 65_536 if budget is None else min(budget, 65_536)
+                    error_budget = _ERROR_BODY_LIMIT if budget is None else min(budget, _ERROR_BODY_LIMIT)
                     raw = b"" if 300 <= err.code < 400 else err.read(error_budget)
                     raise _parse_http_error(err.code, raw) from None
             with response:
@@ -232,9 +403,69 @@ class MembusClient(MembusControlPlaneMixin):
                     raise MembusError(
                         response.status, "response_too_large", "Membus response exceeds the byte budget"
                     )
-                return response.status, raw
+                return response.status, raw, _header_map(response.headers.items())
         except (urllib.error.URLError, http.client.HTTPException, OSError) as err:
             raise MembusUnavailableError(0, "transport", type(err).__name__) from None
+
+    def _request_pooled(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None,
+        headers: dict[str, str],
+        budget: int | None,
+        replayable: bool,
+    ) -> tuple[int, bytes, dict[str, str]]:
+        target = f"{urllib.parse.urlsplit(self.base_url).path}{path}"
+        headers = {"Connection": "keep-alive", **headers}
+        for attempt in (0, 1):
+            conn = self._pooled_connection()
+            reused = conn.sock is not None
+            try:
+                conn.request(method, target, body=body, headers=headers)
+                response = conn.getresponse()
+            except (http.client.HTTPException, OSError) as err:
+                self._drop_pooled_connection(conn)
+                if attempt == 0 and reused and replayable and isinstance(err, _STALE_CONNECTION_ERRORS):
+                    with self._pool_lock:
+                        self._pool_stats["resends"] += 1
+                    continue
+                raise MembusUnavailableError(0, "transport", type(err).__name__) from None
+            with self._pool_lock:
+                self._pool_stats["requests"] += 1
+                if reused:
+                    self._pool_stats["reused_requests"] += 1
+            try:
+                return self._read_pooled_response(conn, response, budget)
+            except (http.client.HTTPException, OSError) as err:
+                self._drop_pooled_connection(conn)
+                raise MembusUnavailableError(0, "transport", type(err).__name__) from None
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _read_pooled_response(
+        self,
+        conn: http.client.HTTPConnection,
+        response: http.client.HTTPResponse,
+        budget: int | None,
+    ) -> tuple[int, bytes, dict[str, str]]:
+        status = response.status
+        headers = _header_map(response.getheaders())
+        if status >= 300:
+            # Error and redirect bodies are read only up to a limit, so the
+            # connection may hold unread bytes: never reuse it.
+            error_budget = _ERROR_BODY_LIMIT if budget is None else min(budget, _ERROR_BODY_LIMIT)
+            raw = b"" if status < 400 else response.read(error_budget)
+            self._drop_pooled_connection(conn)
+            raise _parse_http_error(status, raw)
+        raw = response.read() if budget is None else response.read(budget + 1)
+        if budget is not None and len(raw) > budget:
+            self._drop_pooled_connection(conn)
+            raise MembusError(status, "response_too_large", "Membus response exceeds the byte budget")
+        # Reuse only a connection whose response was read to its end and that
+        # the server keeps open (HTTP/1.1 without "Connection: close").
+        if response.will_close or not response.isclosed():
+            self._drop_pooled_connection(conn)
+        return status, raw, headers
 
     def _request_json(
         self,
@@ -841,11 +1072,13 @@ class MembusClient(MembusControlPlaneMixin):
     def put_cas_blob(self, namespace: str, data: bytes, *, ack: str = "fast") -> str:
         ns_enc = self._namespace_segment(namespace)
         qs = urllib.parse.urlencode({"ack": ack})
-        _status, raw = self._request_raw(
+        # Content-addressed: resending the same bytes stores the same blob.
+        _status, raw, _headers = self._request_full(
             "PUT",
             f"/v2/blobs/{ns_enc}?{qs}",
             body=data,
             content_type="application/octet-stream",
+            replay_safe=True,
         )
         try:
             return str(json.loads(raw.decode("utf-8"))["sha256_hex"])
@@ -853,15 +1086,24 @@ class MembusClient(MembusControlPlaneMixin):
             raise MembusError(500, "protocol", f"invalid blob response: {err}") from None
 
     def get_cas_blob(self, namespace: str, sha256_hex: str) -> bytes | None:
+        read = self.get_cas_blob_with_meta(namespace, sha256_hex)
+        return None if read is None else read.data
+
+    def get_cas_blob_with_meta(self, namespace: str, sha256_hex: str) -> CasBlobRead | None:
+        """Read a CAS blob with its response headers, or ``None`` when absent.
+
+        ``CasBlobRead.read_source`` reports the storage tier that served it
+        (``X-Membus-CAS-Read-Source``) when the server sends one.
+        """
         ns_enc = self._namespace_segment(namespace)
         sha_enc = _quote_segment(sha256_hex)
         try:
-            _status, raw = self._request_raw("GET", f"/v2/blobs/{ns_enc}/{sha_enc}")
-            return raw
+            status, raw, headers = self._request_full("GET", f"/v2/blobs/{ns_enc}/{sha_enc}")
         except MembusError as err:
             if err.status == 404:
                 return None
             raise
+        return CasBlobRead(data=raw, status=status, headers=headers)
 
     def has_cas_blob(self, namespace: str, sha256_hex: str) -> bool:
         ns_enc = self._namespace_segment(namespace)
@@ -873,3 +1115,82 @@ class MembusClient(MembusControlPlaneMixin):
             if err.status == 404:
                 return False
             raise
+
+    def list_cas_blobs(
+        self, namespace: str, *, after: str | None = None, limit: int = 1024
+    ) -> CasBlobInventoryPage:
+        """Read one page of a namespace's CAS inventory (``GET /v2/blobs/{ns}``).
+
+        Digests come back in server order. Pass the page's ``next_after`` as
+        ``after`` to continue, or use ``iter_cas_blob_digests``.
+        """
+        ns_enc = self._namespace_segment(namespace)
+        if type(limit) is not int or limit < 1:
+            raise ValueError("inventory limit must be a positive integer")
+        if after is not None and (not isinstance(after, str) or not after):
+            raise ValueError("after must be a non-empty digest string")
+        params = {"limit": str(limit)}
+        if after is not None:
+            params["after"] = after
+        res = self._request_json("GET", f"/v2/blobs/{ns_enc}?{urllib.parse.urlencode(params)}")
+        try:
+            digests = res["sha256_hex"]
+            next_after = res.get("next_after")
+            if not isinstance(digests, list) or not all(isinstance(d, str) for d in digests):
+                raise TypeError("sha256_hex")
+            if next_after is not None and (not isinstance(next_after, str) or not next_after):
+                raise TypeError("next_after")
+        except (KeyError, TypeError, AttributeError):
+            raise MembusError(500, "protocol", "invalid CAS inventory page") from None
+        return CasBlobInventoryPage(sha256_hex=tuple(digests), next_after=next_after or None)
+
+    def iter_cas_blob_digests(self, namespace: str, *, page_limit: int = 1024) -> Iterator[str]:
+        """Yield every CAS digest in a namespace, following inventory pages."""
+        after: str | None = None
+        while True:
+            page = self.list_cas_blobs(namespace, after=after, limit=page_limit)
+            yield from page.sha256_hex
+            if page.next_after is None:
+                return
+            if page.next_after == after:
+                raise MembusError(500, "protocol", "CAS inventory cursor did not advance")
+            after = page.next_after
+
+    def place_cas_blob_cold(self, namespace: str, sha256_hex: str) -> bool:
+        """Ask Membus to place a CAS blob on the cold tier.
+
+        Sends ``POST /v2/blobs/{ns}/{sha256}/place-cold``. Returns ``True``
+        when Membus accepts the placement and ``False`` when the blob is
+        absent (404). Placement is idempotent, so a keep-alive resend is safe.
+        """
+        ns_enc = self._namespace_segment(namespace)
+        sha_enc = _quote_segment(sha256_hex)
+        try:
+            status, _raw, _headers = self._request_full(
+                "POST", f"/v2/blobs/{ns_enc}/{sha_enc}/place-cold", replay_safe=True
+            )
+        except MembusError as err:
+            if err.status == 404:
+                return False
+            raise
+        return 200 <= status < 300
+
+    # --- Cold Checkpoints ---
+
+    def checkpoint_cold(self, name: str) -> int:
+        """Create a named cold checkpoint (``POST /v2/checkpoint/cold``); return its sequence.
+
+        Like ``checkpoint``, this is a resident-wide operation and is refused
+        by a client limited to ``allowed_namespaces``.
+        """
+        self._check_namespace(None)
+        if not isinstance(name, str) or not name:
+            raise ValueError("cold checkpoint name must be a non-empty string")
+        res = self._request_json("POST", "/v2/checkpoint/cold", {"name": name})
+        try:
+            seq = res["seq"]
+            if type(seq) is not int or seq < 0:
+                raise TypeError("seq")
+        except (KeyError, TypeError):
+            raise MembusError(500, "protocol", "invalid cold checkpoint receipt") from None
+        return seq
