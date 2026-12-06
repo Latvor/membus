@@ -146,7 +146,7 @@ pub(super) async fn observe<T: RequestFields>(req: Request, next: Next) -> Respo
     }
     let summary = field_summary(&unknown);
     if strict {
-        return HttpError::unknown_request_fields(unknown, &summary);
+        return HttpError::unknown_request_fields(unknown, accepted_fields::<T>(), &summary);
     }
     let mut response = next.run(request).await;
     if let Ok(value) = HeaderValue::from_str(&summary) {
@@ -237,6 +237,20 @@ fn field_summary(unknown: &[String]) -> String {
         names.push(format!("+{}", unknown.len() - MAX_REPORTED_FIELDS));
     }
     names.join(",")
+}
+
+/// The sorted top-level field names a strict rejection reports as accepted, or `None` when `T`
+/// cannot be introspected or its `is_known` override refuses one of its declared fields (the
+/// declared list would then name a field the route rejects).
+pub(super) fn accepted_fields<T: RequestFields>() -> Option<Vec<&'static str>> {
+    let declared = struct_fields::<T>()?;
+    if !declared.iter().all(|field| T::is_known(field)) {
+        return None;
+    }
+    let mut fields = declared.to_vec();
+    fields.sort_unstable();
+    fields.dedup();
+    Some(fields)
 }
 
 /// Top-level field names serde derives for a struct, or `None` when `T` is not a plain struct.

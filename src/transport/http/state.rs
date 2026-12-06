@@ -183,13 +183,23 @@ impl From<MembusError> for HttpError {
 }
 
 impl HttpError {
-    pub(super) fn unknown_request_fields(names: Vec<String>, summary: &str) -> AxumResponse {
+    /// A strict unknown-field rejection. `detail.accepted_fields` lists the route's sorted
+    /// top-level field names when they can be introspected and is omitted otherwise.
+    pub(super) fn unknown_request_fields(
+        names: Vec<String>,
+        accepted: Option<Vec<&'static str>>,
+        summary: &str,
+    ) -> AxumResponse {
+        let mut detail = serde_json::json!({ "unknown_fields": names });
+        if let Some(accepted) = accepted {
+            detail["accepted_fields"] = serde_json::json!(accepted);
+        }
         (
             StatusCode::BAD_REQUEST,
             Json(ErrorBody {
                 error: "invalid_argument",
                 message: format!("unknown request fields: {summary}"),
-                detail: Some(serde_json::json!({ "unknown_fields": names })),
+                detail: Some(detail),
             }),
         )
             .into_response()

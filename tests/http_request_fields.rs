@@ -413,17 +413,75 @@ async fn every_observed_json_route_reports_and_rejects_unknown_fields() {
         )
         .await;
         assert_unknown_fields(status, &body, json!(["zz_unknown"]));
+        // Routes whose `is_known` narrows or cannot introspect the declared fields omit the list.
+        let introspectable = !matches!(*path, "/v2/scan/prefix" | "/v2/index/graph/postings");
+        let Some(accepted) = accepted_fields(&body) else {
+            assert!(!introspectable, "{method} {path} lacks accepted_fields: {body}");
+            continue;
+        };
+        assert!(introspectable, "{method} {path} reports accepted_fields: {body}");
+        assert!(!accepted.is_empty(), "{method} {path}");
+        assert!(
+            accepted.windows(2).all(|pair| pair[0] < pair[1]),
+            "{method} {path} accepted_fields not sorted: {accepted:?}"
+        );
+        assert!(!accepted.contains(&"zz_unknown".to_owned()), "{method} {path}");
+        // Every accepted name passes the observer: a strict body made of them is never refused
+        // as unknown, whatever the handler then decides about the values.
+        let only_accepted: serde_json::Map<String, Value> = accepted
+            .iter()
+            .map(|field| (field.clone(), Value::Null))
+            .collect();
+        let (_, headers, body) = send_with_strict_header(
+            addr,
+            method.clone(),
+            path,
+            Some(Bytes::from(Value::Object(only_accepted).to_string())),
+            Some("1"),
+        )
+        .await;
+        assert_eq!(reported(&headers), None, "{method} {path}");
+        assert!(
+            body["detail"].get("unknown_fields").is_none(),
+            "{method} {path} refused its own accepted_fields: {body}"
+        );
     }
 
+    let (_, _, put) = send_with_strict_header(
+        addr,
+        Method::PUT,
+        "/v2/kv/strict/k",
+        Some(Bytes::from_static(br#"{"zz_unknown":1}"#)),
+        Some("1"),
+    )
+    .await;
+    assert_eq!(
+        put["detail"]["accepted_fields"],
+        json!(["ack", "expected", "indexes", "search_op", "value_b64", "value_utf8"])
+    );
+    let (_, _, checkpoint) = send_with_strict_header(
+        addr,
+        Method::POST,
+        "/v2/checkpoint",
+        Some(Bytes::from_static(br#"{"zz_unknown":1}"#)),
+        Some("1"),
+    )
+    .await;
+    assert_eq!(checkpoint["detail"]["accepted_fields"], json!(["dest_dir"]));
+
     let health = health(addr).await;
-    assert_eq!(unknown_total(&health), 2 * routes.len() as u64);
+    assert_eq!(unknown_total(&health), 2 * routes.len() as u64 + 2);
     let counters = health["unknown_request_fields"]
         .as_object()
         .expect("counters");
-    for (method, _, route) in routes {
+    for (method, path, route) in routes {
+        let extra = match (method.as_str(), *path) {
+            ("PUT", "/v2/kv/strict/k") | ("POST", "/v2/checkpoint") => 1,
+            _ => 0,
+        };
         assert_eq!(
             counters.get(&format!("{method} {route} zz_unknown")),
-            Some(&json!(2)),
+            Some(&json!(2 + extra)),
             "{method} {route}"
         );
     }
@@ -474,6 +532,18 @@ fn assert_unknown_fields(status: StatusCode, body: &Value, fields: Value) {
     assert_eq!(body["detail"]["unknown_fields"], fields);
 }
 
+/// `detail.accepted_fields` of a strict rejection, or `None` when the route omits it.
+fn accepted_fields(body: &Value) -> Option<Vec<String>> {
+    let list = body["detail"].get("accepted_fields")?;
+    let names = list.as_array().expect("accepted_fields is an array");
+    Some(
+        names
+            .iter()
+            .map(|name| name.as_str().expect("accepted field name").to_owned())
+            .collect(),
+    )
+}
+
 #[tokio::test]
 async fn strict_scan_header_lists_exact_fields_and_preserves_valid_requests() {
     let dir = TempDir::new().expect("tempdir");
@@ -489,6 +559,8 @@ async fn strict_scan_header_lists_exact_fields_and_preserves_valid_requests() {
         &error,
         json!(["keys_only", "cursor", "\u{e9},\nfield"]),
     );
+    // The scan route refuses its declared legacy `cursor`, so it lists no accepted fields.
+    assert_eq!(accepted_fields(&error), None);
     assert_eq!(reported(&headers), None);
     assert!(error["message"].as_str().unwrap().contains("keys_only"));
 
