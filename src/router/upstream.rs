@@ -25,6 +25,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::router::endpoint::{load_secret_file, SlotEndpointConfig};
 use crate::router::http_headers::{is_hop_by_hop, strip_hop_by_hop_headers};
+use crate::router::route_effect;
 use crate::router::slot::SlotId;
 use crate::transport::tls::{build_tls_connector, TlsClientConfig};
 use crate::types::{
@@ -499,7 +500,7 @@ impl UpstreamClient {
         let path = path_and_query
             .split_once('?')
             .map_or(path_and_query, |(path, _)| path);
-        let replay_safe = route_allows_replay(&method, path, &headers);
+        let replay_safe = route_effect::replay_allowed(&method, path, &headers);
 
         let mut allow_pooled = true;
         const MAX_IDLE_READY_PROBES: usize = 3;
@@ -800,30 +801,6 @@ impl UpstreamClient {
     }
 }
 
-use crate::transport::http::graph_write::{GRAPH_OWNERS_ROUTE, GRAPH_OWNER_PREFIX};
-
-fn route_allows_replay(method: &Method, path: &str, headers: &HeaderMap) -> bool {
-    match *method {
-        Method::GET | Method::HEAD | Method::OPTIONS => true,
-        Method::POST if path == "/v2/replication/apply" => true,
-        Method::PUT
-            if path.starts_with("/v2/blobs/") || path.starts_with("/v2/replication/blobs/") =>
-        {
-            true
-        }
-        Method::PUT | Method::DELETE | Method::POST => {
-            // PUT and DELETE of KV records can also allocate new versions or evaluate guards.
-            // KV, transaction, graph owner, and graph-chain handlers deduplicate by this key.
-            (path.starts_with("/v2/kv/")
-                || (*method == Method::PUT && path.starts_with(GRAPH_OWNER_PREFIX))
-                || (*method == Method::POST
-                    && matches!(path, "/v2/tx" | "/v2/graph/chain" | GRAPH_OWNERS_ROUTE)))
-                && headers.contains_key("x-membus-idempotency-key")
-        }
-        _ => false,
-    }
-}
-
 /// One page of a slot's CAS inventory, as returned by `GET /v2/blobs/{ns}`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct CasBlobPage {
@@ -895,44 +872,6 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-
-    #[test]
-    fn write_replay_requires_a_route_that_honors_the_key() {
-        let mut headers = HeaderMap::new();
-        assert!(!route_allows_replay(
-            &Method::PUT,
-            "/v2/kv/ns/key",
-            &headers
-        ));
-        headers.insert(
-            "x-membus-idempotency-key",
-            HeaderValue::from_static("test-key"),
-        );
-        for (method, path) in [
-            (Method::PUT, "/v2/kv/ns/key"),
-            (Method::DELETE, "/v2/kv/ns/key"),
-            (Method::POST, "/v2/kv/ns/key"),
-            (Method::POST, "/v2/tx"),
-            (Method::POST, "/v2/graph/chain"),
-            (Method::PUT, "/v2/index/graph/owner/ns/key"),
-            (Method::POST, GRAPH_OWNERS_ROUTE),
-        ] {
-            assert!(
-                route_allows_replay(&method, path, &headers),
-                "{method} {path}"
-            );
-        }
-        assert!(!route_allows_replay(
-            &Method::POST,
-            "/v2/leases/acquire",
-            &headers
-        ));
-        assert!(!route_allows_replay(
-            &Method::DELETE,
-            "/v2/unknown",
-            &headers
-        ));
-    }
 
     /// Minimal HTTP/1.1 peer that counts accepted TCP connections.
     async fn spawn_peer(

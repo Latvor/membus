@@ -7,6 +7,7 @@ pub mod config;
 mod endpoint;
 mod http_headers;
 pub mod proxy;
+mod route_effect;
 pub mod shadow_queue;
 mod slot;
 pub mod upstream;

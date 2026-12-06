@@ -17,13 +17,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::router::http_headers::{is_hop_by_hop, strip_hop_by_hop_headers};
+use crate::router::route_effect::{self, Disposition, EffectClass, RouteId, RouteMatch};
 use crate::router::shadow_queue::{
     mutation_value_sha256, RouterRuntime, ShadowBlob, ShadowEnqueueStatus, ShadowItem,
 };
 use crate::router::slot::SlotId;
 use crate::transport::http::graph_write::{
-    normalize_indexes, normalize_mutations, HttpIndexedMutation, HttpIndexes, GRAPH_OWNERS_ROUTE,
-    GRAPH_OWNER_PREFIX,
+    normalize_indexes, normalize_mutations, HttpIndexedMutation, HttpIndexes, GRAPH_OWNER_PREFIX,
 };
 use crate::types::{now_unix_ms, MutationOp, ReplicatedDelta, ReplicationStamp, SearchLogOp};
 
@@ -46,17 +46,6 @@ struct ProxyState {
 struct ProxyErrorBody {
     error: &'static str,
     message: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RouteKind {
-    Read,
-    KvPut,
-    KvAtomic,
-    KvDelete,
-    Tx,
-    BlobWrite,
-    OtherWrite,
 }
 
 /// Build the data-plane Axum router bound to `--data-listen`.
@@ -95,20 +84,24 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
         }
     };
 
-    if is_blocked_control_plane_path(&normalized_path) {
-        return proxy_error(
-            StatusCode::FORBIDDEN,
-            "forbidden_control_plane_path",
-            format!("path '{path}' is restricted to internal control-plane operations"),
-        );
-    }
-
-    if is_unsupported_streaming_path(&normalized_path) {
-        return proxy_error(
-            StatusCode::NOT_IMPLEMENTED,
-            "streaming_not_supported",
-            format!("streaming endpoint '{path}' is not supported over the buffered A/B proxy"),
-        );
+    match route_effect::disposition(&normalized_path) {
+        Disposition::Proxied => {}
+        Disposition::BlockedControlPlane => {
+            return proxy_error(
+                StatusCode::FORBIDDEN,
+                "forbidden_control_plane_path",
+                format!("path '{path}' is restricted to internal control-plane operations"),
+            );
+        }
+        Disposition::UnsupportedStreaming => {
+            return proxy_error(
+                StatusCode::NOT_IMPLEMENTED,
+                "streaming_not_supported",
+                format!(
+                    "streaming endpoint '{path}' is not supported over the buffered A/B proxy"
+                ),
+            );
+        }
     }
 
     // Strip standard and RFC 9110 `Connection`-nominated hop-by-hop headers BEFORE security
@@ -126,11 +119,10 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
         }
     };
 
-    let route_kind = classify_route(&method, &normalized_path, &body);
+    let class = route_effect::effect_class(&method, &normalized_path, &body);
 
     // Strict echo-loop validation across ALL `X-Membus-Route-Origin` header occurrences.
-    if let Some(err_resp) =
-        validate_and_strip_route_origin(&mut headers, route_kind != RouteKind::Read)
+    if let Some(err_resp) = validate_and_strip_route_origin(&mut headers, class != EffectClass::Read)
     {
         return err_resp;
     }
@@ -138,7 +130,7 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
     let topo = state.runtime.topology_snapshot();
     let primary_slot = topo.primary_slot;
 
-    if route_kind == RouteKind::Read {
+    if class == EffectClass::Read {
         return forward_read(
             &state.runtime,
             primary_slot,
@@ -150,17 +142,11 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
         .await;
     }
 
+    // Mirroring reads the raw path the Primary routed, not the normalized one.
+    let raw_route = route_effect::lookup(&path);
+
     // Attach deterministic per-boot idempotency key if caller omitted one.
-    if !headers.contains_key(&HEADER_IDEMPOTENCY_KEY)
-        && matches!(
-            route_kind,
-            RouteKind::KvPut
-                | RouteKind::KvAtomic
-                | RouteKind::KvDelete
-                | RouteKind::Tx
-                | RouteKind::BlobWrite
-        )
-    {
+    if !headers.contains_key(&HEADER_IDEMPOTENCY_KEY) && class.synthesizes_idempotency_key() {
         let req_id = state.runtime.next_request_id();
         let idem_key = synthesize_idempotency_key(
             state.runtime.boot_nonce(),
@@ -201,7 +187,7 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
     // before forwarding, since faster writes could already have advanced it.
     if topo.shadow_enabled && !matches!(&upstream_resp, Ok(resp) if !resp.status.is_server_error())
     {
-        let stored = extract_blobs(route_kind, &path, &body);
+        let stored = extract_blobs(class, raw_route, &body);
         if let Some(ns) = &stored.namespace {
             state.runtime.record_touched_namespace(ns);
         }
@@ -229,7 +215,8 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
             &state.runtime,
             &PrimaryWriteContext {
                 primary_slot,
-                route_kind,
+                class,
+                raw_route,
                 path: &path,
                 req_body: &body,
                 resp_headers: &upstream_resp.headers,
@@ -316,7 +303,9 @@ fn validate_and_strip_route_origin(headers: &mut HeaderMap, is_write: bool) -> O
 
 struct PrimaryWriteContext<'a> {
     primary_slot: SlotId,
-    route_kind: RouteKind,
+    class: EffectClass,
+    /// The route the raw request path names, which selects how it is mirrored.
+    raw_route: Option<RouteMatch<'a>>,
     path: &'a str,
     req_body: &'a [u8],
     resp_headers: &'a HeaderMap,
@@ -336,7 +325,7 @@ fn handle_primary_write_shadow(
     let replayed = is_idempotent_replay(ctx.resp_headers);
     // Only the primary evaluates a compare or counter guard. The shadow gets the
     // exact bytes, version and clock stamp from the successful exchange.
-    let (delta_body, delta_kind, origin_seq) = if ctx.route_kind == RouteKind::KvAtomic {
+    let (delta_body, delta_class, origin_seq) = if ctx.class == EffectClass::KvAtomic {
         #[derive(Deserialize)]
         struct Receipt {
             swapped: bool,
@@ -349,7 +338,7 @@ fn handle_primary_write_shadow(
                 swapped: true,
                 version: Some(seq),
                 value_b64: Some(_),
-            }) if seq > 0 => (ctx.resp_body, RouteKind::KvPut, seq),
+            }) if seq > 0 => (ctx.resp_body, EffectClass::KvPut, seq),
             _ => {
                 let rewind_seq = if replayed { 1 } else { ctx.first_possible_seq };
                 runtime.mark_primary_write_unmirrored(ctx.primary_slot, rewind_seq, false);
@@ -359,7 +348,7 @@ fn handle_primary_write_shadow(
     } else {
         (
             ctx.req_body,
-            ctx.route_kind,
+            ctx.class,
             parse_commit_seq(ctx.resp_body),
         )
     };
@@ -374,7 +363,7 @@ fn handle_primary_write_shadow(
     let commit_ts_ms = parse_commit_ts_ms(ctx.resp_headers).unwrap_or(ctx.fallback_ts_ms);
 
     // CAS blobs the request stored. They are not in `CF_LOG`, so they are copied by digest.
-    let stored = extract_blobs(ctx.route_kind, ctx.path, ctx.req_body);
+    let stored = extract_blobs(ctx.class, ctx.raw_route, ctx.req_body);
     if let Some(ns) = &stored.namespace {
         runtime.record_touched_namespace(ns);
     }
@@ -384,7 +373,8 @@ fn handle_primary_write_shadow(
 
     let deltas = match extract_deltas(
         ctx.primary_slot,
-        delta_kind,
+        delta_class,
+        ctx.raw_route,
         ctx.path,
         delta_body,
         origin_seq,
@@ -450,16 +440,18 @@ struct StoredBlobs {
     uncertain: bool,
 }
 
-fn extract_blobs(route_kind: RouteKind, path: &str, req_body: &[u8]) -> StoredBlobs {
-    match route_kind {
+fn extract_blobs(
+    class: EffectClass,
+    raw_route: Option<RouteMatch<'_>>,
+    req_body: &[u8],
+) -> StoredBlobs {
+    let Some(RouteMatch { route, params }) = raw_route else {
+        return StoredBlobs::default();
+    };
+    match (class, route) {
         // `PUT /v2/blobs/{ns}`: the body is the blob.
-        RouteKind::BlobWrite => {
-            let Some(raw_ns) = path
-                .strip_prefix("/v2/blobs/")
-                .filter(|rest| !rest.is_empty() && !rest.contains('/'))
-            else {
-                return StoredBlobs::default();
-            };
+        (EffectClass::BlobWrite, RouteId::Blobs) => {
+            let [raw_ns, _] = params;
             let Some(namespace) = percent_decode(raw_ns)
                 .ok()
                 .and_then(|b| String::from_utf8(b).ok())
@@ -475,7 +467,7 @@ fn extract_blobs(route_kind: RouteKind, path: &str, req_body: &[u8]) -> StoredBl
             }
         }
         // `POST /v2/anchor/select` with `store` writes records only.
-        RouteKind::OtherWrite if path == "/v2/anchor/select" => {
+        (EffectClass::OtherWrite, RouteId::AnchorSelect) => {
             #[derive(Deserialize)]
             struct AnchorSelect {
                 namespace: String,
@@ -489,7 +481,7 @@ fn extract_blobs(route_kind: RouteKind, path: &str, req_body: &[u8]) -> StoredBl
         }
         // `POST /v2/anchor/revision` stores its inline chunks as CAS blobs and its manifest as
         // a record.
-        RouteKind::OtherWrite if path == "/v2/anchor/revision" => {
+        (EffectClass::OtherWrite, RouteId::AnchorRevision) => {
             #[derive(Deserialize)]
             struct AnchorWrite {
                 namespace: String,
@@ -602,84 +594,6 @@ fn validate_and_normalize_path(raw_path: &str) -> Result<String, String> {
     }
 }
 
-fn is_blocked_control_plane_path(path: &str) -> bool {
-    let trimmed = path.trim_end_matches('/');
-    trimmed == "/v2/admin"
-        || trimmed.starts_with("/v2/admin/")
-        || trimmed == "/v2/checkpoint"
-        || trimmed == "/v2/updates"
-        || trimmed == "/v2/replication"
-        || trimmed.starts_with("/v2/replication/")
-}
-
-fn is_unsupported_streaming_path(path: &str) -> bool {
-    let trimmed = path.trim_end_matches('/');
-    trimmed == "/v2/ws"
-        || (trimmed.starts_with("/v2/signals/") && trimmed.ends_with("/stream"))
-}
-
-fn classify_route(method: &Method, path: &str, body: &[u8]) -> RouteKind {
-    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
-        return RouteKind::Read;
-    }
-    if *method == Method::POST && is_read_only_post(path) {
-        return RouteKind::Read;
-    }
-    // A selector is only computed unless the request asks to store it.
-    if *method == Method::POST && path == "/v2/anchor/select" && !anchor_select_stores(body) {
-        return RouteKind::Read;
-    }
-    if *method == Method::POST && path.starts_with("/v2/kv/") {
-        return RouteKind::KvAtomic;
-    }
-    if *method == Method::PUT
-        && (path.starts_with("/v2/kv/") || path.starts_with(GRAPH_OWNER_PREFIX))
-    {
-        return RouteKind::KvPut;
-    }
-    if *method == Method::DELETE && path.starts_with("/v2/kv/") {
-        return RouteKind::KvDelete;
-    }
-    if *method == Method::POST && matches!(path, "/v2/tx" | "/v2/graph/chain" | GRAPH_OWNERS_ROUTE)
-    {
-        return RouteKind::Tx;
-    }
-    if matches!(*method, Method::PUT | Method::POST) && path.starts_with("/v2/blobs") {
-        return RouteKind::BlobWrite;
-    }
-    RouteKind::OtherWrite
-}
-
-fn is_read_only_post(path: &str) -> bool {
-    matches!(
-        path,
-        "/v2/scan/prefix"
-            | "/v2/graph/select"
-            | "/v2/scan/range"
-            | "/v2/index/ordered/query"
-            | "/v2/index/graph/neighbors"
-            | "/v2/index/graph/postings"
-            | "/v2/index/graph/batch-neighbors"
-            | "/v2/index/graph/bfs"
-            | "/v2/search/query"
-            | "/v2/leases/validate"
-            | "/v2/anchor/manifest"
-            | "/v2/anchor/resolve"
-            | "/v2/anchor/selectors"
-    ) || (path.starts_with("/v2/namespaces/") && path.ends_with("/digest"))
-}
-
-/// `POST /v2/anchor/select` writes only with `"store": true`. A body that does not parse is
-/// treated as a write, so a successful response can never skip the parity bookkeeping.
-fn anchor_select_stores(body: &[u8]) -> bool {
-    #[derive(Deserialize)]
-    struct SelectStore {
-        #[serde(default)]
-        store: bool,
-    }
-    serde_json::from_slice::<SelectStore>(body).map_or(true, |s| s.store)
-}
-
 fn is_self_route_origin(origin: &str) -> bool {
     let trimmed = origin.trim();
     trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("router:")
@@ -760,15 +674,17 @@ struct TxShadowBody {
 
 fn extract_deltas(
     primary_slot: SlotId,
-    route_kind: RouteKind,
+    class: EffectClass,
+    raw_route: Option<RouteMatch<'_>>,
     path: &str,
     req_body: &[u8],
     origin_seq: u64,
     ts_ms: u64,
 ) -> Result<Vec<ReplicatedDelta>, ()> {
     let origin_node_id = primary_slot.as_str().to_owned();
-    match route_kind {
-        RouteKind::KvPut => {
+    let route = raw_route.map(|found| found.route);
+    match class {
+        EffectClass::KvPut => {
             let (namespace, key) = parse_kv_path(path)?;
             let parsed: KvPutShadowBody = serde_json::from_slice(req_body).map_err(|_| ())?;
             let value = match (parsed.value_utf8, parsed.value_b64) {
@@ -789,12 +705,12 @@ fn extract_deltas(
                 namespace,
                 key,
                 op,
-                indexes: normalize_indexes(parsed.indexes, path.starts_with(GRAPH_OWNER_PREFIX))
+                indexes: normalize_indexes(parsed.indexes, route == Some(RouteId::GraphOwner))
                     .map_err(|_| ())?,
                 search_op: parsed.search_op,
             }])
         }
-        RouteKind::KvDelete => {
+        EffectClass::KvDelete => {
             let (namespace, key) = parse_kv_path(path)?;
             let parsed: KvDeleteShadowBody = if req_body.is_empty() {
                 KvDeleteShadowBody::default()
@@ -817,10 +733,11 @@ fn extract_deltas(
                 search_op: parsed.search_op,
             }])
         }
-        RouteKind::Tx => {
+        EffectClass::Tx => {
             let parsed: TxShadowBody = serde_json::from_slice(req_body).map_err(|_| ())?;
-            let mutations = normalize_mutations(parsed.mutations, path == GRAPH_OWNERS_ROUTE)
-                .map_err(|_| ())?;
+            let mutations =
+                normalize_mutations(parsed.mutations, route == Some(RouteId::GraphOwners))
+                    .map_err(|_| ())?;
             let mut out = Vec::with_capacity(mutations.len());
             for item in mutations {
                 let stamp = ReplicationStamp {
@@ -840,9 +757,10 @@ fn extract_deltas(
             }
             Ok(out)
         }
-        RouteKind::KvAtomic | RouteKind::BlobWrite | RouteKind::OtherWrite | RouteKind::Read => {
-            Err(())
-        }
+        EffectClass::KvAtomic
+        | EffectClass::BlobWrite
+        | EffectClass::OtherWrite
+        | EffectClass::Read => Err(()),
     }
 }
 
