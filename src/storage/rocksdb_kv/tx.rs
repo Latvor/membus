@@ -213,7 +213,14 @@ impl RocksDbStorage {
                 pk: req.key,
                 enc_pk: enc_key,
             };
-            apply_index_mutations_in_tx(ctx.tx, &read_opts, &idx_cfs, &target, applied_indexes)?;
+            apply_index_mutations_in_tx(
+                ctx.tx,
+                &read_opts,
+                &idx_cfs,
+                &target,
+                applied_indexes,
+                self.config.graph_owner_factoring,
+            )?;
         }
         let (kind, value_hint) = self.stage_kv_mutation(ctx, enc_key, &req.op)?;
 
@@ -462,7 +469,15 @@ impl RocksDbStorage {
                     edge: &idx_edge_cf,
                     rev: &idx_rev_cf,
                 };
-                verify_tx_guards_and_indexes(&tx, &read_opts, &kv_cf, &idx_cfs, guards, mutations)?;
+                verify_tx_guards_and_indexes(
+                    &tx,
+                    &read_opts,
+                    &kv_cf,
+                    &idx_cfs,
+                    guards,
+                    mutations,
+                    self.config.graph_owner_factoring,
+                )?;
             }
 
             let ticket = self.sequencer.reserve();
@@ -880,6 +895,7 @@ fn verify_tx_guards_and_indexes(
     idx_cfs: &IndexCfHandles<'_>,
     guards: &[VersionGuard],
     mutations: &[IndexedMutation],
+    owner_factoring: bool,
 ) -> Result<(), MembusError> {
     for guard in guards {
         let enc_key = encode_kv_key(&guard.namespace, &guard.key);
@@ -905,7 +921,14 @@ fn verify_tx_guards_and_indexes(
             pk: &mutation.key,
             enc_pk: &enc_key,
         };
-        apply_index_mutations_in_tx(tx, read_opts, idx_cfs, &target, applied_indexes)?;
+        apply_index_mutations_in_tx(
+            tx,
+            read_opts,
+            idx_cfs,
+            &target,
+            applied_indexes,
+            owner_factoring,
+        )?;
     }
     Ok(())
 }

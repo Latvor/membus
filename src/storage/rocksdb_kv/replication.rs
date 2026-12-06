@@ -257,7 +257,14 @@ impl RocksDbStorage {
                     pk: &delta.key,
                     enc_pk: &keys.enc_key,
                 };
-                apply_index_mutations_in_tx(&tx, &read_opts, &idx_cfs, &target, applied_indexes)?;
+                apply_index_mutations_in_tx(
+                    &tx,
+                    &read_opts,
+                    &idx_cfs,
+                    &target,
+                    applied_indexes,
+                    self.config.graph_owner_factoring,
+                )?;
             }
 
             let ticket = self.sequencer.reserve();

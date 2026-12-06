@@ -821,8 +821,14 @@ with optional `indexes.owner_pin` (bytes, with `meta: []` on each edge) and
 `{alias, canonical}` byte pairs). The Python client uses these routes for extended
 writes so an unsupported server rejects the request.
 
-When an owner has several edges with the same nonempty metadata, the local
-RocksDB index stores that value once in the owner manifest. Graph reads hydrate
-the exact bytes from their snapshot. Logical replication carries full inline
-images, so existing replicas can still consume them. Open physical backups and
-checkpoints containing factored postings with a reader that supports the format.
+Owner-pin factoring is opt-in. By default every write route (`PUT /v2/kv`,
+`POST /v2/tx`, the extended graph routes and replicated apply) stores graph
+postings in the legacy inline layout, which every Membus reader decodes; an
+explicit `owner_pin` is stored inline on each edge. Start `membus serve` with
+`--graph-owner-factoring` to let the local RocksDB index store the shared
+nonempty metadata of an owner's edges once in its owner manifest. Readers accept
+both layouts, and graph reads hydrate the exact bytes from their snapshot.
+Rewriting a factored owner with the flag off restores the inline layout. Logical
+replication carries full inline images, so existing replicas can still consume
+them. A store written with the flag on needs a reader that supports the format,
+including its physical backups and checkpoints.

@@ -27,6 +27,10 @@ pub struct StorageConfig {
     pub query_timeout: Option<Duration>,
     /// Maximum retained transactional idempotency dedup records in `CF_META` before pruning oldest.
     pub max_idempotency_entries: usize,
+    /// Opt-in owner-pin factoring of graph postings. When false (the default), every write
+    /// route stores the legacy inline layout that pre-factoring readers decode. A store
+    /// written with this on needs a reader that supports factored owner manifests.
+    pub graph_owner_factoring: bool,
 }
 
 impl Default for StorageConfig {
@@ -49,6 +53,7 @@ impl Default for StorageConfig {
             max_scan_limit: 10_000,
             query_timeout: Some(Duration::from_secs(30)),
             max_idempotency_entries: DEFAULT_MAX_IDEMPOTENCY_ENTRIES,
+            graph_owner_factoring: false,
         }
     }
 }

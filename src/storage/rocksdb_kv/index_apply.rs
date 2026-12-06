@@ -192,6 +192,7 @@ pub(crate) fn apply_index_mutations_in_tx(
     cfs: &IndexCfHandles<'_>,
     target: &IndexTarget<'_>,
     new_indexes: Option<&IndexMutations>,
+    owner_factoring: bool,
 ) -> Result<(), MembusError> {
     let prev_raw = tx
         .get_pinned_for_update_cf_opt(cfs.rev, target.enc_pk, true, read_opts)
@@ -208,14 +209,16 @@ pub(crate) fn apply_index_mutations_in_tx(
     let empty = IndexMutations::default();
     let muts = new_indexes.unwrap_or(&empty);
     let desired = desired_postings(target, muts);
-    // Replication and log entries still carry the full inline image. Local storage can share
-    // identical metadata without interpreting any of the producer's bytes.
+    // Replication and log entries still carry the full inline image. With the opt-in
+    // `owner_factoring`, local storage can share identical metadata without interpreting any
+    // of the producer's bytes; otherwise it keeps the legacy inline layout.
     let pin = desired
         .values()
         .next()
         .map(|(_, meta)| *meta)
         .filter(|meta| {
-            desired.len() > 1
+            owner_factoring
+                && desired.len() > 1
                 && !meta.is_empty()
                 && desired.values().all(|(_, candidate)| candidate == meta)
         });
@@ -333,7 +336,10 @@ mod tests {
         NoopPublisher, RocksDbStorage, StorageConfig, StorageEngine, CF_IDX_EDGE, CF_IDX_ORD,
         CF_IDX_REV,
     };
-    use crate::types::GraphEdgeEntry;
+    use crate::types::{
+        Ack, ExpectedVersion, GraphEdgeEntry, IndexedMutation, MutationOp, ReplicatedDelta,
+        ReplicationStamp, WriteMutation,
+    };
 
     #[test]
     fn changing_one_edge_and_its_owner_pin_stages_five_index_operations() {
@@ -371,8 +377,15 @@ mod tests {
         };
         let apply = |indexes: &IndexMutations| {
             let tx = storage.db.transaction();
-            apply_index_mutations_in_tx(&tx, &ReadOptions::default(), &cfs, &target, Some(indexes))
-                .unwrap();
+            apply_index_mutations_in_tx(
+                &tx,
+                &ReadOptions::default(),
+                &cfs,
+                &target,
+                Some(indexes),
+                true,
+            )
+            .unwrap();
             tx.commit().unwrap();
         };
         apply(&indexes(1, b"old"));
@@ -400,5 +413,222 @@ mod tests {
         assert_eq!(storage.rocksdb_latest_sequence() - before, 1);
         apply(&indexes(3, b"new"));
         assert_eq!(storage.rocksdb_latest_sequence() - before, 1);
+    }
+
+    const NS: &str = "graph";
+
+    fn open_store(dir: &std::path::Path, graph_owner_factoring: bool) -> RocksDbStorage {
+        let config = StorageConfig {
+            graph_owner_factoring,
+            ..StorageConfig::default()
+        };
+        RocksDbStorage::open(dir, config, Arc::new(NoopPublisher)).unwrap()
+    }
+
+    fn shared_meta_edges(meta: &[u8]) -> IndexMutations {
+        IndexMutations {
+            ordered: Vec::new(),
+            edges: [b"a".as_slice(), b"b", b"c"]
+                .into_iter()
+                .map(|dst| GraphEdgeEntry {
+                    index_id: "links".to_owned(),
+                    src_id: b"source".to_vec(),
+                    rel_label: b"rel".to_vec(),
+                    dst_id: dst.to_vec(),
+                    meta: meta.to_vec(),
+                })
+                .collect(),
+        }
+    }
+
+    /// The stored owner manifest and the stored value of every edge key it lists.
+    fn stored_owner(storage: &RocksDbStorage, owner: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let key = crate::storage::codec::encode_kv_key(NS, owner);
+        let manifest = storage
+            .db
+            .get_cf(&storage.cf(CF_IDX_REV).unwrap(), key)
+            .unwrap()
+            .expect("owner manifest");
+        let edge_cf = storage.cf(CF_IDX_EDGE).unwrap();
+        let values = ReversePostings::decode(&manifest)
+            .unwrap()
+            .edge_keys
+            .iter()
+            .map(|edge| storage.db.get_cf(&edge_cf, edge).unwrap().expect("edge"))
+            .collect();
+        (manifest, values)
+    }
+
+    /// The layout the pre-66889251 decoder reads: an untagged `ReversePostings::encode()`
+    /// manifest and the full metadata inline on both postings of every edge.
+    fn assert_legacy_inline(storage: &RocksDbStorage, owner: &[u8], meta: &[u8]) {
+        let (manifest, values) = stored_owner(storage, owner);
+        assert_ne!(manifest[..4], u32::MAX.to_be_bytes());
+        assert_eq!(ReversePostings::split_owner_pin(&manifest).unwrap().0, None);
+        let decoded = ReversePostings::decode(&manifest).unwrap();
+        assert_eq!(manifest, decoded.encode());
+        assert_eq!(values.len(), 6);
+        assert!(values.iter().all(|value| value == meta));
+    }
+
+    fn assert_factored(storage: &RocksDbStorage, owner: &[u8], meta: &[u8]) {
+        let (manifest, values) = stored_owner(storage, owner);
+        assert_eq!(manifest[..4], u32::MAX.to_be_bytes());
+        assert_eq!(
+            ReversePostings::split_owner_pin(&manifest).unwrap().0,
+            Some(meta)
+        );
+        assert_eq!(values.len(), 6);
+        assert!(values.iter().all(Vec::is_empty));
+    }
+
+    fn neighbor_metas(storage: &RocksDbStorage) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let snapshot = storage.open_snapshot().unwrap();
+        let page = storage
+            .query_neighbors(
+                &snapshot,
+                NS,
+                "links",
+                b"source",
+                &NeighborQueryOptions::default(),
+            )
+            .unwrap();
+        page.edges
+            .into_iter()
+            .map(|edge| (edge.dst_id, edge.meta))
+            .collect()
+    }
+
+    fn put_owner(storage: &RocksDbStorage, owner: &[u8], indexes: &IndexMutations) {
+        storage
+            .put_indexed(
+                NS,
+                owner,
+                b"value",
+                Ack::Fast,
+                ExpectedVersion::Any,
+                Some(indexes),
+                None,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn default_put_tx_and_replicated_apply_store_the_legacy_inline_layout() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = open_store(dir.path(), false);
+        assert!(!StorageConfig::default().graph_owner_factoring);
+        let indexes = shared_meta_edges(b"shared-meta");
+
+        put_owner(&storage, b"put-owner", &indexes);
+        storage
+            .commit_indexed_tx(
+                &[],
+                &[IndexedMutation {
+                    mutation: WriteMutation {
+                        namespace: NS.to_owned(),
+                        key: b"tx-owner".to_vec(),
+                        op: MutationOp::Put {
+                            value: b"value".to_vec(),
+                        },
+                    },
+                    indexes: Some(indexes.clone()),
+                    search_op: None,
+                }],
+                Ack::Fast,
+            )
+            .unwrap();
+        let applied = storage
+            .apply_replicated_delta(
+                "local",
+                &ReplicatedDelta {
+                    stamp: ReplicationStamp {
+                        timestamp_ms: u64::MAX / 2,
+                        origin_node_id: "peer".to_owned(),
+                        origin_seq: 1,
+                        value_sha256: Sha256::digest(b"value").into(),
+                    },
+                    namespace: NS.to_owned(),
+                    key: b"replica-owner".to_vec(),
+                    op: MutationOp::Put {
+                        value: b"value".to_vec(),
+                    },
+                    indexes: Some(indexes.clone()),
+                    search_op: None,
+                },
+                Ack::Fast,
+            )
+            .unwrap();
+        assert!(applied.applied);
+
+        for owner in [b"put-owner".as_slice(), b"tx-owner", b"replica-owner"] {
+            assert_legacy_inline(&storage, owner, b"shared-meta");
+        }
+    }
+
+    #[test]
+    fn explicit_owner_pin_expanded_per_edge_is_stored_inline_by_default() {
+        // PUT /v2/index/graph/owner copies owner_pin into every edge's meta before storage
+        // (graph_write.rs), so the storage gate alone decides whether it is factored.
+        let dir = tempfile::tempdir().unwrap();
+        let storage = open_store(dir.path(), false);
+        put_owner(&storage, b"pinned-owner", &shared_meta_edges(b"owner-pin"));
+        assert_legacy_inline(&storage, b"pinned-owner", b"owner-pin");
+        let metas = neighbor_metas(&storage);
+        assert_eq!(metas.len(), 3);
+        assert!(metas.iter().all(|(_, meta)| meta == b"owner-pin"));
+    }
+
+    #[test]
+    fn opt_in_store_factors_shared_metadata_on_the_put_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = open_store(dir.path(), true);
+        put_owner(&storage, b"put-owner", &shared_meta_edges(b"shared-meta"));
+        assert_factored(&storage, b"put-owner", b"shared-meta");
+        let metas = neighbor_metas(&storage);
+        assert_eq!(metas.len(), 3);
+        assert!(metas.iter().all(|(_, meta)| meta == b"shared-meta"));
+    }
+
+    #[test]
+    fn rewriting_a_factored_owner_with_the_flag_off_restores_the_inline_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = open_store(dir.path(), false);
+        let cfs = IndexCfHandles {
+            edge: &storage.cf(CF_IDX_EDGE).unwrap(),
+            ord: &storage.cf(CF_IDX_ORD).unwrap(),
+            rev: &storage.cf(CF_IDX_REV).unwrap(),
+        };
+        let key = crate::storage::codec::encode_kv_key(NS, b"owner");
+        let target = IndexTarget {
+            namespace: NS,
+            pk: b"owner",
+            enc_pk: &key,
+        };
+        let indexes = shared_meta_edges(b"shared-meta");
+        let apply = |owner_factoring: bool| {
+            let tx = storage.db.transaction();
+            apply_index_mutations_in_tx(
+                &tx,
+                &ReadOptions::default(),
+                &cfs,
+                &target,
+                Some(&indexes),
+                owner_factoring,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        };
+
+        apply(true);
+        assert_factored(&storage, b"owner", b"shared-meta");
+        let factored = neighbor_metas(&storage);
+        assert_eq!(factored.len(), 3);
+
+        apply(false);
+        assert_legacy_inline(&storage, b"owner", b"shared-meta");
+        assert_eq!(neighbor_metas(&storage), factored);
     }
 }
