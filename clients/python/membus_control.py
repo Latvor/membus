@@ -523,7 +523,9 @@ class MembusControlPlaneMixin:
             if resp.status != 200:
                 budget = min(self._max_response_bytes or 65_536, 65_536)
                 raw = b"" if 300 <= resp.status < 400 else resp.read(budget)
-                raise _parse_http_error(resp.status, raw, default_code="sse_error")
+                raise _parse_http_error(
+                    resp.status, raw, default_code="sse_error", headers=resp.getheaders()
+                )
 
             yield from self._parse_sse_lines(resp)
         except MembusError:

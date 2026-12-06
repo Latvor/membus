@@ -119,6 +119,92 @@ class MembusPythonCommitReceiptTest(unittest.TestCase):
                 self.assertEqual(error.exception.code, "protocol")
 
 
+_BUSY_BODY = b'{"error":"busy","message":"try later","detail":{"retry_after_ms":1500,"gate":"admission"}}'
+_BUSY_HINTS: dict[str, dict[str, Any]] = {
+    "/v2/kv/allowed/busy-hint": {
+        "body": _BUSY_BODY,
+        "headers": (("Retry-After", "2"), ("X-Membus-Retry-After-Ms", "1500")),
+    },
+    "/v2/signals/hint/stream": {
+        "body": _BUSY_BODY,
+        "headers": (("Retry-After", "2"), ("X-Membus-Retry-After-Ms", "1500")),
+    },
+    "/v2/kv/allowed/busy-10ms": {
+        "body": b'{"error":"busy","message":"try later","detail":{"retry_after_ms":10}}',
+        "headers": (("Retry-After", "1"), ("X-Membus-Retry-After-Ms", "10")),
+    },
+}
+
+
+class MembusPythonErrorHintTest(unittest.TestCase):
+    """MembusError carries response headers, the body detail and the server retry hint."""
+
+    BUSY = b'{"error":"busy","message":"m","detail":{"retry_after_ms":250}}'
+
+    def test_hint_precedence_is_ms_header_then_detail_then_retry_after(self) -> None:
+        both = {"X-Membus-Retry-After-Ms": "1500", "Retry-After": "2"}
+        cases = (
+            (both, self.BUSY, 1500),
+            ({"Retry-After": "2"}, self.BUSY, 250),
+            ({"Retry-After": "2"}, b'{"error":"busy","message":"m"}', 2000),
+            ({}, self.BUSY, 250),
+            ({}, b'{"error":"busy","message":"m"}', None),
+        )
+        for headers, body, expected in cases:
+            with self.subTest(headers=headers, body=body):
+                err = _parse_http_error(503, body, headers=headers)
+                self.assertIsInstance(err, MembusUnavailableError)
+                self.assertEqual(err.retry_after_ms, expected)
+                self.assertEqual(err.retry_after_s, None if expected is None else expected / 1000)
+
+    def test_invalid_hints_are_not_hints(self) -> None:
+        plain = b'{"error":"busy","message":"m"}'
+        header_cases = (
+            {"X-Membus-Retry-After-Ms": "-5"},
+            {"X-Membus-Retry-After-Ms": "1.5"},
+            {"X-Membus-Retry-After-Ms": "inf"},
+            {"X-Membus-Retry-After-Ms": "nan"},
+            {"Retry-After": "-1"},
+            {"Retry-After": "1.5"},
+            {"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"},
+        )
+        for headers in header_cases:
+            with self.subTest(headers=headers):
+                self.assertIsNone(_parse_http_error(503, plain, headers=headers).retry_after_ms)
+        for detail in ("-5", "1.5", "true", '"15"', "1e3", "null", "[1]"):
+            body = b'{"error":"busy","message":"m","detail":{"retry_after_ms":%s}}' % detail.encode()
+            with self.subTest(detail=detail):
+                err = _parse_http_error(503, body)
+                self.assertIsNone(err.retry_after_ms)
+                self.assertIsNone(err.retry_after_s)
+        invalid_ms = {"X-Membus-Retry-After-Ms": "soon", "Retry-After": "3"}
+        self.assertEqual(_parse_http_error(503, plain, headers=invalid_ms).retry_after_ms, 3000)
+
+    def test_headers_are_lower_cased_and_detail_is_kept(self) -> None:
+        err = _parse_http_error(
+            409,
+            b'{"error":"conflict","message":"m","detail":{"actual":4}}',
+            headers=[("X-Trace", "a"), ("x-trace", "b"), ("Content-Type", "application/json")],
+        )
+        self.assertIsInstance(err, MembusConflictError)
+        self.assertEqual(err.headers, {"x-trace": "a, b", "content-type": "application/json"})
+        self.assertEqual(err.detail, {"actual": 4})
+        self.assertIsNone(err.retry_after_ms)
+
+    def test_positional_signature_and_status_code_readers_are_unchanged(self) -> None:
+        for cls in (MembusError, MembusUnavailableError, MembusConflictError, MembusSnapshotExpiredError):
+            with self.subTest(cls=cls.__name__):
+                err = cls(503, "busy", "try later")
+                self.assertEqual((err.status, err.code, err.message), (503, "busy", "try later"))
+                self.assertEqual(str(err), "[503 busy] try later")
+                self.assertEqual((err.headers, err.detail), ({}, None))
+                self.assertIsNone(err.retry_after_ms)
+                self.assertIsNone(err.retry_after_s)
+        legacy = _parse_http_error(503, b'{"error":"busy","message":"try later"}')
+        self.assertEqual((legacy.status, legacy.code, legacy.message), (503, "busy", "try later"))
+        self.assertEqual(legacy.headers, {})
+
+
 class MembusPythonTransportTest(unittest.TestCase):
     def setUp(self) -> None:
         requests = self.requests = []
@@ -137,7 +223,12 @@ class MembusPythonTransportTest(unittest.TestCase):
                 status, body = (200, b"x" * 4096)
                 if self.path == "/v2/kv/allowed/busy":
                     status, body = (503, b'{"error":"busy","message":"try later"}')
+                hint = _BUSY_HINTS.get(self.path.split("?", 1)[0])
+                if hint is not None:
+                    status, body = (503, hint["body"])
                 self.send_response(status)
+                for name, value in (hint or {}).get("headers", ()):
+                    self.send_header(name, value)
                 # No Content-Length. The byte ceiling must apply while reading.
                 self.end_headers()
                 self.wfile.write(body)
@@ -184,6 +275,46 @@ class MembusPythonTransportTest(unittest.TestCase):
         with self.assertRaises(MembusUnavailableError) as offline:
             client.get("allowed", "busy")
         self.assertEqual((offline.exception.status, offline.exception.code), (0, "transport"))
+
+    def test_busy_hint_and_headers_reach_the_error_on_every_transport(self) -> None:
+        def check(err: MembusError) -> None:
+            self.assertIsInstance(err, MembusUnavailableError)
+            self.assertEqual((err.status, err.code), (503, "busy"))
+            self.assertEqual(err.retry_after_ms, 1500)
+            self.assertEqual(err.retry_after_s, 1.5)
+            self.assertEqual(err.headers["retry-after"], "2")
+            self.assertEqual(err.headers["x-membus-retry-after-ms"], "1500")
+            self.assertEqual(err.detail, {"retry_after_ms": 1500, "gate": "admission"})
+
+        for keep_alive in (False, True):
+            with self.subTest(keep_alive=keep_alive):
+                client = MembusClient(self.endpoint, timeout=2.0, keep_alive=keep_alive)
+                with self.assertRaises(MembusUnavailableError) as busy:
+                    client.get("allowed", "busy-hint")
+                client.close()
+                check(busy.exception)
+        with self.subTest(path="sse"):
+            client = MembusClient(self.endpoint, timeout=2.0)
+            with self.assertRaises(MembusUnavailableError) as busy:
+                next(client.stream_signals("hint"))
+            check(busy.exception)
+
+    def test_millisecond_busy_hint_is_not_rounded_up_to_retry_after_seconds(self) -> None:
+        client = MembusClient(self.endpoint, timeout=2.0)
+        with self.assertRaises(MembusUnavailableError) as busy:
+            client.get("allowed", "busy-10ms")
+        self.assertEqual(busy.exception.headers["retry-after"], "1")
+        self.assertEqual(busy.exception.retry_after_ms, 10)
+        self.assertEqual(busy.exception.retry_after_s, 0.01)
+
+    def test_busy_without_a_hint_keeps_empty_hint_fields(self) -> None:
+        client = MembusClient(self.endpoint, timeout=2.0)
+        with self.assertRaises(MembusUnavailableError) as busy:
+            client.get("allowed", "busy")
+        self.assertIsNone(busy.exception.retry_after_ms)
+        self.assertIsNone(busy.exception.retry_after_s)
+        self.assertIsNone(busy.exception.detail)
+        self.assertIsInstance(busy.exception.headers, dict)
 
     def test_namespace_scope_checks_all_transaction_operands(self) -> None:
         client = MembusClient(self.endpoint, allowed_namespaces=("allowed",))

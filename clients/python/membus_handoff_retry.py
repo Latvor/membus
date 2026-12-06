@@ -32,8 +32,9 @@ Rules:
 
 Methods that are not wrapped pass through to the client without retry.
 
-The trunk client does not expose response headers on its errors. An error that
-carries ``retry_after_s`` or ``retry_after_ms`` is honored, up to
+The client's errors carry the server's retry hint as ``retry_after_ms`` and
+``retry_after_s`` (from ``X-Membus-Retry-After-Ms``, the body's
+``detail.retry_after_ms`` or ``Retry-After``). A hint is honored, up to
 ``HandoffRetryPolicy.max_retry_after_s``.
 """
 

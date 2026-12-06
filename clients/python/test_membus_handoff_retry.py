@@ -833,6 +833,79 @@ class ChaosProxyHandler(BaseHTTPRequestHandler):
     do_GET = do_PUT = do_POST = do_DELETE = do_HEAD = _handle
 
 
+class BusyHintResidentHandler(BaseHTTPRequestHandler):
+    """Answers the first ``busy_left`` GETs with the server's 503 busy hint, then a record."""
+
+    protocol_version = "HTTP/1.1"
+    server: Any
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+    def do_GET(self) -> None:
+        with self.server.lock:
+            busy = self.server.busy_left > 0
+            self.server.busy_left -= int(busy)
+            self.server.gets += 1
+        if busy:
+            ms = self.server.hint_ms
+            raw = json.dumps(
+                {"error": "busy", "message": "handoff freeze",
+                 "detail": {"retry_after_ms": ms, "gate": "admission"}}
+            ).encode()
+            status, headers = 503, (("Retry-After", str(-(-ms // 1000))), ("X-Membus-Retry-After-Ms", str(ms)))
+        else:
+            raw = json.dumps({"key": list(b"k"), "value": list(b"v"),
+                              "meta": {"version": 3, "flags": 0, "ts_ms": 1, "crc32": 0}}).encode()
+            status, headers = 200, ()
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+class ServerRetryHintEndToEndTests(unittest.TestCase):
+    """The hint travels from real 503 response headers to the retry delay, with no hand-set attributes."""
+
+    def setUp(self) -> None:
+        self.clock = FakeClock()
+
+    def _serve(self, busy: int, hint_ms: int, keep_alive: bool = False) -> MembusClient:
+        server = _start(BusyHintResidentHandler, lock=threading.Lock(), busy_left=busy, gets=0, hint_ms=hint_ms)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.server = server
+        host, port = server.server_address[:2]
+        client = MembusClient(f"http://{host}:{port}", timeout=5.0, keep_alive=keep_alive)
+        self.addCleanup(client.close)
+        return client
+
+    def test_server_hint_sets_the_retry_delay(self) -> None:
+        for keep_alive in (False, True):
+            with self.subTest(keep_alive=keep_alive):
+                self.clock = FakeClock()
+                client = self._serve(busy=1, hint_ms=1500, keep_alive=keep_alive)
+                found = _wrap(client, self.clock).get("ns", "k")
+                self.assertEqual(found.value, b"v")
+                self.assertEqual(self.server.gets, 2)
+                self.assertEqual(len(self.clock.sleeps), 1)
+                self.assertGreaterEqual(self.clock.sleeps[0], min(1.5, HandoffRetryPolicy().max_retry_after_s))
+                self.assertEqual(self.clock.sleeps, [1.5])
+
+    def test_server_hint_is_capped_by_max_retry_after_s(self) -> None:
+        client = self._serve(busy=2, hint_ms=1500)
+        self.assertEqual(_wrap(client, self.clock, max_retry_after_s=0.5).get("ns", "k").value, b"v")
+        self.assertEqual(self.clock.sleeps, [0.5, 0.5])
+
+    def test_millisecond_hint_is_not_rounded_up_to_whole_seconds(self) -> None:
+        client = self._serve(busy=1, hint_ms=10)
+        _wrap(client, self.clock, base_delay_s=0.001).get("ns", "k")
+        self.assertEqual(self.clock.sleeps, [0.01])
+
+
 class ChaosProxyTests(unittest.TestCase):
     NS = "orders"
 

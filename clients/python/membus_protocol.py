@@ -6,17 +6,40 @@ import base64
 import json
 import urllib.parse
 from dataclasses import dataclass, field
-from typing import Any, Callable, Generic, Iterator, Literal, Mapping, Sequence, TypeVar
+from typing import Any, Callable, Generic, Iterable, Iterator, Literal, Mapping, Sequence, TypeVar
+
+
+RETRY_AFTER_MS_HEADER = "x-membus-retry-after-ms"
 
 
 class MembusError(RuntimeError):
-    """Structured error returned by a Membus v2 HTTP endpoint or transport."""
+    """Structured error returned by a Membus v2 HTTP endpoint or transport.
 
-    def __init__(self, status: int, code: str, message: str) -> None:
+    ``headers`` holds the response headers with lower-case names (empty when the
+    error did not come from an HTTP response) and ``detail`` the body's
+    ``detail`` value, if any. ``retry_after_ms`` and ``retry_after_s`` carry the
+    server's retry hint, or ``None``; see :func:`retry_after_hint_ms`.
+    """
+
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        *,
+        headers: Mapping[str, str] | Iterable[tuple[str, str]] | None = None,
+        detail: Any = None,
+    ) -> None:
         super().__init__(f"[{status} {code}] {message}")
         self.status = status
         self.code = code
         self.message = message
+        self.headers: dict[str, str] = _lower_headers(headers)
+        self.detail: Any = detail
+        self.retry_after_ms: int | None = retry_after_hint_ms(self.headers, detail)
+        self.retry_after_s: float | None = (
+            None if self.retry_after_ms is None else self.retry_after_ms / 1000
+        )
 
 
 class MembusConflictError(MembusError):
@@ -283,25 +306,81 @@ def _quote_segment(seg: str) -> str:
     return urllib.parse.quote(seg, safe="")
 
 
-def _parse_http_error(status: int, raw: bytes, default_code: str = "http_error") -> MembusError:
+def _lower_headers(headers: Mapping[str, str] | Iterable[tuple[str, str]] | None) -> dict[str, str]:
+    """Lower-case header names; repeated headers are joined with ``", "``."""
+    if headers is None:
+        return {}
+    items = headers.items() if hasattr(headers, "items") else headers
+    lowered: dict[str, str] = {}
+    for name, value in items:
+        key = str(name).lower()
+        lowered[key] = f"{lowered[key]}, {value}" if key in lowered else str(value)
+    return lowered
+
+
+def _header_int(value: str | None) -> int | None:
+    """A non-negative decimal integer header value, else ``None``."""
+    if value is None:
+        return None
+    text = value.strip()
+    return int(text) if text.isascii() and text.isdigit() else None
+
+
+def _json_int(value: Any) -> int | None:
+    """A non-negative JSON integer, else ``None`` (booleans, floats and strings are not)."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def retry_after_hint_ms(headers: Mapping[str, str], detail: Any) -> int | None:
+    """The server's retry hint in milliseconds, or ``None``.
+
+    Sources in order of precedence, the first valid one winning:
+    ``X-Membus-Retry-After-Ms``, the body's ``detail.retry_after_ms``, then
+    ``Retry-After`` in delta-seconds. Negative, non-finite or non-integer
+    values and the HTTP-date form of ``Retry-After`` are not hints.
+    ``headers`` must have lower-case names.
+    """
+    hint = _header_int(headers.get(RETRY_AFTER_MS_HEADER))
+    if hint is not None:
+        return hint
+    if isinstance(detail, Mapping):
+        hint = _json_int(detail.get("retry_after_ms"))
+        if hint is not None:
+            return hint
+    seconds = _header_int(headers.get("retry-after"))
+    return None if seconds is None else seconds * 1000
+
+
+def _parse_http_error(
+    status: int,
+    raw: bytes,
+    default_code: str = "http_error",
+    *,
+    headers: Mapping[str, str] | Iterable[tuple[str, str]] | None = None,
+) -> MembusError:
     if 300 <= status < 400:
-        return MembusError(status, "redirect", "Membus endpoint redirect refused")
+        return MembusError(status, "redirect", "Membus endpoint redirect refused", headers=headers)
     message = raw.decode("utf-8", errors="replace")
     code = default_code
+    detail: Any = None
     try:
         parsed = json.loads(message)
         if isinstance(parsed, dict):
             code = str(parsed.get("error", code))
             message = str(parsed.get("message", message))
+            detail = parsed.get("detail")
     except (ValueError, RecursionError):
         pass
+    extra = {"headers": headers, "detail": detail}
     if status in (429, 502, 503, 504) or code == "role_fenced":
-        return MembusUnavailableError(status, code, message)
+        return MembusUnavailableError(status, code, message, **extra)
     if status in (409, 412):
-        return MembusConflictError(status, code, message)
+        return MembusConflictError(status, code, message, **extra)
     if status == 410 and code == "cut_expired":
-        return MembusSnapshotExpiredError(status, code, message)
-    return MembusError(status, code, message)
+        return MembusSnapshotExpiredError(status, code, message, **extra)
+    return MembusError(status, code, message, **extra)
 
 
 def _strip_sse_field_value(line: str, prefix: str) -> str:

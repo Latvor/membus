@@ -396,7 +396,8 @@ class MembusClient(MembusControlPlaneMixin):
                 with err:
                     error_budget = _ERROR_BODY_LIMIT if budget is None else min(budget, _ERROR_BODY_LIMIT)
                     raw = b"" if 300 <= err.code < 400 else err.read(error_budget)
-                    raise _parse_http_error(err.code, raw) from None
+                    err_headers = _header_map(err.headers.items()) if err.headers is not None else None
+                    raise _parse_http_error(err.code, raw, headers=err_headers) from None
             with response:
                 raw = response.read() if budget is None else response.read(budget + 1)
                 if budget is not None and len(raw) > budget:
@@ -456,7 +457,7 @@ class MembusClient(MembusControlPlaneMixin):
             error_budget = _ERROR_BODY_LIMIT if budget is None else min(budget, _ERROR_BODY_LIMIT)
             raw = b"" if status < 400 else response.read(error_budget)
             self._drop_pooled_connection(conn)
-            raise _parse_http_error(status, raw)
+            raise _parse_http_error(status, raw, headers=headers)
         raw = response.read() if budget is None else response.read(budget + 1)
         if budget is not None and len(raw) > budget:
             self._drop_pooled_connection(conn)
