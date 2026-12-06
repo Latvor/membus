@@ -7,7 +7,7 @@ engine built on multi-threaded RocksDB (`OptimisticTransactionDB`), embedded
 commit-log catch-up, and an Axum HTTP/2 + REST + WebSocket + SSE service plane
 (with optional TLS/mTLS).
 
-See [docs/ARCHITECTURE_AND_TRUST_BOUNDARIES.md](docs/ARCHITECTURE_AND_TRUST_BOUNDARIES.md)
+See docs/ARCHITECTURE_AND_TRUST_BOUNDARIES.md
 for consistency guarantees (single-node ACID/leases vs. multi-node HLC LWW mesh),
 fail-closed transport security, global admission limits, and `CF_LOG` search recovery.
 
@@ -832,3 +832,5 @@ Rewriting a factored owner with the flag off restores the inline layout. Logical
 replication carries full inline images, so existing replicas can still consume
 them. A store written with the flag on needs a reader that supports the format,
 including its physical backups and checkpoints.
+
+Architecture, contracts, and module relationships for this repository are maintained natively in Membus (`repo-membus`).
