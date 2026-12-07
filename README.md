@@ -7,9 +7,10 @@ engine built on multi-threaded RocksDB (`OptimisticTransactionDB`), embedded
 commit-log catch-up, and an Axum HTTP/2 + REST + WebSocket + SSE service plane
 (with optional TLS/mTLS).
 
-See docs/ARCHITECTURE_AND_TRUST_BOUNDARIES.md
-for consistency guarantees (single-node ACID/leases vs. multi-node HLC LWW mesh),
-fail-closed transport security, global admission limits, and `CF_LOG` search recovery.
+Consistency guarantees (single-node ACID/leases vs. multi-node HLC LWW mesh),
+fail-closed transport security, global admission limits, and `CF_LOG` search recovery
+are maintained natively in Membus (`repo-membus`; historical `docs/ARCHITECTURE_AND_TRUST_BOUNDARIES.md`
+was retired into Membus).
 
 ## Prerequisites
 
