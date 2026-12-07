@@ -254,6 +254,7 @@ async fn mirror_delta(
         namespace: ns.to_owned(),
         key: key.to_vec(),
         op,
+        preserve_indexes: false,
         indexes: None,
         search_op: None,
     };
@@ -1242,6 +1243,7 @@ async fn binary_rpc_and_ws_ab_primitives_and_role_fencing() {
                 op: MutationOp::Put {
                     value: rep_val.clone(),
                 },
+                preserve_indexes: false,
                 indexes: None,
                 search_op: None,
             },
@@ -1267,6 +1269,7 @@ async fn binary_rpc_and_ws_ab_primitives_and_role_fencing() {
                 op: MutationOp::Put {
                     value: b"echo".to_vec(),
                 },
+                preserve_indexes: false,
                 indexes: None,
                 search_op: None,
             },

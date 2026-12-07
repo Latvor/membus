@@ -205,12 +205,28 @@ pub async fn shutdown_resident(
         }
     }
 
-    for handle in handles {
-        let budget = net_deadline.saturating_duration_since(Instant::now());
-        if let Err(err) = handle.shutdown_with_timeout(budget).await {
-            let msg = format!("listener shutdown failed: {err}");
-            eprintln!("membus shutdown error: {msg}");
-            errors.push(msg);
+    if !handles.is_empty() {
+        let mut drain_set = tokio::task::JoinSet::new();
+        for handle in handles {
+            drain_set.spawn(async move {
+                let budget = net_deadline.saturating_duration_since(Instant::now());
+                handle.shutdown_with_timeout(budget).await
+            });
+        }
+        while let Some(joined) = drain_set.join_next().await {
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    let msg = format!("listener shutdown failed: {err}");
+                    eprintln!("membus shutdown error: {msg}");
+                    errors.push(msg);
+                }
+                Err(join_err) => {
+                    let msg = format!("listener shutdown task panicked: {join_err}");
+                    eprintln!("membus shutdown error: {msg}");
+                    errors.push(msg);
+                }
+            }
         }
     }
 
@@ -512,27 +528,43 @@ async fn run_serve(args: ServeArgs) -> Result<(), MembusError> {
 
 async fn run_health(connect: ClientConnectArgs) -> Result<(), MembusError> {
     let client = connect_cli_client(&connect).await?;
-    let status = match client.health_v2().await {
-        Ok(st) => st,
-        Err(MembusError::Protocol(_)) => client.health().await?,
+    let (status, fell_back_v1) = match client.health_v2().await {
+        Ok(st) => (st, false),
+        Err(MembusError::Protocol(_)) => (client.health().await?, true),
         Err(err) => return Err(err),
     };
-    println!(
-        "ok epoch={} latest_seq={} log_horizon_seq={} in_flight_ops={} in_flight_bytes={} active_connections={} active_subscriptions={} active_snapshots={} active_streams={} search_ingest_deferred_total={} search_dirty={} slot_role={} role_epoch={}",
-        status.epoch,
-        status.latest_seq,
-        status.log_horizon_seq,
-        status.in_flight_ops,
-        status.in_flight_bytes,
-        status.active_connections,
-        status.active_subscriptions,
-        status.active_snapshots,
-        status.active_streams,
-        status.search_ingest_deferred_total,
-        status.search_dirty,
-        status.slot_role.as_str(),
-        status.role_epoch,
-    );
+    if fell_back_v1 {
+        println!(
+            "ok epoch={} latest_seq={} log_horizon_seq={} in_flight_ops={} in_flight_bytes={} active_connections={} active_subscriptions={} active_snapshots={} active_streams={} search_ingest_deferred_total={} search_dirty=unknown slot_role=unknown role_epoch=unknown fallback=v1",
+            status.epoch,
+            status.latest_seq,
+            status.log_horizon_seq,
+            status.in_flight_ops,
+            status.in_flight_bytes,
+            status.active_connections,
+            status.active_subscriptions,
+            status.active_snapshots,
+            status.active_streams,
+            status.search_ingest_deferred_total,
+        );
+    } else {
+        println!(
+            "ok epoch={} latest_seq={} log_horizon_seq={} in_flight_ops={} in_flight_bytes={} active_connections={} active_subscriptions={} active_snapshots={} active_streams={} search_ingest_deferred_total={} search_dirty={} slot_role={} role_epoch={}",
+            status.epoch,
+            status.latest_seq,
+            status.log_horizon_seq,
+            status.in_flight_ops,
+            status.in_flight_bytes,
+            status.active_connections,
+            status.active_subscriptions,
+            status.active_snapshots,
+            status.active_streams,
+            status.search_ingest_deferred_total,
+            status.search_dirty,
+            status.slot_role.as_str(),
+            status.role_epoch,
+        );
+    }
     Ok(())
 }
 

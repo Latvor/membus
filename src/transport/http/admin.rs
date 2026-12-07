@@ -6,7 +6,6 @@ use axum::http::HeaderMap;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use crate::backup::create_cold_backup;
 use crate::storage::compute_namespace_parity_digest_with_timeout;
 use crate::transport::helpers::{resolve_checkpoint_path, run_blocking_query};
 use crate::transport::http::state::{
@@ -80,9 +79,24 @@ pub(super) async fn handle_cold_checkpoint(
     let storage = Arc::clone(&ctx.storage);
     let search = ctx.search.clone();
     let seq = tokio::task::spawn_blocking(move || {
-        let _fence = ctx.acquire_client_write_fence(role_epoch)?;
-        Ok::<_, MembusError>(create_cold_backup(storage.as_ref(), search.as_deref(), &req.name)?.checkpoint_seq)
-    }).await.map_err(|e| MembusError::Storage(format!("cold checkpoint failed: {e}")))??;
+        // Run checkpoint copy, verification, and atomic publish outside the write fence
+        // so concurrent role transitions are never stalled for the full backup duration.
+        // Fence only the short backup:last_seq metadata update.
+        Ok::<_, MembusError>(
+            crate::backup::create_cold_backup_with_watermark_hook(
+                storage.as_ref(),
+                search.as_deref(),
+                &req.name,
+                |st, epoch, ckpt_seq| {
+                    let _fence = ctx.acquire_client_write_fence(role_epoch)?;
+                    crate::backup::update_backup_watermark(st, epoch, ckpt_seq)
+                },
+            )?
+            .checkpoint_seq,
+        )
+    })
+    .await
+    .map_err(|e| MembusError::Storage(format!("cold checkpoint failed: {e}")))??;
     Ok(Json(CheckpointResp { seq }))
 }
 

@@ -74,6 +74,8 @@ pub struct ReplicatedDelta {
     pub namespace: String,
     pub key: Vec<u8>,
     pub op: MutationOp,
+    #[serde(default)]
+    pub preserve_indexes: bool,
     pub indexes: Option<IndexMutations>,
     pub search_op: Option<SearchLogOp>,
 }

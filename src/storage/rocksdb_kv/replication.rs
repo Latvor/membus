@@ -219,7 +219,7 @@ impl RocksDbStorage {
         let mut tx_opts = OptimisticTransactionOptions::default();
         tx_opts.set_snapshot(true);
 
-        for attempt in 0..32 {
+        for _ in 0..32 {
             let tx = self.db.transaction_opt(&write_opts, &tx_opts);
             {
                 let tx_snap = tx.snapshot();
@@ -243,28 +243,30 @@ impl RocksDbStorage {
                     }
                 }
 
-                let applied_indexes = match &delta.op {
-                    MutationOp::Put { .. } => delta.indexes.as_ref(),
-                    MutationOp::Remove => None,
-                };
-                let idx_cfs = IndexCfHandles {
-                    ord: &idx_ord_cf,
-                    edge: &idx_edge_cf,
-                    rev: &idx_rev_cf,
-                };
-                let target = IndexTarget {
-                    namespace: &delta.namespace,
-                    pk: &delta.key,
-                    enc_pk: &keys.enc_key,
-                };
-                apply_index_mutations_in_tx(
-                    &tx,
-                    &read_opts,
-                    &idx_cfs,
-                    &target,
-                    applied_indexes,
-                    self.config.graph_owner_factoring,
-                )?;
+                if !(delta.preserve_indexes && matches!(&delta.op, MutationOp::Put { .. })) {
+                    let applied_indexes = match &delta.op {
+                        MutationOp::Put { .. } => delta.indexes.as_ref(),
+                        MutationOp::Remove => None,
+                    };
+                    let idx_cfs = IndexCfHandles {
+                        ord: &idx_ord_cf,
+                        edge: &idx_edge_cf,
+                        rev: &idx_rev_cf,
+                    };
+                    let target = IndexTarget {
+                        namespace: &delta.namespace,
+                        pk: &delta.key,
+                        enc_pk: &keys.enc_key,
+                    };
+                    apply_index_mutations_in_tx(
+                        &tx,
+                        &read_opts,
+                        &idx_cfs,
+                        &target,
+                        applied_indexes,
+                        self.config.graph_owner_factoring,
+                    )?;
+                }
             }
 
             let ticket = self.sequencer.reserve();
@@ -291,14 +293,15 @@ impl RocksDbStorage {
                         local_seq: Some(seq),
                     });
                 }
-                Err(MembusError::TxConflict(_)) if attempt + 1 < 32 => continue,
+                Err(MembusError::TxConflict(_)) => continue,
                 Err(err) => return Err(err),
             }
         }
 
-        Err(MembusError::TxConflict(
-            "replicated delta exceeded optimistic retry limit under contention".to_owned(),
-        ))
+        Err(MembusError::Busy {
+            retry_after_ms: self.config.admission.retry_after_ms,
+            reason: "replicated delta exceeded optimistic retry limit under contention".to_owned(),
+        })
     }
 
     pub(crate) fn append_replicated_search_ops_impl(
@@ -515,7 +518,7 @@ impl RocksDbStorage {
             key: delta.key.clone(),
             op: delta.op.clone(),
             flags: 0,
-            preserve_indexes: false,
+            preserve_indexes: delta.preserve_indexes && matches!(&delta.op, MutationOp::Put { .. }),
             is_tier_swap: false,
             indexes: match &delta.op {
                 MutationOp::Put { .. } => delta.indexes.clone(),

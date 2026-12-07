@@ -1067,6 +1067,7 @@ impl RouterRuntime {
                         namespace: m.namespace.clone(),
                         key: m.key.clone(),
                         op: m.op.clone(),
+                        preserve_indexes: m.preserve_indexes,
                         indexes: m.indexes.clone(),
                         search_op: m.search_op.clone(),
                     };

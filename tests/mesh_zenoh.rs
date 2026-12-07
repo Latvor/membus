@@ -670,6 +670,7 @@ async fn negative_clock_skew_hlc_and_forced_trim_recovery_and_epoch_reset() {
         namespace: "hlc".to_owned(),
         key: b"k".to_vec(),
         op: MutationOp::Put { value: remote_val },
+        preserve_indexes: false,
         indexes: None,
         search_op: None,
     };
@@ -912,6 +913,7 @@ async fn cold_tier_swap_and_rehydrate_never_poison_lww_signals_or_mesh() {
         op: MutationOp::Put {
             value: peer_val.clone(),
         },
+        preserve_indexes: false,
         indexes: None,
         search_op: None,
     };

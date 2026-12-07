@@ -2601,6 +2601,7 @@ fn hardening_bounds_reject_unbounded_replication_cas_list_and_batch_options() {
         op: membus::MutationOp::Put {
             value: b"v".to_vec(),
         },
+        preserve_indexes: false,
         indexes: None,
         search_op: None,
     };

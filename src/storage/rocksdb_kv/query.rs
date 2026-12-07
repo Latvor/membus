@@ -623,6 +623,8 @@ impl RocksDbStorage {
         let deadline = self.query_deadline();
         let mut visited_set: HashSet<Vec<u8>> = HashSet::new();
         let mut visited_nodes: Vec<Vec<u8>> = Vec::new();
+        type BfsEdgeKey = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+        let mut seen_edges: HashSet<BfsEdgeKey> = HashSet::new();
         let mut traversed_edges: Vec<GraphEdgeRecord> = Vec::new();
         let mut traversed_bytes: usize = 0;
         let mut frontier_set: HashSet<Vec<u8>> = HashSet::new();
@@ -688,6 +690,19 @@ impl RocksDbStorage {
                         (second.clone(), first, second, GraphDirection::In)
                     };
 
+                    // Under Direction::Both, a logical edge (src, rel, dst, owner) appears once
+                    // as Out from src and once as In from dst. Deduplicate logical edges before
+                    // charging the edge/byte caps so Both counts and emits each logical edge once.
+                    let edge_key = (
+                        src_id.clone(),
+                        rel_label.clone(),
+                        dst_id.clone(),
+                        owner.clone(),
+                    );
+                    if visited_set.contains(&neighbor) && !seen_edges.insert(edge_key.clone()) {
+                        continue;
+                    }
+
                     let edge_bytes = src_id
                         .len()
                         .saturating_add(rel_label.len())
@@ -704,6 +719,7 @@ impl RocksDbStorage {
                         || (!traversed_edges.is_empty()
                             && traversed_bytes.saturating_add(edge_bytes) > max_bfs_bytes)
                     {
+                        seen_edges.remove(&edge_key);
                         truncated = true;
                         if frontier_set.insert(node.clone()) {
                             frontier_nodes.push(node.clone());
@@ -741,6 +757,7 @@ impl RocksDbStorage {
                         break 'bfs;
                     }
 
+                    seen_edges.insert(edge_key);
                     visited_set.insert(neighbor.clone());
                     visited_nodes.push(neighbor.clone());
                     traversed_bytes = traversed_bytes.saturating_add(edge_bytes);

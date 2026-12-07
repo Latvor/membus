@@ -251,6 +251,7 @@ fn mutate_every_path(storage: &RocksDbStorage) {
                     namespace: NS.to_owned(),
                     key: key.to_vec(),
                     op,
+                    preserve_indexes: false,
                     indexes: None,
                     search_op: None,
                 },

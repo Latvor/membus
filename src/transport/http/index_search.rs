@@ -131,6 +131,7 @@ pub(super) struct HttpNeighborsReq {
     rel_filter_b64: Option<String>,
     after_cursor_b64: Option<String>,
     limit: Option<usize>,
+    max_bytes: Option<usize>,
 }
 
 impl RequestFields for HttpNeighborsReq {}
@@ -158,13 +159,52 @@ pub(super) async fn handle_graph_neighbors(
         after_cursor: decode_opt_bytes_field(None, req.after_cursor_b64, "after_cursor")?,
         limit: req.limit.unwrap_or(NeighborQueryOptions::default().limit),
     };
+    if let Some(max_bytes) = req.max_bytes {
+        if max_bytes == 0 {
+            return Err(
+                MembusError::InvalidArgument("neighbor query max_bytes must be > 0".to_owned())
+                    .into(),
+            );
+        }
+        if max_bytes > MAX_GRAPH_POSTING_BYTES {
+            return Err(MembusError::InvalidArgument(format!(
+                "neighbor query max_bytes exceeds {MAX_GRAPH_POSTING_BYTES}"
+            ))
+            .into());
+        }
+    }
+    let req_max_bytes = req.max_bytes;
     let storage = Arc::clone(&state.ctx.storage);
     let page = run_blocking_query(
         state.ctx.config.query_timeout,
         "graph_neighbors",
         move || {
             let snap = storage.open_snapshot()?;
-            storage.query_neighbors(&snap, &req.namespace, &req.index_id, &node_id, &options)
+            if let Some(max_bytes) = req_max_bytes {
+                let posting_opts = GraphPostingQueryOptions {
+                    neighbors: options,
+                    max_bytes,
+                };
+                let posting_page = storage.query_graph_postings(
+                    &snap,
+                    &req.namespace,
+                    &req.index_id,
+                    &node_id,
+                    &posting_opts,
+                )?;
+                Ok(NeighborPage {
+                    edges: posting_page
+                        .postings
+                        .into_iter()
+                        .map(|posting| posting.edge)
+                        .collect(),
+                    next_cursor: posting_page.next_cursor,
+                    truncated: posting_page.truncated,
+                    snapshot_seq: posting_page.snapshot_seq,
+                })
+            } else {
+                storage.query_neighbors(&snap, &req.namespace, &req.index_id, &node_id, &options)
+            }
         },
     )
     .await?;
@@ -177,13 +217,12 @@ const MAX_GRAPH_POSTING_BYTES: usize = 32 * 1024 * 1024;
 pub(super) struct HttpGraphPostingsReq {
     #[serde(flatten)]
     neighbors: HttpNeighborsReq,
-    max_bytes: Option<usize>,
 }
 
 /// `#[serde(flatten)]` hides the field list from introspection, so name it from its parts.
 impl RequestFields for HttpGraphPostingsReq {
     fn is_known(field: &str) -> bool {
-        field == "max_bytes" || HttpNeighborsReq::is_known(field)
+        HttpNeighborsReq::is_known(field)
     }
 }
 
@@ -242,7 +281,7 @@ pub(super) async fn handle_graph_postings(
     let cursor = decode_opt_bytes_field(None, req_neighbors.after_cursor_b64, "after_cursor")?;
     let defaults = GraphPostingQueryOptions::default();
     let limit = req_neighbors.limit.unwrap_or(defaults.neighbors.limit);
-    let max_bytes = req.max_bytes.unwrap_or(defaults.max_bytes);
+    let max_bytes = req_neighbors.max_bytes.unwrap_or(defaults.max_bytes);
     if max_bytes > MAX_GRAPH_POSTING_BYTES {
         return Err(MembusError::InvalidArgument(format!(
             "graph posting max_bytes exceeds {MAX_GRAPH_POSTING_BYTES}"

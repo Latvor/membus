@@ -245,8 +245,8 @@ impl PublishSequencer {
                 break;
             };
             guard.next_publish_seq = current.saturating_add(1);
-            self.published_seq.store(current, Ordering::Release);
-            if events.is_some() || pending_notify_seq.is_some() {
+            if events.is_some() {
+                self.published_seq.store(current, Ordering::Release);
                 pending_notify_seq = Some(current);
             }
             let granted_at = guard.observation.as_mut().map(|metrics| {
@@ -502,7 +502,9 @@ mod tests {
 
         let aborted = seq.reserve();
         drop(aborted);
-        assert_eq!(seq.published_seq(), 1);
+        // Aborted tail reservations must not advance published_seq past the last durable
+        // log entry, otherwise restart under the same epoch can reissue a scanned seq.
+        assert_eq!(seq.published_seq(), 0);
         assert!(!rx.has_changed().unwrap());
 
         let committed = seq.reserve();

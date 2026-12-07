@@ -100,7 +100,7 @@ impl RocksDbStorage {
         };
 
         let key_guard = self.lock_kv(&enc_key);
-        for attempt in 0..max_attempts {
+        for _ in 0..max_attempts {
             let tx = self.db.transaction_opt(&write_opts, &tx_opts);
             {
                 let tx_snap = tx.snapshot();
@@ -172,18 +172,18 @@ impl RocksDbStorage {
                         false,
                     ));
                 }
-                Err(MembusError::TxConflict(_))
-                    if (!needs_check || req.idempotency.is_some()) && attempt + 1 < max_attempts =>
-                {
+                Err(MembusError::TxConflict(_)) if max_attempts > 1 => {
                     continue;
                 }
                 Err(err) => return Err(err),
             }
         }
 
-        Err(MembusError::TxConflict(
-            "unconditional write exceeded optimistic retry limit under contention".to_owned(),
-        ))
+        Err(MembusError::Busy {
+            retry_after_ms: self.config.admission.retry_after_ms,
+            reason: "concurrent transactional modifications exceeded optimistic retry limit"
+                .to_owned(),
+        })
     }
 
     fn stage_single_write(
@@ -340,7 +340,7 @@ impl RocksDbStorage {
                 ack,
                 expected: ExpectedVersion::Any,
                 flags: 0,
-                preserve_indexes: false,
+                preserve_indexes: true,
                 indexes: None,
                 search_op: None,
                 idempotency,
@@ -427,7 +427,7 @@ impl RocksDbStorage {
         tx_opts.set_snapshot(true);
 
         let max_attempts = if idempotency.is_some() { 16 } else { 1 };
-        for attempt in 0..max_attempts {
+        for _ in 0..max_attempts {
             // Serialize lease-guarded transactions against concurrent acquire/renew/release
             // in canonical ascending stripe order, held through commit or abort.
             let _lease_stripe_guards = if encoded_lease_keys.is_empty() {
@@ -531,18 +531,18 @@ impl RocksDbStorage {
                         false,
                     ));
                 }
-                Err(MembusError::TxConflict(_))
-                    if idempotency.is_some() && attempt + 1 < max_attempts =>
-                {
+                Err(MembusError::TxConflict(_)) if max_attempts > 1 => {
                     continue;
                 }
                 Err(err) => return Err(err),
             }
         }
 
-        Err(MembusError::TxConflict(
-            "idempotent transaction exceeded optimistic retry limit under contention".to_owned(),
-        ))
+        Err(MembusError::Busy {
+            retry_after_ms: self.config.admission.retry_after_ms,
+            reason: "idempotent transaction exceeded optimistic retry limit under contention"
+                .to_owned(),
+        })
     }
 
     fn validate_single_mutation(
@@ -824,6 +824,10 @@ impl RocksDbStorage {
                     .put_cf(ctx.kv_cf, enc_key, &encoded_val)
                     .map_err(map_tx_err)?;
                 stage_key_directory_put(ctx.tx, ctx.meta_cf, enc_key)?;
+                let tomb_key = encode_prefixed_key(META_PREFIX_MESH_TOMB, enc_key);
+                ctx.tx
+                    .delete_cf(ctx.meta_cf, &tomb_key)
+                    .map_err(map_tx_err)?;
                 Ok((SignalKind::Put, self.build_value_hint(value)))
             }
             MutationOp::Remove => {

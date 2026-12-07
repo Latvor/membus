@@ -954,7 +954,9 @@ class MembusClient(MembusControlPlaneMixin):
         *,
         direction: str = "Out",
         rel_filter: str | None = None,
+        after_cursor: bytes | str | None = None,
         limit: int = 256,
+        max_bytes: int | None = None,
     ) -> dict[str, Any]:
         self._check_namespace(namespace)
         req: dict[str, Any] = {
@@ -966,6 +968,15 @@ class MembusClient(MembusControlPlaneMixin):
         }
         if rel_filter is not None:
             req["rel_filter_utf8"] = rel_filter
+        if after_cursor is not None:
+            cursor_bytes = (
+                after_cursor.encode("utf-8")
+                if isinstance(after_cursor, str)
+                else bytes(after_cursor)
+            )
+            req["after_cursor_b64"] = base64.b64encode(cursor_bytes).decode("ascii")
+        if max_bytes is not None:
+            req["max_bytes"] = int(max_bytes)
         res = self._request_json("POST", "/v2/index/graph/neighbors", req)
         return {
             "edges": [
@@ -978,6 +989,11 @@ class MembusClient(MembusControlPlaneMixin):
                 }
                 for e in res["edges"]
             ],
+            "next_cursor": (
+                _from_byte_list(res["next_cursor"])
+                if res.get("next_cursor") is not None
+                else None
+            ),
             "truncated": bool(res["truncated"]),
             "snapshot_seq": int(res["snapshot_seq"]),
         }

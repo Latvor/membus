@@ -125,6 +125,8 @@ fn reverse_key(target: &IndexTarget<'_>, forward: &[u8]) -> Result<Vec<u8>, Memb
     ))
 }
 
+type PostingDelta<'a> = (Vec<Vec<u8>>, Vec<&'a [u8]>);
+
 fn posting_delta<'a, F>(
     target: &IndexTarget<'_>,
     prev: &'a ReversePostings,
@@ -132,7 +134,7 @@ fn posting_delta<'a, F>(
     desired: &'a PostingPairs<'_>,
     new_pin: bool,
     mut read: F,
-) -> Result<(Vec<Vec<u8>>, Vec<&'a [u8]>), MembusError>
+) -> Result<PostingDelta<'a>, MembusError>
 where
     F: FnMut(&[u8], &[u8]) -> Result<Vec<u8>, MembusError>,
 {
@@ -555,6 +557,7 @@ mod tests {
                     op: MutationOp::Put {
                         value: b"value".to_vec(),
                     },
+                    preserve_indexes: false,
                     indexes: Some(indexes.clone()),
                     search_op: None,
                 },

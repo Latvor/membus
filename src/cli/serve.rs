@@ -117,6 +117,23 @@ impl ServeOptions {
             MembusError::InvalidArgument("serve requires --data-dir <PATH>".to_owned())
         })?;
         self.listeners.validate()?;
+        if self.mesh_node_id.is_none()
+            && (!self.mesh_listen.is_empty()
+                || !self.mesh_connect.is_empty()
+                || self.mesh_cluster.is_some())
+        {
+            return Err(MembusError::InvalidArgument(
+                "--mesh-listen, --mesh-connect, and --mesh-cluster require --mesh-node-id <ID>"
+                    .to_owned(),
+            ));
+        }
+        if let (Some(node_id), Some(mesh_node_id)) = (&self.node_id, &self.mesh_node_id) {
+            if node_id != mesh_node_id {
+                return Err(MembusError::InvalidArgument(format!(
+                    "--node-id '{node_id}' and --mesh-node-id '{mesh_node_id}' must match when both are specified"
+                )));
+            }
+        }
         if self.os_cache_root.is_none() && (self.os_max_iops.is_some() || self.os_max_inflight.is_some() || self.os_busy_cutoff_pct.is_some()) {
             return Err(MembusError::InvalidArgument("OS cache limits require --os-cache-root".into()));
         }

@@ -119,6 +119,23 @@ pub fn create_cold_backup(
     search: Option<&SearchEngine>,
     name: &str,
 ) -> Result<BackupManifest, MembusError> {
+    create_cold_backup_with_watermark_hook(storage, search, name, |storage, epoch, seq| {
+        update_backup_watermark(storage, epoch, seq)
+    })
+}
+
+/// Publish a self-contained cold backup and invoke `advance_watermark` only after
+/// the staged directory is durably published and verified, allowing callers to
+/// fence only the short metadata watermark update rather than the entire copy.
+pub(crate) fn create_cold_backup_with_watermark_hook<F>(
+    storage: &dyn StorageEngine,
+    search: Option<&SearchEngine>,
+    name: &str,
+    advance_watermark: F,
+) -> Result<BackupManifest, MembusError>
+where
+    F: FnOnce(&dyn StorageEngine, u64, u64) -> Result<(), MembusError>,
+{
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         return Err(MembusError::InvalidArgument("invalid cold backup name".into()));
     }
@@ -140,12 +157,11 @@ pub fn create_cold_backup(
     // Keep failed staging and all source material. Only publish completed
     // manifests; an interrupted operation never advances the watermark.
     fs::rename(&stage, &dest)?;
-    #[cfg(unix)]
-    File::open(&root)?.sync_all()?;
+    sync_dir_best_effort(&root)?;
     if verify_backup_dir(&dest)? != manifest {
         return Err(MembusError::Corruption("published cold backup verification differs".into()));
     }
-    update_backup_watermark(storage, manifest.db_epoch, manifest.checkpoint_seq)?;
+    advance_watermark(storage, manifest.db_epoch, manifest.checkpoint_seq)?;
     Ok(manifest)
 }
 
@@ -177,6 +193,7 @@ fn capture_full_backup(
 
     // Count logical entries BEFORE hashing checkpoint files so manifest hashes cover final files.
     let logical_counts = count_checkpoint_entries(&checkpoint_dir)?;
+    sync_tree_files(&checkpoint_dir)?;
     let files = collect_dir_checksums(&checkpoint_dir)?;
 
     let mut search_files = Vec::new();
@@ -187,6 +204,7 @@ fn capture_full_backup(
             if src_search.is_dir() {
                 let dst_search = dest_dir.join("search");
                 copy_search_dir(&src_search, &dst_search)?;
+                sync_tree_files(&dst_search)?;
                 search_files = collect_dir_checksums(&dst_search)?;
             }
         }
@@ -205,18 +223,26 @@ fn capture_full_backup(
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|err| MembusError::Storage(format!("serialize backup manifest failed: {err}")))?;
     write_file_atomic(&dest_dir.join("manifest.json"), &manifest_bytes)?;
+    sync_dir_best_effort(dest_dir)?;
     Ok(manifest)
 }
 
 /// Export an ordered, SHA-256-sealed incremental delta bundle from `CF_LOG` strictly after `since_seq`.
 ///
-/// Fails closed with [`MembusError::Gap`] if `CF_LOG` has been trimmed past `since_seq`.
+/// Fails closed with [`MembusError::Gap`] if `CF_LOG` has been trimmed past `since_seq`, or with
+/// [`MembusError::InvalidArgument`] if `since_seq` exceeds the current published sequence.
 pub fn export_incremental_delta(
     storage: &dyn StorageEngine,
     since_seq: u64,
     dest_file: &Path,
 ) -> Result<DeltaBundle, MembusError> {
     reject_symlink(dest_file, "delta destination")?;
+    let published_seq = storage.latest_seq();
+    if since_seq > published_seq {
+        return Err(MembusError::InvalidArgument(format!(
+            "since_seq {since_seq} exceeds current published_seq {published_seq}"
+        )));
+    }
     let mut entries = Vec::new();
     let mut cursor = since_seq;
     loop {
@@ -779,7 +805,7 @@ fn reject_symlink(path: &Path, label: &str) -> Result<(), MembusError> {
     }
 }
 
-fn update_backup_watermark(
+pub(crate) fn update_backup_watermark(
     storage: &dyn StorageEngine,
     epoch: u64,
     seq: u64,
@@ -981,6 +1007,49 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), MembusError> {
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(MembusError::Io(err.to_string()));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        sync_dir_best_effort(parent)?;
+    }
+    Ok(())
+}
+
+fn sync_tree_files(dir: &Path) -> Result<(), MembusError> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            return Err(MembusError::Corruption(format!(
+                "refusing symlink '{}' inside backup directory",
+                entry.path().display()
+            )));
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            sync_tree_files(&path)?;
+        } else if ft.is_file() {
+            // Open with write access when possible on Windows so FlushFileBuffers succeeds;
+            // fall back to read-only open if the file is read-only.
+            if let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) {
+                file.sync_all()?;
+            } else {
+                let file = File::open(&path)?;
+                let _ = file.sync_all();
+            }
+        }
+    }
+    sync_dir_best_effort(dir)?;
+    Ok(())
+}
+
+fn sync_dir_best_effort(dir: &Path) -> Result<(), MembusError> {
+    #[cfg(unix)]
+    {
+        File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
     }
     Ok(())
 }

@@ -705,6 +705,7 @@ fn extract_deltas(
                 namespace,
                 key,
                 op,
+                preserve_indexes: false,
                 indexes: normalize_indexes(parsed.indexes, route == Some(RouteId::GraphOwner))
                     .map_err(|_| ())?,
                 search_op: parsed.search_op,
@@ -729,6 +730,7 @@ fn extract_deltas(
                 namespace,
                 key,
                 op,
+                preserve_indexes: false,
                 indexes: None,
                 search_op: parsed.search_op,
             }])
@@ -751,6 +753,7 @@ fn extract_deltas(
                     namespace: item.mutation.namespace,
                     key: item.mutation.key,
                     op: item.mutation.op,
+                    preserve_indexes: false,
                     indexes: item.indexes,
                     search_op: item.search_op,
                 });

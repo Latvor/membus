@@ -212,6 +212,8 @@ pub struct WireReplicatedDelta {
     pub key: Vec<u8>,
     pub op: WireMutationOp,
     #[serde(default)]
+    pub preserve_indexes: bool,
+    #[serde(default)]
     pub indexes: Option<WireIndexMutations>,
     #[serde(default)]
     pub search_op: Option<SearchLogOp>,
@@ -224,6 +226,7 @@ impl From<ReplicatedDelta> for WireReplicatedDelta {
             namespace: d.namespace,
             key: d.key,
             op: d.op.into(),
+            preserve_indexes: d.preserve_indexes,
             indexes: d.indexes.as_ref().map(WireIndexMutations::from),
             search_op: d.search_op,
         }
@@ -237,6 +240,7 @@ impl From<WireReplicatedDelta> for ReplicatedDelta {
             namespace: d.namespace,
             key: d.key,
             op: d.op.into(),
+            preserve_indexes: d.preserve_indexes,
             indexes: d.indexes.map(IndexMutations::from),
             search_op: d.search_op,
         }
@@ -367,6 +371,7 @@ pub(in crate::mesh) fn build_envelope_from_log_entry(
             namespace: m.namespace.clone(),
             key: m.key.clone(),
             op: m.op.clone(),
+            preserve_indexes: m.preserve_indexes,
             indexes: m.indexes.clone(),
             search_op,
         }));
