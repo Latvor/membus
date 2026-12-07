@@ -1,10 +1,15 @@
 //! Private build instrumentation for native bounded-counter qualification.
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
+
+static TRACE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 type Event = (&'static str, u64, u64, u64, u64);
 
@@ -32,10 +37,22 @@ fn trace() -> Option<&'static Trace> {
                     "receipt_limit": RECEIPT_LIMIT,
                     "events": &*events,
                 });
-                let temporary = destination.with_extension("tmp");
-                let result = std::fs::write(&temporary, data.to_string())
-                    .and_then(|()| std::fs::rename(&temporary, &destination));
+                let payload = data.to_string();
+                let seq = TRACE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let temporary =
+                    destination.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+                let result = (|| -> std::io::Result<()> {
+                    let mut file = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&temporary)?;
+                    file.write_all(payload.as_bytes())?;
+                    file.sync_all()?;
+                    drop(file);
+                    std::fs::rename(&temporary, &destination)
+                })();
                 if let Err(error) = result {
+                    let _ = std::fs::remove_file(&temporary);
                     eprintln!("could not write counter qualification trace: {error}");
                 }
             }

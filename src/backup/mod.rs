@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -950,15 +950,33 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), MembusError> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("membus");
-    let seq = BACKUP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_file_name(format!(
-        ".{file_name}.tmp.{}.{seq}",
-        std::process::id()
-    ));
-    {
-        let mut f = File::create(&tmp_path)?;
+    let mut attempt = 0u32;
+    let (tmp_path, mut f) = loop {
+        let seq = BACKUP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(
+            ".{file_name}.tmp.{}.{seq}",
+            std::process::id()
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 64 => {
+                attempt += 1;
+            }
+            Err(err) => return Err(MembusError::Io(err.to_string())),
+        }
+    };
+    let write_res = (|| -> io::Result<()> {
         f.write_all(bytes)?;
-        f.sync_all()?;
+        f.sync_all()
+    })();
+    drop(f);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(MembusError::Io(err.to_string()));
     }
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);

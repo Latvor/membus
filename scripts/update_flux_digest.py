@@ -197,6 +197,8 @@ def update_overlay_digest(kustomization_path: pathlib.Path, slot: str, digest: s
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.writelines(out)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.chmod(tmp_path, stat.S_IMODE(orig_stat.st_mode))
         os.replace(tmp_path, kustomization_path)
     except Exception:

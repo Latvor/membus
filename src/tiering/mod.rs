@@ -1,5 +1,5 @@
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -77,12 +77,31 @@ impl ColdStore for FileColdStore {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let seq = COLD_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = target.with_extension(format!("blob.tmp.{}.{seq}", std::process::id()));
-        {
-            let mut f = File::create(&tmp)?;
+        let mut attempt = 0u32;
+        let (tmp, mut f) = loop {
+            let seq = COLD_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate =
+                target.with_extension(format!("blob.tmp.{}.{seq}", std::process::id()));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => break (candidate, file),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 64 => {
+                    attempt += 1;
+                }
+                Err(err) => return Err(MembusError::Io(err.to_string())),
+            }
+        };
+        let write_res = (|| -> io::Result<()> {
             f.write_all(bytes)?;
-            f.sync_all()?;
+            f.sync_all()
+        })();
+        drop(f);
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(MembusError::Io(err.to_string()));
         }
         if let Err(err) = fs::rename(&tmp, &target) {
             let _ = fs::remove_file(&tmp);
