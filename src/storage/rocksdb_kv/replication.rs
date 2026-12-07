@@ -31,6 +31,10 @@ use crate::types::{
     ReplicatedDelta, ReplicationStamp, SearchLogOp, SignalEvent, SignalKind,
 };
 
+/// Upper ceiling for replicated timestamps so local `HlcClock::tick()` always retains headroom
+/// without saturating at `u64::MAX`.
+const MAX_REPLICATED_TIMESTAMP_MS: u64 = u64::MAX - 1_000_000;
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct StoredLwwRecord {
     local_applied_seq: u64,
@@ -203,7 +207,6 @@ impl RocksDbStorage {
             });
         }
         let validated = self.validate_replicated_delta(delta)?;
-        self.hlc.observe(delta.stamp.timestamp_ms);
         let _permit = self.admission.try_acquire(validated.estimated_bytes)?;
 
         let kv_cf = self.cf(CF_KV)?;
@@ -287,6 +290,7 @@ impl RocksDbStorage {
 
             match tx.commit().map_err(map_tx_err) {
                 Ok(()) => {
+                    self.hlc.observe(delta.stamp.timestamp_ms);
                     ticket.commit(events);
                     return Ok(ReplicatedApplyResult {
                         applied: true,
@@ -311,9 +315,9 @@ impl RocksDbStorage {
         ack: Ack,
     ) -> Result<ReplicatedApplyResult, MembusError> {
         validate_replication_node_id(&origin_stamp.origin_node_id, "origin_node_id")?;
-        if origin_stamp.timestamp_ms == u64::MAX {
+        if origin_stamp.timestamp_ms >= MAX_REPLICATED_TIMESTAMP_MS {
             return Err(MembusError::InvalidArgument(
-                "replicated search ops timestamp_ms must be < u64::MAX".to_owned(),
+                "replicated search ops timestamp_ms exceeds safe HLC ceiling".to_owned(),
             ));
         }
         if ops.is_empty() {
@@ -346,7 +350,6 @@ impl RocksDbStorage {
                 self.config.max_value_bytes
             )));
         }
-        self.hlc.observe(origin_stamp.timestamp_ms);
         let _permit = self.admission.try_acquire(total_bytes)?;
 
         let log_cf = self.cf(CF_LOG)?;
@@ -393,6 +396,7 @@ impl RocksDbStorage {
 
             match tx.commit().map_err(map_tx_err) {
                 Ok(()) => {
+                    self.hlc.observe(origin_stamp.timestamp_ms);
                     ticket.commit(Vec::new());
                     return Ok(ReplicatedApplyResult {
                         applied: true,
@@ -415,9 +419,9 @@ impl RocksDbStorage {
     ) -> Result<ValidatedReplicatedDelta, MembusError> {
         validate_namespace(&delta.namespace)?;
         validate_key(&delta.key)?;
-        if delta.stamp.timestamp_ms == u64::MAX {
+        if delta.stamp.timestamp_ms >= MAX_REPLICATED_TIMESTAMP_MS {
             return Err(MembusError::InvalidArgument(
-                "replicated delta timestamp_ms must be < u64::MAX".to_owned(),
+                "replicated delta timestamp_ms exceeds safe HLC ceiling".to_owned(),
             ));
         }
         let index_bytes = match &delta.indexes {

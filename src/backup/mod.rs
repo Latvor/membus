@@ -145,6 +145,17 @@ where
     crate::storage::ensure_cold_dirs(cold, &root)?;
     let dest = root.join(name);
     if dest.try_exists()? {
+        if let Ok(existing) = verify_backup_dir(&dest) {
+            if existing.db_epoch == storage.epoch() {
+                let already_covered = read_backup_watermark(storage)?
+                    .is_some_and(|(ep, seq)| ep == existing.db_epoch && seq >= existing.checkpoint_seq);
+                if !already_covered {
+                    sync_dir_best_effort(&root)?;
+                    advance_watermark(storage, existing.db_epoch, existing.checkpoint_seq)?;
+                    return Ok(existing);
+                }
+            }
+        }
         return Err(MembusError::InvalidArgument("cold backup already exists".into()));
     }
     let seq = BACKUP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -276,7 +287,12 @@ pub fn export_incremental_delta(
     let encoded = serde_json::to_vec_pretty(&bundle)
         .map_err(|err| MembusError::Storage(format!("serialize delta bundle failed: {err}")))?;
     write_file_atomic(dest_file, &encoded)?;
-    update_backup_watermark(storage, db_epoch, cursor)?;
+    let contiguous = since_seq == 0
+        || read_backup_watermark(storage)?
+            .is_some_and(|(prev_ep, prev_seq)| prev_ep == db_epoch && since_seq <= prev_seq);
+    if contiguous {
+        update_backup_watermark(storage, db_epoch, cursor)?;
+    }
 
     Ok(bundle)
 }
@@ -805,18 +821,28 @@ fn reject_symlink(path: &Path, label: &str) -> Result<(), MembusError> {
     }
 }
 
+pub(crate) fn read_backup_watermark(
+    storage: &dyn StorageEngine,
+) -> Result<Option<(u64, u64)>, MembusError> {
+    let Some(prev) = storage.meta_get(BACKUP_META_KEY_LAST_SEQ)? else {
+        return Ok(None);
+    };
+    if prev.len() != 16 {
+        return Ok(None);
+    }
+    let prev_ep = u64::from_be_bytes(prev[0..8].try_into().unwrap());
+    let prev_seq = u64::from_be_bytes(prev[8..16].try_into().unwrap());
+    Ok(Some((prev_ep, prev_seq)))
+}
+
 pub(crate) fn update_backup_watermark(
     storage: &dyn StorageEngine,
     epoch: u64,
     seq: u64,
 ) -> Result<(), MembusError> {
-    if let Some(prev) = storage.meta_get(BACKUP_META_KEY_LAST_SEQ)? {
-        if prev.len() == 16 {
-            let prev_ep = u64::from_be_bytes(prev[0..8].try_into().unwrap());
-            let prev_seq = u64::from_be_bytes(prev[8..16].try_into().unwrap());
-            if prev_ep == epoch && prev_seq >= seq {
-                return Ok(());
-            }
+    if let Some((prev_ep, prev_seq)) = read_backup_watermark(storage)? {
+        if prev_ep == epoch && prev_seq >= seq {
+            return Ok(());
         }
     }
     let mut raw = [0u8; 16];

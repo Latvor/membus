@@ -194,6 +194,7 @@ impl OverlaySnapshot {
 struct OverlayInner {
     epoch: u64,
     max_entries: usize,
+    committed_floor: u64,
     entries: HashMap<String, OverlayEntry>,
     revocations: RevocationMap,
     revocation_count: usize,
@@ -211,6 +212,7 @@ impl Tier0Overlay {
             inner: RwLock::new(OverlayInner {
                 epoch,
                 max_entries: max_entries.max(64),
+                committed_floor: 0,
                 entries: HashMap::new(),
                 revocations: HashMap::new(),
                 revocation_count: 0,
@@ -235,7 +237,7 @@ impl Tier0Overlay {
     /// versions can never overwrite or resurrect higher versions or post-revocation state.
     pub fn apply(&self, seq: u64, op_idx: u32, epoch: u64, op: &SearchLogOp) {
         let mut guard = self.inner.write();
-        if epoch != guard.epoch {
+        if epoch != guard.epoch || seq <= guard.committed_floor {
             return;
         }
         let ver: OpVersion = (seq, op_idx);
@@ -319,6 +321,7 @@ impl Tier0Overlay {
     /// Prune all overlay entries and revocations now durably visible in Tantivy's reader.
     pub fn prune_committed(&self, committed_seq: u64) {
         let mut guard = self.inner.write();
+        guard.committed_floor = guard.committed_floor.max(committed_seq);
         guard.entries.retain(|_k, entry| entry.seq > committed_seq);
         let mut remaining = 0usize;
         guard.revocations.retain(|_ns, by_prefix| {

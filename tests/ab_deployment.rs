@@ -130,7 +130,7 @@ fn ab_auth_config() -> AuthConfig {
                 grants: vec![AclGrant {
                     namespace_pattern: "*".to_owned(),
                     key_prefix: Vec::new(),
-                    permissions: vec![Permission::Read, Permission::Write],
+                    permissions: vec![Permission::Read, Permission::Write, Permission::Admin],
                 }],
             },
         },
@@ -1227,26 +1227,33 @@ async fn binary_rpc_and_ws_ab_primitives_and_role_fencing() {
         })
     ));
 
-    // Binary ApplyReplicatedDelta succeeds in Shadow (and rejects local echo loop).
+    // Binary ApplyReplicatedDelta rejects non-admin key-Write principals,
+    // and succeeds for global Admin in Shadow (rejecting local echo loop).
     let rep_val = b"replicated-v2".to_vec();
-    let applied = writer
+    let rep_delta = ReplicatedDelta {
+        stamp: ReplicationStamp {
+            timestamp_ms: slot.storage.hlc_now_ms() + 50,
+            origin_node_id: "peer-slot".to_owned(),
+            origin_seq: 1,
+            value_sha256: sha256(&rep_val),
+        },
+        namespace: "items".to_owned(),
+        key: b"k2".to_vec(),
+        op: MutationOp::Put {
+            value: rep_val.clone(),
+        },
+        preserve_indexes: false,
+        indexes: None,
+        search_op: None,
+    };
+    let writer_rep_err = writer
+        .apply_replicated_delta(rep_delta.clone(), Ack::Fast, Some("router:peer-slot".to_owned()))
+        .await;
+    assert!(matches!(writer_rep_err, Err(MembusError::Unauthorized(_))));
+
+    let applied = admin
         .apply_replicated_delta(
-            ReplicatedDelta {
-                stamp: ReplicationStamp {
-                    timestamp_ms: slot.storage.hlc_now_ms() + 50,
-                    origin_node_id: "peer-slot".to_owned(),
-                    origin_seq: 1,
-                    value_sha256: sha256(&rep_val),
-                },
-                namespace: "items".to_owned(),
-                key: b"k2".to_vec(),
-                op: MutationOp::Put {
-                    value: rep_val.clone(),
-                },
-                preserve_indexes: false,
-                indexes: None,
-                search_op: None,
-            },
+            rep_delta,
             Ack::Flush,
             Some("router:peer-slot".to_owned()),
         )
@@ -1255,7 +1262,7 @@ async fn binary_rpc_and_ws_ab_primitives_and_role_fencing() {
     assert!(applied.applied);
     assert!(applied.local_seq.is_some());
 
-    let echo = writer
+    let echo = admin
         .apply_replicated_delta(
             ReplicatedDelta {
                 stamp: ReplicationStamp {

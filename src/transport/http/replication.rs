@@ -15,8 +15,7 @@ use crate::transport::write_coord::{
     coordinated_apply_replicated_delta, CoordinatedReplicatedApply,
 };
 use crate::types::{
-    Ack, DeltaLogPage, MembusError, Permission, ReplicatedApplyResult, ReplicatedDelta,
-    SearchSyncStatus,
+    Ack, DeltaLogPage, MembusError, ReplicatedApplyResult, ReplicatedDelta, SearchSyncStatus,
 };
 
 use super::request_fields::RequestFields;
@@ -79,12 +78,7 @@ pub(super) async fn handle_replication_apply(
     Json(req): Json<HttpReplicationApplyReq>,
 ) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
-    state.ctx.auth.authorize(
-        principal.as_ref(),
-        &req.delta.namespace,
-        &req.delta.key,
-        Permission::Write,
-    )?;
+    state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
     if let Some(idx) = &req.delta.indexes {
         state
             .ctx

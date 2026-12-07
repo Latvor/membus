@@ -168,6 +168,12 @@ OPTIONS:
     --shadow-max-bytes <N>              Maximum queued shadow payload bytes (default: 67108864)
     --shadow-timeout-ms <MS>            Per-request shadow apply timeout in ms (default: 2000)
     --shadow-catchup-interval-ms <MS>   Background catch-up retry interval in ms (default: 5000)
+    --shadow-max-backoff-ms <MS>        Maximum shadow retry backoff in ms (default: 5000)
+    --primary-timeout-ms <MS>           Synchronous primary slot timeout in ms (default: 15000)
+    --max-body-bytes <BYTES>            Maximum HTTP request body size in bytes (default: 33554432)
+    --shutdown-drain-timeout-ms <MS>    Graceful shutdown drain timeout in ms (default: 25000)
+    --slot-a-tls-server-name <NAME>     Optional TLS SNI server name override for Slot A
+    --slot-b-tls-server-name <NAME>     Optional TLS SNI server name override for Slot B
     --max-in-flight <N>                 Maximum concurrent data-plane requests (default: 1024)
     --allow-insecure-non-loopback       Explicit override allowing non-loopback binds without auth
     --accept-unverified-cas             Accept CAS parity for a slot whose binary cannot list its
@@ -307,6 +313,44 @@ where
                     require_val(&raw, idx, "--shadow-catchup-interval-ms")?,
                     "--shadow-catchup-interval-ms",
                 )?;
+            }
+            "--shadow-max-backoff-ms" => {
+                idx += 1;
+                cfg.shadow.max_backoff_ms = parse_positive_u64(
+                    require_val(&raw, idx, "--shadow-max-backoff-ms")?,
+                    "--shadow-max-backoff-ms",
+                )?;
+            }
+            "--primary-timeout-ms" => {
+                idx += 1;
+                cfg.primary_timeout_ms = parse_positive_u64(
+                    require_val(&raw, idx, "--primary-timeout-ms")?,
+                    "--primary-timeout-ms",
+                )?;
+            }
+            "--max-body-bytes" => {
+                idx += 1;
+                cfg.max_body_bytes = parse_positive_usize(
+                    require_val(&raw, idx, "--max-body-bytes")?,
+                    "--max-body-bytes",
+                )?;
+            }
+            "--shutdown-drain-timeout-ms" => {
+                idx += 1;
+                cfg.shutdown_drain_timeout = Duration::from_millis(parse_positive_u64(
+                    require_val(&raw, idx, "--shutdown-drain-timeout-ms")?,
+                    "--shutdown-drain-timeout-ms",
+                )?);
+            }
+            "--slot-a-tls-server-name" => {
+                idx += 1;
+                cfg.slot_a.tls_server_name =
+                    opt_string(require_val(&raw, idx, "--slot-a-tls-server-name")?);
+            }
+            "--slot-b-tls-server-name" => {
+                idx += 1;
+                cfg.slot_b.tls_server_name =
+                    opt_string(require_val(&raw, idx, "--slot-b-tls-server-name")?);
             }
             "--max-in-flight" => {
                 idx += 1;
@@ -525,6 +569,52 @@ fn apply_env_defaults(
             cfg.shadow.timeout_ms = parse_positive_u64(v.trim(), "AB_SHADOW_TIMEOUT_MS")?;
         }
     }
+    if let Ok(v) = std::env::var("AB_SHADOW_CATCHUP_INTERVAL_MS") {
+        if !v.trim().is_empty() {
+            cfg.shadow.catchup_interval_ms =
+                parse_positive_u64(v.trim(), "AB_SHADOW_CATCHUP_INTERVAL_MS")?;
+        }
+    }
+    if let Ok(v) = std::env::var("AB_SHADOW_MAX_BACKOFF_MS") {
+        if !v.trim().is_empty() {
+            cfg.shadow.max_backoff_ms =
+                parse_positive_u64(v.trim(), "AB_SHADOW_MAX_BACKOFF_MS")?;
+        }
+    }
+    if let Ok(v) = std::env::var("AB_PRIMARY_TIMEOUT_MS") {
+        if !v.trim().is_empty() {
+            cfg.primary_timeout_ms = parse_positive_u64(v.trim(), "AB_PRIMARY_TIMEOUT_MS")?;
+        }
+    }
+    if let Ok(v) = std::env::var("AB_MAX_BODY_BYTES") {
+        if !v.trim().is_empty() {
+            cfg.max_body_bytes = parse_positive_usize(v.trim(), "AB_MAX_BODY_BYTES")?;
+        }
+    }
+    if let Ok(v) = std::env::var("AB_SHUTDOWN_DRAIN_TIMEOUT_MS") {
+        if !v.trim().is_empty() {
+            cfg.shutdown_drain_timeout = Duration::from_millis(parse_positive_u64(
+                v.trim(),
+                "AB_SHUTDOWN_DRAIN_TIMEOUT_MS",
+            )?);
+        }
+    }
+    if let Ok(v) = std::env::var("AB_MAX_IN_FLIGHT") {
+        if !v.trim().is_empty() {
+            cfg.max_in_flight = parse_positive_usize(v.trim(), "AB_MAX_IN_FLIGHT")?;
+        }
+    }
+    if let Ok(v) = std::env::var("AB_SLOT_A_TLS_SERVER_NAME") {
+        cfg.slot_a.tls_server_name = opt_string(&v);
+    }
+    if let Ok(v) = std::env::var("AB_SLOT_B_TLS_SERVER_NAME") {
+        cfg.slot_b.tls_server_name = opt_string(&v);
+    }
+    if let Ok(v) = std::env::var("AB_ACCEPT_UNVERIFIED_CAS") {
+        if !v.trim().is_empty() {
+            cfg.accept_unverified_cas = parse_bool_flag(v.trim(), "AB_ACCEPT_UNVERIFIED_CAS")?;
+        }
+    }
     if let Ok(v) = std::env::var("AB_ALLOW_INSECURE_NON_LOOPBACK") {
         if !v.trim().is_empty() {
             cfg.allow_insecure_non_loopback =
@@ -532,6 +622,15 @@ fn apply_env_defaults(
         }
     }
     Ok(())
+}
+
+fn opt_string(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
 }
 
 fn opt_path(raw: &str) -> Option<PathBuf> {
