@@ -123,11 +123,11 @@ configured, or `--allow-insecure-non-loopback` is explicitly supplied.
   bidirectional labeled graph edges (`idx_edge`, forward + reverse + bounded
   multi-hop BFS up to 8 hops), atomic reverse-posting retraction (`idx_rev`),
   and namespace-scoped CAS blobs (`blob`).
-- `src/anchor/` — Coarse-chunk artifact manifests with typed fine logical
-  selectors (`CodeAstSpan`, `SceneTimecodeRoi`, `MeshNodeCamera`,
-  `ImageMaskLayer`, `ManuscriptPassageAnchor`), deterministic
-  `Exact` / `Reanchored` / `Stale` resolution across revisions, and
-  `AnchorStore` persistence over CAS blobs and KV records.
+- `src/anchor/` — Coarse-chunk artifact manifests with open modality identifiers
+  and domain-neutral geometric selectors (`text_span`, `timeline_roi`,
+  `graph_node`, `layer_region`), deterministic `Exact` / `Reanchored` / `Stale`
+  resolution across revisions, and `AnchorStore` persistence over CAS blobs and
+  KV records.
 - `src/auth/` — `AuthConfig` (`Disabled` | `Enforced`) with constant-time
   bearer token verification, per-namespace and key-prefix ACL grants
   (`Read`/`Write`/`Admin`) enforced across transports, plus atomic per-resource
@@ -180,7 +180,7 @@ configured, or `--allow-insecure-non-loopback` is explicitly supplied.
 
 ## Storage accounting and clean-room reclamation
 
-Run `membus diag accounting --data-dir <PATH>` against a closed RocksDB
+Run `membus diag accounting --data-dir <PATH> [--head-prefix <PREFIX>] [--edition-prefix <PREFIX>] [--edition-format <FORMAT>]` against a closed RocksDB
 database, checkpoint, or clean-room restore. It opens RocksDB read-only and
 inventories the same directory. Keep the directory quiescent while the command
 runs so the file and logical samples describe the same cut.
@@ -195,14 +195,13 @@ Live data and garbage properties are estimates. Shared SST, BlobDB, log, WAL,
 and index bytes are charged at the store level.
 
 The logical report gives the RocksDB sequence, Membus commit-log sequence,
-namespace KV and conventional `records/` head payloads, and namespace-scoped
-CAS payloads. It counts recognized graph artifact references and
-`managed-ai-edition-publication/1` body digests. Edition manifests and edition
-bodies available in namespace CAS have separate counters. Opaque values and
-unresolved digests are reported separately. Other reference formats can use
-different keys, namespaces, or external archives. The commit log is a column
-family and WAL is a file family. Watermarks cover search, backup and mesh
-progress where present.
+per-namespace KV totals, and namespace-scoped CAS payloads. By default it is
+consumer- and schema-neutral; callers may optionally pass `--head-prefix`,
+`--edition-prefix`, and `--edition-format` (or `AccountingProfile`) to account
+head records, edition manifests, and referenced CAS body digests under their
+own key conventions. Opaque values and unresolved digests are reported
+separately. The commit log is a column family and WAL is a file family.
+Watermarks cover search, backup and mesh progress where present.
 
 `membus::reclamation::ReclamationRestore` exposes the mark, grace, re-mark and
 sweep sequence for a verified clean-room restore. The caller supplies a bounded
@@ -709,23 +708,25 @@ lines of a function, a frame range and region of a shot, primitives of a model
 node seen through a camera, a masked area of a painting layer, or a quote in a
 chapter. Storing every such region as its own chunk would multiply chunk counts.
 Instead, `membus::anchor` stores each revision as a few coarse
-content-addressed chunks (files, reels, model assets, images, sections) in the
-namespace's CAS blob store. Next to them it keeps a manifest of the typed
-logical units a domain toolkit declares over those chunks.
+content-addressed chunks in the namespace's CAS blob store. Next to them it
+keeps a manifest of the logical units a domain toolkit declares over those
+chunks under any open modality identifier (`[a-z0-9][a-z0-9_-]*`, 1..=64 ASCII
+characters). Validation and selector geometry are driven by the unit's
+domain-neutral `LocusKind`, not a closed vertical domain list:
 
-| Canonical modality | Accepted aliases | Unit locus | Fine parts | Selector |
-| --- | --- | --- | --- | --- |
-| `code` | | byte range in a file | (bytes are searched) | `CodeAstSpan` |
-| `manuscript` | `novel`, `passage`, `narrative`, `writing` | byte range in a section | (bytes are searched) | `ManuscriptPassageAnchor` |
-| `scene` | `video` | frame range on a reel | frame-block fingerprints | `SceneTimecodeRoi` |
-| `mesh` | `model`, `model3d`, `3d` | scene-graph parent and ordinal | primitive fingerprints | `MeshNodeCamera` |
-| `image` | `texture` | z-order and pixel bounds | row-major tile fingerprints | `ImageMaskLayer` |
+| Locus geometry | Unit locus | Fine parts | Selector (`selector` tag) |
+| --- | --- | --- | --- |
+| `text` | half-open byte range in a chunk | (bytes are searched) | `TextSpanTarget` (`text_span`) |
+| `timeline` | half-open frame range on a timeline | frame-block fingerprints | `TimelineRoiTarget` (`timeline_roi`) |
+| `graph` | parent key and sibling ordinal | ordered part fingerprints | `GraphNodeTarget` (`graph_node`) |
+| `layer` | z-order and 2D pixel bounds | row-major tile fingerprints | `LayerRegionTarget` (`layer_region`) |
 
-`membus.anchor.manifest/1` accepts these exact lowercase spellings. Each alias
-uses its canonical modality's locus, settings, and selector. Membus writes the
-canonical name to JSON and hashes it into the manifest digest. Submitting the
-same revision with an alias produces the same manifest and digest. A new
-modality needs a defined locus, settings, and selector before it can be accepted.
+`membus.anchor.manifest/1` accepts any valid open lowercase modality string
+(for example `text`, `audio`, `spreadsheet`, `journey`, `code`, `scene`, etc.)
+and hashes it verbatim into the manifest digest. Every unit in a manifest
+shares one geometric `LocusKind`, and `settings` (`frame_rate` /
+`frames_per_part` for `timeline`, `tile_px` for `layer`) are validated against
+that geometry.
 
 Membus hashes textual units itself. Non-textual units carry a fingerprint from
 the toolkit, and may carry ordered fine parts (`frames_per_part` and `tile_px`
@@ -792,8 +793,8 @@ A chunk is `{"label": ..., "data": {"type": "inline", "bytes": <base64>}}`, or
 `PUT /v2/blobs/{ns}`.
 
 ```json
-{"namespace": "docs", "artifact": "service-code", "revision": "r1", "store": true,
- "request": {"selector": "code_ast_span", "node": "src/lib.rs::alpha",
+{"namespace": "docs", "artifact": "service-artifact", "revision": "r1", "store": true,
+ "request": {"selector": "text_span", "unit": "src/lib.rs::alpha",
              "bytes": {"start": 20, "end": 55}}}
 ```
 

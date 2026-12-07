@@ -108,58 +108,66 @@ fn revision(name: &str, src: &str) -> Value {
 }
 
 #[tokio::test]
-async fn modality_aliases_keep_canonical_manifest_digests() {
+async fn open_modalities_preserve_canonical_manifest_digests_and_allow_new_domains() {
     let dir = TempDir::new().unwrap();
     let (handle, addr) = start(&dir).await;
     let text = json!({"type": "text", "start_byte": 0, "end_byte": 4});
-    // Digests of the same five fixtures in the original canonical /1 format.
+    // Preserved canonical manifest digests for existing modality strings plus open domain tokens.
     let cases = [
         (
             "code",
-            &[][..],
             json!({}),
             text.clone(),
-            "2b677cfdc46a2581e8fbdffc93e7f25fc9009cf7156dc080ff6e435c8f7a0ecc",
+            Some("2b677cfdc46a2581e8fbdffc93e7f25fc9009cf7156dc080ff6e435c8f7a0ecc"),
         ),
         (
             "scene",
-            &["video"],
             json!({"frame_rate": {"num": 24, "den": 1}}),
             json!({"type": "timeline", "start_frame": 0, "end_frame": 1}),
-            "6295f4a3f2713efc6ca4ae37d1804ee58cc0fa8d1747196758b15e973bfc7405",
+            Some("6295f4a3f2713efc6ca4ae37d1804ee58cc0fa8d1747196758b15e973bfc7405"),
         ),
         (
             "mesh",
-            &["model", "model3d", "3d"],
             json!({}),
             json!({"type": "graph", "ordinal": 0}),
-            "a31f86c5cbda3adb5ad43a3cb26f84bc6a645de89b829138816af953261170df",
+            Some("a31f86c5cbda3adb5ad43a3cb26f84bc6a645de89b829138816af953261170df"),
         ),
         (
             "image",
-            &["texture"],
             json!({}),
             json!({"type": "layer", "z": 0, "x": 0, "y": 0, "width": 1, "height": 1}),
-            "5045e8c7bd61542dfa0e4832a7ecb3d0b43ae3313af02d20e2d21e57bf8266b1",
+            Some("5045e8c7bd61542dfa0e4832a7ecb3d0b43ae3313af02d20e2d21e57bf8266b1"),
         ),
         (
             "manuscript",
-            &["novel", "passage", "narrative", "writing"],
             json!({}),
-            text,
-            "b6aa232505cdf752214fc8a4f344bf6ea99b5ce38c0c2603a49a9431ed357dc7",
+            text.clone(),
+            Some("b6aa232505cdf752214fc8a4f344bf6ea99b5ce38c0c2603a49a9431ed357dc7"),
         ),
+        (
+            "audio",
+            json!({"frame_rate": {"num": 48000, "den": 1}}),
+            json!({"type": "timeline", "start_frame": 0, "end_frame": 480}),
+            None,
+        ),
+        (
+            "product-journey",
+            json!({}),
+            json!({"type": "graph", "ordinal": 0}),
+            None,
+        ),
+        ("transcript", json!({}), text, None),
     ];
 
-    for (canonical, aliases, settings, locus, digest) in cases {
+    for (modality, settings, locus, expected_digest) in cases {
         let mut unit = json!({"key": "unit", "kind": "unit", "chunk": 0, "locus": locus});
         if unit["locus"]["type"] != "text" {
             unit["fingerprint"] = json!(format!("{:x}", Sha256::digest(b"data")));
         }
-        let mut spec = json!({
-            "artifact": canonical,
+        let spec = json!({
+            "artifact": modality,
             "revision": "r1",
-            "modality": canonical,
+            "modality": modality,
             "settings": settings,
             "chunks": [{"label": "part", "data": {"type": "inline", "bytes": STANDARD.encode(b"data")}}],
             "units": [unit],
@@ -170,27 +178,13 @@ async fn modality_aliases_keep_canonical_manifest_digests() {
             json!({"namespace": NS, "revision": spec}),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{manifest}");
-        assert_eq!(manifest["modality"], canonical);
-        assert_eq!(manifest["digest"], digest, "{canonical}");
-
-        for &alias in aliases {
-            spec["modality"] = json!(alias);
-            let (status, actual) = post(
-                addr,
-                "/v2/anchor/revision",
-                json!({"namespace": NS, "revision": spec}),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{alias}: {actual}");
-            assert_eq!(actual, manifest, "{alias}");
-
-            let mut aliased_manifest = manifest.clone();
-            aliased_manifest["modality"] = json!(alias);
-            let decoded: ArtifactManifest = serde_json::from_value(aliased_manifest).unwrap();
-            verify_manifest(&decoded).unwrap();
-            assert_eq!(serde_json::to_value(decoded).unwrap(), manifest, "{alias}");
+        assert_eq!(status, StatusCode::OK, "{modality}: {manifest}");
+        assert_eq!(manifest["modality"], modality);
+        if let Some(digest) = expected_digest {
+            assert_eq!(manifest["digest"], digest, "{modality}");
         }
+        let decoded: ArtifactManifest = serde_json::from_value(manifest).unwrap();
+        verify_manifest(&decoded).unwrap();
     }
 
     handle.shutdown().await;
@@ -273,14 +267,14 @@ async fn link_and_resolve_code_span_over_http() {
         "/v2/anchor/select",
         json!({
             "namespace": NS, "artifact": "http-codebase", "revision": "r1", "store": true,
-            "request": {"selector": "code_ast_span", "node": "src/lib.rs::alpha",
+            "request": {"selector": "text_span", "unit": "src/lib.rs::alpha",
                         "bytes": {"start": start, "end": end}}
         }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{linked}");
     assert_eq!(linked["stored"], true);
-    assert_eq!(linked["selector"]["target"]["selector"], "code_ast_span");
+    assert_eq!(linked["selector"]["target"]["selector"], "text_span");
     assert_eq!(linked["selector"]["target"]["span"]["start_line"], 2);
     let id = linked["selector_id"].as_str().unwrap().to_owned();
 

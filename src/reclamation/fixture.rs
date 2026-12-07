@@ -9,7 +9,7 @@ use sha2::Digest;
 use tempfile::TempDir;
 
 use super::*;
-use crate::cli::diag::accounting::{account_files, account_storage};
+use crate::cli::diag::accounting::{account_files, account_storage_with_profile, AccountingProfile};
 use crate::storage::{encode_sha256_hex, CF_LOG};
 use crate::{
     create_full_backup, Ack, ExpectedVersion, GraphEdgeEntry, IndexMutations, SearchConfig,
@@ -183,8 +183,8 @@ fn prepare(dir: &Path) -> Cohort {
             Some(&SearchLogOp::Index(document)),
         )
         .unwrap();
-    put(&storage, NS, "graph-edition-publications/pin", &serde_json::to_vec(&json!({
-        "format":"managed-ai-edition-publication/1",
+    put(&storage, NS, "fixture-editions/pin", &serde_json::to_vec(&json!({
+        "format":"fixture-edition-manifest/1",
         "editions":[{"before_body_sha256": encode_sha256_hex(&pinned), "after_body_sha256": null}]
     })).unwrap());
     let external = [b"snapshot".as_slice(), b"consumer", b"replica", b"backup"]
@@ -278,10 +278,18 @@ fn has(restore: &ReclamationRestore, digest: &CasDigest) -> bool {
     restore.storage().has_cas_blob(NS, digest).unwrap()
 }
 
+fn fixture_accounting_profile() -> AccountingProfile {
+    AccountingProfile {
+        head_prefix: Some(b"records/".to_vec()),
+        edition_prefix: Some(b"fixture-editions/".to_vec()),
+        edition_format: Some("fixture-edition-manifest/1".to_owned()),
+    }
+}
+
 fn measure_restored_cut(dir: &Path) {
     let target = dir.join("accounting-restore");
     restore_clean_room(&dir.join("backup"), &[], &target).unwrap();
-    let accounting = account_storage(&target).unwrap();
+    let accounting = account_storage_with_profile(&target, &fixture_accounting_profile()).unwrap();
     assert!(accounting.files.by_class["sst"].file_bytes > 0);
     assert!(accounting.files.by_class["blobdb"].file_bytes > 0);
     assert!(accounting.files.by_class["search"].file_bytes > 0);
@@ -475,7 +483,7 @@ fn restored_reclamation_survives_interrupted_compaction() {
     for digest in &cohort.garbage {
         assert!(!recovered.has_cas_blob(NS, digest).unwrap());
     }
-    let historical_key = b"graph-edition-publications/pin";
+    let historical_key = b"fixture-editions/pin";
     let historical = recovered.get(NS, historical_key).unwrap().unwrap();
     let parsed: Value = serde_json::from_slice(&historical.value).unwrap();
     assert_eq!(
@@ -502,7 +510,7 @@ fn restored_reclamation_survives_interrupted_compaction() {
             .unwrap(),
         0
     );
-    let report = account_storage(&target).unwrap();
+    let report = account_storage_with_profile(&target, &fixture_accounting_profile()).unwrap();
     let before: Value =
         serde_json::from_slice(&fs::read(dir.join("accounting-before.json")).unwrap()).unwrap();
     let identity: Value =

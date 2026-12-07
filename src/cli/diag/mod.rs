@@ -1,7 +1,7 @@
 pub(crate) mod accounting;
 pub use accounting::{
-    account_files, account_storage, ColumnFamilyEstimate, FileAccounting, FileBytes, NamespaceBytes,
-    StorageAccounting,
+    account_files, account_storage, account_storage_with_profile, AccountingProfile,
+    ColumnFamilyEstimate, FileAccounting, FileBytes, NamespaceBytes, StorageAccounting,
 };
 
 use std::collections::HashSet;
@@ -90,6 +90,7 @@ pub struct DiagVerifyReport {
 pub enum DiagCommand {
     Accounting {
         data_dir: PathBuf,
+        profile: AccountingProfile,
     },
     Inspect {
         data_dir: PathBuf,
@@ -112,9 +113,7 @@ pub fn parse_diag_args(args: &[String]) -> Result<DiagCommand, MembusError> {
         ));
     }
     match args[0].as_str() {
-        "accounting" => Ok(DiagCommand::Accounting {
-            data_dir: parse_single_data_dir(&args[1..], "diag accounting")?,
-        }),
+        "accounting" => parse_diag_accounting(&args[1..]),
         "inspect" => {
             let data_dir = parse_single_data_dir(&args[1..], "diag inspect")?;
             Ok(DiagCommand::Inspect { data_dir })
@@ -130,11 +129,59 @@ pub fn parse_diag_args(args: &[String]) -> Result<DiagCommand, MembusError> {
     }
 }
 
+fn parse_diag_accounting(args: &[String]) -> Result<DiagCommand, MembusError> {
+    let mut data_dir: Option<PathBuf> = None;
+    let mut profile = AccountingProfile::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-dir" => {
+                i += 1;
+                let value = args.get(i).ok_or_else(|| {
+                    MembusError::InvalidArgument("diag accounting requires a path after --data-dir".to_owned())
+                })?;
+                data_dir = Some(PathBuf::from(value));
+            }
+            "--head-prefix" => {
+                i += 1;
+                let value = args.get(i).ok_or_else(|| {
+                    MembusError::InvalidArgument("diag accounting requires a value after --head-prefix".to_owned())
+                })?;
+                profile.head_prefix = Some(value.as_bytes().to_vec());
+            }
+            "--edition-prefix" => {
+                i += 1;
+                let value = args.get(i).ok_or_else(|| {
+                    MembusError::InvalidArgument("diag accounting requires a value after --edition-prefix".to_owned())
+                })?;
+                profile.edition_prefix = Some(value.as_bytes().to_vec());
+            }
+            "--edition-format" => {
+                i += 1;
+                let value = args.get(i).ok_or_else(|| {
+                    MembusError::InvalidArgument("diag accounting requires a value after --edition-format".to_owned())
+                })?;
+                profile.edition_format = Some(value.clone());
+            }
+            other => {
+                return Err(MembusError::InvalidArgument(format!(
+                    "unexpected argument '{other}' for diag accounting"
+                )));
+            }
+        }
+        i += 1;
+    }
+    let data_dir = data_dir.ok_or_else(|| {
+        MembusError::InvalidArgument("diag accounting requires --data-dir <PATH>".to_owned())
+    })?;
+    Ok(DiagCommand::Accounting { data_dir, profile })
+}
+
 /// Execute a parsed `membus diag` subcommand and print canonical JSON output.
 pub fn run_diag(cmd: DiagCommand) -> Result<(), MembusError> {
     match cmd {
-        DiagCommand::Accounting { data_dir } => {
-            let report = account_storage(&data_dir)?;
+        DiagCommand::Accounting { data_dir, profile } => {
+            let report = account_storage_with_profile(&data_dir, &profile)?;
             let out = serde_json::to_string_pretty(&report)
                 .map_err(|err| MembusError::Storage(format!("serialize accounting report: {err}")))?;
             println!("{out}");

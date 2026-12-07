@@ -160,7 +160,7 @@ fn code_revision(revision: &str, files: &[(&str, &str)]) -> RevisionSpec {
     RevisionSpec {
         artifact: "fixture-codebase".into(),
         revision: revision.into(),
-        modality: Modality::Code,
+        modality: Modality::new("code").unwrap(),
         settings: ManifestSettings::default(),
         chunks,
         units,
@@ -191,8 +191,8 @@ fn body_lines(src: &str) -> ByteRange {
 fn code_selector(repo: &Repo, m: &ArtifactManifest, src: &str) -> Selector {
     repo.select(
         m,
-        SelectRequest::CodeAstSpan {
-            node: "src/parser.rs::parse_header".into(),
+        SelectRequest::TextSpan {
+            unit: "src/parser.rs::parse_header".into(),
             bytes: Some(body_lines(src)),
         },
     )
@@ -203,11 +203,11 @@ fn code_selector_records_lines_chunk_and_unit() {
     let mut repo = Repo::default();
     let m = repo.commit(code_revision("r1", &[("src/parser.rs", PARSER_V1)]));
     let s = code_selector(&repo, &m, PARSER_V1);
-    let Target::CodeAstSpan(t) = &s.target else {
+    let Target::TextSpan(t) = &s.target else {
         panic!("code target")
     };
-    assert_eq!(t.file(), "src/parser.rs");
-    assert_eq!(t.node.kind, "fn");
+    assert_eq!(t.chunk_label(), "src/parser.rs");
+    assert_eq!(t.unit.kind, "fn");
     assert_eq!((t.span.start_line, t.span.end_line), (4, 5));
     assert_eq!(s.chunk_digests(), vec![m.chunks[0].digest]);
     assert_eq!(
@@ -219,7 +219,7 @@ fn code_selector_records_lines_chunk_and_unit() {
     let json = serde_json::to_string(&s).unwrap();
     let back: Selector = serde_json::from_str(&json).unwrap();
     assert_eq!(back.id(), s.id());
-    assert!(json.contains("\"selector\":\"code_ast_span\""));
+    assert!(json.contains("\"selector\":\"text_span\""));
 }
 
 #[test]
@@ -237,17 +237,17 @@ fn code_unchanged_and_edits_outside_region_are_exact() {
     assert_ne!(m1.chunks[0].digest, m2.chunks[0].digest);
     let out = repo.resolve(&s, &m1, &m2);
     let rebased = expect_exact(&out);
-    let Target::CodeAstSpan(t) = &rebased.target else {
+    let Target::TextSpan(t) = &rebased.target else {
         panic!()
     };
     assert_ne!(
-        t.node.fingerprint,
+        t.unit.fingerprint,
         match &s.target {
-            Target::CodeAstSpan(o) => o.node.fingerprint,
+            Target::TextSpan(o) => o.unit.fingerprint,
             _ => unreachable!(),
         }
     );
-    assert_eq!(t.node.chunk_digest, m2.chunks[0].digest);
+    assert_eq!(t.unit.chunk_digest, m2.chunks[0].digest);
 }
 
 #[test]
@@ -274,7 +274,7 @@ fn code_lines_inserted_above_reanchor_by_same_key() {
         }
     );
     assert!(summary.text.contains("+2 lines"), "{}", summary.text);
-    let Target::CodeAstSpan(t) = &rebased.target else {
+    let Target::TextSpan(t) = &rebased.target else {
         panic!()
     };
     assert_eq!((t.span.start_line, t.span.end_line), (6, 7));
@@ -286,8 +286,8 @@ fn code_function_moved_to_another_file_reanchors_by_fingerprint() {
     let m1 = repo.commit(code_revision("r1", &[("src/parser.rs", PARSER_V1)]));
     let s = repo.select(
         &m1,
-        SelectRequest::CodeAstSpan {
-            node: "src/parser.rs::render".into(),
+        SelectRequest::TextSpan {
+            unit: "src/parser.rs::render".into(),
             bytes: None,
         },
     );
@@ -307,10 +307,10 @@ fn code_function_moved_to_another_file_reanchors_by_fingerprint() {
         (a.from_chunk.as_str(), a.to_chunk.as_str()),
         ("src/parser.rs", "src/output.rs")
     );
-    let Target::CodeAstSpan(t) = &rebased.target else {
+    let Target::TextSpan(t) = &rebased.target else {
         panic!()
     };
-    assert_eq!(t.file(), "src/output.rs");
+    assert_eq!(t.chunk_label(), "src/output.rs");
     assert_eq!(t.span.start_line, 3);
 }
 
@@ -340,7 +340,7 @@ fn code_renamed_function_reanchors_by_region_search() {
     assert_eq!(
         expect_stale(&out),
         &StaleReason::UnitMissing {
-            role: "node".into(),
+            role: "unit".into(),
             key: "src/parser.rs::parse_header".into()
         }
     );
@@ -357,7 +357,7 @@ fn code_edit_inside_region_is_stale_never_shifted() {
     assert_eq!(
         expect_stale(&out),
         &StaleReason::ContentChanged {
-            role: "node".into(),
+            role: "unit".into(),
             key: "src/parser.rs::parse_header".into()
         }
     );
@@ -370,8 +370,8 @@ fn code_deleted_function_is_unit_missing() {
     let m1 = repo.commit(code_revision("r1", &[("src/parser.rs", PARSER_V1)]));
     let s = repo.select(
         &m1,
-        SelectRequest::CodeAstSpan {
-            node: "src/parser.rs::render".into(),
+        SelectRequest::TextSpan {
+            unit: "src/parser.rs::render".into(),
             bytes: None,
         },
     );
@@ -413,8 +413,8 @@ fn code_short_region_does_not_wide_search() {
     let start = PARSER_V1.find("input.trim()").unwrap() as u64;
     let s = repo.select(
         &m1,
-        SelectRequest::CodeAstSpan {
-            node: "src/parser.rs::parse_header".into(),
+        SelectRequest::TextSpan {
+            unit: "src/parser.rs::parse_header".into(),
             bytes: Some(ByteRange {
                 start,
                 end: start + 12,
@@ -486,18 +486,19 @@ fn modality_mismatch_is_stale_and_wrong_selector_kind_is_rejected() {
     let mut prose = manuscript_revision("r2", &[("chapter-01", "A passage of text.\n")]);
     prose.artifact = "fixture-codebase".into();
     let m2 = repo.commit(prose);
-    assert!(matches!(
+    assert_eq!(
         expect_stale(&repo.resolve(&s, &m1, &m2)),
-        StaleReason::ModalityChanged {
-            from: Modality::Code,
-            to: Modality::Manuscript
+        &StaleReason::ModalityChanged {
+            from: Modality::new("code").unwrap(),
+            to: Modality::new("manuscript").unwrap(),
         }
-    ));
+    );
     let err = select(
         &m1,
-        &SelectRequest::ManuscriptPassageAnchor {
-            passage: "src/parser.rs::render".into(),
-            bytes: None,
+        &SelectRequest::LayerRegion {
+            unit: "src/parser.rs::render".into(),
+            region: None,
+            mask: None,
         },
         &repo.chunks,
     );
@@ -531,7 +532,7 @@ fn manuscript_revision(revision: &str, sections: &[(&str, &str)]) -> RevisionSpe
     RevisionSpec {
         artifact: "fixture-novel".into(),
         revision: revision.into(),
-        modality: Modality::Manuscript,
+        modality: Modality::new("manuscript").unwrap(),
         settings: ManifestSettings::default(),
         chunks,
         units,
@@ -551,8 +552,8 @@ fn quote_range(text: &str, quote: &str) -> ByteRange {
 fn manuscript_selector(repo: &Repo, m: &ArtifactManifest) -> Selector {
     repo.select(
         m,
-        SelectRequest::ManuscriptPassageAnchor {
-            passage: "chapter-01/p2".into(),
+        SelectRequest::TextSpan {
+            unit: "chapter-01/p2".into(),
             bytes: Some(quote_range(CH1, "because the count kept coming out wrong")),
         },
     )
@@ -563,10 +564,10 @@ fn manuscript_inserted_paragraph_reanchors_to_shifted_passage() {
     let mut repo = Repo::default();
     let m1 = repo.commit(manuscript_revision("r1", &[("chapter-01", CH1)]));
     let s = manuscript_selector(&repo, &m1);
-    let Target::ManuscriptPassageAnchor(t) = &s.target else {
+    let Target::TextSpan(t) = &s.target else {
         panic!()
     };
-    assert_eq!(t.section(), "chapter-01");
+    assert_eq!(t.chunk_label(), "chapter-01");
     assert_eq!(t.span.start_line, 3);
 
     let v2 = CH1.replace("\n\nMira", "\n\nGulls argued over the nets.\n\nMira");
@@ -586,7 +587,7 @@ fn manuscript_inserted_paragraph_reanchors_to_shifted_passage() {
             lines: 2
         }
     );
-    let Target::ManuscriptPassageAnchor(t) = &rebased.target else {
+    let Target::TextSpan(t) = &rebased.target else {
         panic!()
     };
     assert_eq!(
@@ -635,8 +636,8 @@ fn manuscript_repeated_refrain_disambiguates_by_neighbors() {
     // Select the second refrain (p4), between "Noon." and "Night.".
     let s = repo.select(
         &m1,
-        SelectRequest::ManuscriptPassageAnchor {
-            passage: "chapter-02/p4".into(),
+        SelectRequest::TextSpan {
+            unit: "chapter-02/p4".into(),
             bytes: None,
         },
     );
@@ -691,7 +692,7 @@ fn scene_revision(revision: &str, shots: &[(&str, Vec<Digest>)], rate: Rational)
     RevisionSpec {
         artifact: "fixture-film".into(),
         revision: revision.into(),
-        modality: Modality::Scene,
+        modality: Modality::new("scene").unwrap(),
         settings: ManifestSettings {
             frame_rate: Some(rate),
             frames_per_part: None,
@@ -711,8 +712,8 @@ fn scene_selector(repo: &Repo, m: &ArtifactManifest) -> Selector {
     // Shot "harbor" spans frames 48..96; select 60..72 in the upper-left quarter.
     repo.select(
         m,
-        SelectRequest::SceneTimecodeRoi {
-            shot: "harbor".into(),
+        SelectRequest::TimelineRoi {
+            unit: "harbor".into(),
             frames: Some(FrameRange { start: 60, end: 72 }),
             roi: Some(Roi {
                 x_ppm: 0,
@@ -736,7 +737,7 @@ fn scene_selector_carries_timecodes() {
         FPS24,
     ));
     let s = scene_selector(&repo, &m1);
-    let Target::SceneTimecodeRoi(t) = &s.target else {
+    let Target::TimelineRoi(t) = &s.target else {
         panic!()
     };
     assert_eq!(t.frames.start_timecode, "00:00:02:12");
@@ -788,7 +789,7 @@ fn scene_shot_inserted_before_reanchors_with_frame_shift() {
             to_timecode: "00:00:03:12".into()
         }
     );
-    let Target::SceneTimecodeRoi(t) = &rebased.target else {
+    let Target::TimelineRoi(t) = &rebased.target else {
         panic!()
     };
     assert_eq!((t.frames.start_frame, t.frames.end_frame), (84, 96));
@@ -819,7 +820,7 @@ fn scene_head_trim_and_tail_extension() {
     ));
     let out = repo.resolve(&s, &m1, &m2);
     let rebased = expect_exact(&out);
-    let Target::SceneTimecodeRoi(t) = &rebased.target else {
+    let Target::TimelineRoi(t) = &rebased.target else {
         panic!()
     };
     assert_eq!((t.frames.start_frame, t.frames.end_frame), (60, 72));
@@ -840,7 +841,7 @@ fn scene_head_trim_and_tail_extension() {
         summary.anchors[0].delta,
         RegionDelta::Frames { frames: -5, .. }
     ));
-    let Target::SceneTimecodeRoi(t) = &rebased.target else {
+    let Target::TimelineRoi(t) = &rebased.target else {
         panic!()
     };
     assert_eq!((t.frames.start_frame, t.frames.end_frame), (55, 67));
@@ -909,7 +910,7 @@ fn scene_footage_reused_in_renamed_shot_reanchors_by_parts() {
     let (rebased, summary) = expect_reanchored(&out);
     assert_eq!(summary.anchors[0].to_key, "dock");
     assert_eq!(summary.anchors[0].method, ReanchorMethod::RegionSearch);
-    let Target::SceneTimecodeRoi(t) = &rebased.target else {
+    let Target::TimelineRoi(t) = &rebased.target else {
         panic!()
     };
     // Old relative frame 12 was harbor[12] = dock[10 + 4].
@@ -963,7 +964,7 @@ fn mesh_revision(revision: &str, nodes: Vec<MeshNode<'_>>) -> RevisionSpec {
     RevisionSpec {
         artifact: "fixture-model".into(),
         revision: revision.into(),
-        modality: Modality::Mesh,
+        modality: Modality::new("mesh").unwrap(),
         settings: ManifestSettings::default(),
         chunks: vec![ChunkSpec::inline(
             "model.bin",
@@ -1007,10 +1008,10 @@ fn base_mesh(revision: &str) -> RevisionSpec {
 fn mesh_selector(repo: &Repo, m: &ArtifactManifest) -> Selector {
     repo.select(
         m,
-        SelectRequest::MeshNodeCamera {
-            node: "root/hull".into(),
-            primitives: Some(PartSpan { start: 2, end: 4 }),
-            camera: Some("cam/bow".into()),
+        SelectRequest::GraphNode {
+            unit: "root/hull".into(),
+            parts: Some(PartSpan { start: 2, end: 4 }),
+            reference: Some("cam/bow".into()),
         },
     )
 }
@@ -1039,7 +1040,7 @@ fn mesh_unchanged_is_exact_and_reparenting_reanchors() {
     assert!(summary.anchors[0].locus.is_some());
     assert_eq!(summary.anchors[0].method, ReanchorMethod::SameKey);
     assert!(summary.anchors[1].locus.is_none());
-    assert_eq!(summary.anchors[1].role, "camera");
+    assert_eq!(summary.anchors[1].role, "reference");
 }
 
 #[test]
@@ -1065,10 +1066,10 @@ fn mesh_primitives_inserted_before_selection_reanchor() {
         summary.anchors[0].delta,
         RegionDelta::Primitives { parts: 1 }
     );
-    let Target::MeshNodeCamera(t) = &rebased.target else {
+    let Target::GraphNode(t) = &rebased.target else {
         panic!()
     };
-    assert_eq!(t.primitives, Some(PartSpan { start: 3, end: 5 }));
+    assert_eq!(t.parts, Some(PartSpan { start: 3, end: 5 }));
 }
 
 #[test]
@@ -1103,7 +1104,7 @@ fn mesh_renamed_node_reanchors_and_moved_camera_is_stale() {
     assert_eq!(
         expect_stale(&repo.resolve(&s, &m1, &m3)),
         &StaleReason::ContentChanged {
-            role: "camera".into(),
+            role: "reference".into(),
             key: "cam/bow".into()
         }
     );
@@ -1122,7 +1123,7 @@ fn mesh_renamed_node_reanchors_and_moved_camera_is_stale() {
     ));
     assert!(matches!(
         expect_stale(&repo.resolve(&s, &m1, &m4)),
-        StaleReason::ContentChanged { role, .. } if role == "node"
+        StaleReason::ContentChanged { role, .. } if role == "unit"
     ));
 }
 
@@ -1171,7 +1172,7 @@ fn image_revision(revision: &str, layers: Vec<Layer<'_>>) -> RevisionSpec {
     RevisionSpec {
         artifact: "fixture-painting".into(),
         revision: revision.into(),
-        modality: Modality::Image,
+        modality: Modality::new("image").unwrap(),
         settings: ManifestSettings {
             frame_rate: None,
             frames_per_part: None,
@@ -1231,8 +1232,8 @@ fn image_selector(repo: &Repo, m: &ArtifactManifest) -> Selector {
     // A 20x20 face region at (40, 36) inside the paint layer: tiles (2..=3, 2..=3).
     repo.select(
         m,
-        SelectRequest::ImageMaskLayer {
-            layer: "paint".into(),
+        SelectRequest::LayerRegion {
+            unit: "paint".into(),
             region: Some(PixelRect {
                 x: 40,
                 y: 36,
@@ -1252,7 +1253,7 @@ fn image_retouch_outside_mask_is_exact_inside_is_stale() {
         vec![background(), paint(1, 0, 0, &[])],
     ));
     let s = image_selector(&repo, &m1);
-    let Target::ImageMaskLayer(t) = &s.target else {
+    let Target::LayerRegion(t) = &s.target else {
         panic!()
     };
     assert_eq!(t.mask, Some(d("face-mask-bitmap")));
@@ -1263,13 +1264,13 @@ fn image_retouch_outside_mask_is_exact_inside_is_stale() {
     ));
     let out = repo.resolve(&s, &m1, &m2);
     let rebased = expect_exact(&out);
-    let Target::ImageMaskLayer(t) = &rebased.target else {
+    let Target::LayerRegion(t) = &rebased.target else {
         panic!()
     };
     assert_ne!(
-        t.layer.fingerprint,
+        t.unit.fingerprint,
         match &s.target {
-            Target::ImageMaskLayer(o) => o.layer.fingerprint,
+            Target::LayerRegion(o) => o.unit.fingerprint,
             _ => unreachable!(),
         }
     );
@@ -1302,7 +1303,7 @@ fn image_layer_translation_and_restack_reanchor() {
     assert_eq!(a.method, ReanchorMethod::SameKey);
     assert_eq!(a.delta, RegionDelta::Pixels { dx: 25, dy: -8 });
     assert!(a.locus.is_some());
-    let Target::ImageMaskLayer(t) = &rebased.target else {
+    let Target::LayerRegion(t) = &rebased.target else {
         panic!()
     };
     assert_eq!(
@@ -1340,7 +1341,7 @@ fn image_crop_shifts_region_by_whole_tiles() {
     assert_eq!(summary.anchors[0].method, ReanchorMethod::RegionSearch);
     // Same pixels on the canvas: the layer moved +16,+16 while the region moved -16,-16.
     assert_eq!(summary.anchors[0].delta, RegionDelta::None);
-    let Target::ImageMaskLayer(t) = &rebased.target else {
+    let Target::LayerRegion(t) = &rebased.target else {
         panic!()
     };
     assert_eq!((t.region.x, t.region.y), (24, 20));
@@ -1431,7 +1432,7 @@ fn manifest_validation_rejects_malformed_revisions() {
     let bad = RevisionSpec {
         artifact: "a".into(),
         revision: "r".into(),
-        modality: Modality::Code,
+        modality: Modality::new("code").unwrap(),
         settings: ManifestSettings::default(),
         chunks: vec![ChunkSpec::stored("missing.rs", d("not stored"))],
         units: Vec::new(),

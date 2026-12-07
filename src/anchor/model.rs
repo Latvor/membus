@@ -4,7 +4,6 @@
 use std::fmt;
 
 use base64::Engine as _;
-use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 
@@ -131,55 +130,92 @@ impl FieldHasher {
 /// Manifest format tag written into every stored manifest.
 pub const MANIFEST_FORMAT: &str = "membus.anchor.manifest/1";
 
-/// The kind of artifact a manifest describes. Each modality fixes which [`Locus`] its units
-/// use and which typed selector addresses regions inside it. Parsing accepts aliases, and
-/// serialization uses the canonical name for manifest digest stability.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Modality {
-    /// Source code: chunks are files, units are AST nodes over byte ranges.
-    Code,
-    /// Video: chunks are reels or segments, units are shots over frame ranges.
-    #[serde(alias = "video")]
-    Scene,
-    /// 3D models: chunks are assets, units are scene-graph nodes and cameras.
-    #[serde(alias = "model", alias = "model3d", alias = "3d")]
-    Mesh,
-    /// Images and paintings: chunks are images, units are layers with pixel bounds.
-    #[serde(alias = "texture")]
-    Image,
-    /// Long-form text: chunks are sections (chapters), units are passages over byte ranges.
-    #[serde(
-        alias = "novel",
-        alias = "passage",
-        alias = "narrative",
-        alias = "writing"
-    )]
-    Manuscript,
+/// Error returned when parsing an invalid open [`Modality`] identifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModalityParseError(pub String);
+
+impl std::fmt::Display for ModalityParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
+impl std::error::Error for ModalityParseError {}
+
+/// Open, domain-neutral modality identifier (`1..=64` ASCII chars `[a-z0-9][a-z0-9_-]*`).
+///
+/// Vertical domains supply their own modality tokens (for example `text`, `timeline`, `graph`,
+/// `layer`, `audio`, `spreadsheet`, `journey`, etc.). Manifest validation and selector geometry
+/// are driven by [`LocusKind`] rather than a closed domain enumeration.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Modality(String);
+
 impl Modality {
-    /// True when units are byte ranges inside their chunk and Membus hashes them itself.
-    pub fn is_textual(self) -> bool {
-        matches!(self, Modality::Code | Modality::Manuscript)
+    /// Validate and construct an open modality identifier.
+    pub fn new(raw: impl Into<String>) -> Result<Self, ModalityParseError> {
+        let value = raw.into();
+        let bytes = value.as_bytes();
+        let valid = !bytes.is_empty()
+            && bytes.len() <= 64
+            && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        if !valid {
+            return Err(ModalityParseError(format!(
+                "modality `{value}` must be 1..=64 ASCII characters matching [a-z0-9][a-z0-9_-]*"
+            )));
+        }
+        Ok(Self(value))
     }
 
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Modality::Code => "code",
-            Modality::Scene => "scene",
-            Modality::Mesh => "mesh",
-            Modality::Image => "image",
-            Modality::Manuscript => "manuscript",
-        }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for Modality {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for Modality {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq<str> for Modality {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for Modality {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
     }
 }
 
 impl std::str::FromStr for Modality {
-    type Err = serde::de::value::Error;
+    type Err = ModalityParseError;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Self::deserialize(raw.into_deserializer())
+        Self::new(raw)
+    }
+}
+
+impl Serialize for Modality {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Modality {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(d)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -200,16 +236,16 @@ impl Rational {
     }
 }
 
-/// Per-revision settings that give fine parts their meaning.
+/// Per-revision geometric settings that give fine parts their meaning.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestSettings {
-    /// Scene: frame rate of every reel. Required for [`Modality::Scene`].
+    /// Timeline geometry: frame rate of every timeline chunk. Required for [`LocusKind::Timeline`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_rate: Option<Rational>,
-    /// Scene: frames covered by each fine part fingerprint (default 1).
+    /// Timeline geometry: frames covered by each fine part fingerprint (default 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames_per_part: Option<u32>,
-    /// Image: edge length in pixels of each square tile fingerprint (row-major parts).
+    /// Layer geometry: edge length in pixels of each square tile fingerprint (row-major parts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_px: Option<u32>,
 }
@@ -220,21 +256,42 @@ impl ManifestSettings {
     }
 }
 
-/// Where a logical unit sits inside its chunk. The variant is fixed by the modality.
+/// Domain-neutral geometric coordinate kind shared by all units in a manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocusKind {
+    Text,
+    Timeline,
+    Graph,
+    Layer,
+}
+
+impl LocusKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LocusKind::Text => "text",
+            LocusKind::Timeline => "timeline",
+            LocusKind::Graph => "graph",
+            LocusKind::Layer => "layer",
+        }
+    }
+}
+
+/// Where a logical unit sits inside its chunk. All units in one manifest share one [`LocusKind`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Locus {
     /// Half-open byte range `[start_byte, end_byte)` in a textual chunk.
     Text { start_byte: u64, end_byte: u64 },
-    /// Half-open frame range `[start_frame, end_frame)` on a reel.
+    /// Half-open frame range `[start_frame, end_frame)` on a timeline chunk.
     Timeline { start_frame: u64, end_frame: u64 },
-    /// Position in a scene graph: the parent unit key (none for roots) and sibling ordinal.
+    /// Position in a hierarchical graph: the parent unit key (none for roots) and sibling ordinal.
     Graph {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent: Option<String>,
         ordinal: u32,
     },
-    /// Stacking order and pixel bounds of a layer on the canvas.
+    /// Stacking order and pixel bounds of a 2D layer on a canvas.
     Layer {
         z: u32,
         x: i64,
@@ -245,6 +302,16 @@ pub enum Locus {
 }
 
 impl Locus {
+    /// Geometric coordinate kind of this locus.
+    pub fn kind(&self) -> LocusKind {
+        match self {
+            Locus::Text { .. } => LocusKind::Text,
+            Locus::Timeline { .. } => LocusKind::Timeline,
+            Locus::Graph { .. } => LocusKind::Graph,
+            Locus::Layer { .. } => LocusKind::Layer,
+        }
+    }
+
     pub(crate) fn sort_key(&self) -> (u64, u64, String, u64) {
         match self {
             Locus::Text {
@@ -263,16 +330,6 @@ impl Locus {
             ),
             Locus::Layer { z, .. } => (u64::from(*z), 0, String::new(), 0),
         }
-    }
-
-    pub(crate) fn fits(&self, modality: Modality) -> bool {
-        matches!(
-            (modality, self),
-            (Modality::Code | Modality::Manuscript, Locus::Text { .. })
-                | (Modality::Scene, Locus::Timeline { .. })
-                | (Modality::Mesh, Locus::Graph { .. })
-                | (Modality::Image, Locus::Layer { .. })
-        )
     }
 }
 
@@ -332,6 +389,21 @@ impl ArtifactManifest {
     /// Chunk a unit belongs to.
     pub fn chunk_of(&self, unit: &LogicalUnit) -> &ChunkRef {
         &self.chunks[unit.chunk as usize]
+    }
+
+    /// Common geometric [`LocusKind`] of the units in this manifest (or inferred from settings
+    /// when `units` is empty).
+    pub fn locus_kind(&self) -> Option<LocusKind> {
+        if let Some(first) = self.units.first() {
+            return Some(first.locus.kind());
+        }
+        if self.settings.frame_rate.is_some() || self.settings.frames_per_part.is_some() {
+            Some(LocusKind::Timeline)
+        } else if self.settings.tile_px.is_some() {
+            Some(LocusKind::Layer)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn computed_digest(&self) -> Digest {

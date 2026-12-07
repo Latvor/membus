@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::model::{
-    tile_grid, ArtifactManifest, ChunkData, ChunkRef, Digest, FieldHasher, Locus, LogicalUnit,
-    Modality, RevisionSpec, MANIFEST_FORMAT,
+    tile_grid, ArtifactManifest, ChunkData, ChunkRef, Digest, FieldHasher, Locus, LocusKind,
+    LogicalUnit, RevisionSpec, MANIFEST_FORMAT,
 };
 use crate::types::MembusError;
 
@@ -120,6 +120,7 @@ pub fn build_manifest(
     let settings = spec.settings;
     let mut keys = BTreeSet::new();
     let mut units = Vec::with_capacity(spec.units.len());
+    let expected_locus = spec.units.first().map(|u| u.locus.kind());
     for u in spec.units {
         validate_text("unit key", &u.key, 1024)?;
         validate_text("unit kind", &u.kind, 128)?;
@@ -132,12 +133,15 @@ pub fn build_manifest(
                 u.key, u.chunk
             )));
         };
-        if !u.locus.fits(modality) {
-            return Err(invalid(format!(
-                "unit `{}` locus does not fit modality {}",
-                u.key,
-                modality.as_str()
-            )));
+        if let Some(kind) = expected_locus {
+            if u.locus.kind() != kind {
+                return Err(invalid(format!(
+                    "unit `{}` locus {} conflicts with manifest locus geometry {}",
+                    u.key,
+                    u.locus.kind().as_str(),
+                    kind.as_str()
+                )));
+            }
         }
         let fingerprint = match &u.locus {
             Locus::Text {
@@ -243,6 +247,14 @@ pub fn verify_manifest(manifest: &ArtifactManifest) -> Result<(), MembusError> {
             "manifest unit names a missing chunk".into(),
         ));
     }
+    if let Some(first) = manifest.units.first() {
+        let kind = first.locus.kind();
+        if manifest.units.iter().any(|u| u.locus.kind() != kind) {
+            return Err(MembusError::Corruption(
+                "manifest units mix incompatible locus geometries".into(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -252,37 +264,50 @@ pub(crate) fn text_fingerprint(bytes: &[u8]) -> Digest {
 
 fn validate_settings(spec: &RevisionSpec) -> Result<(), MembusError> {
     let s = &spec.settings;
-    match spec.modality {
-        Modality::Scene => {
-            let rate = s
-                .frame_rate
-                .ok_or_else(|| invalid("scene revisions need settings.frame_rate".into()))?;
-            if rate.num == 0 || rate.den == 0 {
-                return Err(invalid("frame_rate num and den must be positive".into()));
-            }
-            if s.frames_per_part == Some(0) {
-                return Err(invalid("frames_per_part must be positive".into()));
-            }
-            if s.tile_px.is_some() {
-                return Err(invalid("tile_px applies only to image revisions".into()));
-            }
+    let has_timeline_settings = s.frame_rate.is_some() || s.frames_per_part.is_some();
+    let has_layer_settings = s.tile_px.is_some();
+    if has_timeline_settings && has_layer_settings {
+        return Err(invalid(
+            "timeline frame settings and layer tile_px cannot be combined".into(),
+        ));
+    }
+    if let Some(rate) = s.frame_rate {
+        if rate.num == 0 || rate.den == 0 {
+            return Err(invalid("frame_rate num and den must be positive".into()));
         }
-        Modality::Image => {
-            if s.tile_px == Some(0) {
-                return Err(invalid("tile_px must be positive".into()));
+    }
+    if s.frames_per_part == Some(0) {
+        return Err(invalid("frames_per_part must be positive".into()));
+    }
+    if s.tile_px == Some(0) {
+        return Err(invalid("tile_px must be positive".into()));
+    }
+    if let Some(first) = spec.units.first() {
+        match first.locus.kind() {
+            LocusKind::Timeline => {
+                if s.frame_rate.is_none() {
+                    return Err(invalid(
+                        "timeline revisions need settings.frame_rate".into(),
+                    ));
+                }
+                if has_layer_settings {
+                    return Err(invalid("tile_px applies only to layer revisions".into()));
+                }
             }
-            if s.frame_rate.is_some() || s.frames_per_part.is_some() {
-                return Err(invalid(
-                    "frame settings apply only to scene revisions".into(),
-                ));
+            LocusKind::Layer => {
+                if has_timeline_settings {
+                    return Err(invalid(
+                        "frame settings apply only to timeline revisions".into(),
+                    ));
+                }
             }
-        }
-        _ => {
-            if *s != Default::default() {
-                return Err(invalid(format!(
-                    "{} revisions take no settings",
-                    spec.modality.as_str()
-                )));
+            LocusKind::Text | LocusKind::Graph => {
+                if *s != Default::default() {
+                    return Err(invalid(format!(
+                        "{} locus revisions take no settings",
+                        first.locus.kind().as_str()
+                    )));
+                }
             }
         }
     }

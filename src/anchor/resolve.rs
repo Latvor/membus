@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{tile_grid, ArtifactManifest, Digest, Locus, LogicalUnit, Modality};
+use super::model::{tile_grid, ArtifactManifest, Digest, Locus, LocusKind, LogicalUnit, Modality};
 use super::selector::{
     covered_frame_parts, covered_tiles, select_cached, verify_manifest, ByteRange, ChunkCache,
     ChunkSource, FrameRange, PartSpan, PixelRect, SelectRequest, Selector, Target, UnitAnchor,
@@ -263,7 +263,7 @@ pub fn resolve(
         )));
     }
     let mut cache = ChunkCache::new(source);
-    if base.modality.is_textual() {
+    if base.locus_kind() == Some(LocusKind::Text) {
         for d in selector.chunk_digests() {
             if cache.get(&d)?.is_none() {
                 return Ok(ResolveOutcome::Stale {
@@ -276,8 +276,8 @@ pub fn resolve(
     if target.modality != base.modality {
         return Ok(ResolveOutcome::Stale {
             reason: StaleReason::ModalityChanged {
-                from: base.modality,
-                to: target.modality,
+                from: base.modality.clone(),
+                to: target.modality.clone(),
             },
         });
     }
@@ -306,9 +306,9 @@ fn resolve_inner(
     policy: &ResolvePolicy,
 ) -> Step<ResolveOutcome> {
     let plan = match &selector.target {
-        Target::CodeAstSpan(t) => plan_text(
-            "node",
-            &t.node,
+        Target::TextSpan(t) => plan_text(
+            "unit",
+            &t.unit,
             t.span.start_byte,
             t.span.end_byte,
             base,
@@ -316,19 +316,9 @@ fn resolve_inner(
             cache,
             policy,
         )?,
-        Target::ManuscriptPassageAnchor(t) => plan_text(
-            "passage",
-            &t.passage,
-            t.span.start_byte,
-            t.span.end_byte,
-            base,
-            target,
-            cache,
-            policy,
-        )?,
-        Target::SceneTimecodeRoi(t) => plan_scene(t, base, target, policy)?,
-        Target::MeshNodeCamera(t) => plan_mesh(t, base, target, policy)?,
-        Target::ImageMaskLayer(t) => plan_image(t, base, target, policy)?,
+        Target::TimelineRoi(t) => plan_timeline(t, base, target, policy)?,
+        Target::GraphNode(t) => plan_graph(t, base, target, policy)?,
+        Target::LayerRegion(t) => plan_layer(t, base, target, policy)?,
     };
     let rebased = match select_cached(target, &plan.request, cache) {
         Ok(s) => s,
@@ -472,22 +462,12 @@ fn plan_text(
             })
         }
     };
-    let request = |key: &str, at: u64| {
-        let range = Some(ByteRange {
+    let request = |key: &str, at: u64| SelectRequest::TextSpan {
+        unit: key.to_owned(),
+        bytes: Some(ByteRange {
             start: at,
             end: at + len,
-        });
-        if base.modality == Modality::Code {
-            SelectRequest::CodeAstSpan {
-                node: key.to_owned(),
-                bytes: range,
-            }
-        } else {
-            SelectRequest::ManuscriptPassageAnchor {
-                passage: key.to_owned(),
-                bytes: range,
-            }
-        }
+        }),
     };
     let plan = |key: &str, at: u64, method| Plan {
         request: request(key, at),
@@ -638,13 +618,13 @@ fn search_parts<'a, P>(
     gone(role, anchor, same_key)
 }
 
-fn plan_scene(
-    t: &super::selector::SceneTimecodeRoi,
+fn plan_timeline(
+    t: &super::selector::TimelineRoiTarget,
     base: &ArtifactManifest,
     target: &ArtifactManifest,
     policy: &ResolvePolicy,
 ) -> Step<Plan> {
-    let role = "shot";
+    let role = "unit";
     if base.settings.frame_rate != target.settings.frame_rate
         || base.settings.frames_per_part() != target.settings.frames_per_part()
     {
@@ -652,11 +632,11 @@ fn plan_scene(
             detail: "frame rate or frames per part changed".into(),
         });
     }
-    let old_unit = base_unit(base, &t.shot)?;
+    let old_unit = base_unit(base, &t.unit)?;
     let rel = t.frames.start_frame - frame_bounds(old_unit).0;
     let len = t.frames.end_frame - t.frames.start_frame;
-    let request = |key: &str, abs: u64| SelectRequest::SceneTimecodeRoi {
-        shot: key.to_owned(),
+    let request = |key: &str, abs: u64| SelectRequest::TimelineRoi {
+        unit: key.to_owned(),
         frames: Some(FrameRange {
             start: abs,
             end: abs + len,
@@ -667,13 +647,13 @@ fn plan_scene(
         request: request(key, abs),
         moves: vec![Move { role, method }],
     };
-    let same_key = match locate(&t.shot, target) {
+    let same_key = match locate(&t.unit, target) {
         Located::Unit(u, method) => return Ok(plan(&u.key, frame_bounds(u).0 + rel, method)),
-        Located::Ambiguous(keys) => return ambiguous(role, &t.shot, keys),
+        Located::Ambiguous(keys) => return ambiguous(role, &t.unit, keys),
         Located::Missing { same_key } => same_key,
     };
     if old_unit.parts.is_empty() {
-        return gone(role, &t.shot, same_key);
+        return gone(role, &t.unit, same_key);
     }
     let fpp = base.settings.frames_per_part();
     let (first, last) = covered_frame_parts(&base.settings, rel, len);
@@ -681,7 +661,7 @@ fn plan_scene(
     let intra = rel % fpp;
     let (unit, abs) = search_parts(
         role,
-        &t.shot,
+        &t.unit,
         needle,
         same_key,
         target,
@@ -696,25 +676,25 @@ fn plan_scene(
     Ok(plan(&unit.key, abs, ReanchorMethod::RegionSearch))
 }
 
-fn plan_mesh(
-    t: &super::selector::MeshNodeCamera,
+fn plan_graph(
+    t: &super::selector::GraphNodeTarget,
     base: &ArtifactManifest,
     target: &ArtifactManifest,
     policy: &ResolvePolicy,
 ) -> Step<Plan> {
-    let old_node = base_unit(base, &t.node)?;
-    let (node_key, primitives, node_method) = match locate(&t.node, target) {
-        Located::Unit(u, method) => (u.key.clone(), t.primitives, method),
-        Located::Ambiguous(keys) => return ambiguous("node", &t.node, keys),
+    let old_node = base_unit(base, &t.unit)?;
+    let (node_key, parts, node_method) = match locate(&t.unit, target) {
+        Located::Unit(u, method) => (u.key.clone(), t.parts, method),
+        Located::Ambiguous(keys) => return ambiguous("unit", &t.unit, keys),
         Located::Missing { same_key } => {
-            let Some(p) = t.primitives else {
-                return gone("node", &t.node, same_key);
+            let Some(p) = t.parts else {
+                return gone("unit", &t.unit, same_key);
             };
             let needle = &old_node.parts[p.start as usize..p.end as usize];
             let width = p.end - p.start;
             let (unit, span) = search_parts(
-                "node",
-                &t.node,
+                "unit",
+                &t.unit,
                 needle,
                 same_key,
                 target,
@@ -725,78 +705,78 @@ fn plan_mesh(
                         end: i as u32 + width,
                     })
                 },
-                |s| format!("primitive {}", s.start),
+                |s| format!("part {}", s.start),
             )?;
             (unit.key.clone(), Some(span), ReanchorMethod::RegionSearch)
         }
     };
     let mut moves = vec![Move {
-        role: "node",
+        role: "unit",
         method: node_method,
     }];
-    let camera = match &t.camera {
+    let reference = match &t.reference {
         None => None,
-        Some(cam) => match locate(cam, target) {
+        Some(ref_anchor) => match locate(ref_anchor, target) {
             Located::Unit(u, method) => {
                 if u.key == node_key {
                     return stale(StaleReason::VerificationFailed {
-                        detail: "camera and node resolved to the same unit".into(),
+                        detail: "reference and primary unit resolved to the same unit".into(),
                     });
                 }
                 moves.push(Move {
-                    role: "camera",
+                    role: "reference",
                     method,
                 });
                 Some(u.key.clone())
             }
-            Located::Ambiguous(keys) => return ambiguous("camera", cam, keys),
-            Located::Missing { same_key } => return gone("camera", cam, same_key),
+            Located::Ambiguous(keys) => return ambiguous("reference", ref_anchor, keys),
+            Located::Missing { same_key } => return gone("reference", ref_anchor, same_key),
         },
     };
     Ok(Plan {
-        request: SelectRequest::MeshNodeCamera {
-            node: node_key,
-            primitives,
-            camera,
+        request: SelectRequest::GraphNode {
+            unit: node_key,
+            parts,
+            reference,
         },
         moves,
     })
 }
 
-fn plan_image(
-    t: &super::selector::ImageMaskLayer,
+fn plan_layer(
+    t: &super::selector::LayerRegionTarget,
     base: &ArtifactManifest,
     target: &ArtifactManifest,
     policy: &ResolvePolicy,
 ) -> Step<Plan> {
-    let role = "layer";
-    let old_unit = base_unit(base, &t.layer)?;
+    let role = "unit";
+    let old_unit = base_unit(base, &t.unit)?;
     let tiled = !old_unit.parts.is_empty();
     if tiled && base.settings.tile_px != target.settings.tile_px {
         return stale(StaleReason::SettingsChanged {
             detail: "tile size changed".into(),
         });
     }
-    let request = |key: &str, region: PixelRect| SelectRequest::ImageMaskLayer {
-        layer: key.to_owned(),
+    let request = |key: &str, region: PixelRect| SelectRequest::LayerRegion {
+        unit: key.to_owned(),
         region: Some(region),
         mask: t.mask,
     };
-    let same_key = match locate(&t.layer, target) {
+    let same_key = match locate(&t.unit, target) {
         Located::Unit(u, method) => {
             return Ok(Plan {
                 request: request(&u.key, t.region),
                 moves: vec![Move { role, method }],
             })
         }
-        Located::Ambiguous(keys) => return ambiguous(role, &t.layer, keys),
+        Located::Ambiguous(keys) => return ambiguous(role, &t.unit, keys),
         Located::Missing { same_key } => same_key,
     };
     let (Some(tile), true) = (base.settings.tile_px, tiled) else {
-        return gone(role, &t.layer, same_key);
+        return gone(role, &t.unit, same_key);
     };
     let Locus::Layer { width, height, .. } = old_unit.locus else {
-        return gone(role, &t.layer, same_key);
+        return gone(role, &t.unit, same_key);
     };
     let cols = tile_grid(width, height, tile).0;
     let (tx0, ty0, bw, bh) = covered_tiles(&t.region, tile);
@@ -865,14 +845,14 @@ fn plan_image(
                     .iter()
                     .map(|r| format!("{}@{}", sk.key, describe(r)))
                     .collect();
-                return ambiguous(role, &t.layer, c);
+                return ambiguous(role, &t.unit, c);
             }
         }
     }
     if policy.wide_search && block.len() >= policy.min_wide_search_parts {
         let mut hits: Vec<(&LogicalUnit, PixelRect)> = Vec::new();
         for u in target.units.iter().filter(|u| {
-            u.kind == t.layer.kind && Some(u.key.as_str()) != same_key.map(|s| s.key.as_str())
+            u.kind == t.unit.kind && Some(u.key.as_str()) != same_key.map(|s| s.key.as_str())
         }) {
             hits.extend(place(u).into_iter().map(|r| (u, r)));
         }
@@ -892,11 +872,11 @@ fn plan_image(
                     .iter()
                     .map(|(u, r)| format!("{}@{}", u.key, describe(r)))
                     .collect();
-                return ambiguous(role, &t.layer, c);
+                return ambiguous(role, &t.unit, c);
             }
         }
     }
-    gone(role, &t.layer, same_key)
+    gone(role, &t.unit, same_key)
 }
 
 fn same_anchor_place(a: &UnitAnchor, b: &UnitAnchor) -> bool {
@@ -906,37 +886,33 @@ fn same_anchor_place(a: &UnitAnchor, b: &UnitAnchor) -> bool {
 /// Exact means: same keys, same chunks, same region coordinates.
 fn same_region(old: &Target, new: &Target) -> bool {
     match (old, new) {
-        (Target::CodeAstSpan(a), Target::CodeAstSpan(b)) => {
-            same_anchor_place(&a.node, &b.node)
+        (Target::TextSpan(a), Target::TextSpan(b)) => {
+            same_anchor_place(&a.unit, &b.unit)
                 && (a.span.start_byte, a.span.end_byte) == (b.span.start_byte, b.span.end_byte)
         }
-        (Target::ManuscriptPassageAnchor(a), Target::ManuscriptPassageAnchor(b)) => {
-            same_anchor_place(&a.passage, &b.passage)
-                && (a.span.start_byte, a.span.end_byte) == (b.span.start_byte, b.span.end_byte)
-        }
-        (Target::SceneTimecodeRoi(a), Target::SceneTimecodeRoi(b)) => {
-            same_anchor_place(&a.shot, &b.shot)
+        (Target::TimelineRoi(a), Target::TimelineRoi(b)) => {
+            same_anchor_place(&a.unit, &b.unit)
                 && (a.frames.start_frame, a.frames.end_frame)
                     == (b.frames.start_frame, b.frames.end_frame)
                 && a.roi == b.roi
         }
-        (Target::MeshNodeCamera(a), Target::MeshNodeCamera(b)) => {
-            same_anchor_place(&a.node, &b.node)
-                && a.node.locus == b.node.locus
-                && a.primitives == b.primitives
-                && match (&a.camera, &b.camera) {
+        (Target::GraphNode(a), Target::GraphNode(b)) => {
+            same_anchor_place(&a.unit, &b.unit)
+                && a.unit.locus == b.unit.locus
+                && a.parts == b.parts
+                && match (&a.reference, &b.reference) {
                     (None, None) => true,
                     (Some(x), Some(y)) => same_anchor_place(x, y) && x.locus == y.locus,
                     _ => false,
                 }
         }
-        (Target::ImageMaskLayer(a), Target::ImageMaskLayer(b)) => {
+        (Target::LayerRegion(a), Target::LayerRegion(b)) => {
             let place = |l: &Locus| match l {
                 Locus::Layer { z, x, y, .. } => Some((*z, *x, *y)),
                 _ => None,
             };
-            same_anchor_place(&a.layer, &b.layer)
-                && place(&a.layer.locus) == place(&b.layer.locus)
+            same_anchor_place(&a.unit, &b.unit)
+                && place(&a.unit.locus) == place(&b.unit.locus)
                 && a.region == b.region
         }
         _ => false,
@@ -949,36 +925,28 @@ fn signed_delta(from: u64, to: u64) -> i64 {
 
 fn shifts(old: &Target, new: &Target, moves: &[Move]) -> Vec<AnchorShift> {
     let delta = match (old, new) {
-        (Target::CodeAstSpan(a), Target::CodeAstSpan(b)) => RegionDelta::Text {
+        (Target::TextSpan(a), Target::TextSpan(b)) => RegionDelta::Text {
             bytes: signed_delta(a.span.start_byte, b.span.start_byte),
             lines: signed_delta(a.span.start_line, b.span.start_line),
         },
-        (Target::ManuscriptPassageAnchor(a), Target::ManuscriptPassageAnchor(b)) => {
-            RegionDelta::Text {
-                bytes: signed_delta(a.span.start_byte, b.span.start_byte),
-                lines: signed_delta(a.span.start_line, b.span.start_line),
-            }
-        }
-        (Target::SceneTimecodeRoi(a), Target::SceneTimecodeRoi(b)) => RegionDelta::Frames {
+        (Target::TimelineRoi(a), Target::TimelineRoi(b)) => RegionDelta::Frames {
             frames: signed_delta(a.frames.start_frame, b.frames.start_frame),
             from_timecode: a.frames.start_timecode.clone(),
             to_timecode: b.frames.start_timecode.clone(),
         },
-        (Target::MeshNodeCamera(a), Target::MeshNodeCamera(b)) => {
-            match (a.primitives, b.primitives) {
-                (Some(x), Some(y)) => RegionDelta::Primitives {
-                    parts: i64::from(y.start) - i64::from(x.start),
-                },
-                _ => RegionDelta::None,
-            }
-        }
-        (Target::ImageMaskLayer(a), Target::ImageMaskLayer(b)) => {
+        (Target::GraphNode(a), Target::GraphNode(b)) => match (a.parts, b.parts) {
+            (Some(x), Some(y)) => RegionDelta::Primitives {
+                parts: i64::from(y.start) - i64::from(x.start),
+            },
+            _ => RegionDelta::None,
+        },
+        (Target::LayerRegion(a), Target::LayerRegion(b)) => {
             let origin = |l: &Locus| match l {
                 Locus::Layer { x, y, .. } => (*x, *y),
                 _ => (0, 0),
             };
-            let (ax, ay) = origin(&a.layer.locus);
-            let (bx, by) = origin(&b.layer.locus);
+            let (ax, ay) = origin(&a.unit.locus);
+            let (bx, by) = origin(&b.unit.locus);
             RegionDelta::Pixels {
                 dx: (bx + i64::from(b.region.x)) - (ax + i64::from(a.region.x)),
                 dy: (by + i64::from(b.region.y)) - (ay + i64::from(a.region.y)),

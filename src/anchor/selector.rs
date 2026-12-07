@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use super::manifest::load_verified;
 pub(super) use super::manifest::{verify_manifest, ChunkSource};
 use super::model::{
-    tile_grid, ArtifactManifest, Digest, FieldHasher, Locus, LogicalUnit, ManifestSettings,
-    Modality, Rational,
+    tile_grid, ArtifactManifest, Digest, FieldHasher, Locus, LocusKind, LogicalUnit,
+    ManifestSettings, Rational,
 };
 use crate::types::MembusError;
 
@@ -115,96 +115,79 @@ pub struct FrameRange {
     pub end: u64,
 }
 
-/// A span inside one AST node of a source file.
+/// A byte/line span inside one textual unit (`LocusKind::Text`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CodeAstSpan {
-    pub node: UnitAnchor,
+pub struct TextSpanTarget {
+    pub unit: UnitAnchor,
     pub span: TextSpan,
 }
 
-impl CodeAstSpan {
-    /// Path of the file (chunk label) holding the node.
-    pub fn file(&self) -> &str {
-        &self.node.chunk_label
+impl TextSpanTarget {
+    /// Label of the chunk holding the unit.
+    pub fn chunk_label(&self) -> &str {
+        &self.unit.chunk_label
     }
 }
 
-/// A frame range and region of interest inside one shot.
+/// A frame range and normalized region of interest inside one timeline unit (`LocusKind::Timeline`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SceneTimecodeRoi {
-    pub shot: UnitAnchor,
+pub struct TimelineRoiTarget {
+    pub unit: UnitAnchor,
     pub frames: FrameSpan,
     pub roi: Roi,
 }
 
-/// A scene-graph node (optionally a primitive range of it) seen through an optional camera.
+/// A hierarchical graph unit (optionally a fine part range) with an optional secondary reference unit (`LocusKind::Graph`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MeshNodeCamera {
-    pub node: UnitAnchor,
+pub struct GraphNodeTarget {
+    pub unit: UnitAnchor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub primitives: Option<PartSpan>,
+    pub parts: Option<PartSpan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub camera: Option<UnitAnchor>,
+    pub reference: Option<UnitAnchor>,
 }
 
-/// A masked rectangle of one image layer.
+/// A bounded pixel rectangle (optionally masked) of one 2D layer unit (`LocusKind::Layer`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImageMaskLayer {
-    pub layer: UnitAnchor,
+pub struct LayerRegionTarget {
+    pub unit: UnitAnchor,
     pub region: PixelRect,
     /// Optional CAS digest of the mask bitmap restricting the rectangle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask: Option<Digest>,
 }
 
-/// A span inside one passage of a manuscript section.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManuscriptPassageAnchor {
-    pub passage: UnitAnchor,
-    pub span: TextSpan,
-}
-
-impl ManuscriptPassageAnchor {
-    /// Label of the section (chunk) holding the passage, for example a chapter.
-    pub fn section(&self) -> &str {
-        &self.passage.chunk_label
-    }
-}
-
-/// The typed fine logical selector of one modality.
+/// Domain-neutral geometric selector over one [`LocusKind`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "selector", rename_all = "snake_case")]
 pub enum Target {
-    CodeAstSpan(CodeAstSpan),
-    SceneTimecodeRoi(SceneTimecodeRoi),
-    MeshNodeCamera(MeshNodeCamera),
-    ImageMaskLayer(ImageMaskLayer),
-    ManuscriptPassageAnchor(ManuscriptPassageAnchor),
+    TextSpan(TextSpanTarget),
+    TimelineRoi(TimelineRoiTarget),
+    GraphNode(GraphNodeTarget),
+    LayerRegion(LayerRegionTarget),
 }
 
 impl Target {
-    pub fn modality(&self) -> Modality {
+    pub fn locus_kind(&self) -> LocusKind {
         match self {
-            Target::CodeAstSpan(_) => Modality::Code,
-            Target::SceneTimecodeRoi(_) => Modality::Scene,
-            Target::MeshNodeCamera(_) => Modality::Mesh,
-            Target::ImageMaskLayer(_) => Modality::Image,
-            Target::ManuscriptPassageAnchor(_) => Modality::Manuscript,
+            Target::TextSpan(_) => LocusKind::Text,
+            Target::TimelineRoi(_) => LocusKind::Timeline,
+            Target::GraphNode(_) => LocusKind::Graph,
+            Target::LayerRegion(_) => LocusKind::Layer,
         }
     }
 
     /// Every unit anchor the target pins, primary first.
     pub fn anchors(&self) -> Vec<&UnitAnchor> {
         match self {
-            Target::CodeAstSpan(t) => vec![&t.node],
-            Target::SceneTimecodeRoi(t) => vec![&t.shot],
-            Target::MeshNodeCamera(t) => {
-                let mut v = vec![&t.node];
-                v.extend(t.camera.as_ref());
+            Target::TextSpan(t) => vec![&t.unit],
+            Target::TimelineRoi(t) => vec![&t.unit],
+            Target::GraphNode(t) => {
+                let mut v = vec![&t.unit];
+                v.extend(t.reference.as_ref());
                 v
             }
-            Target::ImageMaskLayer(t) => vec![&t.layer],
-            Target::ManuscriptPassageAnchor(t) => vec![&t.passage],
+            Target::LayerRegion(t) => vec![&t.unit],
         }
     }
 }
@@ -227,8 +210,8 @@ impl Selector {
         Digest::of(&serde_json::to_vec(self).unwrap_or_default())
     }
 
-    pub fn modality(&self) -> Modality {
-        self.target.modality()
+    pub fn locus_kind(&self) -> LocusKind {
+        self.target.locus_kind()
     }
 
     /// Distinct chunk digests the selector references, in anchor order.
@@ -245,35 +228,28 @@ impl Selector {
     /// The request that recreates this selector from its own revision.
     pub fn to_request(&self) -> SelectRequest {
         match &self.target {
-            Target::CodeAstSpan(t) => SelectRequest::CodeAstSpan {
-                node: t.node.key.clone(),
+            Target::TextSpan(t) => SelectRequest::TextSpan {
+                unit: t.unit.key.clone(),
                 bytes: Some(ByteRange {
                     start: t.span.start_byte,
                     end: t.span.end_byte,
                 }),
             },
-            Target::ManuscriptPassageAnchor(t) => SelectRequest::ManuscriptPassageAnchor {
-                passage: t.passage.key.clone(),
-                bytes: Some(ByteRange {
-                    start: t.span.start_byte,
-                    end: t.span.end_byte,
-                }),
-            },
-            Target::SceneTimecodeRoi(t) => SelectRequest::SceneTimecodeRoi {
-                shot: t.shot.key.clone(),
+            Target::TimelineRoi(t) => SelectRequest::TimelineRoi {
+                unit: t.unit.key.clone(),
                 frames: Some(FrameRange {
                     start: t.frames.start_frame,
                     end: t.frames.end_frame,
                 }),
                 roi: Some(t.roi),
             },
-            Target::MeshNodeCamera(t) => SelectRequest::MeshNodeCamera {
-                node: t.node.key.clone(),
-                primitives: t.primitives,
-                camera: t.camera.as_ref().map(|c| c.key.clone()),
+            Target::GraphNode(t) => SelectRequest::GraphNode {
+                unit: t.unit.key.clone(),
+                parts: t.parts,
+                reference: t.reference.as_ref().map(|r| r.key.clone()),
             },
-            Target::ImageMaskLayer(t) => SelectRequest::ImageMaskLayer {
-                layer: t.layer.key.clone(),
+            Target::LayerRegion(t) => SelectRequest::LayerRegion {
+                unit: t.unit.key.clone(),
                 region: Some(t.region),
                 mask: t.mask,
             },
@@ -285,47 +261,41 @@ impl Selector {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "selector", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SelectRequest {
-    CodeAstSpan {
-        node: String,
+    TextSpan {
+        unit: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bytes: Option<ByteRange>,
     },
-    SceneTimecodeRoi {
-        shot: String,
+    TimelineRoi {
+        unit: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frames: Option<FrameRange>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         roi: Option<Roi>,
     },
-    MeshNodeCamera {
-        node: String,
+    GraphNode {
+        unit: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        primitives: Option<PartSpan>,
+        parts: Option<PartSpan>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        camera: Option<String>,
+        reference: Option<String>,
     },
-    ImageMaskLayer {
-        layer: String,
+    LayerRegion {
+        unit: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         region: Option<PixelRect>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mask: Option<Digest>,
     },
-    ManuscriptPassageAnchor {
-        passage: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        bytes: Option<ByteRange>,
-    },
 }
 
 impl SelectRequest {
-    pub fn modality(&self) -> Modality {
+    pub fn locus_kind(&self) -> LocusKind {
         match self {
-            SelectRequest::CodeAstSpan { .. } => Modality::Code,
-            SelectRequest::SceneTimecodeRoi { .. } => Modality::Scene,
-            SelectRequest::MeshNodeCamera { .. } => Modality::Mesh,
-            SelectRequest::ImageMaskLayer { .. } => Modality::Image,
-            SelectRequest::ManuscriptPassageAnchor { .. } => Modality::Manuscript,
+            SelectRequest::TextSpan { .. } => LocusKind::Text,
+            SelectRequest::TimelineRoi { .. } => LocusKind::Timeline,
+            SelectRequest::GraphNode { .. } => LocusKind::Graph,
+            SelectRequest::LayerRegion { .. } => LocusKind::Layer,
         }
     }
 }
@@ -412,12 +382,14 @@ pub(crate) fn select_cached(
     request: &SelectRequest,
     cache: &mut ChunkCache<'_>,
 ) -> Result<Selector, MembusError> {
-    if request.modality() != manifest.modality {
-        return Err(invalid(format!(
-            "a {} selector cannot address a {} artifact",
-            request.modality().as_str(),
-            manifest.modality.as_str()
-        )));
+    if let Some(kind) = manifest.locus_kind() {
+        if request.locus_kind() != kind {
+            return Err(invalid(format!(
+                "a {} selector cannot address a {} locus manifest",
+                request.locus_kind().as_str(),
+                kind.as_str()
+            )));
+        }
     }
     let unit_named = |key: &str| {
         manifest.unit(key).ok_or_else(|| {
@@ -428,19 +400,15 @@ pub(crate) fn select_cached(
         })
     };
     let (target, anchor_hash) = match request {
-        SelectRequest::CodeAstSpan { node, bytes }
-        | SelectRequest::ManuscriptPassageAnchor {
-            passage: node,
-            bytes,
-        } => {
-            let unit = unit_named(node)?;
+        SelectRequest::TextSpan { unit: unit_key, bytes } => {
+            let unit = unit_named(unit_key)?;
             let chunk = manifest.chunk_of(unit);
             let Locus::Text {
                 start_byte,
                 end_byte,
             } = unit.locus
             else {
-                return Err(invalid(format!("unit `{node}` is not textual")));
+                return Err(invalid(format!("unit `{unit_key}` is not textual")));
             };
             let range = bytes.unwrap_or(ByteRange {
                 start: start_byte,
@@ -448,7 +416,7 @@ pub(crate) fn select_cached(
             });
             if range.start >= range.end || range.start < start_byte || range.end > end_byte {
                 return Err(invalid(format!(
-                    "byte range {}..{} is empty or outside unit `{node}` ({start_byte}..{end_byte})",
+                    "byte range {}..{} is empty or outside unit `{unit_key}` ({start_byte}..{end_byte})",
                     range.start, range.end
                 )));
             }
@@ -459,24 +427,21 @@ pub(crate) fn select_cached(
             let span = text_span(data, range);
             let anchor = UnitAnchor::of(manifest, unit);
             let hash = text_anchor_hash(region);
-            let target = if manifest.modality == Modality::Code {
-                Target::CodeAstSpan(CodeAstSpan { node: anchor, span })
-            } else {
-                Target::ManuscriptPassageAnchor(ManuscriptPassageAnchor {
-                    passage: anchor,
-                    span,
-                })
-            };
+            let target = Target::TextSpan(TextSpanTarget { unit: anchor, span });
             (target, hash)
         }
-        SelectRequest::SceneTimecodeRoi { shot, frames, roi } => {
-            let unit = unit_named(shot)?;
+        SelectRequest::TimelineRoi {
+            unit: unit_key,
+            frames,
+            roi,
+        } => {
+            let unit = unit_named(unit_key)?;
             let Locus::Timeline {
                 start_frame,
                 end_frame,
             } = unit.locus
             else {
-                return Err(invalid(format!("unit `{shot}` is not a shot")));
+                return Err(invalid(format!("unit `{unit_key}` is not a timeline unit")));
             };
             let range = frames.unwrap_or(FrameRange {
                 start: start_frame,
@@ -484,7 +449,7 @@ pub(crate) fn select_cached(
             });
             if range.start >= range.end || range.start < start_frame || range.end > end_frame {
                 return Err(invalid(format!(
-                    "frame range {}..{} is empty or outside shot `{shot}` ({start_frame}..{end_frame})",
+                    "frame range {}..{} is empty or outside unit `{unit_key}` ({start_frame}..{end_frame})",
                     range.start, range.end
                 )));
             }
@@ -493,7 +458,7 @@ pub(crate) fn select_cached(
             let rate = manifest
                 .settings
                 .frame_rate
-                .ok_or_else(|| invalid("scene manifest has no frame rate".into()))?;
+                .ok_or_else(|| invalid("timeline manifest has no frame rate".into()))?;
             let hash = scene_anchor_hash(
                 unit,
                 &manifest.settings,
@@ -501,8 +466,8 @@ pub(crate) fn select_cached(
                 range.end - range.start,
                 &roi,
             );
-            let target = Target::SceneTimecodeRoi(SceneTimecodeRoi {
-                shot: UnitAnchor::of(manifest, unit),
+            let target = Target::TimelineRoi(TimelineRoiTarget {
+                unit: UnitAnchor::of(manifest, unit),
                 frames: FrameSpan {
                     start_frame: range.start,
                     end_frame: range.end,
@@ -513,47 +478,47 @@ pub(crate) fn select_cached(
             });
             (target, hash)
         }
-        SelectRequest::MeshNodeCamera {
-            node,
-            primitives,
-            camera,
+        SelectRequest::GraphNode {
+            unit: unit_key,
+            parts,
+            reference,
         } => {
-            let unit = unit_named(node)?;
-            if let Some(p) = primitives {
+            let unit = unit_named(unit_key)?;
+            if let Some(p) = parts {
                 if p.start >= p.end || p.end as usize > unit.parts.len() {
                     return Err(invalid(format!(
-                        "primitive range {}..{} is empty or outside node `{node}` ({} primitives)",
+                        "part range {}..{} is empty or outside unit `{unit_key}` ({} parts)",
                         p.start,
                         p.end,
                         unit.parts.len()
                     )));
                 }
             }
-            let cam = match camera {
-                Some(key) if key == node => {
+            let ref_unit = match reference {
+                Some(key) if key == unit_key => {
                     return Err(invalid(
-                        "camera must be a different unit than the node".into(),
+                        "reference must be a different unit than the primary unit".into(),
                     ))
                 }
                 Some(key) => Some(unit_named(key)?),
                 None => None,
             };
-            let hash = mesh_anchor_hash(unit, *primitives, cam);
-            let target = Target::MeshNodeCamera(MeshNodeCamera {
-                node: UnitAnchor::of(manifest, unit),
-                primitives: *primitives,
-                camera: cam.map(|c| UnitAnchor::of(manifest, c)),
+            let hash = mesh_anchor_hash(unit, *parts, ref_unit);
+            let target = Target::GraphNode(GraphNodeTarget {
+                unit: UnitAnchor::of(manifest, unit),
+                parts: *parts,
+                reference: ref_unit.map(|r| UnitAnchor::of(manifest, r)),
             });
             (target, hash)
         }
-        SelectRequest::ImageMaskLayer {
-            layer,
+        SelectRequest::LayerRegion {
+            unit: unit_key,
             region,
             mask,
         } => {
-            let unit = unit_named(layer)?;
+            let unit = unit_named(unit_key)?;
             let Locus::Layer { width, height, .. } = unit.locus else {
-                return Err(invalid(format!("unit `{layer}` is not a layer")));
+                return Err(invalid(format!("unit `{unit_key}` is not a layer")));
             };
             let rect = region.unwrap_or(PixelRect {
                 x: 0,
@@ -567,12 +532,12 @@ pub(crate) fn select_cached(
                 || u64::from(rect.y) + u64::from(rect.height) > u64::from(height)
             {
                 return Err(invalid(format!(
-                    "region is empty or outside layer `{layer}` ({width}x{height})"
+                    "region is empty or outside layer `{unit_key}` ({width}x{height})"
                 )));
             }
             let hash = image_anchor_hash(unit, &manifest.settings, &rect, mask.as_ref());
-            let target = Target::ImageMaskLayer(ImageMaskLayer {
-                layer: UnitAnchor::of(manifest, unit),
+            let target = Target::LayerRegion(LayerRegionTarget {
+                unit: UnitAnchor::of(manifest, unit),
                 region: rect,
                 mask: *mask,
             });

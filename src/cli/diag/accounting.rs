@@ -72,14 +72,39 @@ pub struct StorageAccounting {
     pub sst_and_blob_file_bytes_minus_live_estimates: Option<i128>,
 }
 
-/// Read a closed RocksDB database or checkpoint and inventory its files.
+/// Caller-supplied record-prefix and reference-extraction conventions for storage accounting.
+///
+/// Membus stays consumer- and schema-neutral: [`AccountingProfile::default`] accounts raw
+/// per-namespace KV and CAS totals without assuming any consumer key prefix or payload format.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountingProfile {
+    /// Optional KV key prefix whose JSON object bodies carry CAS digest references.
+    pub head_prefix: Option<Vec<u8>>,
+    /// Optional KV key prefix whose JSON edition-manifest bodies carry `editions[]` body digests.
+    pub edition_prefix: Option<Vec<u8>>,
+    /// Optional expected `format` string for edition-manifest bodies under `edition_prefix`.
+    pub edition_format: Option<String>,
+}
+
+/// Read a closed RocksDB database or checkpoint and inventory its files using the default
+/// consumer-neutral [`AccountingProfile`].
 /// The caller must keep the directory quiescent until the report returns.
 pub fn account_storage(data_dir: &Path) -> Result<StorageAccounting, MembusError> {
+    account_storage_with_profile(data_dir, &AccountingProfile::default())
+}
+
+/// Read a closed RocksDB database or checkpoint and inventory its files using an explicit
+/// caller-supplied [`AccountingProfile`].
+/// The caller must keep the directory quiescent until the report returns.
+pub fn account_storage_with_profile(
+    data_dir: &Path,
+    profile: &AccountingProfile,
+) -> Result<StorageAccounting, MembusError> {
     let reader = open_offline_db(data_dir)?;
     let db = &reader;
     let rocksdb_seq = db.latest_sequence_number();
     let store = inspect_db(db)?;
-    let namespaces = namespace_bytes(db)?;
+    let namespaces = namespace_bytes(db, profile)?;
     let column_family_estimates = column_estimates(db)?;
     let files = account_files(&[data_dir.to_path_buf()])?;
     let tables: u64 = ["sst", "blobdb"]
@@ -131,7 +156,10 @@ fn column_estimates(db: &DB) -> Result<Vec<ColumnFamilyEstimate>, MembusError> {
         .collect()
 }
 
-fn namespace_bytes(db: &DB) -> Result<BTreeMap<String, NamespaceBytes>, MembusError> {
+fn namespace_bytes(
+    db: &DB,
+    profile: &AccountingProfile,
+) -> Result<BTreeMap<String, NamespaceBytes>, MembusError> {
     let kv = cf(db, CF_KV)?;
     let mut totals = BTreeMap::<String, NamespaceBytes>::new();
     let mut references = BTreeMap::<String, BTreeSet<String>>::new();
@@ -143,20 +171,30 @@ fn namespace_bytes(db: &DB) -> Result<BTreeMap<String, NamespaceBytes>, MembusEr
         let row = totals.entry(namespace.to_owned()).or_default();
         row.kv_items += 1;
         row.kv_payload_bytes += payload.len() as u64;
-        let edition = key.starts_with(b"graph-edition-publications/");
-        if key.starts_with(b"records/") {
+        let is_head = profile
+            .head_prefix
+            .as_deref()
+            .is_some_and(|prefix| key.starts_with(prefix));
+        let is_edition = profile
+            .edition_prefix
+            .as_deref()
+            .is_some_and(|prefix| key.starts_with(prefix));
+        if is_head {
             row.head_items += 1;
             row.head_payload_bytes += payload.len() as u64;
-        } else if edition {
+        } else if is_edition {
             row.edition_manifest_items += 1;
             row.edition_manifest_bytes += payload.len() as u64;
         } else {
             continue;
         }
         let body = serde_json::from_slice::<Value>(payload);
-        match (edition, body) {
+        match (is_edition, body) {
             (true, Ok(body))
-                if body["format"] == "managed-ai-edition-publication/1"
+                if profile
+                    .edition_format
+                    .as_deref()
+                    .is_none_or(|expected| body["format"] == expected)
                     && body["editions"].is_array() =>
             {
                 add_edition_refs(

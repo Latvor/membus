@@ -47,9 +47,9 @@ fn passages(text: &str) -> Vec<UnitSpec> {
 
 fn spec(revision: &str, chunk: ChunkSpec, text: &str) -> RevisionSpec {
     RevisionSpec {
-        artifact: "store-novel".into(),
+        artifact: "store-text".into(),
         revision: revision.into(),
-        modality: Modality::Manuscript,
+        modality: Modality::new("text").unwrap(),
         settings: ManifestSettings::default(),
         chunks: vec![chunk],
         units: passages(text),
@@ -59,8 +59,8 @@ fn spec(revision: &str, chunk: ChunkSpec, text: &str) -> RevisionSpec {
 fn quote_request(text: &str) -> SelectRequest {
     let quote = "wrote every ship's name in the ledger";
     let start = text.find(quote).unwrap() as u64;
-    SelectRequest::ManuscriptPassageAnchor {
-        passage: "section-a/p2".into(),
+    SelectRequest::TextSpan {
+        unit: "section-a/p2".into(),
         bytes: Some(ByteRange {
             start,
             end: start + quote.len() as u64,
@@ -92,15 +92,15 @@ fn commit_link_index_and_resolve_across_reopen() {
                 Ack::Flush,
             )
             .unwrap();
-        assert_eq!(store.revisions("store-novel").unwrap(), vec!["r1", "r2"]);
+        assert_eq!(store.revisions("store-text").unwrap(), vec!["r1", "r2"]);
 
         let (id, selector) = store
-            .link("store-novel", "r1", &quote_request(SECTION_V1), Ack::Flush)
+            .link("store-text", "r1", &quote_request(SECTION_V1), Ack::Flush)
             .unwrap();
         assert_eq!(id, selector.id());
         // Linking the same region again is idempotent.
         let (again, _) = store
-            .link("store-novel", "r1", &quote_request(SECTION_V1), Ack::Flush)
+            .link("store-text", "r1", &quote_request(SECTION_V1), Ack::Flush)
             .unwrap();
         assert_eq!(again, id);
         (id, m1.chunks[0].digest)
@@ -110,7 +110,7 @@ fn commit_link_index_and_resolve_across_reopen() {
     let store = AnchorStore::new(storage, NS).unwrap();
     assert_eq!(store.selectors_for_chunk(&chunk_v1).unwrap(), vec![id]);
     assert_eq!(
-        store.selectors_for_artifact("store-novel").unwrap(),
+        store.selectors_for_artifact("store-text").unwrap(),
         vec![id]
     );
     assert!(store
@@ -131,7 +131,7 @@ fn commit_link_index_and_resolve_across_reopen() {
             let new_chunk = selector.chunk_digests()[0];
             assert_eq!(store.selectors_for_chunk(&new_chunk).unwrap(), vec![new_id]);
             assert_eq!(
-                store.selectors_for_artifact("store-novel").unwrap().len(),
+                store.selectors_for_artifact("store-text").unwrap().len(),
                 2
             );
         }
@@ -208,7 +208,7 @@ fn store_rejects_unverifiable_inputs() {
         )
         .unwrap();
     let mut forged = store
-        .select("store-novel", "r1", &quote_request(SECTION_V1))
+        .select("store-text", "r1", &quote_request(SECTION_V1))
         .unwrap();
     forged.anchor_hash = Digest::of(b"forged");
     assert!(store.put_selector(&forged, Ack::Fast).is_err());
@@ -218,7 +218,7 @@ fn store_rejects_unverifiable_inputs() {
         Err(MembusError::NotFound(_))
     ));
     assert!(matches!(
-        store.select("store-novel", "r9", &quote_request(SECTION_V1)),
+        store.select("store-text", "r9", &quote_request(SECTION_V1)),
         Err(MembusError::NotFound(_))
     ));
 }
@@ -234,9 +234,9 @@ fn stored_scene_selector_goes_stale_on_regrade() {
             .collect()
     };
     let shot = |revision: &str, parts: Vec<Digest>| RevisionSpec {
-        artifact: "store-film".into(),
+        artifact: "store-timeline".into(),
         revision: revision.into(),
-        modality: Modality::Scene,
+        modality: Modality::new("audio").unwrap(),
         settings: ManifestSettings {
             frame_rate: Some(membus::anchor::Rational { num: 24, den: 1 }),
             frames_per_part: Some(2),
@@ -245,7 +245,7 @@ fn stored_scene_selector_goes_stale_on_regrade() {
         chunks: vec![ChunkSpec::inline("reel", revision.as_bytes().to_vec())],
         units: vec![UnitSpec::fingerprinted(
             "shot-1",
-            "shot",
+            "clip",
             0,
             Locus::Timeline {
                 start_frame: 0,
@@ -260,10 +260,10 @@ fn stored_scene_selector_goes_stale_on_regrade() {
         .unwrap();
     let (id, _) = store
         .link(
-            "store-film",
+            "store-timeline",
             "r1",
-            &SelectRequest::SceneTimecodeRoi {
-                shot: "shot-1".into(),
+            &SelectRequest::TimelineRoi {
+                unit: "shot-1".into(),
                 frames: Some(membus::anchor::FrameRange { start: 10, end: 14 }),
                 roi: None,
             },

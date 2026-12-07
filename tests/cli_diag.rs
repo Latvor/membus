@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use membus::cli::diag::{inspect_data_dir, run_diag, verify_data_dir, DiagCommand};
+use membus::cli::diag::{
+    account_storage, account_storage_with_profile, inspect_data_dir, run_diag, verify_data_dir,
+    AccountingProfile, DiagCommand,
+};
 use membus::cli::{parse_args, Command};
 use membus::storage::{ALL_COLUMN_FAMILIES, CF_BLOB, CF_IDX_ORD};
 use membus::{
@@ -295,4 +298,75 @@ fn diag_verify_catches_orphan_idx_rev_corrupt_cold_ref_and_zero_epoch() {
         "expected zero db_epoch error, got {:?}",
         report.errors
     );
+}
+
+#[test]
+fn diag_accounting_stays_consumer_neutral_by_default_and_honors_explicit_profile() {
+    let dir = TempDir::new().unwrap();
+    let cas_hex = {
+        let cfg = StorageConfig {
+            bg_sync_interval: None,
+            ..Default::default()
+        };
+        let storage = RocksDbStorage::open(dir.path(), cfg, Arc::new(NoopPublisher)).unwrap();
+        let blob_digest = storage
+            .put_cas_blob("ns-acct", b"referenced-blob", Ack::Flush)
+            .unwrap();
+        let hex = membus::storage::encode_sha256_hex(&blob_digest);
+        let head = serde_json::json!({ "content": { "cas_sha256": hex } }).to_string();
+        let edition = serde_json::json!({
+            "format": "custom-edition/1",
+            "editions": [{ "before_body_sha256": hex, "after_body_sha256": null }]
+        })
+        .to_string();
+        storage
+            .put("ns-acct", b"items/a", head.as_bytes(), Ack::Flush, ExpectedVersion::Any)
+            .unwrap();
+        storage
+            .put("ns-acct", b"manifests/m1", edition.as_bytes(), Ack::Flush, ExpectedVersion::Any)
+            .unwrap();
+        storage.flush_wal(true).unwrap();
+        hex
+    };
+    assert_eq!(cas_hex.len(), 64);
+
+    // Default accounting is consumer-neutral: counts raw KV/CAS without consumer prefixes.
+    let neutral = account_storage(dir.path()).unwrap();
+    let ns = &neutral.namespaces["ns-acct"];
+    assert_eq!(ns.kv_items, 2);
+    assert_eq!(ns.cas_items, 1);
+    assert_eq!(ns.head_items, 0);
+    assert_eq!(ns.edition_manifest_items, 0);
+
+    // Caller-supplied profile (via API or CLI flags) classifies consumer prefixes explicitly.
+    let cmd = parse_args([
+        "diag",
+        "accounting",
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "--head-prefix",
+        "items/",
+        "--edition-prefix",
+        "manifests/",
+        "--edition-format",
+        "custom-edition/1",
+    ])
+    .unwrap();
+    let Command::Diag(DiagCommand::Accounting { profile, .. }) = cmd else {
+        panic!("expected DiagCommand::Accounting");
+    };
+    assert_eq!(
+        profile,
+        AccountingProfile {
+            head_prefix: Some(b"items/".to_vec()),
+            edition_prefix: Some(b"manifests/".to_vec()),
+            edition_format: Some("custom-edition/1".to_owned()),
+        }
+    );
+    let scoped = account_storage_with_profile(dir.path(), &profile).unwrap();
+    let ns_scoped = &scoped.namespaces["ns-acct"];
+    assert_eq!(ns_scoped.head_items, 1);
+    assert_eq!(ns_scoped.edition_manifest_items, 1);
+    assert_eq!(ns_scoped.edition_body_references, 1);
+    assert_eq!(ns_scoped.present_referenced_cas_items, 1);
 }
