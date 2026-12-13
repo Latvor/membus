@@ -95,6 +95,16 @@ pub(super) fn renewal_routes() -> Router<HttpState> {
     )
 }
 
+pub(super) fn control_routes() -> Router<HttpState> {
+    Router::new().route(
+        "/v2/admin/role",
+        post(observed!(
+            handle_admin_role_transition,
+            AdminRoleTransitionReq
+        )),
+    )
+}
+
 pub(super) fn data_routes() -> Router<HttpState> {
     Router::new()
         .route(
@@ -221,13 +231,6 @@ pub(super) fn data_routes() -> Router<HttpState> {
         .route(
             "/v2/namespaces/{ns}/digest",
             post(observed!(handle_namespace_digest, HttpNamespaceDigestReq)),
-        )
-        .route(
-            "/v2/admin/role",
-            post(observed!(
-                handle_admin_role_transition,
-                AdminRoleTransitionReq
-            )),
         )
         .route(
             "/v2/admin/auth",

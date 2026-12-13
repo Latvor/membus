@@ -559,6 +559,38 @@ async fn verify_swap_preconditions(
     Ok((primary_health, candidate_health))
 }
 
+// Keep the original CAS tuple and share one timeout across attempts and sleeps.
+async fn transition_with_retry(
+    runtime: &RouterRuntime,
+    slot: SlotId,
+    from: SlotRole,
+    epoch: u64,
+    to: SlotRole,
+    timeout: Duration,
+) -> Result<crate::types::SlotRoleState, MembusError> {
+    let started = tokio::time::Instant::now();
+    let mut remaining = timeout;
+    let mut retries = 2;
+    loop {
+        let result = runtime
+            .transition_slot_role(slot, from, epoch, to, remaining)
+            .await;
+        let Err(MembusError::Busy { retry_after_ms, .. }) = &result else {
+            return result;
+        };
+        let delay = Duration::from_millis(u64::from(*retry_after_ms).max(1));
+        if retries == 0 || delay >= timeout.saturating_sub(started.elapsed()) {
+            return result;
+        }
+        retries -= 1;
+        tokio::time::sleep(delay).await;
+        remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return result;
+        }
+    }
+}
+
 async fn fence_outgoing_primary(
     runtime: &RouterRuntime,
     old_primary: SlotId,
@@ -566,15 +598,15 @@ async fn fence_outgoing_primary(
     candidate_epoch: u64,
     timeout: Duration,
 ) -> Result<crate::types::SlotRoleState, AdminError> {
-    match runtime
-        .transition_slot_role(
-            old_primary,
-            SlotRole::Active,
-            primary_epoch,
-            SlotRole::Shadow,
-            timeout,
-        )
-        .await
+    match transition_with_retry(
+        runtime,
+        old_primary,
+        SlotRole::Active,
+        primary_epoch,
+        SlotRole::Shadow,
+        timeout,
+    )
+    .await
     {
         Ok(st) => Ok(st),
         Err(fence_err) => match runtime.slot_health(old_primary, timeout).await {
@@ -788,16 +820,15 @@ async fn promote_candidate_slot(
     ctx: &PostFenceContext<'_>,
     candidate: SlotId,
 ) -> Result<crate::types::SlotRoleState, AdminError> {
-    match ctx
-        .runtime
-        .transition_slot_role(
-            candidate,
-            SlotRole::Shadow,
-            ctx.candidate_epoch,
-            SlotRole::Active,
-            ctx.timeout,
-        )
-        .await
+    match transition_with_retry(
+        ctx.runtime,
+        candidate,
+        SlotRole::Shadow,
+        ctx.candidate_epoch,
+        SlotRole::Active,
+        ctx.timeout,
+    )
+    .await
     {
         Ok(st) => Ok(st),
         Err(promo_err) => match ctx.runtime.slot_health(candidate, ctx.timeout).await {
@@ -853,16 +884,15 @@ async fn compensate_restore_primary(
     ctx: &PostFenceContext<'_>,
     original_err: AdminError,
 ) -> AdminError {
-    match ctx
-        .runtime
-        .transition_slot_role(
-            ctx.old_primary,
-            SlotRole::Shadow,
-            ctx.fenced_old_epoch,
-            SlotRole::Active,
-            ctx.timeout,
-        )
-        .await
+    match transition_with_retry(
+        ctx.runtime,
+        ctx.old_primary,
+        SlotRole::Shadow,
+        ctx.fenced_old_epoch,
+        SlotRole::Active,
+        ctx.timeout,
+    )
+    .await
     {
         Ok(restored) => {
             ctx.runtime

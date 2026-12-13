@@ -216,6 +216,14 @@ fn build_router(state: HttpState) -> Router {
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state.clone());
 
+    let control_router = routes::control_routes()
+        .layer(unknown_fields.clone())
+        .layer(middleware::from_fn(move |req, next| {
+            pressure::measure(max_body, req, next)
+        }))
+        .layer(DefaultBodyLimit::max(max_body))
+        .with_state(state.clone());
+
     let data_router = routes::data_routes()
         .layer(unknown_fields)
         .layer(middleware::from_fn(move |req, next| {
@@ -228,5 +236,8 @@ fn build_router(state: HttpState) -> Router {
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state);
 
-    health_router.merge(renewal_router).merge(data_router)
+    health_router
+        .merge(renewal_router)
+        .merge(control_router)
+        .merge(data_router)
 }

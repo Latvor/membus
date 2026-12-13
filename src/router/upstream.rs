@@ -671,6 +671,24 @@ impl UpstreamClient {
                 timeout,
             )
             .await?;
+        // Only the resident admission gate proves the CAS never started.
+        // Other 503s (including drain failures) still require reconciliation.
+        if resp.status == StatusCode::SERVICE_UNAVAILABLE {
+            if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&resp.body) {
+                let detail = &body["detail"];
+                if body["error"] == "busy" && detail["gate"] == "http_control" {
+                    if let Some(retry_after_ms) = detail["retry_after_ms"]
+                        .as_u64()
+                        .and_then(|ms| u32::try_from(ms).ok())
+                    {
+                        return Err(MembusError::Busy {
+                            retry_after_ms,
+                            reason: "HTTP role transition limit reached".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
         decode_json_response(self.slot, "POST /v2/admin/role", resp)
     }
 

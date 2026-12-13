@@ -128,20 +128,54 @@ impl RocksDbStorage {
             pruning: false.into(),
             kv_hash: Default::default(),
             kv_stripes: (0..4096).map(|_| FastMutex::new(())).collect(),
-            lease_stripes: (0..LEASE_LOCK_STRIPES)
+            // Lease hashes address only 0..LEASE_LOCK_STRIPES. Reserve the final
+            // mutex for the clock, always acquired after any lease or KV locks.
+            lease_stripes: (0..=LEASE_LOCK_STRIPES)
                 .map(|_| FastMutex::new(()))
                 .collect(),
             recent_lease_writes: Default::default(),
             boot_wall_ms: crate::types::now_unix_ms(),
             boot_instant: Instant::now(),
             idempotency_entry_count: AtomicUsize::new(metadata.idem_count),
-            hlc: HlcClock::new(metadata.last_log_ts),
+            hlc: HlcClock::new(metadata.initial_hlc_ms),
             sequencer: Arc::new(sequencer),
             bg_sync,
             key_directory,
             tiered_blobs,
             local_node_history: RwLock::new(metadata.local_node_history),
         })
+    }
+
+    fn hlc_lock(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.lease_stripes[LEASE_LOCK_STRIPES].lock()
+    }
+
+    // Internal metadata is independent of the configured user-value size limit.
+    fn write_hlc_floor(&self, floor: u64, sync: bool) -> Result<(), MembusError> {
+        let meta_cf = self.cf(crate::storage::constants::CF_META)?;
+        let mut options = rocksdb::WriteOptions::default();
+        options.set_sync(sync);
+        self.db
+            .put_cf_opt(&meta_cf, helpers::META_KEY_HLC_FLOOR, floor.to_be_bytes(), &options)
+            .map_err(helpers::map_rocksdb_err)
+    }
+
+    // Reserve the tick in the same WAL before committing the local mutation.
+    // A Flush commit also flushes this reservation. An aborted local write can
+    // leave a gap, just as it can in the in-memory clock. Keeping this key out
+    // of the optimistic write set avoids conflicts between unrelated writers.
+    fn durable_tick(&self) -> Result<u64, MembusError> {
+        let _guard = self.hlc_lock();
+        let tick = self.hlc.tick();
+        self.write_hlc_floor(tick, false)?;
+        Ok(tick)
+    }
+
+    fn persist_trim_floor(&self) -> Result<(), MembusError> {
+        let _guard = self.hlc_lock();
+        let floor = self.hlc.current();
+        self.hlc.observe(floor);
+        self.write_hlc_floor(floor, true)
     }
 
     /// How the keys-only directory was made current when this store opened.
@@ -265,6 +299,7 @@ impl StorageEngine for RocksDbStorage {
     }
 
     fn hlc_now_ms(&self) -> u64 {
+        let _guard = self.hlc_lock();
         self.hlc.current()
     }
 

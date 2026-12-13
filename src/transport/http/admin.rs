@@ -12,7 +12,8 @@ use crate::storage::compute_namespace_parity_digest_with_timeout;
 use crate::transport::helpers::{resolve_checkpoint_path, run_blocking_query};
 use crate::transport::role_policy::DEFAULT_ROLE_DRAIN_TIMEOUT;
 use crate::transport::http::state::{
-    authenticate_http, decode_bytes_field, parse_role_epoch_header, HttpError, HttpState,
+    authenticate_http, decode_bytes_field, parse_role_epoch_header, try_acquire_http_control_permit,
+    HttpError, HttpState,
 };
 use crate::types::{
     HealthStatus, MembusError, NamespaceParityDigest, ParityDigestMode, Permission, SlotRole,
@@ -175,8 +176,11 @@ pub(super) async fn handle_admin_role_transition(
     let deadline = Instant::now() + drain_timeout;
     let principal = authenticate_http(&state, &headers)?;
     state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
+    let permit = try_acquire_http_control_permit(&state)?;
     let ctx = state.ctx.clone();
     let next = tokio::task::spawn_blocking(move || {
+        // Disconnecting drops the HTTP future but cannot cancel a running transition.
+        let _permit = permit;
         ctx.transition_slot_role_until(
             req.expected_role,
             req.expected_role_epoch,

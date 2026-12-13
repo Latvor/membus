@@ -155,7 +155,7 @@ impl RocksDbStorage {
 
             let ticket = self.sequencer.reserve();
             let seq = ticket.seq();
-            let ts_ms = self.hlc.tick();
+            let ts_ms = self.durable_tick()?;
 
             let write_ctx = KvStageCtx {
                 tx: &tx,
@@ -371,7 +371,7 @@ impl RocksDbStorage {
             validate_value(&value, self.config.max_value_bytes)?;
             let ticket = self.sequencer.reserve();
             let seq = ticket.seq();
-            let ts_ms = self.hlc.tick();
+            let ts_ms = self.durable_tick()?;
             let result = AtomicKvResult {
                 swapped: true,
                 actual,
@@ -566,7 +566,7 @@ impl RocksDbStorage {
 
             let ticket = self.sequencer.reserve();
             let seq = ticket.seq();
-            let ts_ms = self.hlc.tick();
+            let ts_ms = self.durable_tick()?;
 
             let write_ctx = KvStageCtx {
                 tx: &tx,

@@ -301,7 +301,7 @@ impl RocksDbStorage {
         let encoded_log = encode_log_entry_v4(
             self.epoch,
             seq,
-            self.hlc.tick(),
+            self.durable_tick()?,
             false,
             &[],
             &[sanitized],
@@ -455,6 +455,7 @@ impl RocksDbStorage {
         let (horizon_seq, batch_bytes) = if new_horizon > current_horizon {
             let meta_cf = self.cf(CF_META)?;
             let log_cf = self.cf(CF_LOG)?;
+            self.persist_trim_floor()?;
             let horizon_bytes = new_horizon.to_be_bytes();
             let begin = encode_log_seq(0);
             let end = encode_log_seq(keep_from_seq);
@@ -490,6 +491,7 @@ impl RocksDbStorage {
                 .map_err(map_rocksdb_err)?
                 .is_some_and(|(key, _)| key.as_ref() < end.as_slice());
             if has_live_pre_cut {
+                self.persist_trim_floor()?;
                 let mut sync_wo = WriteOptions::default();
                 sync_wo.set_sync(true);
                 self.db

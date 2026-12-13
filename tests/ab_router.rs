@@ -55,6 +55,16 @@ impl EphemeralSlot {
         auth: AuthConfig,
         config: StorageConfig,
     ) -> Self {
+        Self::start_configured(node_id, initial_role, auth, config, ServerConfig::default()).await
+    }
+
+    async fn start_configured(
+        node_id: &str,
+        initial_role: SlotRole,
+        auth: AuthConfig,
+        config: StorageConfig,
+        server_config: ServerConfig,
+    ) -> Self {
         let dir = TempDir::new().expect("tempdir");
         let signal_cfg = SignalConfig::default();
         let ring = Arc::new(SignalRing::new(signal_cfg));
@@ -74,7 +84,7 @@ impl EphemeralSlot {
         let cfg = ServerConfig {
             initial_slot_role: initial_role,
             node_id: Some(node_id.to_owned()),
-            ..ServerConfig::default()
+            ..server_config
         };
         let server = MembusServer::new(Arc::clone(&storage) as Arc<dyn StorageEngine>, broker, cfg)
             .with_auth(auth);
@@ -97,6 +107,380 @@ impl EphemeralSlot {
 
     async fn shutdown(self) {
         self.http_handle.shutdown().await;
+    }
+}
+
+// Hyper sends 100 Continue when the handler polls its body, before parsing.
+// Withhold the body to distinguish data admission from post-auth control admission.
+async fn hold_http_admission(addr: SocketAddr, request: &str) -> TcpStream {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let headers = format!(
+        "{request} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer tok-router-admin\r\nContent-Type: application/json\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n"
+    );
+    stream.write_all(headers.as_bytes()).await.unwrap();
+    let mut reply = [0; 25];
+    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply, b"HTTP/1.1 100 Continue\r\n\r\n");
+    stream
+}
+
+#[tokio::test]
+async fn role_admission_is_independent_bounded_and_epoch_fenced() {
+    let slot = EphemeralSlot::start_configured(
+        "slot-a",
+        SlotRole::Active,
+        test_slot_auth(),
+        StorageConfig::default(),
+        ServerConfig {
+            max_http_in_flight: 1,
+            max_http_control_in_flight: 1,
+            ..ServerConfig::default()
+        },
+    )
+    .await;
+    let addr = slot.http_addr;
+    let data = hold_http_admission(addr, "PUT /v2/kv/orders/held").await;
+    let (status, _, body) = http_json(
+        addr,
+        Method::GET,
+        "/v2/kv/orders/check",
+        Some("tok-client"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["detail"]["gate"], "http_requests");
+    // An incomplete control body cannot reserve the sole post-auth permit.
+    let control = hold_http_admission(addr, "POST /v2/admin/role").await;
+    let role = |token, epoch| {
+        http_json(
+            addr,
+            Method::POST,
+            "/v2/admin/role",
+            token,
+            &[],
+            Some(serde_json::json!({
+                "expected_role":"active","expected_role_epoch":epoch,"new_role":"shadow"
+            })),
+        )
+    };
+    assert_eq!(role(None, 1).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        role(Some("tok-router-admin"), 2).await.0,
+        StatusCode::CONFLICT
+    );
+    let mut endpoint = SlotEndpointConfig::new(format!("http://{addr}"));
+    endpoint.inline_token = Some("tok-router-admin".to_owned());
+    let client = UpstreamClient::new(SlotId::SlotA, &endpoint, 65536).unwrap();
+    let next = client
+        .transition_role(SlotRole::Active, 1, SlotRole::Shadow, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!((next.role, next.role_epoch), (SlotRole::Shadow, 2));
+    drop((control, data));
+    slot.shutdown().await;
+}
+
+#[tokio::test]
+async fn role_disconnect_holds_admission_until_blocking_transition_finishes() {
+    use std::sync::{mpsc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    // Pause a real write before it releases its role fence.
+    struct PauseWrite {
+        entered: Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl SignalPublisher for PauseWrite {
+        fn publish_ordered(&self, _: &[membus::SignalEvent]) {
+            if let Some(entered) = self.entered.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20));
+            }
+        }
+    }
+    let (entered, ready) = oneshot::channel();
+    let (release, barrier) = mpsc::channel();
+    let publisher = Arc::new(PauseWrite {
+        entered: Mutex::new(Some(entered)),
+        release: Mutex::new(barrier),
+    });
+    let dir = TempDir::new().unwrap();
+    let storage: Arc<dyn StorageEngine> =
+        Arc::new(RocksDbStorage::open(dir.path(), StorageConfig::default(), publisher).unwrap());
+    let signals = SignalConfig::default();
+    let broker = Arc::new(SignalBroker::new(
+        storage.clone(),
+        Arc::new(SignalRing::new(signals)),
+        signals,
+    ));
+    let server = MembusServer::new(
+        storage,
+        broker,
+        ServerConfig {
+            max_http_control_in_flight: 1,
+            ..ServerConfig::default()
+        },
+    )
+    .with_auth(test_slot_auth());
+    let bind = || server.bind_http("127.0.0.1:0".parse().unwrap());
+    let probe = bind().await.unwrap();
+    let disposable = bind().await.unwrap();
+    let Endpoint::Http(addr) = *probe.endpoint() else {
+        panic!("expected HTTP")
+    };
+    let Endpoint::Http(first) = *disposable.endpoint() else {
+        panic!("expected HTTP")
+    };
+    let write = tokio::spawn(http_json(
+        addr,
+        Method::PUT,
+        "/v2/kv/orders/hold",
+        Some("tok-client"),
+        &[],
+        Some(serde_json::json!({"value_utf8":"held","ack":"Flush"})),
+    ));
+    let limit = Duration::from_secs(3);
+    timeout(limit, ready).await.unwrap().unwrap();
+
+    // Race identical calls. One waits in drain_until, the other proves the gate is full.
+    let request = || async {
+        let mut stream = TcpStream::connect(first).await.unwrap();
+        let body = r#"{"expected_role":"active","expected_role_epoch":1,"new_role":"shadow","drain_timeout_ms":15000}"#;
+        let raw = format!(
+            "POST /v2/admin/role HTTP/1.1\r\nHost: {first}\r\nConnection: close\r\n\
+             Authorization: Bearer tok-router-admin\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.unwrap();
+        reply
+    };
+    let refusal = timeout(limit, async {
+        tokio::select! {
+            reply = request() => reply,
+            reply = request() => reply,
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        refusal.starts_with("HTTP/1.1 503") && refusal.contains("http_control"),
+        "{refusal}"
+    );
+    // Both sockets have dropped. Drain their listener to prove no HTTP future is
+    // still holding the permit, then probe the same context via its other listener.
+    disposable.shutdown_with_timeout(limit).await.unwrap();
+    let role = |token| {
+        http_json(
+            addr,
+            Method::POST,
+            "/v2/admin/role",
+            token,
+            &[],
+            Some(
+                serde_json::json!({"expected_role":"active","expected_role_epoch":1,"new_role":"shadow"}),
+            ),
+        )
+    };
+    assert_eq!(role(None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(role(Some("tok-client")).await.0, StatusCode::UNAUTHORIZED);
+    let mut endpoint = SlotEndpointConfig::new(format!("http://{addr}"));
+    endpoint.inline_token = Some("tok-router-admin".to_owned());
+    let client = UpstreamClient::new(SlotId::SlotA, &endpoint, 65536).unwrap();
+    let err = client
+        .transition_role(SlotRole::Active, 1, SlotRole::Shadow, limit)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            membus::MembusError::Busy {
+                retry_after_ms: 10,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(server.context().slot_role_state().role_epoch, 1);
+    release.send(()).unwrap();
+    assert_eq!(write.await.unwrap().0, StatusCode::OK);
+    timeout(limit, async {
+        loop {
+            let (status, _, body) = role(Some("tok-router-admin")).await;
+            if status == StatusCode::CONFLICT {
+                break;
+            }
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["detail"]["gate"], "http_control");
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let state = server.context().slot_role_state();
+    assert_eq!((state.role, state.role_epoch), (SlotRole::Shadow, 2));
+    probe.shutdown().await;
+}
+
+#[tokio::test]
+async fn role_lost_reply_is_ambiguous_io() {
+    use tokio::io::AsyncReadExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = SlotEndpointConfig::new(format!("http://{}", listener.local_addr().unwrap()));
+    let client = UpstreamClient::new(SlotId::SlotA, &endpoint, 65536).unwrap();
+    let drop_reply = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        while bytes.last() != Some(&b'}') {
+            bytes.push(stream.read_u8().await.unwrap());
+            assert!(bytes.len() < 4096);
+        }
+        assert!(bytes.starts_with(b"POST /v2/admin/role "));
+    };
+    let (result, ()) = tokio::join!(
+        client.transition_role(
+            SlotRole::Active,
+            1,
+            SlotRole::Shadow,
+            Duration::from_secs(2)
+        ),
+        drop_reply
+    );
+    assert!(
+        matches!(result, Err(membus::MembusError::Io(_))),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn role_cutover_retries_only_admission_and_preserves_cas_epochs() {
+    use std::sync::Mutex;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Fault {
+        Once,
+        Always,
+        Unknown,
+        LostAfterCommit,
+    }
+    type Calls = Arc<Mutex<Vec<(SlotRole, u64, SlotRole)>>>;
+    async fn proxy(
+        addr: SocketAddr,
+        fault: Fault,
+    ) -> (SocketAddr, Calls, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let calls: Calls = Arc::default();
+        let trace = calls.clone();
+        let app = AxumRouter::new().fallback(move |req: AxumRequest| {
+            let trace = trace.clone();
+            async move {
+                if req.uri().path() != "/v2/admin/role" {
+                    return forward_slot_request(addr, req).await;
+                }
+                let (parts, body) = req.into_parts();
+                let bytes = to_bytes(body, 4096).await.unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let cas = (
+                    serde_json::from_value(json["expected_role"].clone()).unwrap(),
+                    json["expected_role_epoch"].as_u64().unwrap(),
+                    serde_json::from_value(json["new_role"].clone()).unwrap(),
+                );
+                let first = {
+                    let mut seen = trace.lock().unwrap();
+                    let first = !seen.contains(&cas);
+                    seen.push(cas);
+                    first
+                };
+                if fault == Fault::LostAfterCommit {
+                    let reply = forward_slot_request(
+                        addr,
+                        AxumRequest::from_parts(parts, axum::body::Body::from(bytes)),
+                    )
+                    .await;
+                    assert_eq!(reply.status(), StatusCode::OK);
+                    // Break the response stream after the resident has applied the CAS.
+                    let broken = tokio_stream::once(Err::<Bytes, _>(std::io::Error::other(
+                        "lost promotion reply",
+                    )));
+                    return AxumResponse::new(axum::body::Body::from_stream(broken));
+                }
+                if first || fault != Fault::Once {
+                    let gate = if fault == Fault::Unknown {
+                        "other"
+                    } else {
+                        "http_control"
+                    };
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(serde_json::json!({
+                            "error":"busy","detail":{"gate":gate,"retry_after_ms":1}
+                        })),
+                    )
+                        .into_response();
+                }
+                forward_slot_request(
+                    addr,
+                    AxumRequest::from_parts(parts, axum::body::Body::from(bytes)),
+                )
+                .await
+            }
+        });
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (local, calls, task)
+    }
+
+    use SlotRole::{Active, Shadow};
+    for (fault, attempts) in [
+        (Fault::Once, 2),
+        (Fault::Always, 3),
+        (Fault::Unknown, 1),
+        (Fault::LostAfterCommit, 1),
+    ] {
+        let a = EphemeralSlot::start("slot-a", Active, test_slot_auth()).await;
+        let b = EphemeralSlot::start("slot-b", Shadow, test_slot_auth()).await;
+        let (pa, ca, ta) = proxy(a.http_addr, Fault::Once).await;
+        let (pb, cb, tb) = proxy(b.http_addr, fault).await;
+        let runtime = parity_test_runtime(pa, pb).await;
+        let request = AxumRequest::builder()
+            .method(Method::POST)
+            .uri("/admin/cutover")
+            .body(axum::body::Body::from(r#"{"namespaces":["orders"]}"#))
+            .unwrap();
+        let response = membus::router::admin::build_admin_router(runtime)
+            .oneshot(request)
+            .await
+            .unwrap();
+        let mut expected = vec![(Active, 1, Shadow); 2];
+        if matches!(fault, Fault::Once | Fault::LostAfterCommit) {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(drain_test_role(&b).await["role_epoch"], 2);
+        } else {
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            expected.extend([(Shadow, 2, Active); 2]);
+            let health = drain_test_role(&a).await;
+            assert_eq!(health["slot_role"], "active");
+            assert_eq!(health["role_epoch"], 3);
+        }
+        assert_eq!(*ca.lock().unwrap(), expected);
+        assert_eq!(*cb.lock().unwrap(), vec![(Shadow, 1, Active); attempts]);
+        ta.abort();
+        tb.abort();
+        a.shutdown().await;
+        b.shutdown().await;
     }
 }
 

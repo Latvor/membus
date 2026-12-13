@@ -11,6 +11,20 @@ use crate::types::{
     ExpectedVersion, LeaseGuard, MembusError, ScanOptions, SearchLogOp,
 };
 
+pub(super) const META_KEY_HLC_FLOOR: &[u8] = b"hlc_floor_ms";
+
+pub(super) fn decode_u64_meta(bytes: &[u8], name: &str) -> Result<u64, MembusError> {
+    if bytes.len() != 8 {
+        return Err(MembusError::Corruption(format!(
+            "meta entry '{name}' expected 8 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    Ok(u64::from_be_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
+}
+
 pub(crate) const META_KEY_EPOCH: &[u8] = b"db_epoch";
 pub(crate) const META_KEY_LOG_HORIZON: &[u8] = b"log_horizon_seq";
 pub(crate) const META_KEY_SEARCH_CHECKPOINT: &[u8] = b"search:checkpoint";

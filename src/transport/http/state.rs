@@ -36,6 +36,7 @@ pub(super) const HEADER_NODE_ID: HeaderName = HeaderName::from_static("x-membus-
 pub(super) const HEADER_ROUTE_ORIGIN: HeaderName = HeaderName::from_static("x-membus-route-origin");
 pub(super) const HEADER_ECHO_LOOP: HeaderName = HeaderName::from_static("x-membus-echo-loop");
 const HEADER_RETRY_AFTER_MS: HeaderName = HeaderName::from_static("x-membus-retry-after-ms");
+const HTTP_CONTROL_LIMIT: &str = "HTTP role transition limit";
 const HTTP_REQUEST_LIMIT: &str = "global HTTP in-flight request limit";
 
 #[derive(Clone)]
@@ -60,6 +61,22 @@ pub(super) async fn enforce_http_concurrency_limit(
         .into_response();
     };
     next.run(req).await
+}
+
+pub(super) fn try_acquire_http_control_permit(
+    state: &HttpState,
+) -> Result<tokio::sync::OwnedSemaphorePermit, HttpError> {
+    Arc::clone(&state.ctx.http_control_in_flight_sem)
+        .try_acquire_owned()
+        .map_err(|_| {
+            HttpError(MembusError::Busy {
+                retry_after_ms: 10,
+                reason: format!(
+                    "{HTTP_CONTROL_LIMIT} reached ({})",
+                    state.ctx.config.max_http_control_in_flight.max(1)
+                ),
+            })
+        })
 }
 
 #[derive(Serialize)]
@@ -161,6 +178,7 @@ struct ErrorBody {
 #[serde(rename_all = "snake_case")]
 enum BusyGate {
     HttpRequests,
+    HttpControl,
     LeaseRenewals,
     WriteDispatch,
     WriteStartTimeout,
@@ -174,6 +192,7 @@ impl BusyGate {
     fn from_reason(reason: &str) -> Self {
         for (prefix, gate) in [
             (HTTP_REQUEST_LIMIT, Self::HttpRequests),
+            (HTTP_CONTROL_LIMIT, Self::HttpControl),
             (LEASE_RENEWAL_LIMIT_REASON, Self::LeaseRenewals),
             ("HTTP lease renewal", Self::LeaseRenewals),
             (WRITE_LIMIT_REASON, Self::WriteDispatch),

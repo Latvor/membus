@@ -194,6 +194,24 @@ impl RocksDbStorage {
         })
     }
 
+    // Keep the floor and winning mutation atomic. Until observation completes,
+    // neither a local tick nor hlc_now_ms can see the pre-commit clock. A failed
+    // commit (including a retry that later loses LWW) advances neither clock.
+    fn commit_replicated(
+        &self,
+        tx: Transaction<'_, OptimisticTransactionDB>,
+        stamp_ms: u64,
+        _clock: parking_lot::MutexGuard<'_, ()>,
+    ) -> Result<(), MembusError> {
+        let floor = self.hlc.current().max(stamp_ms);
+        let meta_cf = self.cf(CF_META)?;
+        tx.put_cf(&meta_cf, super::helpers::META_KEY_HLC_FLOOR, floor.to_be_bytes())
+            .map_err(map_tx_err)?;
+        tx.commit().map_err(map_tx_err)?;
+        self.hlc.observe(floor);
+        Ok(())
+    }
+
     pub(crate) fn apply_replicated_delta_impl(
         &self,
         local_node_id: &str,
@@ -226,6 +244,10 @@ impl RocksDbStorage {
         tx_opts.set_snapshot(true);
 
         for _ in 0..32 {
+            // Lock before taking the snapshot so another writer cannot invalidate
+            // the floor key. Release before ticket settlement (including on error).
+            let ticket;
+            let clock = self.hlc_lock();
             let tx = self.db.transaction_opt(&write_opts, &tx_opts);
             let (lww_ord, same_origin_superseded, install_receipt) = {
                 let tx_snap = tx.snapshot();
@@ -286,6 +308,7 @@ impl RocksDbStorage {
                 (ord, superseded, receipt_needed)
             };
             if lww_ord != std::cmp::Ordering::Greater {
+                drop(clock);
                 if install_receipt {
                     if let Some(receipt) = delta.idempotency_receipt.as_deref() {
                         let ord_ticket = self.sequencer.reserve();
@@ -314,7 +337,7 @@ impl RocksDbStorage {
                 });
             }
 
-            let ticket = self.sequencer.reserve();
+            ticket = self.sequencer.reserve();
             let seq = ticket.seq();
             let write_cfs = ReplicatedWriteCfs {
                 kv: &kv_cf,
@@ -331,11 +354,7 @@ impl RocksDbStorage {
                 install_receipt,
             )?;
 
-            // Observe the winning stamp before the commit makes it visible: a local write whose
-            // snapshot sees this value, or that retries after conflicting with it, must tick
-            // above it. Rejected and ceiling stamps returned earlier and are never observed.
-            self.hlc.observe(delta.stamp.timestamp_ms);
-            match tx.commit().map_err(map_tx_err) {
+            match self.commit_replicated(tx, delta.stamp.timestamp_ms, clock) {
                 Ok(()) => {
                     ticket.commit(events);
                     self.record_idempotency_commit(install_receipt);
@@ -410,6 +429,10 @@ impl RocksDbStorage {
         tx_opts.set_snapshot(true);
 
         for attempt in 0..16 {
+            // Lock before taking the snapshot so another writer cannot invalidate
+            // the floor key. Release before ticket settlement (including on error).
+            let ticket;
+            let clock = self.hlc_lock();
             let tx = self.db.transaction_opt(&wo, &tx_opts);
             {
                 let tx_snap = tx.snapshot();
@@ -427,7 +450,7 @@ impl RocksDbStorage {
                     });
                 }
             }
-            let ticket = self.sequencer.reserve();
+            ticket = self.sequencer.reserve();
             let seq = ticket.seq();
             tx.put_cf(&meta_cf, &dedup_key, seq.to_be_bytes())
                 .map_err(map_tx_err)?;
@@ -444,9 +467,7 @@ impl RocksDbStorage {
             tx.put_cf(&log_cf, encode_log_seq(seq), &encoded_log)
                 .map_err(map_tx_err)?;
 
-            // As for KV deltas, observe before the commit makes the stamp visible.
-            self.hlc.observe(origin_stamp.timestamp_ms);
-            match tx.commit().map_err(map_tx_err) {
+            match self.commit_replicated(tx, origin_stamp.timestamp_ms, clock) {
                 Ok(()) => {
                     ticket.commit(Vec::new());
                     return Ok(ReplicatedApplyResult {

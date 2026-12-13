@@ -14,18 +14,22 @@ use rocksdb::{
 use serde::{Deserialize, Serialize};
 
 use crate::storage::codec::{
-    decode_log_entry_delta, decode_log_seq, kv_prefix_in_domain, kv_prefix_transform,
+    decode_log_entry_delta, decode_log_seq, decode_record_parts, kv_prefix_in_domain, kv_prefix_transform,
 };
 use crate::storage::constants::{
     ALL_COLUMN_FAMILIES, CF_BLOB, CF_IDX_EDGE, CF_IDX_ORD, CF_IDX_REV, CF_KV, CF_LEASE, CF_LOG,
     CF_META,
 };
 use crate::storage::contract::StorageConfig;
-use crate::storage::mesh_replication::META_PREFIX_MESH_PEER;
+use crate::storage::mesh_replication::{
+    META_PREFIX_MESH_LOCAL_LWW, META_PREFIX_MESH_LWW, META_PREFIX_MESH_PEER,
+    META_PREFIX_MESH_SEARCH_SEEN, META_PREFIX_MESH_TOMB,
+};
 use crate::types::{now_unix_ms, MembusError};
 
 use super::helpers::{
-    decode_epoch_seq_meta, map_rocksdb_err, map_tx_err, META_KEY_EPOCH,
+    decode_epoch_seq_meta, decode_u64_meta, map_rocksdb_err, map_tx_err, META_KEY_EPOCH,
+    META_KEY_HLC_FLOOR,
     META_KEY_LOCAL_NODE_HISTORY, META_KEY_LOG_HORIZON, META_KEY_RESTORE_LINEAGE,
     META_PREFIX_IDEM_ORD,
 };
@@ -38,7 +42,7 @@ pub(super) struct BootstrapMetadata {
     pub(super) epoch: u64,
     pub(super) log_horizon_seq: u64,
     pub(super) initial_seq: u64,
-    pub(super) last_log_ts: u64,
+    pub(super) initial_hlc_ms: u64,
     pub(super) idem_count: usize,
     pub(super) local_node_history: LocalNodeIdentityHistory,
 }
@@ -257,30 +261,122 @@ fn bootstrap_metadata(db: &OptimisticTransactionDB) -> Result<BootstrapMetadata,
     let log_cf = db
         .cf_handle(CF_LOG)
         .ok_or_else(|| MembusError::Storage("missing log column family".to_owned()))?;
-    let (last_log_seq, last_log_ts) = read_last_log_seq_and_ts(db, &log_cf)?;
+    let (last_log_seq, initial_hlc_ms) = recover_log_clock(db, &log_cf, &meta_cf)?;
     Ok(BootstrapMetadata {
         epoch,
         log_horizon_seq,
         initial_seq: last_log_seq.max(log_horizon_seq),
-        last_log_ts,
+        initial_hlc_ms,
         idem_count,
         local_node_history,
     })
 }
 
-fn read_last_log_seq_and_ts(
+fn recover_log_clock(
     db: &OptimisticTransactionDB,
     log_cf: &Arc<BoundColumnFamily<'_>>,
+    meta_cf: &Arc<BoundColumnFamily<'_>>,
 ) -> Result<(u64, u64), MembusError> {
-    let mut iter = db.iterator_cf(log_cf, IteratorMode::End);
-    match iter.next() {
-        Some(Ok((key, val))) => {
-            let seq = decode_log_seq(&key)?;
-            let ts = decode_log_entry_delta(&val).map(|e| e.ts_ms).unwrap_or(0);
-            Ok((seq, ts))
+    let persisted = db
+        .get_cf(meta_cf, META_KEY_HLC_FLOOR)
+        .map_err(map_rocksdb_err)?
+        .map(|bytes| decode_u64_meta(&bytes, "hlc_floor_ms"))
+        .transpose()?;
+    let mut opts = ReadOptions::default();
+    opts.fill_cache(false);
+    let mut rows = db.iterator_cf_opt(log_cf, opts, IteratorMode::End);
+    let (last_seq, mut floor) = match rows.next().transpose().map_err(map_rocksdb_err)? {
+        Some((key, value)) => (decode_log_seq(&key)?, decode_log_entry_delta(&value)?.ts_ms),
+        None => (0, 0),
+    };
+    if let Some(saved) = persisted {
+        return Ok((last_seq, floor.max(saved)));
+    }
+
+    // Legacy stores have no floor. Replication orders commits by sequence,
+    // not timestamp. Only seal the upgrade after every retained row decodes.
+    for row in rows {
+        let (_, value) = row.map_err(map_rocksdb_err)?;
+        floor = floor.max(decode_log_entry_delta(&value)?.ts_ms);
+    }
+    // Trimming can remove the highest stamp or the entire log. A missing
+    // floor requires a one-time scan of the state that survives trimming.
+    floor = floor.max(legacy_state_floor(db, meta_cf)?);
+    // Persist zero too: the key records completed recovery even after a full trim.
+    let mut sync = WriteOptions::default();
+    sync.set_sync(true);
+    db.put_cf_opt(meta_cf, META_KEY_HLC_FLOOR, floor.to_be_bytes(), &sync)
+        .map_err(map_rocksdb_err)?;
+    Ok((last_seq, floor))
+}
+
+fn legacy_state_floor(
+    db: &OptimisticTransactionDB,
+    meta_cf: &Arc<BoundColumnFamily<'_>>,
+) -> Result<u64, MembusError> {
+    let kv_cf = db
+        .cf_handle(CF_KV)
+        .ok_or_else(|| MembusError::Storage("missing kv column family".to_owned()))?;
+    let mut opts = ReadOptions::default();
+    opts.fill_cache(false);
+    opts.set_total_order_seek(true);
+    let mut floor = 0;
+    for row in db.iterator_cf_opt(&kv_cf, opts, IteratorMode::Start) {
+        let (_, value) = row.map_err(map_rocksdb_err)?;
+        let (meta, _) = decode_record_parts(&value)?;
+        floor = floor.max(meta.ts_ms);
+    }
+
+    // A replicated remove leaves only an LWW stamp. Local deletes use a
+    // separate tombstone, and standalone search ops retain a deduplication key.
+    for prefix in [
+        META_PREFIX_MESH_LWW,
+        META_PREFIX_MESH_LOCAL_LWW,
+        META_PREFIX_MESH_TOMB,
+        META_PREFIX_MESH_SEARCH_SEEN,
+    ] {
+        let mut opts = ReadOptions::default();
+        opts.fill_cache(false);
+        let start = IteratorMode::From(prefix, Direction::Forward);
+        for row in db.iterator_cf_opt(meta_cf, opts, start) {
+            let (key, value) = row.map_err(map_rocksdb_err)?;
+            let Some(suffix) = key.strip_prefix(prefix) else {
+                break;
+            };
+            floor = floor.max(legacy_mesh_timestamp(prefix, suffix, &value)?);
         }
-        Some(Err(err)) => Err(map_rocksdb_err(err)),
-        None => Ok((0, 0)),
+    }
+    Ok(floor)
+}
+
+fn legacy_mesh_timestamp(prefix: &[u8], suffix: &[u8], value: &[u8]) -> Result<u64, MembusError> {
+    // Read just the timestamp-bearing fields of the persisted lineage records.
+    #[derive(Deserialize)]
+    struct RemoteLineage {
+        stamp: crate::types::ReplicationStamp,
+    }
+    #[derive(Deserialize)]
+    struct LocalLineage {
+        ts_ms: u64,
+    }
+
+    match prefix {
+        META_PREFIX_MESH_LWW => serde_json::from_slice::<RemoteLineage>(value)
+            .map(|row| row.stamp.timestamp_ms)
+            .map_err(|err| MembusError::Corruption(format!("corrupt mesh lww record: {err}"))),
+        META_PREFIX_MESH_LOCAL_LWW => serde_json::from_slice::<LocalLineage>(value)
+            .map(|row| row.ts_ms)
+            .map_err(|err| MembusError::Corruption(format!("corrupt mesh local_lww record: {err}"))),
+        META_PREFIX_MESH_TOMB if value.len() == 16 => {
+            decode_u64_meta(&value[8..], "mesh tombstone timestamp")
+        }
+        // The node ID may contain colons. The final field is the origin timestamp.
+        META_PREFIX_MESH_SEARCH_SEEN => std::str::from_utf8(suffix)
+            .ok()
+            .and_then(|key| key.rsplit_once(':'))
+            .and_then(|(_, ts)| ts.parse().ok())
+            .ok_or_else(|| MembusError::Corruption("corrupt mesh search receipt key".to_owned())),
+        _ => Err(MembusError::Corruption("invalid mesh clock metadata".to_owned())),
     }
 }
 
@@ -510,16 +606,4 @@ pub(crate) fn generate_unique_epoch() -> u64 {
     } else {
         mixed
     }
-}
-
-fn decode_u64_meta(bytes: &[u8], name: &str) -> Result<u64, MembusError> {
-    if bytes.len() != 8 {
-        return Err(MembusError::Corruption(format!(
-            "meta entry '{name}' expected 8 bytes, got {}",
-            bytes.len()
-        )));
-    }
-    Ok(u64::from_be_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]))
 }

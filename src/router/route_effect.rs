@@ -1049,7 +1049,12 @@ mod tests {
 
     const ROUTES_RS: &str = include_str!("../transport/http/routes.rs");
     const GRAPH_WRITE_RS: &str = include_str!("../transport/http/graph_write.rs");
-    const ROUTE_FNS: [&str; 3] = ["health_routes", "renewal_routes", "data_routes"];
+    const ROUTE_FNS: [&str; 4] = [
+        "health_routes",
+        "renewal_routes",
+        "control_routes",
+        "data_routes",
+    ];
     const METHOD_FNS: [&str; 5] = ["get", "head", "post", "put", "delete"];
     /// Registration forms the parser does not model; meeting one fails the check.
     const UNMODELLED: [&str; 12] = [
@@ -1411,6 +1416,9 @@ mod tests {
             fn renewal_routes() -> Router<S> {
                 Router::new().route("/b", post(observed!(h, T)))
             }
+            fn control_routes() -> Router<S> {
+                Router::new().route("/role", post(observed!(h, T)))
+            }
             fn data_routes() -> Router<S> {
                 Router::new()
                     // .route("/commented", put(h))
@@ -1422,6 +1430,7 @@ mod tests {
         let expected: BTreeSet<(String, String)> = [
             ("GET", "/a"),
             ("POST", "/b"),
+            ("POST", "/role"),
             ("GET", "/c/{x}"),
             ("HEAD", "/c/{x}"),
             ("DELETE", "/c/{x}"),
