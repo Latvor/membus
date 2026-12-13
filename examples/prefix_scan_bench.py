@@ -26,6 +26,12 @@ KEYS = "keys-base64/1"
 RECORDS = "records-base64/1"
 
 
+def _require(condition, message):
+    """Enforce a benchmark invariant even under python -O / PYTHONOPTIMIZE."""
+    if not condition:
+        raise RuntimeError(message)
+
+
 def encode(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
@@ -194,7 +200,7 @@ def compare(conn, pairs, projection, pin=None, budget=None):
     for i in range(pairs + 4):
         order = (None, projection) if i % 2 == 0 else (projection, None)
         first, second = [run(conn, arm, pin, budget) for arm in order]
-        assert first[1] == second[1], "wire format changed the page or proof"
+        _require(first[1] == second[1], "wire format changed the page or proof")
         if i >= 4:
             old, new = (first[0], second[0]) if i % 2 == 0 else (second[0], first[0])
             baseline.append(old)
@@ -228,13 +234,13 @@ def benchmark(args, conn):
     keys = [key for key, _ in rows]
     pins = [native_pin(raw) for _, raw in rows]
     cut = sha(encode(pins))
-    assert keys == [(PREFIX + ident).encode() for ident, _ in pins] == sorted(set(keys))
-    assert len(rows) == 32 and (args.expected_cut is None or cut == args.expected_cut)
+    _require(keys == [(PREFIX + ident).encode() for ident, _ in pins] == sorted(set(keys)), "fixture keys out of order")
+    _require(len(rows) == 32 and (args.expected_cut is None or cut == args.expected_cut), "fixture cut mismatch")
     versions = [put(conn, key, raw)["versions"][0] for key, raw in rows]
     put(conn, keys[-1] + b"~", b"next page")
     page, records = scan(conn, Sample(), None)
-    assert page[:3] == (keys, keys[-1], True)
-    assert [(key, raw) for key, raw, _ in records] == rows
+    _require(page[:3] == (keys, keys[-1], True), "initial scan page mismatch")
+    _require([(key, raw) for key, raw, _ in records] == rows, "initial scan records mismatch")
 
     key, raw = rows[0]
     pin = (key, versions[0], pins[0], sha(raw))
@@ -275,7 +281,7 @@ def benchmark_enumeration(args, conn):
             single_page.append(dict(timeout_ms=(perf_counter_ns() - sample.started) / 1e6))
             conn.close()
             break
-        assert decoded and decoded == tuple(keys[:len(decoded)])
+        _require(bool(decoded) and decoded == tuple(keys[:len(decoded)]), "single-page keys mismatch")
         single_page.append(summarize(sample, len(decoded), [len(decoded)], KEYS))
 
     enumerations = []
@@ -285,14 +291,14 @@ def benchmark_enumeration(args, conn):
         while True:
             batch, after = page(sample, 262_144, after)
             end = count + len(batch)
-            assert batch and batch == tuple(keys[count:end])
+            _require(bool(batch) and batch == tuple(keys[count:end]), "enumeration page keys mismatch")
             sizes.append(len(batch))
             count = end
             if after is None:
                 break
-            assert count < len(keys)
+            _require(count < len(keys), "continuation cursor after final key")
             del batch
-        assert count == len(keys)
+        _require(count == len(keys), f"incomplete enumeration: got {count} of {len(keys)} keys")
         if i >= 2:
             enumerations.append(summarize(sample, count, sizes, KEYS))
     return dict(stored_value_bytes=4_500 * 7_500, samples=args.pairs,
@@ -374,31 +380,60 @@ def benchmark_tail(args):
     enumerations = []
     with isolated_resident(args.binary, args.state_dir, reopen=True) as port:
         stop, workers, pages, writes = background_load(port, args.load_threads)
+        window_start_pages = window_start_writes = 0
+        window_end_pages = window_end_writes = 0
+        workers_alive_start = workers_alive_end = False
         try:
             sleep(1.0)
             with connect(port, timeout=120) as conn:
                 for i in range(args.pairs + 2):
+                    if i == 2:
+                        window_start_pages = pages.value
+                        window_start_writes = writes.value
+                        workers_alive_start = all(worker.is_alive() for worker in workers)
                     sample = Sample()
                     after, count, page_clocks = None, 0, []
                     while True:
                         batch, after, clocks = tail_page(conn, sample, after)
                         for key in batch:
                             if not key.startswith(writer_prefix):
-                                assert count < len(expected) and key == expected[count]
+                                _require(count < len(expected) and key == expected[count], "tail key sequence mismatch")
                                 count += 1
                         page_clocks.append(dict(keys=len(batch), **clocks))
                         if after is None:
                             break
                         del batch
                     total_ns = perf_counter_ns() - sample.started
-                    assert count == len(expected), "enumeration changed"
+                    _require(count == len(expected), "enumeration changed")
                     if i >= 2:
                         enumerations.append(dict(total_ns=total_ns, wire_bytes=sample.wire_bytes, pages=page_clocks))
+                window_end_pages = pages.value
+                window_end_writes = writes.value
+                workers_alive_end = all(worker.is_alive() for worker in workers)
         finally:
             stop.set()
             for worker in workers:
                 worker.join(timeout=120)
-        counts = dict(scan_pages=pages.value, writes=writes.value)
+        measured_scan_pages = window_end_pages - window_start_pages
+        measured_writes = window_end_writes - window_start_writes
+        scanner_exits = [worker.exitcode for worker in workers[:-1]]
+        writer_exit = workers[-1].exitcode if workers else None
+        all_exits_clean = bool(workers) and all(code == 0 for code in scanner_exits) and writer_exit == 0
+        qualified = (
+            workers_alive_start
+            and workers_alive_end
+            and all_exits_clean
+            and measured_writes > 0
+            and (args.load_threads == 0 or measured_scan_pages > 0)
+        )
+        counts = dict(
+            scan_pages=pages.value,
+            writes=writes.value,
+            measured_window=dict(scan_pages=measured_scan_pages, writes=measured_writes),
+            worker_exits=dict(scanners=scanner_exits, writer=writer_exit),
+            workers_alive_during_window=workers_alive_start and workers_alive_end,
+            qualified=qualified,
+        )
 
     def phase(name, quantile):
         values = sorted(p[name] for e in enumerations for p in e["pages"] if p[name] is not None)
@@ -434,6 +469,8 @@ def main():
     print(json.dumps(result, indent=2))
     if args.case == "tail":
         p95 = result["p95_enumeration"]
+        if args.check and not result["load"]["qualified"]:
+            raise SystemExit("tail benchmark missing achieved mixed load or worker failed")
         if args.check and not (len(p95["pages"]) == 2 and p95["total_ns"] <= 300_000_000):
             raise SystemExit("matched-cardinality enumeration p95 over 300 ms under load")
         return

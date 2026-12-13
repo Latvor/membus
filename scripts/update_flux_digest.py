@@ -56,15 +56,24 @@ def _extract_kv(text: str) -> tuple[str, str] | None:
 def _check_no_symlink_components(path: pathlib.Path) -> None:
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"kustomization path must be an existing regular non-symlink file: {path}")
-    # Check path components relative to parent directory if given as relative path, and immediate parent.
-    if path.parent.is_symlink():
-        raise ValueError(f"kustomization parent directory must not be a symlink: {path.parent}")
-    if not path.is_absolute():
+    if path.is_absolute():
+        cur = pathlib.Path(path.anchor)
+        parts = path.parts[1:]
+    else:
         cur = pathlib.Path(".")
-        for part in path.parts:
-            cur = cur / part
-            if cur.is_symlink():
-                raise ValueError(f"symlink component not permitted in kustomization path: {cur}")
+        parts = path.parts
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"symlink component not permitted in kustomization path: {cur}")
+
+
+def _line_term(line: str, fallback: str = "\n") -> str:
+    if line.endswith("\r\n"):
+        return "\r\n"
+    if line.endswith("\n"):
+        return "\n"
+    return fallback
 
 
 def _rewrite_images_block(
@@ -129,17 +138,19 @@ def _rewrite_images_block(
 
         new_item = list(item_lines)
         if digest_line_idx is not None:
+            term = _line_term(new_item[digest_line_idx], fallback="")
             if digest_on_dash_line:
-                new_item[0] = f"{dash_indent}- digest: {digest}\n"
+                new_item[0] = f"{dash_indent}- digest: {digest}{term}"
             else:
                 existing_indent = new_item[digest_line_idx][
                     : len(new_item[digest_line_idx]) - len(new_item[digest_line_idx].lstrip(" "))
                 ]
-                new_item[digest_line_idx] = f"{existing_indent}digest: {digest}\n"
+                new_item[digest_line_idx] = f"{existing_indent}digest: {digest}{term}"
         else:
-            if new_item and not new_item[-1].endswith("\n"):
-                new_item[-1] = new_item[-1] + "\n"
-            new_item.append(f"{field_indent}digest: {digest}\n")
+            item_term = _line_term(new_item[-1], fallback=_line_term(new_item[0], fallback="\n"))
+            if new_item and not new_item[-1].endswith(("\r\n", "\n")):
+                new_item[-1] = new_item[-1] + item_term
+            new_item.append(f"{field_indent}digest: {digest}{item_term}")
 
         rebuilt.extend(new_item)
         updated = True
@@ -160,7 +171,7 @@ def update_overlay_digest(kustomization_path: pathlib.Path, slot: str, digest: s
 
     orig_stat = kustomization_path.stat()
     target_image = SLOT_IMAGE_NAMES[slot]
-    lines = kustomization_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    lines = kustomization_path.read_bytes().decode("utf-8").splitlines(keepends=True)
 
     # Locate the top-level `images:` section boundaries.
     images_start: int | None = None
@@ -194,17 +205,23 @@ def update_overlay_digest(kustomization_path: pathlib.Path, slot: str, digest: s
         dir=str(kustomization_path.parent),
     )
     tmp_path = pathlib.Path(tmp_name)
+    replaced = False
+    fd_owned = True
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        handle = os.fdopen(fd, "w", encoding="utf-8", newline="")
+        fd_owned = False
+        with handle:
             handle.writelines(out)
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp_path, stat.S_IMODE(orig_stat.st_mode))
         os.replace(tmp_path, kustomization_path)
-    except Exception:
-        if tmp_path.exists():
+        replaced = True
+    finally:
+        if fd_owned:
+            os.close(fd)
+        if not replaced:
             tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def main(argv: Iterable[str] | None = None) -> int:

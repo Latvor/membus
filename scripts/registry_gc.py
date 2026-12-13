@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime as dt
+import ipaddress
 import json
 import math
 import os
@@ -442,10 +443,13 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 def _is_loopback_host(hostname: str | None) -> bool:
     if not hostname:
         return False
-    lower = hostname.lower()
-    if lower in ("localhost", "127.0.0.1", "::1"):
+    host = hostname.lower().strip("[]")
+    if host == "localhost":
         return True
-    return lower.startswith("127.")
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 class OciRegistryClient:

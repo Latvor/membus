@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 _SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
@@ -433,6 +434,99 @@ images:
             client._validate_same_origin_v2_url("/v2/oulipoly/membus/tags/list?page=2"),
             "https://ghcr.io/v2/oulipoly/membus/tags/list?page=2",
         )
+
+
+
+    def test_plaintext_token_refused_for_127_prefixed_dns_host(self) -> None:
+        for bad_url in (
+            "http://127.attacker.example",
+            "http://127.0.0.1.attacker.net",
+            "http://127.0.0.1.nip.io:5000",
+            "http://localhost.attacker.example",
+        ):
+            with self.subTest(url=bad_url):
+                with self.assertRaises(ValueError):
+                    registry_gc.OciRegistryClient(bad_url, "oulipoly/membus", bearer_token="secret-tok")
+
+    def test_plaintext_token_allowed_for_ipv4_ipv6_loopback_literals(self) -> None:
+        for ok_url in (
+            "http://localhost",
+            "http://localhost:5000",
+            "http://127.0.0.1:5000",
+            "http://127.0.0.2:5000",
+            "http://[::1]:5000",
+        ):
+            with self.subTest(url=ok_url):
+                client = registry_gc.OciRegistryClient(ok_url, "oulipoly/membus", bearer_token="local-tok")
+                self.assertEqual(client.bearer_token, "local-tok")
+
+    def test_update_flux_digest_crlf_byte_equality_outside_digest_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kust = pathlib.Path(tmp) / "kustomization.yaml"
+            original = (
+                "apiVersion: kustomize.config.k8s.io/v1beta1\r\n"
+                "kind: Kustomization\r\n"
+                "# preserve comments and CRLF\r\n"
+                "images:\r\n"
+                "  - name: ghcr.io/oulipoly/membus-slot-a\r\n"
+                "    newName: ghcr.io/oulipoly/membus\r\n"
+                f"    digest: {_digest('a')}\r\n"
+                "  - name: ghcr.io/oulipoly/membus-slot-b\r\n"
+                "    newName: ghcr.io/oulipoly/membus\r\n"
+                f"    digest: {_digest('b')}\r\n"
+                "  - name: ghcr.io/oulipoly/membus-ab-router\r\n"
+                "    newName: ghcr.io/oulipoly/membus\r\n"
+                f"    digest: {_digest('c')}\r\n"
+            ).encode("utf-8")
+            kust.write_bytes(original)
+            new_b = _digest("d")
+            update_flux_digest.update_overlay_digest(kust, "slot-b", new_b)
+            updated = kust.read_bytes()
+            expected = original.replace(_digest("b").encode("utf-8"), new_b.encode("utf-8"))
+            self.assertEqual(updated, expected)
+
+    def test_update_flux_digest_cleans_temp_on_keyboardinterrupt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            kust = root / "kustomization.yaml"
+            kust.write_bytes(
+                (
+                    "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                    "kind: Kustomization\n"
+                    "images:\n"
+                    "  - name: ghcr.io/oulipoly/membus-slot-b\n"
+                    f"    digest: {_digest('b')}\n"
+                ).encode("utf-8")
+            )
+            with mock.patch.object(update_flux_digest.os, "replace", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    update_flux_digest.update_overlay_digest(kust, "slot-b", _digest("e"))
+            leftovers = list(root.glob(".kustomize_pin_*"))
+            self.assertEqual(leftovers, [])
+
+    def test_update_flux_digest_refuses_symlinked_ancestor_on_absolute_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp).resolve()
+            sub = root / "overlay"
+            sub.mkdir()
+            kust = sub / "kustomization.yaml"
+            kust.write_bytes(
+                (
+                    "images:\n"
+                    "  - name: ghcr.io/oulipoly/membus-slot-b\n"
+                    f"    digest: {_digest('b')}\n"
+                ).encode("utf-8")
+            )
+            real_is_symlink = pathlib.Path.is_symlink
+
+            def fake_is_symlink(self_path: pathlib.Path) -> bool:
+                if self_path == root:
+                    return True
+                return real_is_symlink(self_path)
+
+            with mock.patch.object(pathlib.Path, "is_symlink", fake_is_symlink):
+                with self.assertRaises(ValueError):
+                    update_flux_digest.update_overlay_digest(kust, "slot-b", _digest("e"))
 
 
 if __name__ == "__main__":
