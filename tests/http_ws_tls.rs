@@ -208,9 +208,16 @@ async fn prefix_scan_projection_preserves_pages_and_legacy_wire() {
             truncated.then(|| *keys.last().unwrap())
         );
 
-        for unrecognized in [Value::Null, json!("keys-base64/2"), json!(["opaque"])] {
+        query["projection"] = Value::Null;
+        assert_eq!(scan(query.clone()).await, (StatusCode::OK, legacy.clone()));
+        for unrecognized in [json!("keys-base64/2"), json!(["opaque"])] {
             query["projection"] = unrecognized;
-            assert_eq!(scan(query.clone()).await, (StatusCode::OK, legacy.clone()));
+            let (st, body) = scan(query.clone()).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+            let parsed: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed["error"], "invalid_argument");
+            let msg = parsed["message"].as_str().unwrap_or("");
+            assert!(msg.contains("keys-base64/1") && msg.contains("records-base64/1"), "{msg}");
         }
         for projection in ["keys-base64/1", "records-base64/1"] {
             query["projection"] = json!(projection);

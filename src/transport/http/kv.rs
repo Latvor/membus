@@ -509,12 +509,14 @@ pub(super) async fn handle_scan_prefix(
     let pins = Arc::clone(&state.ctx.cut_pins);
     let storage = Arc::clone(&state.ctx.storage);
     let meter = meter.map(|Extension(meter)| meter).unwrap_or_default();
-    let projection = req.projection.as_ref().and_then(serde_json::Value::as_str);
+    let projection = parse_scan_projection(
+        req.projection.as_ref(),
+        &["keys-base64/1", "records-base64/1"],
+    )?;
     let keys_only = projection == Some("keys-base64/1");
     meter.mode(match projection {
-        Some("keys-base64/1" | "records-base64/1") => Mode::Projected,
-        _ if req.projection.is_some() => Mode::Fallback,
-        _ => Mode::Full,
+        Some(_) => Mode::Projected,
+        None => Mode::Full,
     });
     meter.queued();
     let encode_meter = meter.clone();
@@ -602,6 +604,27 @@ fn scan_prefix_page(
     Ok(PrefixScanPage::Records(page))
 }
 
+fn parse_scan_projection<'a>(
+    raw: Option<&'a serde_json::Value>,
+    allowed: &[&str],
+) -> Result<Option<&'a str>, MembusError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    if let Some(name) = val.as_str() {
+        if allowed.contains(&name) {
+            return Ok(Some(name));
+        }
+    }
+    Err(MembusError::InvalidArgument(format!(
+        "projection must be one of {}",
+        allowed.join(", ")
+    )))
+}
+
 #[derive(Deserialize)]
 pub(super) struct HttpScanRangeReq {
     namespace: String,
@@ -618,6 +641,7 @@ pub(super) struct HttpScanRangeReq {
     snapshot_seq: Option<u64>,
     snapshot_pin: Option<u64>,
     retain_ms: Option<u64>,
+    projection: Option<serde_json::Value>,
 }
 
 impl RequestFields for HttpScanRangeReq {}
@@ -626,7 +650,7 @@ pub(super) async fn handle_scan_range(
     State(state): State<HttpState>,
     headers: HeaderMap,
     Json(req): Json<HttpScanRangeReq>,
-) -> Result<Json<HttpScanPage>, HttpError> {
+) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
     let start_key = decode_bytes_field(req.start_key_utf8, req.start_key_b64, "start_key")?;
     let end_key = decode_bytes_field(req.end_key_utf8, req.end_key_b64, "end_key")?;
@@ -637,6 +661,7 @@ pub(super) async fn handle_scan_range(
         &end_key,
         Permission::Read,
     )?;
+    let projection = parse_scan_projection(req.projection.as_ref(), &["records-base64/1"])?;
     let defaults = ScanOptions::default();
     let options = ScanOptions {
         after_key: decode_opt_bytes_field(None, req.after_key_b64, "after_key")?,
@@ -651,18 +676,31 @@ pub(super) async fn handle_scan_range(
     };
     let pins = Arc::clone(&state.ctx.cut_pins);
     let storage = Arc::clone(&state.ctx.storage);
-    let page = run_blocking_query(state.ctx.config.query_timeout, "scan_range", move || {
-        let held = ScanSnapshot::acquire(storage.as_ref(), &pins, &pinning)?;
-        let page = storage.scan_range(
-            held.snapshot(),
-            &req.namespace,
-            &start_key,
-            &end_key,
-            &options,
-        );
-        let snapshot_pin = held.settle(&pins, page.as_ref().ok().map(|page| page.truncated));
-        page.map(|page| HttpScanPage { page, snapshot_pin })
-    })
-    .await?;
-    Ok(Json(page))
+    let (page, snapshot_pin) =
+        run_blocking_query(state.ctx.config.query_timeout, "scan_range", move || {
+            let held = ScanSnapshot::acquire(storage.as_ref(), &pins, &pinning)?;
+            let page = storage.scan_range(
+                held.snapshot(),
+                &req.namespace,
+                &start_key,
+                &end_key,
+                &options,
+            );
+            let snapshot_pin = held.settle(&pins, page.as_ref().ok().map(|page| page.truncated));
+            page.map(|page| (page, snapshot_pin))
+        })
+        .await?;
+    let response = match projection {
+        Some("records-base64/1") => {
+            HttpPrefixPage::response(page, snapshot_pin, "records-base64/1", |record| {
+                HttpPrefixRecord {
+                    key: STANDARD.encode(record.key),
+                    value: STANDARD.encode(record.value),
+                    meta: record.meta,
+                }
+            })
+        }
+        _ => Json(HttpScanPage { page, snapshot_pin }).into_response(),
+    };
+    Ok(response)
 }

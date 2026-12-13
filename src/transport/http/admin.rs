@@ -7,6 +7,7 @@ use axum::http::HeaderMap;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
+use crate::auth::{AuthConfig, TokenBinding};
 use crate::storage::compute_namespace_parity_digest_with_timeout;
 use crate::transport::helpers::{resolve_checkpoint_path, run_blocking_query};
 use crate::transport::role_policy::DEFAULT_ROLE_DRAIN_TIMEOUT;
@@ -186,4 +187,69 @@ pub(super) async fn handle_admin_role_transition(
     .await
     .map_err(|e| MembusError::Storage(format!("transition_slot_role failed: {e}")))??;
     Ok(Json(next))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum AdminAuthOp {
+    Upsert { binding: TokenBinding },
+    RevokeToken { token: String },
+    RevokePrincipal { principal_id: String },
+    Reload { config: AuthConfig },
+}
+
+#[derive(Deserialize)]
+pub(super) struct AdminAuthReq {
+    #[serde(default)]
+    expected_generation: Option<u64>,
+    op: AdminAuthOp,
+}
+
+impl RequestFields for AdminAuthReq {}
+
+#[derive(Serialize)]
+pub(super) struct AdminAuthResp {
+    generation: u64,
+    changed: usize,
+}
+
+pub(super) async fn handle_admin_auth(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminAuthReq>,
+) -> Result<Json<AdminAuthResp>, HttpError> {
+    let principal = authenticate_http(&state, &headers)?;
+    state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
+    let (changed, generation) = match req.op {
+        AdminAuthOp::Upsert { binding } => {
+            let generation = state
+                .ctx
+                .auth
+                .upsert_token_if_generation(req.expected_generation, binding)?;
+            (1, generation)
+        }
+        AdminAuthOp::RevokeToken { token } => {
+            let (removed, generation) = state
+                .ctx
+                .auth
+                .revoke_token_if_generation(req.expected_generation, &token)?;
+            (usize::from(removed), generation)
+        }
+        AdminAuthOp::RevokePrincipal { principal_id } => state
+            .ctx
+            .auth
+            .revoke_principal_if_generation(req.expected_generation, &principal_id)?,
+        AdminAuthOp::Reload { config } => {
+            let tokens = config.tokens.len();
+            let generation = state
+                .ctx
+                .auth
+                .reload_if_generation(req.expected_generation, config)?;
+            (tokens, generation)
+        }
+    };
+    Ok(Json(AdminAuthResp {
+        generation,
+        changed,
+    }))
 }

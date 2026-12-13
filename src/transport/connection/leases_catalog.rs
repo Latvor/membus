@@ -1,11 +1,17 @@
 use std::sync::Arc;
 
+use tokio::sync::{oneshot, OwnedSemaphorePermit};
+
 use crate::catalog::CollectionCatalog;
 use crate::protocol::{Request, Response};
 use crate::transport::connection::state::ConnectionState;
 use crate::types::{AuthMode, CollectionDescriptor, MembusError, Permission, Principal};
 
-pub(super) async fn dispatch_lease(conn: &Arc<ConnectionState>, req: Request) -> Response {
+pub(super) async fn dispatch_lease(
+    conn: &Arc<ConnectionState>,
+    req: Request,
+    renewal_permit: Option<OwnedSemaphorePermit>,
+) -> Response {
     match req {
         Request::AcquireLease {
             namespace,
@@ -34,14 +40,29 @@ pub(super) async fn dispatch_lease(conn: &Arc<ConnectionState>, req: Request) ->
             token,
             ttl_ms,
         } => {
+            let permit = match renewal_permit {
+                Some(p) => p,
+                None => match conn.ctx.renewals.try_admit() {
+                    Ok(p) => p,
+                    Err(e) => return Response::Error(e),
+                },
+            };
             let ctx = conn.ctx.clone();
-            let leases = Arc::clone(&conn.ctx.leases);
-            let result = tokio::task::spawn_blocking(move || {
-                let _fence = ctx.acquire_client_write_fence(None)?;
-                leases.renew_lease(&namespace, &resource, &holder, generation, &token, ttl_ms)
-            })
-            .await
-            .unwrap_or_else(|e| Err(MembusError::Storage(format!("renew_lease failed: {e}"))));
+            let (reply, result_rx) = oneshot::channel();
+            if let Err(e) = conn.ctx.renewals.submit(Box::new(move || {
+                let _permit = permit;
+                let res = ctx.acquire_client_write_fence(None).and_then(|_fence| {
+                    ctx.leases.renew_lease(
+                        &namespace, &resource, &holder, generation, &token, ttl_ms,
+                    )
+                });
+                let _ = reply.send(res);
+            })) {
+                return Response::Error(e);
+            }
+            let result = result_rx
+                .await
+                .unwrap_or_else(|e| Err(MembusError::Storage(format!("renew_lease failed: {e}"))));
             match result {
                 Ok(grant) => Response::Lease(grant),
                 Err(e) => Response::Error(e),

@@ -1,10 +1,13 @@
 //! Multi-tenant namespace scoping (`t:<tenant_id>:<workspace>`) and hot-reloadable `AuthStore`.
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use parking_lot::RwLock;
 use subtle::ConstantTimeEq;
 
 use crate::auth::{AuthConfig, TokenBinding};
 use crate::types::{
-    AclGrant, AuthMode, IndexMutations, MembusError, Permission, Principal, SearchLogOp,
+    AclGrant, AuthMode, ExpectedVersion, IndexMutations, MembusError, Permission, Principal,
+    SearchLogOp,
 };
 
 pub const TENANT_NAMESPACE_PREFIX: &str = "t:";
@@ -148,13 +151,20 @@ pub fn tenant_token_binding(
 #[derive(Debug)]
 pub struct AuthStore {
     inner: RwLock<AuthConfig>,
+    generation: AtomicU64,
 }
 
 impl AuthStore {
     pub fn new(config: AuthConfig) -> Self {
         Self {
             inner: RwLock::new(config),
+            generation: AtomicU64::new(1),
         }
+    }
+
+    /// Monotonic configuration generation incremented on every effective mutation or reload.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     /// Construct an [`AuthStore`] after verifying `config.validate()` (rejects duplicate token digests).
@@ -176,11 +186,42 @@ impl AuthStore {
         self.inner.read().clone()
     }
 
+    fn check_expected_generation(
+        &self,
+        expected: Option<u64>,
+    ) -> Result<u64, MembusError> {
+        let current = self.generation.load(Ordering::Acquire);
+        if let Some(exp) = expected {
+            if exp != current {
+                return Err(MembusError::Conflict {
+                    namespace: "_admin:auth".to_owned(),
+                    key: b"generation".to_vec(),
+                    expected: ExpectedVersion::Version(exp),
+                    actual: Some(current),
+                });
+            }
+        }
+        Ok(current)
+    }
+
     /// Atomically replace the active [`AuthConfig`] after validating token uniqueness.
     pub fn try_reload(&self, new_config: AuthConfig) -> Result<(), MembusError> {
+        self.reload_if_generation(None, new_config).map(|_| ())
+    }
+
+    /// Atomically replace the active [`AuthConfig`] when `expected_generation` matches.
+    pub fn reload_if_generation(
+        &self,
+        expected_generation: Option<u64>,
+        new_config: AuthConfig,
+    ) -> Result<u64, MembusError> {
         new_config.validate()?;
-        *self.inner.write() = new_config;
-        Ok(())
+        let mut guard = self.inner.write();
+        let current = self.check_expected_generation(expected_generation)?;
+        *guard = new_config;
+        let next = current.saturating_add(1);
+        self.generation.store(next, Ordering::Release);
+        Ok(next)
     }
 
     /// Atomically replace the active [`AuthConfig`], rejecting configs with duplicate token digests.
@@ -190,6 +231,15 @@ impl AuthStore {
 
     /// Validate and upsert a token binding, replacing any matching binding uniquely.
     pub fn upsert_token(&self, binding: TokenBinding) -> Result<(), MembusError> {
+        self.upsert_token_if_generation(None, binding).map(|_| ())
+    }
+
+    /// Validate and upsert a token binding when `expected_generation` matches.
+    pub fn upsert_token_if_generation(
+        &self,
+        expected_generation: Option<u64>,
+        binding: TokenBinding,
+    ) -> Result<u64, MembusError> {
         validate_token_secret(&binding.token)?;
         if binding.principal.id.trim().is_empty() {
             return Err(MembusError::InvalidArgument(
@@ -197,32 +247,75 @@ impl AuthStore {
             ));
         }
         let mut guard = self.inner.write();
+        let current = self.check_expected_generation(expected_generation)?;
         guard
             .tokens
             .retain(|b| !bool::from(b.token.as_bytes().ct_eq(binding.token.as_bytes())));
         guard.tokens.push(binding);
-        Ok(())
+        let next = current.saturating_add(1);
+        self.generation.store(next, Ordering::Release);
+        Ok(next)
     }
 
     /// Revoke a token binding immediately; returns `true` iff a matching token was removed.
     pub fn revoke_token(&self, token: &str) -> bool {
-        if token.is_empty() {
-            return false;
-        }
+        self.revoke_token_if_generation(None, token)
+            .map(|(removed, _)| removed)
+            .unwrap_or(false)
+    }
+
+    /// Revoke a token binding when `expected_generation` matches; returns `(removed, new_generation)`.
+    pub fn revoke_token_if_generation(
+        &self,
+        expected_generation: Option<u64>,
+        token: &str,
+    ) -> Result<(bool, u64), MembusError> {
         let mut guard = self.inner.write();
+        let current = self.check_expected_generation(expected_generation)?;
+        if token.is_empty() {
+            return Ok((false, current));
+        }
         let before = guard.tokens.len();
         guard
             .tokens
             .retain(|b| !bool::from(b.token.as_bytes().ct_eq(token.as_bytes())));
-        guard.tokens.len() < before
+        let removed = guard.tokens.len() < before;
+        let next = if removed {
+            let g = current.saturating_add(1);
+            self.generation.store(g, Ordering::Release);
+            g
+        } else {
+            current
+        };
+        Ok((removed, next))
     }
 
     /// Revoke all tokens belonging to `principal_id`; returns number of revoked bindings.
     pub fn revoke_principal(&self, principal_id: &str) -> usize {
+        self.revoke_principal_if_generation(None, principal_id)
+            .map(|(count, _)| count)
+            .unwrap_or(0)
+    }
+
+    /// Revoke all tokens belonging to `principal_id` when `expected_generation` matches.
+    pub fn revoke_principal_if_generation(
+        &self,
+        expected_generation: Option<u64>,
+        principal_id: &str,
+    ) -> Result<(usize, u64), MembusError> {
         let mut guard = self.inner.write();
+        let current = self.check_expected_generation(expected_generation)?;
         let before = guard.tokens.len();
         guard.tokens.retain(|b| b.principal.id != principal_id);
-        before - guard.tokens.len()
+        let removed = before - guard.tokens.len();
+        let next = if removed > 0 {
+            let g = current.saturating_add(1);
+            self.generation.store(g, Ordering::Release);
+            g
+        } else {
+            current
+        };
+        Ok((removed, next))
     }
 
     pub fn require_authenticated(&self, principal: Option<&Principal>) -> Result<(), MembusError> {

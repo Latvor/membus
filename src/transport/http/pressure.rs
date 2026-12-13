@@ -16,7 +16,6 @@ const HEADER: HeaderName = HeaderName::from_static("x-membus-rpc-pressure");
 pub(super) enum Mode {
     Full,
     Projected,
-    Fallback,
 }
 
 #[derive(Clone, Default)]

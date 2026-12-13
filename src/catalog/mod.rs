@@ -266,6 +266,12 @@ impl CollectionCatalog {
                 "collection '{namespace}' is already migrating"
             )));
         }
+        if current.compatibility_mode != CompatibilityMode::Strict {
+            return Err(MembusError::InvalidArgument(format!(
+                "collection '{namespace}' must be in Strict compatibility_mode to begin a migration (found {:?}); re-register as Strict first",
+                current.compatibility_mode
+            )));
+        }
         if target_version <= current.schema_version {
             return Err(MembusError::InvalidArgument(format!(
                 "target_version {target_version} must exceed current schema_version {}",

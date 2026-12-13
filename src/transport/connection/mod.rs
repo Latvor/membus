@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit};
 
-use crate::protocol::message::OP_AUTHENTICATE;
+use crate::protocol::message::{OP_AUTHENTICATE, OP_RENEW_LEASE, OP_SUBSCRIBE_EACH, OP_SUBSCRIBE_LIVE};
 use crate::protocol::{
     decode_request, read_frame, run_batched_frame_writer, Frame, FrameKind, Request, Response,
 };
@@ -28,7 +28,10 @@ use signals_admin::{
     start_each_change_stream, start_live_stream, EachChangeParams, LiveStreamParams,
     SubscriptionStreamCtx,
 };
-use state::{apply_authenticate_inline, build_response_frame, send_or_shutdown, ConnectionState};
+use state::{
+    apply_authenticate_inline, build_response_frame, send_or_shutdown, ConnectionState,
+    StreamEndReason,
+};
 
 /// Serve one multiplexed client connection until EOF, protocol error, or server shutdown.
 pub async fn serve_connection<S>(
@@ -121,10 +124,7 @@ async fn handle_inbound_frame(
             send_or_shutdown(&conn.outbound_tx, pong, shutdown_rx).await
         }
         FrameKind::Cancel => {
-            let cancel = conn.active_streams.lock().streams.remove(&frame.stream_id);
-            if let Some(tx) = cancel {
-                let _ = tx.send(());
-            }
+            conn.signal_stream_cancel(frame.stream_id, StreamEndReason::ClientCancel);
             true
         }
         FrameKind::Request => {
@@ -143,23 +143,65 @@ async fn handle_inbound_frame(
                 return send_or_shutdown(&conn.outbound_tx, reply, shutdown_rx).await;
             }
 
-            let permit = match Arc::clone(&conn.credit_window).try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
-                    let busy = Response::Error(MembusError::Busy {
-                        retry_after_ms: 5,
-                        reason: "per-connection credit window exhausted".to_owned(),
-                    });
-                    let reply = build_response_frame(frame.stream_id, &busy, max_frame_body);
-                    return send_or_shutdown(&conn.outbound_tx, reply, shutdown_rx).await;
+            // Reserve subscription stream IDs synchronously on the reader loop so a pipelined
+            // `Cancel` frame cannot overtake stream registration.
+            let reserved_cancel_rx = if matches!(
+                frame.payload.first(),
+                Some(&OP_SUBSCRIBE_EACH | &OP_SUBSCRIBE_LIVE)
+            ) {
+                match conn.reserve_stream(frame.stream_id) {
+                    Ok(rx) => Some(rx),
+                    Err(err) => {
+                        let reply =
+                            build_response_frame(frame.stream_id, &Response::Error(err), max_frame_body);
+                        return send_or_shutdown(&conn.outbound_tx, reply, shutdown_rx).await;
+                    }
+                }
+            } else {
+                None
+            };
+
+            // Lease renewals bypass the per-connection credit window and use the shared
+            // resident-wide renewal admission gate so bulk load cannot starve renewals.
+            let (credit_permit, renewal_permit) = if frame.payload.first() == Some(&OP_RENEW_LEASE) {
+                match conn.ctx.renewals.try_admit() {
+                    Ok(permit) => (None, Some(permit)),
+                    Err(err) => {
+                        let reply =
+                            build_response_frame(frame.stream_id, &Response::Error(err), max_frame_body);
+                        return send_or_shutdown(&conn.outbound_tx, reply, shutdown_rx).await;
+                    }
+                }
+            } else {
+                match Arc::clone(&conn.credit_window).try_acquire_owned() {
+                    Ok(permit) => (Some(permit), None),
+                    Err(_) => {
+                        if reserved_cancel_rx.is_some() {
+                            conn.release_stream(frame.stream_id);
+                        }
+                        let busy = Response::Error(MembusError::Busy {
+                            retry_after_ms: 5,
+                            reason: "per-connection credit window exhausted".to_owned(),
+                        });
+                        let reply = build_response_frame(frame.stream_id, &busy, max_frame_body);
+                        return send_or_shutdown(&conn.outbound_tx, reply, shutdown_rx).await;
+                    }
                 }
             };
 
             let conn_ref = Arc::clone(conn);
             let task_shutdown = shutdown_rx.clone();
             tokio::spawn(async move {
-                let _permit = permit;
-                handle_request_frame(conn_ref, frame.stream_id, frame.payload, task_shutdown).await;
+                let _credit_permit = credit_permit;
+                handle_request_frame(
+                    conn_ref,
+                    frame.stream_id,
+                    frame.payload,
+                    task_shutdown,
+                    renewal_permit,
+                    reserved_cancel_rx,
+                )
+                .await;
             });
             true
         }
@@ -180,11 +222,16 @@ async fn handle_request_frame(
     stream_id: u64,
     payload: Bytes,
     mut shutdown_rx: watch::Receiver<bool>,
+    renewal_permit: Option<OwnedSemaphorePermit>,
+    mut reserved_cancel_rx: Option<oneshot::Receiver<StreamEndReason>>,
 ) {
     let max_frame_body = conn.ctx.config.max_frame_body;
     let request = match decode_request(&payload) {
         Ok(req) => req,
         Err(err) => {
+            if reserved_cancel_rx.is_some() {
+                conn.release_stream(stream_id);
+            }
             let reply = build_response_frame(stream_id, &Response::Error(err), max_frame_body);
             let _ = send_or_shutdown(&conn.outbound_tx, reply, &mut shutdown_rx).await;
             return;
@@ -193,6 +240,9 @@ async fn handle_request_frame(
 
     let (principal, captured_auth_epoch) = conn.snapshot_auth();
     if let Err(err) = authorize_request(&conn.ctx.auth, principal.as_ref(), &request) {
+        if reserved_cancel_rx.is_some() {
+            conn.release_stream(stream_id);
+        }
         let reply = build_response_frame(stream_id, &Response::Error(err), max_frame_body);
         let _ = send_or_shutdown(&conn.outbound_tx, reply, &mut shutdown_rx).await;
         return;
@@ -205,12 +255,25 @@ async fn handle_request_frame(
             epoch,
             since_seq,
         } => {
+            let cancel_rx = match reserved_cancel_rx.take() {
+                Some(rx) => rx,
+                None => match conn.reserve_stream(stream_id) {
+                    Ok(rx) => rx,
+                    Err(err) => {
+                        let reply =
+                            build_response_frame(stream_id, &Response::Error(err), max_frame_body);
+                        let _ = send_or_shutdown(&conn.outbound_tx, reply, &mut shutdown_rx).await;
+                        return;
+                    }
+                },
+            };
             start_each_change_stream(
                 SubscriptionStreamCtx {
                     conn,
                     stream_id,
                     captured_auth_epoch,
                     shutdown_rx,
+                    cancel_rx,
                 },
                 EachChangeParams {
                     namespace,
@@ -227,12 +290,25 @@ async fn handle_request_frame(
             key_prefix,
             max_pending,
         } => {
+            let cancel_rx = match reserved_cancel_rx.take() {
+                Some(rx) => rx,
+                None => match conn.reserve_stream(stream_id) {
+                    Ok(rx) => rx,
+                    Err(err) => {
+                        let reply =
+                            build_response_frame(stream_id, &Response::Error(err), max_frame_body);
+                        let _ = send_or_shutdown(&conn.outbound_tx, reply, &mut shutdown_rx).await;
+                        return;
+                    }
+                },
+            };
             start_live_stream(
                 SubscriptionStreamCtx {
                     conn,
                     stream_id,
                     captured_auth_epoch,
                     shutdown_rx,
+                    cancel_rx,
                 },
                 LiveStreamParams {
                     namespace,
@@ -243,10 +319,14 @@ async fn handle_request_frame(
             .await;
             return;
         }
-        _ => {}
+        _ => {
+            if reserved_cancel_rx.is_some() {
+                conn.release_stream(stream_id);
+            }
+        }
     }
 
-    let response = dispatch_unary(&conn, principal.as_ref(), request).await;
+    let response = dispatch_unary(&conn, principal.as_ref(), request, renewal_permit).await;
     let reply = build_response_frame(stream_id, &response, max_frame_body);
     let _ = send_or_shutdown(&conn.outbound_tx, reply, &mut shutdown_rx).await;
 }
@@ -255,6 +335,7 @@ async fn dispatch_unary(
     conn: &Arc<ConnectionState>,
     principal: Option<&Principal>,
     req: Request,
+    renewal_permit: Option<OwnedSemaphorePermit>,
 ) -> Response {
     match req {
         Request::Authenticate { token } => apply_authenticate_inline(conn, &token),
@@ -291,7 +372,9 @@ async fn dispatch_unary(
         | Request::RenewLease { .. }
         | Request::ReleaseLease { .. }
         | Request::InspectLease { .. }
-        | Request::ValidateLease { .. } => leases_catalog::dispatch_lease(conn, req).await,
+        | Request::ValidateLease { .. } => {
+            leases_catalog::dispatch_lease(conn, req, renewal_permit).await
+        }
         Request::RegisterCollection { .. }
         | Request::GetCollection { .. }
         | Request::ListCollections

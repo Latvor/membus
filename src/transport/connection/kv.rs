@@ -315,7 +315,7 @@ pub(super) async fn dispatch_snapshot_scan(conn: &Arc<ConnectionState>, req: Req
             match result {
                 Ok(snapshot) => {
                     let snapshot_seq = snapshot.snapshot_seq();
-                    let snapshot_id = conn.next_snapshot_id.fetch_add(1, Ordering::AcqRel);
+                    let snapshot_id = conn.ctx.next_snapshot_id.fetch_add(1, Ordering::AcqRel);
                     reservation.commit(snapshot_id, Arc::new(snapshot));
                     Response::SnapshotOpened {
                         snapshot_id,

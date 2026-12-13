@@ -13,16 +13,24 @@ use crate::transport::helpers::ConnectionGuard;
 use crate::transport::http::state::{
     authenticate_http, decode_bytes_field, wait_shutdown_ref, HttpError, HttpState, StreamSub,
 };
+use super::request_fields::{struct_fields, RequestFields};
 use crate::types::{MembusError, Permission};
 
 #[derive(Deserialize)]
 pub(super) struct SseQuery {
     mode: Option<String>,
+    #[serde(alias = "prefix_utf8")]
     prefix: Option<String>,
     prefix_b64: Option<String>,
     epoch: Option<u64>,
     since_seq: Option<u64>,
     max_pending: Option<usize>,
+}
+
+impl RequestFields for SseQuery {
+    fn is_known(field: &str) -> bool {
+        field == "prefix_utf8" || struct_fields::<Self>().is_none_or(|fields| fields.contains(&field))
+    }
 }
 
 pub(super) async fn handle_signals_sse(
@@ -69,6 +77,7 @@ pub(super) async fn handle_signals_sse(
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(256);
     let mut shutdown_rx = state.shutdown_rx.clone();
     let active_connections = Arc::clone(&state.ctx.active_connections);
+    let send_stall = state.ctx.config.sse_send_stall;
 
     tokio::spawn(async move {
         let _stream_guard = stream_guard;
@@ -78,10 +87,11 @@ pub(super) async fn handle_signals_sse(
             "start_seq": start_seq,
         })
         .to_string();
-        if !send_sse_or_shutdown(
+        if !send_sse_bounded(
             &tx,
             Ok(Event::default().event("subscribed").data(init_json)),
             &mut shutdown_rx,
+            send_stall,
         )
         .await
         {
@@ -102,17 +112,18 @@ pub(super) async fn handle_signals_sse(
                             .event("signal")
                             .id(ev.seq.to_string())
                             .data(data);
-                        if !send_sse_or_shutdown(&tx, Ok(sse_ev), &mut shutdown_rx).await {
+                        if !send_sse_bounded(&tx, Ok(sse_ev), &mut shutdown_rx, send_stall).await {
                             break;
                         }
                     }
                     Ok(None) => break,
                     Err(err) => {
                         let payload = serde_json::json!({ "error": err.to_string() }).to_string();
-                        let _ = send_sse_or_shutdown(
+                        let _ = send_sse_bounded(
                             &tx,
                             Ok(Event::default().event("error").data(payload)),
                             &mut shutdown_rx,
+                            send_stall,
                         )
                         .await;
                         break;
@@ -124,6 +135,18 @@ pub(super) async fn handle_signals_sse(
 
     Ok(Sse::new(ReceiverStream::new(rx))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+async fn send_sse_bounded(
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    item: Result<Event, Infallible>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    stall: Duration,
+) -> bool {
+    matches!(
+        tokio::time::timeout(stall, send_sse_or_shutdown(tx, item, shutdown_rx)).await,
+        Ok(true)
+    )
 }
 
 async fn send_sse_or_shutdown(

@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,11 +10,19 @@ use crate::storage::OwnedSnapshot;
 use crate::transport::ServerContext;
 use crate::types::{MembusError, Principal};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StreamEndReason {
+    ClientCancel,
+    AuthChanged,
+}
+
 pub(super) struct StreamTable {
     pub(super) closed: bool,
     pub(super) auth_epoch: u64,
     pub(super) authenticated: Option<Principal>,
-    pub(super) streams: HashMap<u64, oneshot::Sender<()>>,
+    /// Value is `Some(cancel_tx)` until signaled (`Option::take()`), while the entry remains
+    /// reserved until the owning stream task finishes queuing `StreamEnd` (owner release).
+    pub(super) streams: HashMap<u64, Option<oneshot::Sender<StreamEndReason>>>,
 }
 
 pub(super) struct SnapshotEntry {
@@ -72,7 +79,6 @@ pub(super) struct ConnectionState {
     pub(super) ctx: ServerContext,
     pub(super) credit_window: Arc<Semaphore>,
     pub(super) snapshots: Arc<Mutex<SnapshotTable>>,
-    pub(super) next_snapshot_id: AtomicU64,
     pub(super) active_streams: Arc<Mutex<StreamTable>>,
     pub(super) outbound_tx: mpsc::Sender<Frame>,
 }
@@ -87,7 +93,6 @@ impl ConnectionState {
                 reserved: 0,
                 entries: HashMap::new(),
             })),
-            next_snapshot_id: AtomicU64::new(1),
             active_streams: Arc::new(Mutex::new(StreamTable {
                 closed: false,
                 auth_epoch: 0,
@@ -107,11 +112,53 @@ impl ConnectionState {
         self.active_streams.lock().authenticated.is_some()
     }
 
+    /// Reserve `stream_id` synchronously on the connection reader loop before spawning the
+    /// subscription task so a pipelined `Cancel` can never overtake stream registration.
+    pub(super) fn reserve_stream(
+        &self,
+        stream_id: u64,
+    ) -> Result<oneshot::Receiver<StreamEndReason>, MembusError> {
+        let mut table = self.active_streams.lock();
+        if table.closed {
+            return Err(MembusError::Closed);
+        }
+        if table.streams.contains_key(&stream_id) {
+            return Err(MembusError::Protocol(format!(
+                "duplicate active subscription stream_id {stream_id}"
+            )));
+        }
+        if table.streams.len() >= self.ctx.config.max_subscriptions_per_conn {
+            return Err(MembusError::Busy {
+                retry_after_ms: 10,
+                reason: "per-connection subscription limit reached".to_owned(),
+            });
+        }
+        let (tx, rx) = oneshot::channel();
+        table.streams.insert(stream_id, Some(tx));
+        Ok(rx)
+    }
+
+    /// Signal cancellation for `stream_id` without removing the reservation; the owning stream
+    /// task releases the entry after queuing `StreamEnd`.
+    pub(super) fn signal_stream_cancel(&self, stream_id: u64, reason: StreamEndReason) {
+        if let Some(slot) = self.active_streams.lock().streams.get_mut(&stream_id) {
+            if let Some(tx) = slot.take() {
+                let _ = tx.send(reason);
+            }
+        }
+    }
+
+    pub(super) fn release_stream(&self, stream_id: u64) {
+        self.active_streams.lock().streams.remove(&stream_id);
+    }
+
     pub(super) fn close_and_cancel_all_streams(&self) {
         let mut table = self.active_streams.lock();
         table.closed = true;
-        for (_id, cancel_tx) in table.streams.drain() {
-            let _ = cancel_tx.send(());
+        for slot in table.streams.values_mut() {
+            if let Some(cancel_tx) = slot.take() {
+                let _ = cancel_tx.send(StreamEndReason::ClientCancel);
+            }
         }
     }
 
@@ -144,8 +191,10 @@ pub(super) fn apply_authenticate_inline(conn: &ConnectionState, token: &str) -> 
             table.authenticated = Some(p);
             if changed {
                 table.auth_epoch = table.auth_epoch.saturating_add(1);
-                for (_id, cancel_tx) in table.streams.drain() {
-                    let _ = cancel_tx.send(());
+                for slot in table.streams.values_mut() {
+                    if let Some(cancel_tx) = slot.take() {
+                        let _ = cancel_tx.send(StreamEndReason::AuthChanged);
+                    }
                 }
             }
             Response::Authenticated { principal_id }
@@ -156,8 +205,10 @@ pub(super) fn apply_authenticate_inline(conn: &ConnectionState, token: &str) -> 
         Err(err) => {
             table.authenticated = None;
             table.auth_epoch = table.auth_epoch.saturating_add(1);
-            for (_id, cancel_tx) in table.streams.drain() {
-                let _ = cancel_tx.send(());
+            for slot in table.streams.values_mut() {
+                if let Some(cancel_tx) = slot.take() {
+                    let _ = cancel_tx.send(StreamEndReason::AuthChanged);
+                }
             }
             Response::Error(err)
         }

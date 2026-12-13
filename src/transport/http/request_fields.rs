@@ -191,6 +191,108 @@ pub(super) async fn observe<
     response
 }
 
+/// Observe unknown URL query parameter names on GET/SSE routes under the same request-field
+/// contract (health counters, `X-Membus-Unknown-Fields`, and strict 400 refusal).
+pub(super) async fn observe_query<T: RequestFields, const REFUSE_DEFAULT: bool>(
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(policy) = req.extensions().get::<RequestFieldPolicy>().cloned() else {
+        return next.run(req).await;
+    };
+    let mut header_true = false;
+    let mut header_false = false;
+    for value in req.headers().get_all(HEADER_STRICT_FIELDS) {
+        if let Ok(value) = value.to_str() {
+            let value = value.trim();
+            if value == "1" || value.eq_ignore_ascii_case("true") {
+                header_true = true;
+            } else if value == "0" || value.eq_ignore_ascii_case("false") {
+                header_false = true;
+            }
+        }
+    }
+    let strict = policy.strict || header_true || (REFUSE_DEFAULT && !header_false);
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|path| format!("{} {}", req.method(), path.as_str()));
+    let limit = if strict {
+        usize::MAX
+    } else {
+        MAX_OBSERVED_FIELDS_PER_REQUEST
+    };
+    let unknown = unknown_query_fields(req.uri().query().unwrap_or(""), T::is_known, limit);
+    if unknown.is_empty() {
+        return next.run(req).await;
+    }
+    if let Some(route) = route {
+        policy.counters.record(route, &unknown);
+    }
+    let summary = field_summary(&unknown);
+    if strict {
+        return HttpError::unknown_request_fields(unknown, accepted_fields::<T>(), &summary, false);
+    }
+    let mut response = next.run(req).await;
+    if let Ok(value) = HeaderValue::from_str(&summary) {
+        response.headers_mut().insert(HEADER_UNKNOWN_FIELDS, value);
+    }
+    response
+}
+
+fn percent_decode_query_key(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                    if let Ok(val) = u8::from_str_radix(hex, 16) {
+                        out.push(val);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(super) fn unknown_query_fields(
+    query: &str,
+    is_known: fn(&str) -> bool,
+    limit: usize,
+) -> Vec<String> {
+    let mut unknown = Vec::new();
+    let mut seen = HashSet::new();
+    if query.is_empty() {
+        return unknown;
+    }
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let raw_key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        let key = percent_decode_query_key(raw_key);
+        if unknown.len() < limit && !is_known(&key) && seen.insert(key.clone()) {
+            unknown.push(key);
+        }
+    }
+    unknown
+}
+
 fn is_length_limit(err: &axum::Error) -> bool {
     let mut source: Option<&(dyn StdError + 'static)> = Some(err);
     while let Some(err) = source {

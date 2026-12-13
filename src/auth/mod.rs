@@ -235,9 +235,22 @@ impl AuthConfig {
     }
 }
 
+/// Match a namespace against an ACL grant pattern.
+///
+/// Canonical tenant wildcard grants (`t:<tenant_id>:*`) match a namespace if and only if
+/// [`extract_tenant_id`] attributes that namespace to `<tenant_id>`, ensuring every namespace
+/// granted to a tenant principal obeys the canonical `t:<tenant_id>:<workspace>` grammar.
 fn namespace_matches(pattern: &str, namespace: &str) -> bool {
     if pattern == "*" {
         return true;
+    }
+    if let Some(rest) = pattern
+        .strip_prefix(TENANT_NAMESPACE_PREFIX)
+        .and_then(|s| s.strip_suffix(":*"))
+    {
+        if validate_tenant_id(rest).is_ok() {
+            return extract_tenant_id(namespace) == Some(rest);
+        }
     }
     if let Some(prefix) = pattern.strip_suffix('*') {
         return namespace.starts_with(prefix);

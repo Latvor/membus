@@ -1941,5 +1941,44 @@ class MembusPythonColdTierEndToEndTest(unittest.TestCase):
         self.assertLess(stats["connections_opened"], stats["requests"])
 
 
+    def test_renew_lease_retries_pre_dispatch_busy_and_role_fenced_within_ttl(self):
+        import time as _time
+        from membus_v2_client import LeaseGrant, MembusError
+
+        grant = LeaseGrant(
+            namespace="leases",
+            resource="r1",
+            holder="h1",
+            generation=1,
+            token="fixture-lease-tok",
+            expires_at_ms=int(_time.time() * 1000) + 20_000,
+        )
+        calls = {"n": 0}
+        orig = self.client._request_json
+
+        def fake_req(method, path, payload=None, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise MembusError(503, "busy", "lease renewal request limit reached", detail={"retry_after_ms": 5, "gate": "lease_renewals"})
+            if calls["n"] == 2:
+                raise MembusError(503, "role_fenced", "draining")
+            return {
+                "namespace": "leases",
+                "resource": "r1",
+                "holder": "h1",
+                "generation": 1,
+                "token": "fixture-lease-tok",
+                "expires_at_ms": grant.expires_at_ms + 5000,
+            }
+
+        self.client._request_json = fake_req
+        try:
+            renewed = self.client.renew_lease(grant, 20_000)
+            self.assertEqual(calls["n"], 3)
+            self.assertGreater(renewed.expires_at_ms, grant.expires_at_ms)
+        finally:
+            self.client._request_json = orig
+
+
 if __name__ == "__main__":
     unittest.main()

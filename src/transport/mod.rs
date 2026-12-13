@@ -12,7 +12,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -72,6 +72,9 @@ pub struct ServerConfig {
     pub initial_slot_role: SlotRole,
     /// Optional explicit node/slot identifier used for parity digests and replication echo-loop guards.
     pub node_id: Option<String>,
+    /// Maximum time an SSE `/v2/signals/{ns}/stream` task waits for a stalled client to drain
+    /// before closing the stream and releasing its global stream permit.
+    pub sse_send_stall: Duration,
 }
 
 impl Default for ServerConfig {
@@ -94,6 +97,7 @@ impl Default for ServerConfig {
             public_health_probe: false,
             initial_slot_role: SlotRole::Active,
             node_id: None,
+            sse_send_stall: Duration::from_secs(30),
         }
     }
 }
@@ -133,6 +137,10 @@ pub struct ServerContext {
     pub(crate) cut_pins: Arc<CutPins>,
     /// Per-key turn-taking for server-side record patches.
     pub(crate) record_patch_locks: Arc<helpers::KeyStripes>,
+    /// Shared resident-wide lease renewal admission gate and worker pool (HTTP + binary).
+    pub(crate) renewals: Arc<http::leases::LeaseRenewals>,
+    /// Resident-wide monotonic snapshot ID allocator preventing cross-connection ID aliasing.
+    pub(crate) next_snapshot_id: Arc<AtomicU64>,
 }
 
 impl ServerContext {
@@ -171,6 +179,8 @@ impl ServerContext {
             unknown_request_fields: Arc::default(),
             cut_pins: Arc::new(CutPins::default()),
             record_patch_locks: Arc::default(),
+            renewals: Arc::new(http::leases::LeaseRenewals::new()),
+            next_snapshot_id: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -186,6 +196,10 @@ impl ServerContext {
 
     pub fn auth_store(&self) -> Arc<AuthStore> {
         Arc::clone(&self.auth)
+    }
+
+    pub fn catalog(&self) -> Arc<CollectionCatalog> {
+        Arc::clone(&self.catalog)
     }
 
     pub fn with_search(mut self, search: Arc<SearchEngine>) -> Self {
@@ -273,6 +287,7 @@ impl ServerContext {
             os_cache_sampler,
             os_cache_stats,
             tier_read_stats,
+            lease_renewal_refusals: self.renewals.refusals(),
             slot_role: role_state.role,
             role_epoch: role_state.role_epoch,
             unknown_request_fields_total,

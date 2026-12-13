@@ -11,6 +11,7 @@ use base64::Engine as _;
 use serde::Serialize;
 use tokio::sync::watch;
 
+use super::leases::LEASE_RENEWAL_LIMIT_REASON;
 use super::write_dispatch::{WRITE_LIMIT_REASON, WRITE_START_TIMEOUT_REASON};
 use crate::signals::{EachChangeSubscription, LiveCoalescedSubscription};
 use crate::storage::admission::{STORAGE_BYTE_LIMIT, STORAGE_OP_LIMIT};
@@ -153,6 +154,7 @@ struct ErrorBody {
 #[serde(rename_all = "snake_case")]
 enum BusyGate {
     HttpRequests,
+    LeaseRenewals,
     WriteDispatch,
     WriteStartTimeout,
     StorageOps,
@@ -165,6 +167,8 @@ impl BusyGate {
     fn from_reason(reason: &str) -> Self {
         for (prefix, gate) in [
             (HTTP_REQUEST_LIMIT, Self::HttpRequests),
+            (LEASE_RENEWAL_LIMIT_REASON, Self::LeaseRenewals),
+            ("HTTP lease renewal", Self::LeaseRenewals),
             (WRITE_LIMIT_REASON, Self::WriteDispatch),
             (WRITE_START_TIMEOUT_REASON, Self::WriteStartTimeout),
             (STORAGE_OP_LIMIT, Self::StorageOps),

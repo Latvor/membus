@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -18,6 +18,7 @@ use crate::types::{MembusError, SignalEvent};
 
 const CLIENT_OUTBOUND_QUEUE: usize = 8192;
 const SUBSCRIPTION_CHANNEL_CAPACITY: usize = 1024;
+const MAX_UNKNOWN_STREAM_CANCELS: usize = 4096;
 
 pub(super) struct StreamDispatchEntry {
     pub(super) tx: mpsc::Sender<Result<SignalEvent, MembusError>>,
@@ -29,6 +30,7 @@ pub(super) struct ClientState {
     pub(super) pending_rpcs: HashMap<u64, oneshot::Sender<Result<Response, MembusError>>>,
     pub(super) pending_pings: HashMap<u64, oneshot::Sender<Result<(), MembusError>>>,
     pub(super) active_streams: HashMap<u64, StreamDispatchEntry>,
+    pub(super) unknown_stream_cancels: HashSet<u64>,
 }
 
 impl ClientState {
@@ -38,6 +40,7 @@ impl ClientState {
             pending_rpcs: HashMap::new(),
             pending_pings: HashMap::new(),
             active_streams: HashMap::new(),
+            unknown_stream_cancels: HashSet::new(),
         }
     }
 
@@ -315,7 +318,11 @@ fn dispatch_inbound_frame(
         }
         FrameKind::StreamEnd => {
             let end_err = decode_stream_end(&frame.payload);
-            let removed = reader_state.lock().active_streams.remove(&frame.stream_id);
+            let removed = {
+                let mut guard = reader_state.lock();
+                guard.unknown_stream_cancels.remove(&frame.stream_id);
+                guard.active_streams.remove(&frame.stream_id)
+            };
             if let Some(entry) = removed {
                 let err_opt = match end_err {
                     Ok(Some(err)) => Some(err),
@@ -362,12 +369,19 @@ fn dispatch_stream_event(
                 }
             }
         } else {
-            false
+            // StreamEvent for an unknown stream_id: send one Cancel frame (deduplicated).
+            if guard.unknown_stream_cancels.len() >= MAX_UNKNOWN_STREAM_CANCELS {
+                guard.unknown_stream_cancels.clear();
+            }
+            guard.unknown_stream_cancels.insert(frame.stream_id)
         }
     };
     if lagged_stream {
         if let Some(tx) = reader_outbound.upgrade() {
-            let _ = tx.try_send(Frame::new(FrameKind::Cancel, frame.stream_id, Bytes::new()));
+            enqueue_cleanup_frame(
+                &tx,
+                Frame::new(FrameKind::Cancel, frame.stream_id, Bytes::new()),
+            );
         }
     }
 }

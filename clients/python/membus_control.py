@@ -6,7 +6,9 @@ import base64
 import http.client
 import importlib.util
 import pathlib
+import random
 import sys
+import time
 import urllib.parse
 from types import ModuleType
 from typing import Any, Iterator, Mapping, Sequence
@@ -343,19 +345,38 @@ class MembusControlPlaneMixin:
 
     def renew_lease(self, grant: LeaseGrant, ttl_ms: int) -> LeaseGrant:
         self._check_namespace(grant.namespace)
-        res = self._request_json(
-            "POST",
-            "/v2/leases/renew",
-            {**grant.to_payload(), "ttl_ms": ttl_ms},
-        )
-        return LeaseGrant(
-            namespace=res["namespace"],
-            resource=res["resource"],
-            holder=res["holder"],
-            generation=int(res["generation"]),
-            token=res["token"],
-            expires_at_ms=int(res["expires_at_ms"]),
-        )
+        payload = {**grant.to_payload(), "ttl_ms": ttl_ms}
+        now_ms = int(time.time() * 1000)
+        remaining_s = max(0.0, (grant.expires_at_ms - now_ms) / 1000.0)
+        timeout_s = float(getattr(self, "timeout", 10.0) or 10.0)
+        budget_s = min(remaining_s / 2.0, timeout_s)
+        deadline = time.monotonic() + budget_s
+        attempt = 0
+        while True:
+            try:
+                res = self._request_json("POST", "/v2/leases/renew", payload)
+                return LeaseGrant(
+                    namespace=res["namespace"],
+                    resource=res["resource"],
+                    holder=res["holder"],
+                    generation=int(res["generation"]),
+                    token=res["token"],
+                    expires_at_ms=int(res["expires_at_ms"]),
+                )
+            except MembusError as err:
+                if err.code not in ("busy", "role_fenced"):
+                    raise
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise
+                hint_s = 0.01
+                detail = getattr(err, "detail", None)
+                if isinstance(detail, dict) and isinstance(detail.get("retry_after_ms"), (int, float)):
+                    hint_s = max(0.005, float(detail["retry_after_ms"]) / 1000.0)
+                backoff = min(0.25, hint_s * (2 ** min(5, attempt)))
+                sleep_s = min(rem, random.uniform(backoff * 0.5, backoff * 1.5))
+                attempt += 1
+                time.sleep(sleep_s)
 
     def release_lease(self, grant: LeaseGrant) -> bool:
         self._check_namespace(grant.namespace)

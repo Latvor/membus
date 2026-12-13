@@ -10,7 +10,7 @@ mod graph_select;
 pub(crate) mod graph_write;
 mod index_search;
 mod kv;
-mod leases;
+pub(crate) mod leases;
 mod pressure;
 mod record_patch;
 pub(crate) mod replication;
@@ -90,7 +90,7 @@ pub async fn spawn_http_listener(
         ctx,
         shutdown_rx: shutdown_rx.clone(),
     };
-    let (app, renewal_workers) = build_router(state)?;
+    let app = build_router(state);
 
     let accept_task = tokio::spawn(async move {
         if let Err(err) = axum::serve(listener, app)
@@ -99,7 +99,6 @@ pub async fn spawn_http_listener(
         {
             eprintln!("membus HTTP listener error: {err}");
         }
-        renewal_workers.drain().await;
     });
 
     Ok(ServerHandle::new(
@@ -121,10 +120,10 @@ pub async fn spawn_http_tls_listener(
     let local_addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let active_connections = Arc::clone(&ctx.active_connections);
-    let (app, renewal_workers) = build_router(HttpState {
+    let app = build_router(HttpState {
         ctx,
         shutdown_rx: shutdown_rx.clone(),
-    })?;
+    });
 
     let (accepted_tx, accepted_rx) = mpsc::channel::<(TlsStream<TcpStream>, SocketAddr)>(256);
     let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TLS_HANDSHAKES));
@@ -189,7 +188,6 @@ pub async fn spawn_http_tls_listener(
         {
             eprintln!("membus HTTPS listener error: {err}");
         }
-        renewal_workers.drain().await;
     });
 
     Ok(ServerHandle::new(
@@ -200,7 +198,7 @@ pub async fn spawn_http_tls_listener(
     ))
 }
 
-fn build_router(state: HttpState) -> Result<(Router, leases::RenewalWorkers), MembusError> {
+fn build_router(state: HttpState) -> Router {
     let max_body = state.ctx.config.max_frame_body;
     let unknown_fields = Extension(RequestFieldPolicy {
         counters: Arc::clone(&state.ctx.unknown_request_fields),
@@ -210,14 +208,11 @@ fn build_router(state: HttpState) -> Result<(Router, leases::RenewalWorkers), Me
     // and live saturation metrics remain observable even while data-plane traffic is saturated.
     let health_router = routes::health_routes().with_state(state.clone());
 
-    let (renewals, renewal_workers) = leases::LeaseRenewals::new()?;
     let renewal_router = routes::renewal_routes()
-        .layer(Extension(renewals.clone()))
         .layer(unknown_fields.clone())
         .layer(middleware::from_fn(move |req, next| {
             pressure::measure(max_body, req, next)
         }))
-        .layer(middleware::from_fn_with_state(renewals, leases::admit_renewal))
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state.clone());
 
@@ -233,8 +228,5 @@ fn build_router(state: HttpState) -> Result<(Router, leases::RenewalWorkers), Me
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state);
 
-    Ok((
-        health_router.merge(renewal_router).merge(data_router),
-        renewal_workers,
-    ))
+    health_router.merge(renewal_router).merge(data_router)
 }

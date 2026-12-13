@@ -8,7 +8,7 @@ use crate::protocol::{
 use crate::signals::{EachChangeSubscription, LiveCoalescedSubscription};
 use crate::storage::parity::compute_namespace_parity_digest_with_timeout;
 use crate::transport::connection::state::{
-    build_response_frame, send_or_shutdown, ConnectionState,
+    build_response_frame, send_or_shutdown, ConnectionState, StreamEndReason,
 };
 use crate::transport::helpers::{resolve_checkpoint_path, run_blocking_query};
 use crate::transport::write_coord::coordinated_apply_replicated_delta;
@@ -121,6 +121,7 @@ pub(super) struct SubscriptionStreamCtx {
     pub(super) stream_id: u64,
     pub(super) captured_auth_epoch: u64,
     pub(super) shutdown_rx: watch::Receiver<bool>,
+    pub(super) cancel_rx: oneshot::Receiver<StreamEndReason>,
 }
 
 pub(super) struct EachChangeParams {
@@ -183,6 +184,7 @@ pub(super) async fn start_each_change_stream(
                 &mut stream_ctx.shutdown_rx,
             )
             .await;
+            stream_ctx.conn.release_stream(stream_ctx.stream_id);
         }
     }
 }
@@ -214,7 +216,17 @@ pub(super) async fn start_live_stream(
                 &mut stream_ctx.shutdown_rx,
             )
             .await;
+            stream_ctx.conn.release_stream(stream_ctx.stream_id);
         }
+    }
+}
+
+fn end_error_for_cancel(reason: Result<StreamEndReason, oneshot::error::RecvError>) -> Option<MembusError> {
+    match reason {
+        Ok(StreamEndReason::AuthChanged) => Some(MembusError::Unauthorized(
+            "connection authentication changed".to_owned(),
+        )),
+        Ok(StreamEndReason::ClientCancel) | Err(_) => None,
     }
 }
 
@@ -233,43 +245,37 @@ async fn launch_subscription_stream(
         Err(err) => {
             let reply = build_response_frame(stream_id, &Response::Error(err), max_frame_body);
             let _ = send_or_shutdown(&conn.outbound_tx, reply, &mut stream_ctx.shutdown_rx).await;
+            conn.release_stream(stream_id);
             return;
         }
     };
-    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    let mut cancel_rx = stream_ctx.cancel_rx;
     let register_result = {
-        let mut table = conn.active_streams.lock();
+        let table = conn.active_streams.lock();
         if table.closed {
+            drop(table);
+            conn.release_stream(stream_id);
             return;
         }
         if table.auth_epoch != captured_auth_epoch {
             Err(MembusError::Unauthorized(
                 "connection authentication changed while opening subscription".to_owned(),
             ))
-        } else if table.streams.contains_key(&stream_id) {
-            Err(MembusError::Protocol(format!(
-                "duplicate active subscription stream_id {stream_id}"
-            )))
-        } else if table.streams.len() >= conn.ctx.config.max_subscriptions_per_conn {
-            Err(MembusError::Busy {
-                retry_after_ms: 10,
-                reason: "per-connection subscription limit reached".to_owned(),
-            })
         } else {
-            table.streams.insert(stream_id, cancel_tx);
             Ok(())
         }
     };
     if let Err(err) = register_result {
         let reply = build_response_frame(stream_id, &Response::Error(err), max_frame_body);
         let _ = send_or_shutdown(&conn.outbound_tx, reply, &mut stream_ctx.shutdown_rx).await;
+        conn.release_stream(stream_id);
         return;
     }
 
     let ack = Response::Subscribed { epoch, start_seq };
     let ack_frame = build_response_frame(stream_id, &ack, max_frame_body);
     if !send_or_shutdown(&conn.outbound_tx, ack_frame, &mut stream_ctx.shutdown_rx).await {
-        conn.active_streams.lock().streams.remove(&stream_id);
+        conn.release_stream(stream_id);
         return;
     }
 
@@ -281,7 +287,7 @@ async fn launch_subscription_stream(
         let end_err = loop {
             tokio::select! {
                 biased;
-                _ = &mut cancel_rx => break None,
+                reason = &mut cancel_rx => break end_error_for_cancel(reason),
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         break None;
@@ -299,7 +305,7 @@ async fn launch_subscription_stream(
                         let frame = Frame::new(FrameKind::StreamEvent, stream_id, encoded);
                         tokio::select! {
                             biased;
-                            _ = &mut cancel_rx => break None,
+                            reason = &mut cancel_rx => break end_error_for_cancel(reason),
                             _ = shutdown_rx.changed() => {
                                 if *shutdown_rx.borrow() {
                                     break None;
@@ -317,12 +323,14 @@ async fn launch_subscription_stream(
                 }
             }
         };
-        active_streams.lock().streams.remove(&stream_id);
         let end_frame = Frame::new(
             FrameKind::StreamEnd,
             stream_id,
             encode_stream_end(end_err.as_ref()),
         );
-        let _ = outbound_tx.try_send(end_frame);
+        // Queue StreamEnd reliably (raced against connection shutdown) before releasing the
+        // stream_id reservation so no ABA reuse or silent terminal loss can occur.
+        let _ = send_or_shutdown(&outbound_tx, end_frame, &mut shutdown_rx).await;
+        active_streams.lock().streams.remove(&stream_id);
     });
 }

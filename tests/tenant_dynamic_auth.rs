@@ -114,3 +114,70 @@ async fn dynamic_auth_store_enforces_tenant_isolation_and_live_rotation_without_
 
     bound.shutdown().await;
 }
+
+#[test]
+fn golden_auth_config_json_contract_and_tenant_attribution_parity() {
+    use membus::{AclGrant, AuthMode, Principal};
+
+    let binding = tenant_token_binding(
+        "fixture-golden-aaaaaaaaaaaaaaa",
+        "tenant:acme",
+        "acme",
+        vec![Permission::Read, Permission::Write],
+    )
+    .expect("tenant binding");
+    let cfg = AuthConfig::try_enforced(vec![binding]).expect("valid config");
+    let serialized = serde_json::to_value(&cfg).expect("serialize");
+    assert_eq!(
+        serialized,
+        serde_json::json!({
+            "mode": "Enforced",
+            "tokens": [{
+                "token": "fixture-golden-aaaaaaaaaaaaaaa",
+                "principal": {
+                    "id": "tenant:acme",
+                    "grants": [{
+                        "namespace_pattern": "t:acme:*",
+                        "key_prefix": [],
+                        "permissions": ["Read", "Write"]
+                    }]
+                }
+            }]
+        })
+    );
+    let roundtrip: AuthConfig = serde_json::from_value(serialized).expect("roundtrip");
+    assert_eq!(roundtrip.mode, AuthMode::Enforced);
+    assert_eq!(roundtrip, cfg);
+
+    // Unknown permission variants (e.g. bridge-side "Lease") MUST fail deserialization.
+    let bad_perm = serde_json::json!({
+        "mode": "Enforced",
+        "tokens": [{
+            "token": "fixture-golden-bbbbbbbbbbbbbbb",
+            "principal": {
+                "id": "tenant:acme",
+                "grants": [{
+                    "namespace_pattern": "t:acme:*",
+                    "key_prefix": [],
+                    "permissions": ["Lease"]
+                }]
+            }
+        }]
+    });
+    assert!(serde_json::from_value::<AuthConfig>(bad_perm).is_err());
+
+    // Unified tenant attribution rule: a canonical `t:acme:*` grant authorizes `t:acme:work`
+    // (where extract_tenant_id == Some("acme")) and refuses malformed `t:acme:bad:ws`
+    // (where extract_tenant_id == None).
+    let store = AuthStore::try_new(cfg).expect("store");
+    let p = Principal {
+        id: "tenant:acme".to_owned(),
+        grants: vec![AclGrant {
+            namespace_pattern: "t:acme:*".to_owned(),
+            key_prefix: Vec::new(),
+            permissions: vec![Permission::Read],
+        }],
+    };
+    assert!(store.authorize(Some(&p), "t:acme:work", b"k", Permission::Read).is_ok());
+    assert!(store.authorize(Some(&p), "t:acme:bad:ws", b"k", Permission::Read).is_err());
+}

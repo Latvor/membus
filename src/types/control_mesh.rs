@@ -402,6 +402,9 @@ pub struct HealthStatus {
     /// Tiered CAS read routing counters when tiered blob storage is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier_read_stats: Option<crate::storage::TierReadStats>,
+    /// Cumulative lease-renewal admission refusals across HTTP and binary transports.
+    #[serde(default)]
+    pub lease_renewal_refusals: u64,
     #[serde(default)]
     pub slot_role: SlotRole,
     #[serde(default)]

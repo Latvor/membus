@@ -6,8 +6,9 @@ use axum::Router;
 use crate::types::SearchQuery;
 
 use super::admin::{
-    handle_admin_role_transition, handle_checkpoint, handle_cold_checkpoint, handle_health,
-    handle_namespace_digest, AdminRoleTransitionReq, CheckpointReq, ColdCheckpointReq, HttpNamespaceDigestReq,
+    handle_admin_auth, handle_admin_role_transition, handle_checkpoint, handle_cold_checkpoint,
+    handle_health, handle_namespace_digest, AdminAuthReq, AdminRoleTransitionReq, CheckpointReq,
+    ColdCheckpointReq, HttpNamespaceDigestReq,
 };
 use super::blobs::{
     handle_blob_get, handle_blob_head, handle_blob_list, handle_blob_place, handle_blob_put,
@@ -40,8 +41,8 @@ use super::replication::{
     handle_replication_apply, handle_replication_leases_apply, handle_replication_leases_snapshot,
     handle_updates_scan, HttpReplicatedLeasesReq, HttpReplicationApplyReq,
 };
-use super::request_fields::observe;
-use super::signals::handle_signals_sse;
+use super::request_fields::{observe, observe_query};
+use super::signals::{handle_signals_sse, SseQuery};
 use super::ws::handle_ws_upgrade;
 use super::HttpState;
 use super::{anchor, graph_batch, graph_chain, graph_select, record_patch};
@@ -69,6 +70,13 @@ macro_rules! read_observed {
 macro_rules! write_observed {
     ($handler:expr, $req:ty) => {
         $handler.layer(from_fn(observe::<$req, true, true>))
+    };
+}
+
+/// Observe unknown URL query parameters on GET/SSE routes and reject them when strict mode is active.
+macro_rules! observed_query {
+    ($handler:expr, $req:ty) => {
+        $handler.layer(from_fn(observe_query::<$req, false>))
     };
 }
 
@@ -218,6 +226,10 @@ pub(super) fn data_routes() -> Router<HttpState> {
             )),
         )
         .route(
+            "/v2/admin/auth",
+            post(observed!(handle_admin_auth, AdminAuthReq)),
+        )
+        .route(
             "/v2/replication/apply",
             post(observed!(handle_replication_apply, HttpReplicationApplyReq)),
         )
@@ -247,7 +259,10 @@ pub(super) fn data_routes() -> Router<HttpState> {
             "/v2/search/query",
             post(read_observed!(handle_search_query, SearchQuery)),
         )
-        .route("/v2/signals/{ns}/stream", get(handle_signals_sse))
+        .route(
+            "/v2/signals/{ns}/stream",
+            get(observed_query!(handle_signals_sse, SseQuery)),
+        )
         .route("/v2/ws", get(handle_ws_upgrade))
 }
 
@@ -276,6 +291,7 @@ mod tests {
         }
         vec![
             row!(AbortMigrationReq),
+            row!(AdminAuthReq),
             row!(AdminRoleTransitionReq),
             row!(AdvanceMigrationReq),
             row!(BeginMigrationReq),
@@ -304,6 +320,7 @@ mod tests {
             row!(RevokePrefixReq),
             row!(RollbackMigrationReq),
             row!(SearchQuery),
+            row!(SseQuery),
         ]
     }
 
