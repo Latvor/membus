@@ -157,3 +157,43 @@ fn recover_legacy_horizon_without_a_tombstone() {
     assert_gap(&storage, 1);
     assert_eq!(storage.scan_log_after(1, 4).unwrap().events.len(), 1);
 }
+
+#[test]
+fn same_cut_trim_retry_finishes_interrupted_range_deletion_and_accounts_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = open(dir.path());
+    put(&storage, b"first", b"first");
+    put(&storage, b"second", b"second");
+    put(&storage, b"tail", b"tail");
+    // Simulate a crash immediately after persisting META_KEY_LOG_HORIZON = 2 without
+    // installing the CF_LOG range tombstone for [0, 3).
+    storage
+        .meta_put(META_KEY_LOG_HORIZON, &2u64.to_be_bytes(), true)
+        .unwrap();
+    drop(storage);
+
+    let storage = open(dir.path());
+    assert_eq!(storage.log_horizon_seq(), 2);
+    assert_gap(&storage, 2);
+
+    // Same-cut trim retry completes the missing CF_LOG range deletion and accounts its
+    // tombstone bytes without altering the logical horizon or retained tail.
+    let repair = storage.trim_log_before_with_receipt(3, false).unwrap();
+    assert_eq!((repair.previous_horizon_seq, repair.horizon_seq), (2, 2));
+    assert_eq!(repair.batch_bytes, 16);
+    assert_gap(&storage, 2);
+    let tail = storage.scan_log_after(2, 4).unwrap();
+    assert_eq!(tail.events.len(), 1);
+    assert_eq!(tail.events[0].seq, 3);
+    assert_eq!(tail.scanned_through_seq, 3);
+
+    // A subsequent same-cut retry observes no live pre-cut rows and is a zero-byte no-op.
+    let noop = storage.trim_log_before_with_receipt(3, false).unwrap();
+    assert_eq!((noop.previous_horizon_seq, noop.horizon_seq, noop.batch_bytes), (2, 2, 0));
+
+    // Reclamation confirms the tombstone is already installed (no legacy repair needed).
+    let reclaimed = storage.reclaim_trimmed_log_before(3).unwrap();
+    assert!(!reclaimed.repaired_legacy_trim);
+    assert_gap(&storage, 2);
+    assert_eq!(storage.scan_log_after(2, 4).unwrap().events[0].seq, 3);
+}

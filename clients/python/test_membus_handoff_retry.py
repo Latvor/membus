@@ -664,16 +664,17 @@ class FakeResidentState:
             for ns, key, expected in guards:
                 if not self._expect_ok(ns, key, expected):
                     return 409, {"error": "conflict", "message": "version mismatch"}
+            self.seq += 1
+            commit_seq = self.seq
             versions = []
             for ns, key, value in ops:
-                self.seq += 1
                 self.effects += 1
                 if value is None:
                     self.records.pop((ns, key), None)
                 else:
-                    self.records[(ns, key)] = (value, self.seq)
-                versions.append(self.seq)
-            receipt = {"seq": self.seq, "epoch": 1, "versions": versions}
+                    self.records[(ns, key)] = (value, commit_seq)
+                versions.append(commit_seq)
+            receipt = {"seq": commit_seq, "epoch": 1, "versions": versions}
             if idem is not None:
                 self.receipts[idem] = (fingerprint, receipt)
             return 200, dict(receipt, idempotent_replay=False)
@@ -1003,9 +1004,12 @@ class ChaosProxyTests(unittest.TestCase):
             ack="Flush",
         )
         self.assertTrue(result.idempotent_replay)
-        self.assertEqual(result.versions, (2, 3))
+        self.assertEqual(result.seq, 2)
+        self.assertEqual(result.versions, (2, 2))
         self.assertEqual(self.state.effects, 3)  # 1 setup put + 2 mutations exactly once
         self.assertEqual(len(self.seen), 5)
+        self.assertEqual(self.client.get(self.NS, "x").meta.version, 2)
+        self.assertEqual(self.client.get(self.NS, "y").meta.version, 2)
 
     def test_delete_drop_is_applied_once(self) -> None:
         self.client.put(self.NS, "d", b"x")

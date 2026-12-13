@@ -152,6 +152,8 @@ impl<S: StorageEngine + ?Sized> AnchorStore<S> {
     ///
     /// Revisions are immutable: committing an identical revision again returns the stored
     /// manifest, and committing different content under an existing revision is a conflict.
+    /// When `ack == Ack::Flush`, an idempotent reuse or equal-winner retry enforces a WAL
+    /// sync barrier before returning so the winning manifest is durable.
     pub fn commit_revision(
         &self,
         spec: RevisionSpec,
@@ -197,6 +199,9 @@ impl<S: StorageEngine + ?Sized> AnchorStore<S> {
                         MembusError::TxConflict("manifest vanished during commit".into())
                     })?;
                 if existing.digest == manifest.digest {
+                    if ack == Ack::Flush {
+                        self.storage.flush_wal(true)?;
+                    }
                     Ok(existing)
                 } else {
                     Err(MembusError::Conflict {
@@ -289,13 +294,18 @@ impl<S: StorageEngine + ?Sized> AnchorStore<S> {
     }
 
     /// Verify and store a selector and its chunk and artifact index entries atomically.
-    /// Storing the same selector again is a no-op. Returns the selector id.
+    /// Storing the same selector again is a no-op, except that `Ack::Flush` enforces a WAL
+    /// sync barrier so the previously stored selector and its index rows are durable.
+    /// Returns the selector id.
     pub fn put_selector(&self, selector: &Selector, ack: Ack) -> Result<Digest, MembusError> {
         let manifest = self.require_manifest(&selector.artifact, &selector.revision)?;
         verify_selector(selector, &manifest, &self.chunks())?;
         let id = selector.id();
         let key = self.selector_key(&id);
         if self.storage.get(&self.namespace, &key)?.is_some() {
+            if ack == Ack::Flush {
+                self.storage.flush_wal(true)?;
+            }
             return Ok(id);
         }
         let value = serde_json::to_vec(selector)
@@ -332,6 +342,9 @@ impl<S: StorageEngine + ?Sized> AnchorStore<S> {
             Err(MembusError::Conflict { .. } | MembusError::TxConflict(_))
                 if self.selector(&id)?.as_ref() == Some(selector) =>
             {
+                if ack == Ack::Flush {
+                    self.storage.flush_wal(true)?;
+                }
                 Ok(id)
             }
             Err(e) => Err(e),

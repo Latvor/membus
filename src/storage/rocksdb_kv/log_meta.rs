@@ -453,8 +453,9 @@ impl RocksDbStorage {
             sync_wo.set_sync(true);
             // OptimisticTransactionDB::write_opt rejects DeleteRange inside a WriteBatch.
             // Persist the durable horizon first under `trim_lock.write()` so any crash before
-            // the range delete fails closed and is repaired on reclamation, then install the
-            // CF_LOG range tombstone before releasing the lock to readers.
+            // the range delete fails closed and can be completed by a same-cut retry or
+            // explicit reclamation, then install the CF_LOG range tombstone before releasing
+            // the lock to readers.
             self.db
                 .put_cf_opt(&meta_cf, META_KEY_LOG_HORIZON, horizon_bytes, &sync_wo)
                 .map_err(map_rocksdb_err)?;
@@ -465,6 +466,30 @@ impl RocksDbStorage {
             let written_bytes =
                 META_KEY_LOG_HORIZON.len() + horizon_bytes.len() + begin.len() + end.len();
             (new_horizon, written_bytes)
+        } else if keep_from_seq > 1 {
+            // Same-cut (or lower-cut) retry after a crash between persisting META_KEY_LOG_HORIZON
+            // and deleting CF_LOG: finish installing the range tombstone if live pre-cut rows
+            // still exist, while keeping an already-tombstoned retry a zero-byte no-op.
+            let log_cf = self.cf(CF_LOG)?;
+            let begin = encode_log_seq(0);
+            let end = encode_log_seq(keep_from_seq);
+            let has_live_pre_cut = self
+                .db
+                .iterator_cf(&log_cf, IteratorMode::Start)
+                .next()
+                .transpose()
+                .map_err(map_rocksdb_err)?
+                .is_some_and(|(key, _)| key.as_ref() < end.as_slice());
+            if has_live_pre_cut {
+                let mut sync_wo = WriteOptions::default();
+                sync_wo.set_sync(true);
+                self.db
+                    .delete_range_cf_opt(&log_cf, begin, end, &sync_wo)
+                    .map_err(map_rocksdb_err)?;
+                (current_horizon, begin.len() + end.len())
+            } else {
+                (current_horizon, 0)
+            }
         } else {
             (current_horizon, 0)
         };

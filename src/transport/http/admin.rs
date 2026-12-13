@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -8,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::storage::compute_namespace_parity_digest_with_timeout;
 use crate::transport::helpers::{resolve_checkpoint_path, run_blocking_query};
+use crate::transport::role_policy::DEFAULT_ROLE_DRAIN_TIMEOUT;
 use crate::transport::http::state::{
     authenticate_http, decode_bytes_field, parse_role_epoch_header, HttpError, HttpState,
 };
@@ -154,6 +156,8 @@ pub(super) struct AdminRoleTransitionReq {
     expected_role: SlotRole,
     expected_role_epoch: u64,
     new_role: SlotRole,
+    #[serde(default)]
+    drain_timeout_ms: Option<u64>,
 }
 
 impl RequestFields for AdminRoleTransitionReq {}
@@ -163,11 +167,21 @@ pub(super) async fn handle_admin_role_transition(
     headers: HeaderMap,
     Json(req): Json<AdminRoleTransitionReq>,
 ) -> Result<Json<SlotRoleState>, HttpError> {
+    let drain_timeout = req
+        .drain_timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_ROLE_DRAIN_TIMEOUT);
+    let deadline = Instant::now() + drain_timeout;
     let principal = authenticate_http(&state, &headers)?;
     state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
     let ctx = state.ctx.clone();
     let next = tokio::task::spawn_blocking(move || {
-        ctx.transition_slot_role(req.expected_role, req.expected_role_epoch, req.new_role)
+        ctx.transition_slot_role_until(
+            req.expected_role,
+            req.expected_role_epoch,
+            req.new_role,
+            deadline,
+        )
     })
     .await
     .map_err(|e| MembusError::Storage(format!("transition_slot_role failed: {e}")))??;

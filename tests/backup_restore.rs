@@ -631,3 +631,181 @@ fn assert_restore_corruption(backup: &Path, deltas: &[PathBuf], target: &Path, m
         "{err:?}"
     );
 }
+
+fn seal_delta_bundle(bundle: &mut membus::DeltaBundle) {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(bundle.format_version.to_be_bytes());
+    hasher.update(bundle.db_epoch.to_be_bytes());
+    hasher.update(bundle.from_seq.to_be_bytes());
+    hasher.update(bundle.through_seq.to_be_bytes());
+    let entries_json = serde_json::to_vec(&bundle.entries).unwrap();
+    hasher.update(&entries_json);
+    let digest: [u8; 32] = hasher.finalize().into();
+    bundle.bundle_sha256_hex = digest.iter().map(|b| format!("{b:02x}")).collect();
+}
+
+#[test]
+fn delta_bundle_interval_contract_rejects_inconsistent_extents_and_accepts_valid_controls() {
+    let fixture = TempDir::new().unwrap();
+    let storage = RocksDbStorage::open(
+        &fixture.path().join("src"),
+        StorageConfig {
+            bg_sync_interval: None,
+            ..Default::default()
+        },
+        Arc::new(NoopPublisher),
+    )
+    .unwrap();
+
+    storage
+        .put("app", b"k0", b"base", Ack::Flush, ExpectedVersion::Any)
+        .unwrap();
+    let backup = fixture.path().join("backup");
+    let manifest = create_full_backup(&storage, &backup).unwrap();
+
+    // Positive control 1: empty interval (from_seq == through_seq, zero entries).
+    let empty_path = fixture.path().join("empty.json");
+    let empty = export_incremental_delta(&storage, manifest.checkpoint_seq, &empty_path).unwrap();
+    assert_eq!(empty.from_seq, empty.through_seq);
+    assert!(empty.entries.is_empty());
+    let empty_target = fixture.path().join("restore-empty");
+    let report = restore_clean_room(&backup, &[empty_path], &empty_target).unwrap();
+    assert_eq!(report.deltas_replayed, 0);
+
+    // Add two post-checkpoint writes and export overlapping bundle.
+    let s1 = storage
+        .put("app", b"k1", b"one", Ack::Flush, ExpectedVersion::Any)
+        .unwrap()
+        .seq;
+    let s2 = storage
+        .put("app", b"k2", b"two", Ack::Flush, ExpectedVersion::Any)
+        .unwrap()
+        .seq;
+    let valid_path = fixture.path().join("valid.json");
+    let valid = export_incremental_delta(&storage, 0, &valid_path).unwrap();
+    assert!(valid.entries.len() >= 3);
+
+    // Positive control 2: checkpoint overlap + sparse coverage within (from_seq, through_seq].
+    let mut sparse = valid.clone();
+    sparse.through_seq = s2 + 5;
+    sparse.entries.retain(|e| e.seq == manifest.checkpoint_seq || e.seq == s2);
+    seal_delta_bundle(&mut sparse);
+    let sparse_path = fixture.path().join("sparse.json");
+    fs::write(&sparse_path, serde_json::to_vec_pretty(&sparse).unwrap()).unwrap();
+    let sparse_target = fixture.path().join("restore-sparse");
+    let sparse_report = restore_clean_room(&backup, &[sparse_path], &sparse_target).unwrap();
+    assert_eq!(sparse_report.deltas_replayed, 1);
+
+    // Negative control 1: digest-valid inverted interval (from_seq > through_seq).
+    let mut inverted = empty.clone();
+    inverted.from_seq = manifest.checkpoint_seq;
+    inverted.through_seq = manifest.checkpoint_seq - 1;
+    seal_delta_bundle(&mut inverted);
+    let inverted_path = fixture.path().join("inverted.json");
+    fs::write(&inverted_path, serde_json::to_vec_pretty(&inverted).unwrap()).unwrap();
+    assert_restore_corruption(
+        &backup,
+        &[inverted_path],
+        &fixture.path().join("restore-inverted"),
+        "inverted interval",
+    );
+
+    // Negative control 2: digest-valid bundle with entry.seq <= from_seq.
+    let mut below_from = valid.clone();
+    below_from.from_seq = s1;
+    below_from.through_seq = s2;
+    seal_delta_bundle(&mut below_from);
+    let below_path = fixture.path().join("below.json");
+    fs::write(&below_path, serde_json::to_vec_pretty(&below_from).unwrap()).unwrap();
+    assert_restore_corruption(
+        &backup,
+        &[below_path],
+        &fixture.path().join("restore-below"),
+        "outside declared interval",
+    );
+
+    // Negative control 3: digest-valid bundle with entry.seq > through_seq.
+    let mut above_through = valid;
+    above_through.from_seq = manifest.checkpoint_seq;
+    above_through.through_seq = s1;
+    above_through.entries.retain(|e| e.seq >= s1);
+    seal_delta_bundle(&mut above_through);
+    let above_path = fixture.path().join("above.json");
+    fs::write(&above_path, serde_json::to_vec_pretty(&above_through).unwrap()).unwrap();
+    assert_restore_corruption(
+        &backup,
+        &[above_path],
+        &fixture.path().join("restore-above"),
+        "outside declared interval",
+    );
+}
+
+#[test]
+fn commit_tx_shared_commit_version_persists_through_backup_restore() {
+    use membus::{MutationOp, WriteMutation};
+
+    let fixture = TempDir::new().unwrap();
+    let storage = RocksDbStorage::open(
+        &fixture.path().join("src"),
+        StorageConfig {
+            bg_sync_interval: None,
+            ..Default::default()
+        },
+        Arc::new(NoopPublisher),
+    )
+    .unwrap();
+
+    storage
+        .put("app", b"base", b"0", Ack::Flush, ExpectedVersion::Any)
+        .unwrap();
+    let backup = fixture.path().join("backup");
+    let manifest = create_full_backup(&storage, &backup).unwrap();
+
+    // I1: Multi-mutation transaction returns versions == [seq, seq] and both keys read back at seq.
+    let tx = storage
+        .commit_tx(
+            &[],
+            &[
+                WriteMutation {
+                    namespace: "app".to_owned(),
+                    key: b"k-a".to_vec(),
+                    op: MutationOp::Put {
+                        value: b"va".to_vec(),
+                    },
+                },
+                WriteMutation {
+                    namespace: "app".to_owned(),
+                    key: b"k-b".to_vec(),
+                    op: MutationOp::Put {
+                        value: b"vb".to_vec(),
+                    },
+                },
+            ],
+            Ack::Flush,
+        )
+        .unwrap();
+    assert_eq!(tx.versions, vec![tx.seq, tx.seq]);
+    assert_eq!(storage.get("app", b"k-a").unwrap().unwrap().meta.version, tx.seq);
+    assert_eq!(storage.get("app", b"k-b").unwrap().unwrap().meta.version, tx.seq);
+
+    // I2: Backup restore preserves shared version grouping across replayed transactions.
+    let delta_path = fixture.path().join("tx-delta.json");
+    export_incremental_delta(&storage, manifest.checkpoint_seq, &delta_path).unwrap();
+    let target = fixture.path().join("restored");
+    restore_clean_room(&backup, &[delta_path], &target).unwrap();
+
+    let restored = RocksDbStorage::open(
+        &target,
+        StorageConfig {
+            bg_sync_interval: None,
+            ..Default::default()
+        },
+        Arc::new(NoopPublisher),
+    )
+    .unwrap();
+    let va = restored.get("app", b"k-a").unwrap().unwrap().meta.version;
+    let vb = restored.get("app", b"k-b").unwrap().unwrap().meta.version;
+    assert_eq!(va, vb, "restored transaction mutations must keep one shared KV version");
+}

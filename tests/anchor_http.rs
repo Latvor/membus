@@ -357,3 +357,159 @@ async fn link_and_resolve_code_span_over_http() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn anchor_revision_stored_chunk_requires_namespace_blob_read() {
+    use membus::{AclGrant, AuthConfig, Permission, Principal, TokenBinding};
+
+    let dir = TempDir::new().unwrap();
+    let signal_cfg = SignalConfig::default();
+    let ring = Arc::new(SignalRing::new(signal_cfg));
+    let storage = Arc::new(
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+        )
+        .expect("open storage"),
+    );
+    let broker = Arc::new(SignalBroker::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        ring,
+        signal_cfg,
+    ));
+    let auth = AuthConfig::enforced(vec![
+        TokenBinding {
+            token: "tok-anchor-only".to_owned(),
+            principal: Principal {
+                id: "anchor-only".to_owned(),
+                grants: vec![AclGrant {
+                    namespace_pattern: NS.to_owned(),
+                    key_prefix: b"anchor/".to_vec(),
+                    permissions: vec![Permission::Read, Permission::Write],
+                }],
+            },
+        },
+        TokenBinding {
+            token: "tok-anchor-blob-read".to_owned(),
+            principal: Principal {
+                id: "anchor-blob-read".to_owned(),
+                grants: vec![
+                    AclGrant {
+                        namespace_pattern: NS.to_owned(),
+                        key_prefix: b"anchor/".to_vec(),
+                        permissions: vec![Permission::Read, Permission::Write],
+                    },
+                    AclGrant {
+                        namespace_pattern: NS.to_owned(),
+                        key_prefix: Vec::new(),
+                        permissions: vec![Permission::Read],
+                    },
+                ],
+            },
+        },
+        TokenBinding {
+            token: "tok-anchor-blob-write".to_owned(),
+            principal: Principal {
+                id: "anchor-blob-write".to_owned(),
+                grants: vec![
+                    AclGrant {
+                        namespace_pattern: NS.to_owned(),
+                        key_prefix: b"anchor/".to_vec(),
+                        permissions: vec![Permission::Read, Permission::Write],
+                    },
+                    AclGrant {
+                        namespace_pattern: NS.to_owned(),
+                        key_prefix: Vec::new(),
+                        permissions: vec![Permission::Write],
+                    },
+                ],
+            },
+        },
+    ]);
+
+    // Pre-upload one CAS chunk directly in storage.
+    let digest = storage
+        .put_cas_blob(NS, LIB_V1.as_bytes(), membus::Ack::Flush)
+        .expect("upload cas");
+    let digest_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+
+    let handle = MembusServer::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        broker,
+        ServerConfig::default(),
+    )
+    .with_auth(auth)
+    .bind_http("127.0.0.1:0".parse().expect("addr"))
+    .await
+    .expect("bind http");
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected http endpoint");
+    };
+
+    let authed_post = |token: &'static str, path: &'static str, body: Value| async move {
+        let stream = TcpStream::connect(addr).await.expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("host", addr.to_string())
+            .header(CONTENT_TYPE, "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Full::new(Bytes::from(body.to_string())).boxed())
+            .expect("request");
+        let resp = sender.send_request(req).await.expect("send");
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+    };
+
+    let end = LIB_V1.find("}\n").unwrap() + 1;
+    let stored_rev = |name: &str| {
+        json!({
+            "namespace": NS,
+            "revision": {
+                "artifact": "stored-auth",
+                "revision": name,
+                "modality": "code",
+                "chunks": [{"label": "src/lib.rs", "data": {"type": "stored", "digest": digest_hex}}],
+                "units": [{
+                    "key": "src/lib.rs::alpha",
+                    "kind": "fn",
+                    "chunk": 0,
+                    "locus": {"type": "text", "start_byte": LIB_V1.find("fn alpha").unwrap(), "end_byte": end}
+                }]
+            }
+        })
+    };
+
+    // Anchor-only principal is refused (401 Unauthorized) on Stored chunks and writes no manifest.
+    let (st, _) = authed_post("tok-anchor-only", "/v2/anchor/revision", stored_rev("r1")).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert!(storage
+        .get(NS, b"anchor/m/stored-auth/r1")
+        .unwrap()
+        .is_none());
+
+    // Anchor + blob-write (without blob-read) is also refused on Stored chunks.
+    let (st, _) = authed_post("tok-anchor-blob-write", "/v2/anchor/revision", stored_rev("r1")).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Anchor + blob-read succeeds (200) on Stored chunks.
+    let (st, body) = authed_post("tok-anchor-blob-read", "/v2/anchor/revision", stored_rev("r1")).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    // Inline chunks still require blob-write (anchor-only refused, anchor+blob-write succeeds).
+    let inline_req = json!({"namespace": NS, "revision": revision("r-inline", LIB_V1)});
+    let (st, _) = authed_post("tok-anchor-only", "/v2/anchor/revision", inline_req.clone()).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, body) = authed_post("tok-anchor-blob-write", "/v2/anchor/revision", inline_req).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    handle.shutdown().await;
+}

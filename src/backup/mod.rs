@@ -438,6 +438,35 @@ pub fn verify_delta_bundle(path: &Path) -> Result<DeltaBundle, MembusError> {
             bundle.bundle_sha256_hex
         )));
     }
+    if bundle.from_seq > bundle.through_seq {
+        return Err(MembusError::Corruption(format!(
+            "delta bundle '{}' has inverted interval: from_seq {} > through_seq {}",
+            path.display(),
+            bundle.from_seq,
+            bundle.through_seq
+        )));
+    }
+    let mut prev_seq = 0u64;
+    for entry in &bundle.entries {
+        if entry.seq <= bundle.from_seq || entry.seq > bundle.through_seq {
+            return Err(MembusError::Corruption(format!(
+                "delta bundle '{}' entry seq {} lies outside declared interval ({}, {}]",
+                path.display(),
+                entry.seq,
+                bundle.from_seq,
+                bundle.through_seq
+            )));
+        }
+        if entry.seq <= prev_seq {
+            return Err(MembusError::Corruption(format!(
+                "delta bundle '{}' entries are not strictly increasing: seq {} <= {}",
+                path.display(),
+                entry.seq,
+                prev_seq
+            )));
+        }
+        prev_seq = entry.seq;
+    }
     Ok(bundle)
 }
 

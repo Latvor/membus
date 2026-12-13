@@ -288,9 +288,12 @@ impl RocksDbStorage {
                 seq,
             )?;
 
+            // Observe the winning stamp before the commit makes it visible: a local write whose
+            // snapshot sees this value, or that retries after conflicting with it, must tick
+            // above it. Rejected and ceiling stamps returned earlier and are never observed.
+            self.hlc.observe(delta.stamp.timestamp_ms);
             match tx.commit().map_err(map_tx_err) {
                 Ok(()) => {
-                    self.hlc.observe(delta.stamp.timestamp_ms);
                     ticket.commit(events);
                     return Ok(ReplicatedApplyResult {
                         applied: true,
@@ -394,9 +397,10 @@ impl RocksDbStorage {
             tx.put_cf(&log_cf, encode_log_seq(seq), &encoded_log)
                 .map_err(map_tx_err)?;
 
+            // As for KV deltas, observe before the commit makes the stamp visible.
+            self.hlc.observe(origin_stamp.timestamp_ms);
             match tx.commit().map_err(map_tx_err) {
                 Ok(()) => {
-                    self.hlc.observe(origin_stamp.timestamp_ms);
                     ticket.commit(Vec::new());
                     return Ok(ReplicatedApplyResult {
                         applied: true,

@@ -9,7 +9,8 @@
 //! - `POST /v2/anchor/selectors` lists stored selector ids by chunk digest or by artifact.
 //!
 //! Manifests and selectors live under the `anchor/` key prefix of the namespace, so access is
-//! authorized against that prefix; committing inline chunks also needs blob write access.
+//! authorized against that prefix; committing inline chunks also needs namespace blob write
+//! access, and committing stored chunks also needs namespace blob read access.
 
 use std::sync::Arc;
 
@@ -76,17 +77,30 @@ pub(super) async fn handle_revision(
     Json(req): Json<RevisionReq>,
 ) -> Result<Json<ArtifactManifest>, HttpError> {
     authorize(&state, &headers, &req.namespace, Permission::Write)?;
-    if req
+    let has_inline = req
         .revision
         .chunks
         .iter()
-        .any(|c| matches!(c.data, ChunkData::Inline { .. }))
-    {
+        .any(|c| matches!(c.data, ChunkData::Inline { .. }));
+    let has_stored = req
+        .revision
+        .chunks
+        .iter()
+        .any(|c| matches!(c.data, ChunkData::Stored { .. }));
+    if has_inline || has_stored {
         let principal = authenticate_http(&state, &headers)?;
-        state
-            .ctx
-            .auth
-            .authorize(principal.as_ref(), &req.namespace, b"", Permission::Write)?;
+        if has_inline {
+            state
+                .ctx
+                .auth
+                .authorize(principal.as_ref(), &req.namespace, b"", Permission::Write)?;
+        }
+        if has_stored {
+            state
+                .ctx
+                .auth
+                .authorize(principal.as_ref(), &req.namespace, b"", Permission::Read)?;
+        }
     }
     let role_epoch = parse_role_epoch_header(&headers)?;
     state.ctx.check_client_write_allowed(role_epoch)?;

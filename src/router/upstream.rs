@@ -641,7 +641,10 @@ impl UpstreamClient {
             expected_role: SlotRole,
             expected_role_epoch: u64,
             new_role: SlotRole,
+            drain_timeout_ms: u64,
         }
+        let drain_timeout_ms =
+            u64::try_from((timeout / 2).as_millis()).unwrap_or(u64::MAX).max(1);
         let resp = self
             .send_json(
                 Method::POST,
@@ -651,6 +654,7 @@ impl UpstreamClient {
                     expected_role,
                     expected_role_epoch,
                     new_role,
+                    drain_timeout_ms,
                 }),
                 timeout,
             )

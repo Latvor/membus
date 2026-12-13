@@ -6,10 +6,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rocksdb::{IteratorMode, ReadOptions, WriteBatchWithTransaction, WriteOptions};
+use sha2::{Digest, Sha256};
 
 use crate::cli::diag::verify_data_dir;
-use crate::storage::codec::{decode_kv_key, decode_record_parts, encode_cas_blob_key};
+use crate::storage::codec::{
+    decode_kv_key, decode_record_parts, encode_cas_blob_key, RECORD_FLAG_COLD_REF,
+};
 use crate::storage::{CF_BLOB, CF_KV};
+use crate::tiering::ColdStore;
+use crate::types::ColdRef;
 use crate::{
     restore_clean_room, LogWatermark, MembusError, NoopPublisher, RestoreReport, RocksDbStorage,
     StorageConfig, StorageEngine,
@@ -65,6 +70,7 @@ pub struct ReclamationRestore {
     namespace: String,
     grace: Duration,
     required_watermarks: BTreeSet<String>,
+    cold_store: Option<Arc<dyn ColdStore>>,
     mark: Option<Mark>,
     remark: Option<ReMark>,
 }
@@ -107,9 +113,17 @@ impl ReclamationRestore {
             namespace: namespace.to_owned(),
             grace,
             required_watermarks,
+            cold_store: None,
             mark: None,
             remark: None,
         })
+    }
+
+    /// Attach the cold object store used to hydrate and verify `RECORD_FLAG_COLD_REF` rows
+    /// during mark and re-mark root enumeration.
+    pub fn with_cold_store(mut self, cold_store: Arc<dyn ColdStore>) -> Self {
+        self.cold_store = Some(cold_store);
+        self
     }
 
     pub fn restore_report(&self) -> &RestoreReport {
@@ -264,8 +278,28 @@ impl ReclamationRestore {
         {
             let (key, data) = item.map_err(rocks)?;
             let (namespace, key) = decode_kv_key(&key)?;
-            let (_, data) = decode_record_parts(&data)?;
-            for reference in resolve(namespace, key, data)? {
+            let (meta, data) = decode_record_parts(&data)?;
+            let refs = if (meta.flags & RECORD_FLAG_COLD_REF) != 0 {
+                let cref: ColdRef = serde_json::from_slice(data).map_err(|err| {
+                    MembusError::Corruption(format!("corrupt cold ref during reclamation: {err}"))
+                })?;
+                let store = self.cold_store.as_ref().ok_or_else(|| {
+                    invalid("cold-tiered row requires a cold store for reclamation")
+                })?;
+                let bytes = store.get_object(&cref.cold_sha256)?.ok_or_else(|| {
+                    MembusError::Corruption("cold object missing during reclamation".to_owned())
+                })?;
+                let actual: [u8; 32] = Sha256::digest(&bytes).into();
+                if actual != cref.cold_sha256 {
+                    return Err(MembusError::Corruption(
+                        "cold object digest mismatch during reclamation".to_owned(),
+                    ));
+                }
+                resolve(namespace, key, &bytes)?
+            } else {
+                resolve(namespace, key, data)?
+            };
+            for reference in refs {
                 present.remove(&reference);
             }
         }

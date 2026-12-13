@@ -403,7 +403,12 @@ transport and service failures. Both extend `MembusError`. Use the acquired
 generation. Other `guards` can protect keys the transaction only reads.
 
 Use `ack="Flush"` for a durable commit. `CommitResult` includes the storage
-sequence, epoch and mutation versions. Check its search status separately.
+sequence, epoch and mutation versions. Every mutation in a committed transaction
+shares `CommitResult.seq` as its KV version (`CommitResult.versions` has one
+entry per mutation, each equal to `seq`, and subsequent `get` reads report
+`meta.version == seq`). Backup restore preserves this grouping: replayed
+transactions may be renumbered to a new sequence, but all mutations of a
+transaction still share one commit version. Check its search status separately.
 `SearchDocument` opts a KV write into the search projection with an explicit
 visibility. `visibility="Sealed"` removes the search projection. Use
 `tombstone_search=True` to remove it alongside a KV delete. Transaction
@@ -748,8 +753,10 @@ Membus hashes textual units itself. Non-textual units carry a fingerprint from
 the toolkit, and may carry ordered fine parts (`frames_per_part` and `tile_px`
 in the manifest settings fix their meaning). A manifest is verified on every
 read: its units are in canonical order and its digest covers every field.
-Revisions are immutable. Recommitting identical content is a no-op; different
-content under an existing revision id is a `409 conflict`.
+Revisions are immutable. Recommitting identical content returns the stored
+manifest (and enforces a WAL sync barrier when `ack="Flush"` so the winning
+manifest is durable); different content under an existing revision id is a
+`409 conflict`.
 
 A selector records the artifact, revision and manifest digest, the chunk
 digests and unit fingerprints it was made from, typed coordinates (byte and
@@ -794,7 +801,8 @@ or wrong region.
 
 All requests are `POST` with JSON bodies that reject unknown fields. Access is
 authorized against the `anchor/` key prefix of the namespace. Committing
-inline chunks also needs namespace blob write access.
+inline chunks also needs namespace blob write access. Committing stored chunks
+also needs namespace blob read access.
 
 | Route | Body | Returns |
 | --- | --- | --- |
