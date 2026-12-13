@@ -103,6 +103,10 @@ impl ConnectionState {
         (table.authenticated.clone(), table.auth_epoch)
     }
 
+    pub(super) fn is_authenticated(&self) -> bool {
+        self.active_streams.lock().authenticated.is_some()
+    }
+
     pub(super) fn close_and_cancel_all_streams(&self) {
         let mut table = self.active_streams.lock();
         table.closed = true;

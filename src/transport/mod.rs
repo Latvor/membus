@@ -31,6 +31,7 @@ use crate::storage::StorageEngine;
 use crate::types::{AuthMode, HealthStatus, MembusError, SlotRole};
 
 pub use listener::{validate_listener_bind_security, Endpoint, ServerHandle};
+pub use named_pipe::validate_local_pipe_name;
 use role_policy::RolePolicy;
 pub use role_policy::META_KEY_SLOT_ROLE;
 pub(crate) use tls::connect_tcp_tls as connect_tls_endpoint;
@@ -59,6 +60,9 @@ pub struct ServerConfig {
     pub max_active_streams: usize,
     /// Optional timeout applied to blocking scan, index, graph, and search queries.
     pub query_timeout: Option<Duration>,
+    /// Maximum duration an unauthenticated binary connection may remain idle before authenticating
+    /// when `AuthMode::Enforced` is active.
+    pub preauth_timeout: Duration,
     /// Break-glass override permitting non-loopback listener binds without both Auth and TLS.
     pub allow_insecure_non_loopback: bool,
     /// Allow unauthenticated `GET /v2/health` liveness/readiness probes even when `AuthMode::Enforced`.
@@ -85,6 +89,7 @@ impl Default for ServerConfig {
             max_http_write_workers: 128,
             max_active_streams: 1024,
             query_timeout: Some(Duration::from_secs(30)),
+            preauth_timeout: Duration::from_secs(10),
             allow_insecure_non_loopback: false,
             public_health_probe: false,
             initial_slot_role: SlotRole::Active,

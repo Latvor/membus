@@ -27,6 +27,7 @@ use crate::router::endpoint::{load_secret_file, SlotEndpointConfig};
 use crate::router::http_headers::{is_hop_by_hop, strip_hop_by_hop_headers};
 use crate::router::route_effect;
 use crate::router::slot::SlotId;
+use crate::mesh::{WireDeltaLogPage, WireReplicatedDelta};
 use crate::transport::tls::{build_tls_connector, TlsClientConfig};
 use crate::types::{
     Ack, CollectionDescriptor, DeltaLogPage, HealthStatus, MembusError, NamespaceParityDigest,
@@ -674,21 +675,65 @@ impl UpstreamClient {
         decode_json_response(self.slot, "POST /v2/admin/role", resp)
     }
 
-    /// Fetch committed `CF_LOG` deltas after `since_seq` via `GET /v2/updates`.
+    /// Fetch committed `CF_LOG` deltas after `since_seq` via compact base64 `GET /v2/updates?encoding=wire`,
+    /// falling back to legacy JSON byte arrays when talking to an older resident binary.
     pub async fn fetch_updates(
         &self,
         since_seq: u64,
         limit: usize,
         timeout: Duration,
     ) -> Result<DeltaLogPage, MembusError> {
-        let path = format!("/v2/updates?since_seq={since_seq}&limit={limit}");
+        let path = format!(
+            "/v2/updates?since_seq={since_seq}&limit={limit}&encoding=wire&max_bytes={}",
+            self.max_body_bytes
+        );
         let resp = self
             .send_json::<serde_json::Value>(Method::GET, &path, &[], None, timeout)
             .await?;
-        decode_json_response(self.slot, &path, resp)
+        if resp.status == StatusCode::UNPROCESSABLE_ENTITY {
+            if let Ok(err_json) = serde_json::from_slice::<serde_json::Value>(&resp.body) {
+                if err_json.get("error").and_then(|v| v.as_str()) == Some("size_budget_too_small") {
+                    let detail = err_json.get("detail");
+                    let budget = detail
+                        .and_then(|d| d.get("budget"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("updates_page")
+                        .to_owned();
+                    let required_bytes = detail
+                        .and_then(|d| d.get("required_bytes"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let max_bytes = detail
+                        .and_then(|d| d.get("max_bytes"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(u64::try_from(self.max_body_bytes).unwrap_or(u64::MAX));
+                    return Err(MembusError::SizeBudgetTooSmall {
+                        budget,
+                        required_bytes,
+                        max_bytes,
+                    });
+                }
+            }
+        }
+        if !resp.status.is_success() {
+            let msg = String::from_utf8_lossy(&resp.body);
+            return Err(MembusError::Io(format!(
+                "upstream {} {path} returned HTTP {}: {}",
+                self.slot,
+                resp.status.as_u16(),
+                msg.trim()
+            )));
+        }
+        if let Ok(wire_page) = serde_json::from_slice::<WireDeltaLogPage>(&resp.body) {
+            return Ok(DeltaLogPage::from(wire_page));
+        }
+        serde_json::from_slice::<DeltaLogPage>(&resp.body).map_err(|err| {
+            MembusError::Protocol(format!("failed to decode JSON from {} {path}: {err}", self.slot))
+        })
     }
 
-    /// Apply a single replicated delta via `POST /v2/replication/apply`.
+    /// Apply a single replicated delta via `POST /v2/replication/apply` using compact base64 `wire_delta`,
+    /// falling back once to legacy `delta` if a rolling-upgrade peer rejects `wire_delta`.
     pub async fn apply_replicated_delta(
         &self,
         delta: &ReplicatedDelta,
@@ -697,7 +742,13 @@ impl UpstreamClient {
         timeout: Duration,
     ) -> Result<UpstreamResponse, MembusError> {
         #[derive(Serialize)]
-        struct ApplyReq<'a> {
+        struct WireApplyReq<'a> {
+            wire_delta: WireReplicatedDelta,
+            ack: Ack,
+            route_origin: &'a str,
+        }
+        #[derive(Serialize)]
+        struct LegacyApplyReq<'a> {
             delta: &'a ReplicatedDelta,
             ack: Ack,
             route_origin: &'a str,
@@ -708,18 +759,38 @@ impl UpstreamClient {
             extra.push(("X-Membus-Role-Epoch", ep.to_string()));
         }
         let header_refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        self.send_json(
-            Method::POST,
-            "/v2/replication/apply",
-            &header_refs,
-            Some(&ApplyReq {
-                delta,
-                ack: Ack::Fast,
-                route_origin,
-            }),
-            timeout,
-        )
-        .await
+        let resp = self
+            .send_json(
+                Method::POST,
+                "/v2/replication/apply",
+                &header_refs,
+                Some(&WireApplyReq {
+                    wire_delta: WireReplicatedDelta::from(delta.clone()),
+                    ack: Ack::Fast,
+                    route_origin,
+                }),
+                timeout,
+            )
+            .await?;
+        if resp.status == StatusCode::BAD_REQUEST {
+            let txt = String::from_utf8_lossy(&resp.body);
+            if txt.contains("wire_delta") || txt.contains("missing field `delta`") {
+                return self
+                    .send_json(
+                        Method::POST,
+                        "/v2/replication/apply",
+                        &header_refs,
+                        Some(&LegacyApplyReq {
+                            delta,
+                            ack: Ack::Fast,
+                            route_origin,
+                        }),
+                        timeout,
+                    )
+                    .await;
+            }
+        }
+        Ok(resp)
     }
 
     /// Read one page of the namespace's CAS inventory via `GET /v2/blobs/{ns}`.

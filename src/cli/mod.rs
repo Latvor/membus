@@ -16,8 +16,8 @@ use crate::search::{SearchConfig, SearchEngine};
 use crate::signals::{SignalBroker, SignalConfig, SignalRing};
 use crate::storage::{RocksDbStorage, SignalPublisher, StorageConfig, StorageEngine, StorageTierConfig};
 use crate::transport::{
-    validate_listener_bind_security, Endpoint, MembusServer, ServerConfig, ServerHandle,
-    TlsClientConfig, TlsServerConfig,
+    validate_listener_bind_security, validate_local_pipe_name, Endpoint, MembusServer,
+    ServerConfig, ServerHandle, TlsClientConfig, TlsServerConfig,
 };
 use crate::types::{AuthMode, MembusError, SlotRole};
 
@@ -31,6 +31,7 @@ pub struct ClientConnectArgs {
     pub endpoint: Endpoint,
     pub token: Option<String>,
     pub tls: Option<TlsClientConfig>,
+    pub allow_insecure_non_loopback: bool,
 }
 
 /// Parsed CLI command for `membus`.
@@ -126,7 +127,24 @@ pub async fn execute(cmd: Command) -> Result<(), MembusError> {
     }
 }
 
+fn validate_client_connect_security(connect: &ClientConnectArgs) -> Result<(), MembusError> {
+    if let Endpoint::NamedPipe(name) = &connect.endpoint {
+        validate_local_pipe_name(name)?;
+    }
+    if connect.token.is_some() && connect.tls.is_none() {
+        if let Endpoint::Tcp(addr) = connect.endpoint {
+            if !addr.ip().is_loopback() && !connect.allow_insecure_non_loopback {
+                return Err(MembusError::InvalidArgument(format!(
+                    "refusing to send --token over plaintext non-loopback TCP endpoint {addr}; configure --tls-ca or pass --allow-insecure-non-loopback to override"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn connect_cli_client(connect: &ClientConnectArgs) -> Result<Client, MembusError> {
+    validate_client_connect_security(connect)?;
     let client = match (&connect.endpoint, &connect.tls) {
         (Endpoint::Tcp(addr), Some(tls_cfg)) | (Endpoint::TcpTls(addr), Some(tls_cfg)) => {
             Client::connect_tcp_tls(*addr, tls_cfg).await?
@@ -584,6 +602,7 @@ struct ClientFlagsBuilder {
     tls_server_name: Option<String>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
+    allow_insecure_non_loopback: bool,
 }
 
 impl ClientFlagsBuilder {
@@ -629,6 +648,10 @@ impl ClientFlagsBuilder {
             "--tls-key" => {
                 *idx += 1;
                 self.tls_key = Some(PathBuf::from(require_arg(args, *idx, "--tls-key")?));
+                Ok(true)
+            }
+            "--allow-insecure-non-loopback" => {
+                self.allow_insecure_non_loopback = true;
                 Ok(true)
             }
             _ => Ok(false),
@@ -681,11 +704,14 @@ impl ClientFlagsBuilder {
         } else {
             None
         };
-        Ok(ClientConnectArgs {
+        let connect = ClientConnectArgs {
             endpoint,
             token: self.token,
             tls,
-        })
+            allow_insecure_non_loopback: self.allow_insecure_non_loopback,
+        };
+        validate_client_connect_security(&connect)?;
+        Ok(connect)
     }
 }
 
@@ -751,7 +777,7 @@ fn require_arg<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<&'a str
 }
 
 fn usage_text() -> &'static str {
-    "Usage:\n  membus serve --data-dir <PATH> [--http-listen <ADDR> [--http-tls-cert <PEM> --http-tls-key <PEM> [--http-tls-client-ca <PEM>]]] [--tcp <ADDR> [--tls-cert <PEM> --tls-key <PEM> [--tls-client-ca <PEM>]]] [--pipe <PIPE_NAME>] [--auth-config <JSON>] [--allow-insecure-non-loopback] [--public-health-probe] [--slot-role <active|shadow|read_only|draining>] [--node-id <ID>] [--checkpoint-root <DIR>] [--cold-blob-root <DIR>] [--os-cache-root <DIR>] [--os-max-iops <N>] [--os-max-inflight <N>] [--os-busy-cutoff-pct <N>] [--mesh-node-id <ID> [--mesh-cluster <PREFIX>] [--mesh-listen <ENDPOINT>] [--mesh-connect <ENDPOINT>]] [--max-in-flight-ops <N>] [--max-in-flight-bytes <N>] [--max-in-flight-per-conn <N>] [--max-http-in-flight <N>] [--strict-request-fields] [--graph-owner-factoring] [--max-active-streams <N>] [--max-active-snapshots <N>] [--query-timeout-ms <N>]\n  membus health (--tcp <ADDR> | --pipe <PIPE_NAME>) [--token <TOKEN>] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]\n  membus checkpoint (--tcp <ADDR> | --pipe <PIPE_NAME>) --dest <RELATIVE_DIR> [--token <TOKEN>] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]\n  membus diag accounting --data-dir <PATH> [--head-prefix <PREFIX>] [--edition-prefix <PREFIX>] [--edition-format <FORMAT>]\n  membus diag inspect --data-dir <PATH>\n  membus diag verify --data-dir <PATH>\n  membus diag restore --backup-dir <DIR> --target-dir <DIR> [--delta <FILE>...]\n  membus --help | -h | help"
+    "Usage:\n  membus serve --data-dir <PATH> [--http-listen <ADDR> [--http-tls-cert <PEM> --http-tls-key <PEM> [--http-tls-client-ca <PEM>]]] [--tcp <ADDR> [--tls-cert <PEM> --tls-key <PEM> [--tls-client-ca <PEM>]]] [--pipe <PIPE_NAME>] [--auth-config <JSON>] [--allow-insecure-non-loopback] [--public-health-probe] [--slot-role <active|shadow|read_only|draining>] [--node-id <ID>] [--checkpoint-root <DIR>] [--cold-blob-root <DIR>] [--os-cache-root <DIR>] [--os-max-iops <N>] [--os-max-inflight <N>] [--os-busy-cutoff-pct <N>] [--mesh-node-id <ID> [--mesh-cluster <PREFIX>] [--mesh-listen <ENDPOINT>] [--mesh-connect <ENDPOINT>]] [--max-in-flight-ops <N>] [--max-in-flight-bytes <N>] [--max-in-flight-per-conn <N>] [--max-http-in-flight <N>] [--strict-request-fields] [--graph-owner-factoring] [--max-active-streams <N>] [--max-active-snapshots <N>] [--query-timeout-ms <N>]\n  membus health (--tcp <ADDR> | --pipe <PIPE_NAME>) [--token <TOKEN>] [--allow-insecure-non-loopback] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]\n  membus checkpoint (--tcp <ADDR> | --pipe <PIPE_NAME>) --dest <RELATIVE_DIR> [--token <TOKEN>] [--allow-insecure-non-loopback] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]\n  membus diag accounting --data-dir <PATH> [--head-prefix <PREFIX>] [--edition-prefix <PREFIX>] [--edition-format <FORMAT>]\n  membus diag inspect --data-dir <PATH>\n  membus diag verify --data-dir <PATH>\n  membus diag restore --backup-dir <DIR> --target-dir <DIR> [--delta <FILE>...]\n  membus --help | -h | help"
 }
 
 fn serve_usage_text() -> &'static str {
@@ -759,11 +785,11 @@ fn serve_usage_text() -> &'static str {
 }
 
 fn health_usage_text() -> &'static str {
-    "Usage:\n  membus health (--tcp <ADDR> | --pipe <PIPE_NAME>) [--token <TOKEN>] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]"
+    "Usage:\n  membus health (--tcp <ADDR> | --pipe <PIPE_NAME>) [--token <TOKEN>] [--allow-insecure-non-loopback] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]"
 }
 
 fn checkpoint_usage_text() -> &'static str {
-    "Usage:\n  membus checkpoint (--tcp <ADDR> | --pipe <PIPE_NAME>) --dest <RELATIVE_DIR> [--token <TOKEN>] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]"
+    "Usage:\n  membus checkpoint (--tcp <ADDR> | --pipe <PIPE_NAME>) --dest <RELATIVE_DIR> [--token <TOKEN>] [--allow-insecure-non-loopback] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]"
 }
 
 fn diag_usage_text() -> &'static str {

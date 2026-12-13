@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::types::{
-    base64_bytes, sanitize_search_log_op, GraphEdgeEntry, IndexMutations, LogDeltaEntry,
-    MembusError, MutationOp, OrderedIndexEntry, ReplicatedDelta, ReplicationStamp, SearchLogOp,
+    base64_bytes, sanitize_search_log_op, DeltaLogPage, GraphEdgeEntry, IndexMutations,
+    LogDeltaEntry, LogMutationDelta, MembusError, MutationOp, OrderedIndexEntry, ReplicatedDelta,
+    ReplicationStamp, SearchLogOp,
 };
 
 /// `CF_META` key storing `(db_epoch_be8 || published_local_seq_be8)` for the outbound mesh publisher.
@@ -243,6 +244,125 @@ impl From<WireReplicatedDelta> for ReplicatedDelta {
             preserve_indexes: d.preserve_indexes,
             indexes: d.indexes.map(IndexMutations::from),
             search_op: d.search_op,
+        }
+    }
+}
+
+/// Compact base64 wire representation of [`LogMutationDelta`] shared across mesh and HTTP `/v2/updates?encoding=wire`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireLogMutationDelta {
+    pub namespace: String,
+    #[serde(with = "base64_bytes")]
+    pub key: Vec<u8>,
+    pub op: WireMutationOp,
+    pub flags: u8,
+    #[serde(default)]
+    pub preserve_indexes: bool,
+    #[serde(default)]
+    pub is_tier_swap: bool,
+    #[serde(default)]
+    pub indexes: Option<WireIndexMutations>,
+    #[serde(default)]
+    pub search_op: Option<SearchLogOp>,
+    #[serde(default)]
+    pub origin_stamp: Option<ReplicationStamp>,
+}
+
+impl From<LogMutationDelta> for WireLogMutationDelta {
+    fn from(m: LogMutationDelta) -> Self {
+        Self {
+            namespace: m.namespace,
+            key: m.key,
+            op: m.op.into(),
+            flags: m.flags,
+            preserve_indexes: m.preserve_indexes,
+            is_tier_swap: m.is_tier_swap,
+            indexes: m.indexes.as_ref().map(WireIndexMutations::from),
+            search_op: m.search_op,
+            origin_stamp: m.origin_stamp,
+        }
+    }
+}
+
+impl From<WireLogMutationDelta> for LogMutationDelta {
+    fn from(m: WireLogMutationDelta) -> Self {
+        Self {
+            namespace: m.namespace,
+            key: m.key,
+            op: m.op.into(),
+            flags: m.flags,
+            preserve_indexes: m.preserve_indexes,
+            is_tier_swap: m.is_tier_swap,
+            indexes: m.indexes.map(IndexMutations::from),
+            search_op: m.search_op,
+            origin_stamp: m.origin_stamp,
+        }
+    }
+}
+
+/// Compact base64 wire representation of [`LogDeltaEntry`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireLogDeltaEntry {
+    pub seq: u64,
+    pub epoch: u64,
+    pub ts_ms: u64,
+    pub replicated: bool,
+    pub mutations: Vec<WireLogMutationDelta>,
+    #[serde(default)]
+    pub search_ops: Vec<SearchLogOp>,
+    #[serde(default)]
+    pub standalone_origin: Option<ReplicationStamp>,
+}
+
+impl From<LogDeltaEntry> for WireLogDeltaEntry {
+    fn from(e: LogDeltaEntry) -> Self {
+        Self {
+            seq: e.seq,
+            epoch: e.epoch,
+            ts_ms: e.ts_ms,
+            replicated: e.replicated,
+            mutations: e.mutations.into_iter().map(WireLogMutationDelta::from).collect(),
+            search_ops: e.search_ops,
+            standalone_origin: e.standalone_origin,
+        }
+    }
+}
+
+impl From<WireLogDeltaEntry> for LogDeltaEntry {
+    fn from(e: WireLogDeltaEntry) -> Self {
+        Self {
+            seq: e.seq,
+            epoch: e.epoch,
+            ts_ms: e.ts_ms,
+            replicated: e.replicated,
+            mutations: e.mutations.into_iter().map(LogMutationDelta::from).collect(),
+            search_ops: e.search_ops,
+            standalone_origin: e.standalone_origin,
+        }
+    }
+}
+
+/// Compact base64 wire representation of [`DeltaLogPage`] emitted by `GET /v2/updates?encoding=wire`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireDeltaLogPage {
+    pub entries: Vec<WireLogDeltaEntry>,
+    pub scanned_through_seq: u64,
+}
+
+impl From<DeltaLogPage> for WireDeltaLogPage {
+    fn from(p: DeltaLogPage) -> Self {
+        Self {
+            entries: p.entries.into_iter().map(WireLogDeltaEntry::from).collect(),
+            scanned_through_seq: p.scanned_through_seq,
+        }
+    }
+}
+
+impl From<WireDeltaLogPage> for DeltaLogPage {
+    fn from(p: WireDeltaLogPage) -> Self {
+        Self {
+            entries: p.entries.into_iter().map(LogDeltaEntry::from).collect(),
+            scanned_through_seq: p.scanned_through_seq,
         }
     }
 }

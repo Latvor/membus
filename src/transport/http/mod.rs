@@ -142,7 +142,7 @@ pub async fn spawn_http_tls_listener(
                                 drop(tcp_stream);
                                 continue;
                             };
-                            let _ = tcp_stream.set_nodelay(true);
+                            crate::transport::tcp::configure_tcp_stream(&tcp_stream);
                             let acceptor_ref = acceptor.clone();
                             let tx = accepted_tx.clone();
                             let mut hs_shutdown = loop_shutdown.clone();

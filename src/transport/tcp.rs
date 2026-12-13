@@ -1,6 +1,8 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
+use socket2::{SockRef, TcpKeepalive};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -9,7 +11,24 @@ use crate::transport::connection::serve_connection;
 use crate::transport::{Endpoint, ServerContext, ServerHandle};
 use crate::types::MembusError;
 
-/// Bind a TCP listener and run an async accept loop with `TCP_NODELAY`.
+/// Default connect timeout enforced by [`connect_tcp`].
+pub const DEFAULT_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default TCP keepalive idle time before probes begin (30 seconds).
+pub const DEFAULT_TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+/// Default TCP keepalive probe interval (10 seconds).
+pub const DEFAULT_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Configure `TCP_NODELAY` and `SO_KEEPALIVE` (30s idle / 10s interval) on every accepted or dialed TCP stream.
+pub fn configure_tcp_stream(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock_ref = SockRef::from(stream);
+    let keepalive = TcpKeepalive::new()
+        .with_time(DEFAULT_TCP_KEEPALIVE_IDLE)
+        .with_interval(DEFAULT_TCP_KEEPALIVE_INTERVAL);
+    let _ = sock_ref.set_tcp_keepalive(&keepalive);
+}
+
+/// Bind a TCP listener and run an async accept loop with `TCP_NODELAY` and `SO_KEEPALIVE`.
 pub async fn spawn_tcp_listener(
     addr: SocketAddr,
     ctx: ServerContext,
@@ -33,7 +52,7 @@ pub async fn spawn_tcp_listener(
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _peer)) => {
-                            let _ = stream.set_nodelay(true);
+                            configure_tcp_stream(&stream);
                             let conn_ctx = ctx.clone();
                             let conn_shutdown = shutdown_rx.clone();
                             conn_tasks.spawn(serve_connection(stream, conn_ctx, conn_shutdown));
@@ -57,9 +76,23 @@ pub async fn spawn_tcp_listener(
     ))
 }
 
-/// Dial a TCP server endpoint with `TCP_NODELAY` enabled.
-pub async fn connect_tcp(addr: SocketAddr) -> Result<TcpStream, MembusError> {
-    let stream = TcpStream::connect(addr).await?;
-    let _ = stream.set_nodelay(true);
+/// Dial a TCP server endpoint with a bounded connect timeout, `TCP_NODELAY`, and `SO_KEEPALIVE`.
+pub async fn connect_tcp_with_timeout(
+    addr: SocketAddr,
+    timeout: Duration,
+) -> Result<TcpStream, MembusError> {
+    let stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
+        .await
+        .map_err(|_| {
+            MembusError::Io(format!(
+                "timed out connecting to TCP endpoint {addr} after {timeout:?}"
+            ))
+        })??;
+    configure_tcp_stream(&stream);
     Ok(stream)
+}
+
+/// Dial a TCP server endpoint with default bounded connect timeout, `TCP_NODELAY`, and `SO_KEEPALIVE`.
+pub async fn connect_tcp(addr: SocketAddr) -> Result<TcpStream, MembusError> {
+    connect_tcp_with_timeout(addr, DEFAULT_TCP_CONNECT_TIMEOUT).await
 }

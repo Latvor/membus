@@ -28,6 +28,15 @@ use crate::types::{
 
 use super::reclamation_types::LogTrimReceipt;
 
+/// Single source of truth for all scalar epoch-keyed `CF_META` trim watermarks.
+/// Any future restore-incarnation epoch rotation must re-key every entry in this table
+/// alongside every `META_PREFIX_MESH_PEER` row's `local_epoch` in the same synced `CF_META` batch.
+pub(crate) const EPOCH_KEYED_WATERMARKS: &[(&str, &[u8])] = &[
+    ("search:checkpoint", META_KEY_SEARCH_CHECKPOINT),
+    ("backup:last_seq", META_KEY_BACKUP_LAST_SEQ),
+    ("mesh:pub_seq", META_KEY_MESH_PUB_SEQ),
+];
+
 impl RocksDbStorage {
     pub(crate) fn put_blob_impl(
         &self,
@@ -508,11 +517,7 @@ impl RocksDbStorage {
 
     pub(crate) fn list_log_watermarks_impl(&self) -> Result<Vec<LogWatermark>, MembusError> {
         let mut watermarks = Vec::new();
-        for (name, key) in [
-            ("search:checkpoint", META_KEY_SEARCH_CHECKPOINT),
-            ("backup:last_seq", META_KEY_BACKUP_LAST_SEQ),
-            ("mesh:pub_seq", META_KEY_MESH_PUB_SEQ),
-        ] {
+        for &(name, key) in EPOCH_KEYED_WATERMARKS {
             if let Some(raw) = self.meta_get_impl(key)? {
                 let (ep, seq) = decode_epoch_seq_meta(&raw).ok_or_else(|| {
                     MembusError::Corruption(format!(

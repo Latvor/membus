@@ -18,7 +18,10 @@ use crate::protocol::{
 };
 use crate::transport::helpers::ConnectionGuard;
 use crate::transport::ServerContext;
-use crate::types::{MembusError, Principal};
+use crate::types::{AuthMode, MembusError, Principal};
+
+/// Maximum binary frame body accepted from an unauthenticated connection when auth is enforced (64 KiB).
+pub const PREAUTH_MAX_FRAME_BODY: usize = 64 * 1024;
 
 use auth::authorize_request;
 use signals_admin::{
@@ -54,8 +57,16 @@ pub async fn serve_connection<S>(
     };
     let mut reap_interval = tokio::time::interval(reap_period);
     reap_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let auth_enforced = conn.ctx.auth.mode() == AuthMode::Enforced;
+    let preauth_deadline = tokio::time::Instant::now() + conn.ctx.config.preauth_timeout;
 
     loop {
+        let authed = !auth_enforced || conn.is_authenticated();
+        let frame_cap = if authed {
+            max_frame_body
+        } else {
+            max_frame_body.min(PREAUTH_MAX_FRAME_BODY)
+        };
         let frame_opt = tokio::select! {
             biased;
             _ = shutdown_rx.changed() => {
@@ -64,11 +75,14 @@ pub async fn serve_connection<S>(
                 }
                 continue;
             }
+            _ = tokio::time::sleep_until(preauth_deadline), if !authed => {
+                break;
+            }
             _ = reap_interval.tick() => {
                 conn.snapshots.lock().reap_expired(snapshot_ttl);
                 continue;
             }
-            res = read_frame(&mut reader, &mut read_buf, max_frame_body) => {
+            res = read_frame(&mut reader, &mut read_buf, frame_cap) => {
                 match res {
                     Ok(frame_opt) => frame_opt,
                     Err(_) => break,
