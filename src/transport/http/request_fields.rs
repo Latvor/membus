@@ -71,8 +71,13 @@ impl UnknownRequestFields {
                 *count += 1;
             } else if by_field.len() < MAX_COUNTERS_PER_ROUTE {
                 by_field.insert(field.clone(), 1);
-            } else {
-                *overflow += 1;
+            } else if let Some((evict_key, min_count)) = by_field
+                .iter()
+                .min_by(|(ka, ca), (kb, cb)| ca.cmp(cb).then_with(|| ka.cmp(kb)))
+                .map(|(k, &c)| (k.clone(), c))
+            {
+                by_field.remove(&evict_key);
+                by_field.insert(field.clone(), min_count.saturating_add(1));
             }
         }
     }
@@ -114,10 +119,15 @@ pub(super) trait RequestFields: DeserializeOwned {
 /// Validate a buffered JSON body before dispatching it. Compatible requests replay the original
 /// bytes so the handler applies its own decoding, authentication and validation.
 ///
-/// When `REFUSE` is `true` (write routes), unknown top-level fields are refused by default unless
-/// the server is not in `--strict-request-fields` mode and the request explicitly sends
-/// `X-Membus-Strict-Fields: false` (or `0`).
-pub(super) async fn observe<T: RequestFields, const REFUSE: bool>(
+/// When `REFUSE_DEFAULT` is `true` (write routes and observed read-only JSON routes), unknown
+/// top-level fields are refused by default unless the server is not in `--strict-request-fields`
+/// mode and the request explicitly sends `X-Membus-Strict-Fields: false` (or `0`).
+/// `WRITE_ROUTE` controls whether refusals append `(nothing was written)` and track write opt-outs.
+pub(super) async fn observe<
+    T: RequestFields,
+    const REFUSE_DEFAULT: bool,
+    const WRITE_ROUTE: bool,
+>(
     req: Request,
     next: Next,
 ) -> Response {
@@ -136,7 +146,7 @@ pub(super) async fn observe<T: RequestFields, const REFUSE: bool>(
             }
         }
     }
-    let strict = policy.strict || header_true || (REFUSE && !header_false);
+    let strict = policy.strict || header_true || (REFUSE_DEFAULT && !header_false);
     let route = req
         .extensions()
         .get::<MatchedPath>()
@@ -162,9 +172,14 @@ pub(super) async fn observe<T: RequestFields, const REFUSE: bool>(
     }
     let summary = field_summary(&unknown);
     if strict {
-        return HttpError::unknown_request_fields(unknown, accepted_fields::<T>(), &summary, REFUSE);
+        return HttpError::unknown_request_fields(
+            unknown,
+            accepted_fields::<T>(),
+            &summary,
+            WRITE_ROUTE,
+        );
     }
-    if REFUSE {
+    if WRITE_ROUTE {
         if let Some(route) = route {
             policy.counters.record_admitted(route);
         }
@@ -381,6 +396,35 @@ mod tests {
     }
 
     #[test]
+    fn space_saving_preserves_heavy_hitters_and_keeps_overflow_for_oversized_or_excess() {
+        let counters = UnknownRequestFields::default();
+        let route = "POST /v2/scan/prefix".to_owned();
+        // Saturate 32 slots with distinct one-off names.
+        let junk: Vec<String> = (0..32).map(|i| format!("junk_{i:02}")).collect();
+        counters.record(route.clone(), &junk);
+        // Now record a heavy hitter 5 times plus a >64-byte name.
+        for _ in 0..5 {
+            counters.record(route.clone(), &["prefix".to_owned()]);
+        }
+        let oversized = "x".repeat(MAX_FIELD_NAME_BYTES + 1);
+        counters.record(route.clone(), &[oversized]);
+
+        let (total, map, _) = counters.snapshot();
+        assert_eq!(total, 38);
+        assert_eq!(map.get("<overflow>"), Some(&1));
+        assert!(
+            map.get("POST /v2/scan/prefix prefix").copied().unwrap_or(0) >= 5,
+            "heavy hitter must survive SpaceSaving eviction: {map:?}"
+        );
+        let named_sum: u64 = map
+            .iter()
+            .filter(|(k, _)| k.as_str() != "<overflow>")
+            .map(|(_, &v)| v)
+            .sum();
+        assert_eq!(named_sum, 37, "sum of named counters must equal admitted observations");
+    }
+
+    #[test]
     fn header_rendering_is_bounded_and_header_safe() {
         let names: Vec<String> = (0..20).map(|i| format!("f{i}")).collect();
         let text = field_summary(&names);
@@ -406,8 +450,14 @@ mod tests {
         let (total, by_field, admitted) = counters.snapshot();
         assert_eq!(total, many.len() as u64 + 3);
         assert_eq!(by_field.len(), MAX_COUNTERS_PER_ROUTE + 2);
-        assert_eq!(by_field[OVERFLOW_KEY], 11);
-        assert_eq!(by_field["POST /scan f0"], 2);
+        assert_eq!(by_field[OVERFLOW_KEY], 1);
+        let scan_sum: u64 = by_field
+            .iter()
+            .filter(|(k, _)| k.starts_with("POST /scan "))
+            .map(|(_, &v)| v)
+            .sum();
+        assert_eq!(scan_sum, many.len() as u64 + 1);
+        assert!(by_field["POST /scan f0"] >= 2);
         assert_eq!(by_field["PUT /kv/{ns}/{*key} f0"], 1);
         assert!(admitted.is_empty());
 

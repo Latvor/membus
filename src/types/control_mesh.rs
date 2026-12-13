@@ -330,7 +330,8 @@ pub struct HealthStatus {
     /// Unknown top-level HTTP request fields observed since start, including strict rejections.
     #[serde(default)]
     pub unknown_request_fields_total: u64,
-    /// The same observations keyed by `METHOD route field` (bounded per route; see the HTTP README).
+    /// The same observations keyed by `METHOD route field` (bounded per route via SpaceSaving;
+    /// counts on a route that reached 32 distinct names are SpaceSaving upper bounds).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unknown_request_fields: BTreeMap<String, u64>,
     /// Write requests carrying unknown fields that opted out via `X-Membus-Strict-Fields: false`.

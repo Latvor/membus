@@ -183,7 +183,7 @@ async fn misspelled_cas_guard_is_refused_by_default_and_admitted_with_opt_out() 
 }
 
 #[tokio::test]
-async fn scan_prefix_alias_is_reported() {
+async fn scan_prefix_alias_is_refused_by_default_and_admitted_with_opt_out() {
     let dir = TempDir::new().expect("tempdir");
     let (_handle, addr) = start(&dir, ServerConfig::default()).await;
     for key in ["a/1", "b/1"] {
@@ -197,11 +197,28 @@ async fn scan_prefix_alias_is_reported() {
         assert_eq!(status, StatusCode::OK);
     }
 
+    // By default, misspelled read-route field `prefix` is refused before scanning.
     let (status, headers, body) = send_json(
         addr,
         Method::POST,
         "/v2/scan/prefix",
         json!({"namespace": "strict", "prefix": "a/"}),
+    )
+    .await;
+    assert_unknown_fields(status, &body, json!(["prefix"]));
+    assert_eq!(reported(&headers), None);
+    assert!(body.get("records").is_none());
+    assert!(!body["message"].as_str().unwrap_or_default().contains("nothing was written"));
+
+    // Opt-out header admits legacy caller and reports the unknown field in the response header.
+    let (status, headers, body) = send_with_strict_header(
+        addr,
+        Method::POST,
+        "/v2/scan/prefix",
+        Some(Bytes::from(
+            json!({"namespace": "strict", "prefix": "a/"}).to_string(),
+        )),
+        Some("false"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -258,7 +275,21 @@ async fn scan_prefix_refuses_legacy_cursor_and_honors_canonical_continuation() {
         ] {
             let mut wrong = query.clone();
             wrong["cursor"] = legacy;
-            let (status, headers, error) = send_json(addr, Method::POST, path, wrong).await;
+            // Default read-route observer refuses legacy `cursor` before running the handler.
+            let (status, headers, error) = send_json(addr, Method::POST, path, wrong.clone()).await;
+            assert_unknown_fields(status, &error, json!(["cursor"]));
+            assert_eq!(reported(&headers), None);
+            assert!(error.get("records").is_none());
+
+            // Even with strict opt-out, the scan handler itself still refuses legacy `cursor`.
+            let (status, headers, error) = send_with_strict_header(
+                addr,
+                Method::POST,
+                path,
+                Some(Bytes::from(wrong.to_string())),
+                Some("false"),
+            )
+            .await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert_eq!(reported(&headers), Some("cursor"));
             assert_eq!(error["error"], "invalid_argument");
@@ -428,7 +459,7 @@ async fn every_observed_json_route_reports_and_rejects_unknown_fields() {
         ),
         (Method::POST, "/v2/search/query", "/v2/search/query"),
     ];
-    let is_write_route = |method: &Method, path: &str| {
+    let is_strict_by_default = |method: &Method, path: &str| {
         matches!(
             (method.as_str(), path),
             ("PUT", "/v2/kv/strict/k")
@@ -436,10 +467,17 @@ async fn every_observed_json_route_reports_and_rejects_unknown_fields() {
                 | ("POST", "/v2/tx")
                 | ("PUT", "/v2/index/graph/owner/strict/k")
                 | ("POST", "/v2/index/graph/owners")
+                | ("POST", "/v2/scan/prefix")
+                | ("POST", "/v2/scan/range")
+                | ("POST", "/v2/index/ordered/query")
+                | ("POST", "/v2/index/graph/neighbors")
+                | ("POST", "/v2/index/graph/postings")
+                | ("POST", "/v2/index/graph/bfs")
+                | ("POST", "/v2/search/query")
         )
     };
     for (method, path, _) in routes {
-        let strict_default = is_write_route(method, path);
+        let strict_default = is_strict_by_default(method, path);
         let (status, headers, body) = send_with_strict_header(
             addr,
             method.clone(),
@@ -699,8 +737,15 @@ async fn strict_field_names_are_complete_when_the_health_counters_overflow() {
     assert_eq!(unknown_total(&counters), 302);
     let fields = counters["unknown_request_fields"].as_object().unwrap();
     assert_eq!(fields.len(), 34);
-    assert_eq!(fields["<overflow>"], 269);
-    assert_eq!(fields["POST /v2/scan/prefix unknown_000"], 1);
+    // SpaceSaving admits the 255 short fields within the 256-per-request cap; the 1 oversized
+    // name ('long...' sorts before 'unknown_*') plus 45 excess names go to <overflow> (46).
+    assert_eq!(fields["<overflow>"], 46);
+    let scan_named_sum: u64 = fields
+        .iter()
+        .filter(|(k, _)| k.starts_with("POST /v2/scan/prefix "))
+        .map(|(_, v)| v.as_u64().unwrap())
+        .sum();
+    assert_eq!(scan_named_sum, 255);
     assert_eq!(fields["PUT /v2/kv/{ns}/{*key} unknown_000"], 1);
     assert_eq!(
         counters["unknown_request_fields_admitted"]["PUT /v2/kv/{ns}/{*key}"],

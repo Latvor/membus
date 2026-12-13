@@ -49,7 +49,15 @@ use super::transaction::{handle_tx, HttpTxReq};
 /// graph/select, graph/chain, record/patch and anchor/* already reject unknown fields.
 macro_rules! observed {
     ($handler:expr, $req:ty) => {
-        $handler.layer(from_fn(observe::<$req, false>))
+        $handler.layer(from_fn(observe::<$req, false, false>))
+    };
+}
+
+/// Reject unknown top-level JSON fields on read-only JSON routes by default unless the server is
+/// non-strict and the caller sends `X-Membus-Strict-Fields: false` (or `0`).
+macro_rules! read_observed {
+    ($handler:expr, $req:ty) => {
+        $handler.layer(from_fn(observe::<$req, true, false>))
     };
 }
 
@@ -57,7 +65,7 @@ macro_rules! observed {
 /// and the caller sends `X-Membus-Strict-Fields: false` (or `0`).
 macro_rules! write_observed {
     ($handler:expr, $req:ty) => {
-        $handler.layer(from_fn(observe::<$req, true>))
+        $handler.layer(from_fn(observe::<$req, true, true>))
     };
 }
 
@@ -112,23 +120,23 @@ pub(super) fn data_routes() -> Router<HttpState> {
         .route("/v2/graph/chain", post(graph_chain::handle_graph_chain))
         .route(
             "/v2/scan/prefix",
-            post(observed!(handle_scan_prefix, HttpScanPrefixReq)),
+            post(read_observed!(handle_scan_prefix, HttpScanPrefixReq)),
         )
         .route(
             "/v2/scan/range",
-            post(observed!(handle_scan_range, HttpScanRangeReq)),
+            post(read_observed!(handle_scan_range, HttpScanRangeReq)),
         )
         .route(
             "/v2/index/ordered/query",
-            post(observed!(handle_ordered_query, HttpOrderedQueryReq)),
+            post(read_observed!(handle_ordered_query, HttpOrderedQueryReq)),
         )
         .route(
             "/v2/index/graph/neighbors",
-            post(observed!(handle_graph_neighbors, HttpNeighborsReq)),
+            post(read_observed!(handle_graph_neighbors, HttpNeighborsReq)),
         )
         .route(
             "/v2/index/graph/postings",
-            post(observed!(handle_graph_postings, HttpGraphPostingsReq)),
+            post(read_observed!(handle_graph_postings, HttpGraphPostingsReq)),
         )
         .route(
             "/v2/index/graph/batch-neighbors",
@@ -136,7 +144,7 @@ pub(super) fn data_routes() -> Router<HttpState> {
         )
         .route(
             "/v2/index/graph/bfs",
-            post(observed!(handle_graph_bfs, HttpBfsReq)),
+            post(read_observed!(handle_graph_bfs, HttpBfsReq)),
         )
         .route("/v2/blobs/{ns}", put(handle_blob_put).get(handle_blob_list))
         .route(
@@ -229,7 +237,7 @@ pub(super) fn data_routes() -> Router<HttpState> {
         )
         .route(
             "/v2/search/query",
-            post(observed!(handle_search_query, SearchQuery)),
+            post(read_observed!(handle_search_query, SearchQuery)),
         )
         .route("/v2/signals/{ns}/stream", get(handle_signals_sse))
         .route("/v2/ws", get(handle_ws_upgrade))
