@@ -264,8 +264,12 @@ impl RocksDbStorage {
         self.boot_wall_ms.saturating_add(elapsed_ms)
     }
 
+    pub(super) fn kv_stripe_index(&self, encoded: &[u8]) -> usize {
+        self.kv_hash.hash_one(encoded) as usize % self.kv_stripes.len()
+    }
+
     pub(super) fn lock_kv(&self, encoded: &[u8]) -> FastMutexGuard<'_, ()> {
-        self.kv_stripes[self.kv_hash.hash_one(encoded) as usize % self.kv_stripes.len()].lock()
+        self.kv_stripes[self.kv_stripe_index(encoded)].lock()
     }
 
     pub(crate) fn lease_stripe_index(encoded_lease_key: &[u8]) -> usize {

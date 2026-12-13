@@ -68,6 +68,7 @@ pub struct FrameSpan {
 
 /// Normalized region of interest in parts per million of the frame ([`ROI_SCALE`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Roi {
     pub x_ppm: u32,
     pub y_ppm: u32,
@@ -87,6 +88,7 @@ impl Roi {
 
 /// Half-open range of fine parts (mesh primitives).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PartSpan {
     pub start: u32,
     pub end: u32,
@@ -94,6 +96,7 @@ pub struct PartSpan {
 
 /// Pixel rectangle relative to a layer's top-left corner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PixelRect {
     pub x: u32,
     pub y: u32,
@@ -103,6 +106,7 @@ pub struct PixelRect {
 
 /// Half-open byte range inside a textual chunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ByteRange {
     pub start: u64,
     pub end: u64,
@@ -110,6 +114,7 @@ pub struct ByteRange {
 
 /// Half-open absolute frame range on a reel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FrameRange {
     pub start: u64,
     pub end: u64,

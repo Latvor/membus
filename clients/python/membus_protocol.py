@@ -383,6 +383,21 @@ def _parse_http_error(
     return MembusError(status, code, message, **extra)
 
 
+def is_key_miss(err: MembusError) -> bool:
+    """Return True iff *err* is a resident 404 ``not_found`` resource miss (not an empty-body route miss)."""
+    return err.status == 404 and err.code == "not_found"
+
+
+def is_head_key_miss(err: MembusError) -> bool:
+    """Return True iff a HEAD 404 came from a matched resource route (JSON content-type, body stripped by HTTP HEAD)."""
+    if is_key_miss(err):
+        return True
+    if err.status != 404:
+        return False
+    content_type = err.headers.get("content-type", "")
+    return content_type.split(";", 1)[0].strip().lower() == "application/json"
+
+
 def _strip_sse_field_value(line: str, prefix: str) -> str:
     """Strip field prefix and at most ONE leading U+0020 space per the WHATWG SSE spec."""
     rest = line[len(prefix) :]

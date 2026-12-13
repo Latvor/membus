@@ -221,6 +221,7 @@ impl<'de> Deserialize<'de> for Modality {
 
 /// An exact frame rate `num / den` frames per second (for example 24000/1001).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rational {
     pub num: u32,
     pub den: u32,
@@ -238,6 +239,7 @@ impl Rational {
 
 /// Per-revision geometric settings that give fine parts their meaning.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestSettings {
     /// Timeline geometry: frame rate of every timeline chunk. Required for [`LocusKind::Timeline`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,7 +281,7 @@ impl LocusKind {
 
 /// Where a logical unit sits inside its chunk. All units in one manifest share one [`LocusKind`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Locus {
     /// Half-open byte range `[start_byte, end_byte)` in a textual chunk.
     Text { start_byte: u64, end_byte: u64 },
@@ -416,7 +418,7 @@ impl ArtifactManifest {
 
 /// Bytes of a chunk supplied with a revision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChunkData {
     /// Bytes carried inline (base64 in JSON); stored into CAS when committed.
     Inline {
@@ -440,6 +442,7 @@ fn de_b64<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
 
 /// A chunk in a [`RevisionSpec`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChunkSpec {
     pub label: String,
     pub data: ChunkData,
@@ -472,6 +475,7 @@ impl ChunkSpec {
 
 /// A unit declaration in a [`RevisionSpec`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnitSpec {
     pub key: String,
     pub kind: String,
@@ -529,6 +533,7 @@ impl UnitSpec {
 
 /// Everything needed to build and commit one artifact revision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RevisionSpec {
     pub artifact: String,
     pub revision: String,

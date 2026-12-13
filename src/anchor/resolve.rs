@@ -27,6 +27,7 @@ use crate::types::MembusError;
 
 /// Limits on searching outside the selected unit's own key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResolvePolicy {
     /// Search every unit of the same kind when the region left its own unit.
     pub wide_search: bool,

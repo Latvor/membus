@@ -59,7 +59,25 @@ pub(super) async fn handle_signals_sse(
         (StreamSub::Live(s), ep, seq)
     } else if mode.eq_ignore_ascii_case("each") {
         let ep = q.epoch.unwrap_or(0);
-        let since = q.since_seq.unwrap_or_else(|| state.ctx.storage.latest_seq());
+        let since = match q.since_seq {
+            Some(s) => s,
+            None => match headers.get("last-event-id") {
+                Some(raw) => {
+                    let text = raw.to_str().map_err(|_| {
+                        MembusError::InvalidArgument(
+                            "invalid Last-Event-ID header (expected non-negative integer)"
+                                .to_owned(),
+                        )
+                    })?;
+                    text.trim().parse::<u64>().map_err(|_| {
+                        MembusError::InvalidArgument(format!(
+                            "invalid Last-Event-ID header '{text}' (expected non-negative integer)"
+                        ))
+                    })?
+                }
+                None => state.ctx.storage.latest_seq(),
+            },
+        };
         let s = state
             .ctx
             .broker

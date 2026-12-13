@@ -311,7 +311,13 @@ impl<S: StorageEngine + ?Sized> AnchorStore<S> {
         verify_selector(selector, &manifest, &self.chunks())?;
         let id = selector.id();
         let key = self.selector_key(&id);
-        if self.storage.get(&self.namespace, &key)?.is_some() {
+        if let Some(existing) = self.selector(&id)? {
+            if &existing != selector {
+                return Err(MembusError::Corruption(format!(
+                    "selector {} stored payload differs from expected selector",
+                    id.hex()
+                )));
+            }
             if ack == Ack::Flush {
                 self.storage.flush_wal(true)?;
             }
@@ -389,10 +395,19 @@ impl<S: StorageEngine + ?Sized> AnchorStore<S> {
         Ok(Some(selector))
     }
 
+    fn stored_digest(suffix: &str) -> Result<Digest, MembusError> {
+        match Digest::from_hex(suffix) {
+            Ok(d) if d.hex() == suffix => Ok(d),
+            _ => Err(MembusError::Corruption(format!(
+                "anchor index key suffix `{suffix}` is not a canonical digest"
+            ))),
+        }
+    }
+
     fn ids(&self, prefix: &[u8]) -> Result<Vec<Digest>, MembusError> {
         self.scan_suffixes(prefix)?
             .iter()
-            .map(|s| Digest::from_hex(s).map_err(MembusError::from))
+            .map(|s| Self::stored_digest(s))
             .collect()
     }
 

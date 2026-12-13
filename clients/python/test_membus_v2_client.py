@@ -1464,6 +1464,24 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
                 next(stream)
         self.assertEqual((gap.exception.status, gap.exception.code), (410, "gap"))
 
+    def test_wrong_base_path_absence_helpers_raise(self) -> None:
+        ns = "py_route_miss_e2e"
+        self.client.put(ns, "present", b"val", ack="Flush")
+        sha = self.client.put_cas_blob(ns, b"blob-val", ack="Flush")
+        wrong = MembusClient(f"{self.client.base_url}/not-a-membus-prefix", timeout=5.0)
+        for invoke in (
+            lambda: wrong.get(ns, "present"),
+            lambda: wrong.get_cas_blob_with_meta(ns, sha),
+            lambda: wrong.has_cas_blob(ns, sha),
+            lambda: wrong.place_cas_blob_cold(ns, sha),
+            lambda: wrong.get_collection(ns),
+            lambda: wrong.get_collection_version(ns, 1),
+            lambda: wrong.inspect_lease(ns, "r"),
+        ):
+            with self.assertRaises(MembusError) as err:
+                invoke()
+            self.assertEqual((err.exception.status, err.exception.code), (404, "http_error"))
+
 
 _SHA_A = "a" * 64
 _SHA_B = "b" * 64
@@ -1507,9 +1525,8 @@ class _RecordingMembusServer:
                 route = owner.routes.get((self.command, self.path))
                 if callable(route):
                     route = route()
-                status, headers, payload = route or (
-                    404, {}, b'{"error":"not_found","message":"no route"}'
-                )
+                # Resident route miss: 404 with empty body (no JSON not_found payload).
+                status, headers, payload = route or (404, {}, b"")
                 self.send_response(status)
                 for name, value in headers.items():
                     self.send_header(name, value)
@@ -1635,8 +1652,14 @@ class MembusPythonCasTypedRoutesWireTest(unittest.TestCase):
                 self.assertTrue(client.place_cas_blob_cold("vcs-ns", _SHA_A))
                 self.fake.routes[("POST", path)] = (200, {}, b"{}")
                 self.assertTrue(client.place_cas_blob_cold("vcs-ns", _SHA_A))
-                self.fake.routes.pop(("POST", path))
+                self.fake.json_route(
+                    "POST", path, {"error": "not_found", "message": "blob not found"}, status=404
+                )
                 self.assertFalse(client.place_cas_blob_cold("vcs-ns", _SHA_A))
+                self.fake.routes.pop(("POST", path))
+                with self.assertRaises(MembusError) as route_miss:
+                    client.place_cas_blob_cold("vcs-ns", _SHA_A)
+                self.assertEqual((route_miss.exception.status, route_miss.exception.code), (404, "http_error"))
                 self.fake.routes[("POST", path)] = (
                     400, {}, b'{"error":"invalid_argument","message":"storage tiers are disabled"}'
                 )
@@ -1694,15 +1717,46 @@ class MembusPythonCasTypedRoutesWireTest(unittest.TestCase):
                 self.assertEqual(client.get_cas_blob("vcs-ns", _SHA_A), b"payload")
                 self.fake.routes[("GET", path)] = (200, {}, b"payload")
                 self.assertIsNone(client.get_cas_blob_with_meta("vcs-ns", _SHA_A).read_source)
-                self.fake.routes.pop(("GET", path))
+                self.fake.json_route(
+                    "GET", path, {"error": "not_found", "message": "blob not found"}, status=404
+                )
                 self.assertIsNone(client.get_cas_blob_with_meta("vcs-ns", _SHA_A))
                 self.assertIsNone(client.get_cas_blob("vcs-ns", _SHA_A))
+                self.fake.routes.pop(("GET", path))
+                with self.assertRaises(MembusError) as route_miss:
+                    client.get_cas_blob_with_meta("vcs-ns", _SHA_A)
+                self.assertEqual((route_miss.exception.status, route_miss.exception.code), (404, "http_error"))
 
     def test_request_raw_keeps_its_two_tuple_contract(self) -> None:
         self.fake.json_route("GET", "/v2/blobs/vcs-ns?limit=1024", {"sha256_hex": [], "next_after": None})
         for client in self.clients():
             status, raw = client._request_raw("GET", "/v2/blobs/vcs-ns?limit=1024")
             self.assertEqual((status, json.loads(raw)), (200, {"sha256_hex": [], "next_after": None}))
+
+    def test_route_miss_empty_404_raises_for_absence_helpers(self) -> None:
+        cases = (
+            ("get", ("GET", "/v2/kv/ns/missing"), lambda c: c.get("ns", "missing"), None),
+            ("get_cas_blob_with_meta", ("GET", f"/v2/blobs/ns/{_SHA_A}"), lambda c: c.get_cas_blob_with_meta("ns", _SHA_A), None),
+            ("has_cas_blob", ("HEAD", f"/v2/blobs/ns/{_SHA_A}"), lambda c: c.has_cas_blob("ns", _SHA_A), False),
+            ("place_cas_blob_cold", ("POST", f"/v2/blobs/ns/{_SHA_A}/place-cold"), lambda c: c.place_cas_blob_cold("ns", _SHA_A), False),
+            ("get_collection", ("GET", "/v2/catalog/collections/ns"), lambda c: c.get_collection("ns"), None),
+            ("get_collection_version", ("GET", "/v2/catalog/collections/ns/versions/1"), lambda c: c.get_collection_version("ns", 1), None),
+            ("inspect_lease", ("GET", "/v2/leases/ns/res"), lambda c: c.inspect_lease("ns", "res"), None),
+        )
+        for client in self.clients():
+            for label, route_key, invoke, absent_val in cases:
+                with self.subTest(keep_alive=client.keep_alive, helper=label):
+                    self.fake.routes.pop(route_key, None)
+                    # Unregistered route -> empty 404 (http_error) must raise, never return absent.
+                    with self.assertRaises(MembusError) as err:
+                        invoke(client)
+                    self.assertEqual((err.exception.status, err.exception.code), (404, "http_error"))
+                    # Explicit JSON not_found 404 -> returns absent value.
+                    self.fake.json_route(
+                        route_key[0], route_key[1], {"error": "not_found", "message": "absent"}, status=404
+                    )
+                    self.assertEqual(invoke(client), absent_val)
+                    self.fake.routes.pop(route_key, None)
 
 
 class MembusPythonKeepAliveTransportTest(unittest.TestCase):
@@ -1766,6 +1820,7 @@ class MembusPythonKeepAliveTransportTest(unittest.TestCase):
     def test_error_responses_reset_the_connection_and_keep_error_mapping(self) -> None:
         self.fake.routes[("GET", "/v2/kv/ns/busy")] = (503, {}, b'{"error":"busy","message":"try later"}')
         self.fake.routes[("GET", "/v2/kv/ns/moved")] = (302, {"Location": "/elsewhere"}, b"")
+        self.fake.json_route("GET", "/v2/kv/ns/missing", {"error": "not_found", "message": "key not found"}, status=404)
         with MembusClient(self.fake.endpoint, keep_alive=True) as client:
             client.health()
             with self.assertRaises(MembusUnavailableError) as busy:

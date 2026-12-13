@@ -46,6 +46,8 @@ steps:
       set -euo pipefail
       python3 -m unittest discover -s clients/python -p 'test_*.py' -v
       python3 -m unittest scripts/test_registry_gc.py -v
+      python3 -m unittest discover -s scripts -p 'test_counter_batch_*.py' -v
+      python3 examples/counter_batch_probe/prepare.py --check "$(git rev-parse HEAD)"
 
   - wait
 

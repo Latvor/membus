@@ -1057,3 +1057,117 @@ mod durable_delivery {
         }
     }
 }
+
+
+#[tokio::test]
+async fn literal_star_namespace_not_double_published_to_wildcard_ring() {
+    let dir = TempDir::new().expect("tempdir");
+    let (storage, broker) = setup_broker(&dir, SignalConfig::default());
+
+    let mut sub = broker
+        .subscribe_each_change("*", Vec::new(), broker.epoch(), 0)
+        .expect("subscribe wildcard");
+
+    let c1 = storage
+        .put("*", b"k1", b"v1", Ack::Fast, ExpectedVersion::Any)
+        .expect("put *");
+    let c2 = storage
+        .put("other", b"k2", b"v2", Ack::Fast, ExpectedVersion::Any)
+        .expect("put other");
+
+    let e1 = timeout(Duration::from_secs(2), sub.next_event())
+        .await
+        .expect("timeout e1")
+        .expect("ok e1")
+        .expect("event e1");
+    let e2 = timeout(Duration::from_secs(2), sub.next_event())
+        .await
+        .expect("timeout e2")
+        .expect("ok e2")
+        .expect("event e2");
+
+    assert_eq!((e1.namespace.as_str(), e1.seq, e1.key.as_slice()), ("*", c1.seq, b"k1".as_slice()));
+    assert_eq!((e2.namespace.as_str(), e2.seq, e2.key.as_slice()), ("other", c2.seq, b"k2".as_slice()));
+}
+
+#[tokio::test]
+async fn sse_each_mode_honors_last_event_id_header() {
+    use http_body_util::{BodyExt, Empty};
+    use hyper::body::Bytes;
+    use hyper::{Method, Request, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use membus::{Endpoint, MembusServer, ServerConfig};
+    use tokio::net::TcpStream;
+
+    let dir = TempDir::new().expect("tempdir");
+    let (storage, broker) = setup_broker(&dir, SignalConfig::default());
+    let c1 = storage
+        .put("sse_resume", b"k1", b"v1", Ack::Flush, ExpectedVersion::Any)
+        .expect("put 1");
+    let c2 = storage
+        .put("sse_resume", b"k2", b"v2", Ack::Flush, ExpectedVersion::Any)
+        .expect("put 2");
+
+    let handle = MembusServer::new(storage, broker, ServerConfig::default())
+        .bind_http("127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("bind http");
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected http endpoint");
+    };
+
+    // Malformed Last-Event-ID is rejected with 400.
+    let stream_bad = TcpStream::connect(addr).await.expect("connect bad");
+    let (mut sender_bad, conn_bad) = hyper::client::conn::http1::handshake(TokioIo::new(stream_bad))
+        .await
+        .expect("hs bad");
+    tokio::spawn(async move {
+        let _ = conn_bad.await;
+    });
+    let req_bad = Request::builder()
+        .method(Method::GET)
+        .uri("/v2/signals/sse_resume/stream?mode=each")
+        .header("host", addr.to_string())
+        .header("last-event-id", "not-a-seq")
+        .body(Empty::<Bytes>::new())
+        .expect("req bad");
+    let resp_bad = sender_bad.send_request(req_bad).await.expect("send bad");
+    assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+
+    // Valid Last-Event-ID resumes strictly after c1.seq and delivers c2.
+    let stream = TcpStream::connect(addr).await.expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("hs");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/v2/signals/sse_resume/stream?mode=each&epoch={}", c1.epoch))
+        .header("host", addr.to_string())
+        .header("last-event-id", c1.seq.to_string())
+        .body(Empty::<Bytes>::new())
+        .expect("req");
+    let resp = sender.send_request(req).await.expect("send");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let mut text = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !text.contains(&format!("id: {}", c2.seq)) {
+        let frame = tokio::time::timeout_at(deadline, body.frame())
+            .await
+            .expect("sse frame timeout")
+            .expect("sse frame present")
+            .expect("sse frame ok");
+        if let Some(chunk) = frame.data_ref() {
+            text.push_str(&String::from_utf8_lossy(chunk));
+        }
+    }
+    assert!(text.contains(&format!("\"start_seq\":{}", c1.seq)), "{text}");
+    assert!(text.contains(&format!("id: {}", c2.seq)), "{text}");
+    assert!(!text.contains(&format!("id: {}", c1.seq)), "{text}");
+
+    drop(body);
+    handle.shutdown().await;
+}

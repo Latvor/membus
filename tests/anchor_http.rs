@@ -513,3 +513,152 @@ async fn anchor_revision_stored_chunk_requires_namespace_blob_read() {
 
     handle.shutdown().await;
 }
+
+
+#[tokio::test]
+async fn anchor_requests_reject_unknown_nested_fields_without_writing() {
+    let dir = TempDir::new().unwrap();
+    let (handle, addr) = start(&dir).await;
+    let ns = "anchor-strict-nested";
+
+    let bad_revisions = [
+        (
+            "bogus",
+            json!({
+                "namespace": ns,
+                "revision": {
+                    "artifact": "strict-art",
+                    "revision": "r1",
+                    "modality": "code",
+                    "bogus": 1,
+                    "chunks": [],
+                    "units": []
+                }
+            }),
+        ),
+        (
+            "tile",
+            json!({
+                "namespace": ns,
+                "revision": {
+                    "artifact": "strict-art",
+                    "revision": "r1",
+                    "modality": "image",
+                    "settings": { "tile": 64 },
+                    "chunks": [],
+                    "units": []
+                }
+            }),
+        ),
+        (
+            "fingreprint",
+            json!({
+                "namespace": ns,
+                "revision": {
+                    "artifact": "strict-art",
+                    "revision": "r1",
+                    "modality": "code",
+                    "chunks": [],
+                    "units": [{
+                        "key": "u1",
+                        "kind": "fn",
+                        "chunk": 0,
+                        "locus": { "type": "text", "start_byte": 0, "end_byte": 1 },
+                        "fingreprint": "0000000000000000000000000000000000000000000000000000000000000000"
+                    }]
+                }
+            }),
+        ),
+        (
+            "parnet",
+            json!({
+                "namespace": ns,
+                "revision": {
+                    "artifact": "strict-art",
+                    "revision": "r1",
+                    "modality": "mesh",
+                    "chunks": [],
+                    "units": [{
+                        "key": "u1",
+                        "kind": "node",
+                        "chunk": 0,
+                        "locus": { "type": "graph", "parnet": "root", "ordinal": 0 }
+                    }]
+                }
+            }),
+        ),
+    ];
+
+    for (field, payload) in bad_revisions {
+        let (status, _, bytes) = request(
+            addr,
+            Method::POST,
+            "/v2/anchor/revision",
+            payload.to_string().into(),
+        )
+        .await;
+        let msg = String::from_utf8_lossy(&bytes);
+        assert!(
+            status.is_client_error(),
+            "field {field}: expected 4xx, got {status}: {msg}"
+        );
+        assert!(
+            msg.contains(field),
+            "field {field}: error body did not name field: {msg}"
+        );
+    }
+
+    // Select nested unknown field (region.bogus) -> 4xx naming `bogus`.
+    let (status, _, bytes) = request(
+        addr,
+        Method::POST,
+        "/v2/anchor/select",
+        json!({
+            "namespace": ns,
+            "artifact": "strict-art",
+            "revision": "r1",
+            "request": {
+                "selector": "layer_region",
+                "unit": "layer0",
+                "region": { "x": 0, "y": 0, "width": 10, "height": 10, "bogus": 1 }
+            }
+        })
+        .to_string()
+        .into(),
+    )
+    .await;
+    let msg = String::from_utf8_lossy(&bytes);
+    assert!(status.is_client_error(), "select expected 4xx, got {status}: {msg}");
+    assert!(msg.contains("bogus"), "select body did not name field: {msg}");
+
+    // Resolve nested unknown field (policy.bogus) -> 4xx naming `bogus`.
+    let (status, _, bytes) = request(
+        addr,
+        Method::POST,
+        "/v2/anchor/resolve",
+        json!({
+            "namespace": ns,
+            "revision": "r1",
+            "selector_id": "0000000000000000000000000000000000000000000000000000000000000000",
+            "policy": { "wide_search": true, "min_wide_search_bytes": 32, "min_wide_search_parts": 2, "bogus": true }
+        })
+        .to_string()
+        .into(),
+    )
+    .await;
+    let msg = String::from_utf8_lossy(&bytes);
+    assert!(status.is_client_error(), "resolve expected 4xx, got {status}: {msg}");
+    assert!(msg.contains("bogus"), "resolve body did not name field: {msg}");
+
+    // Nothing was written under anchor/ in `ns`.
+    let (status, body) = post(
+        addr,
+        "/v2/anchor/selectors",
+        json!({"namespace": ns, "artifact": "strict-art"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["selector_ids"], json!([]));
+
+    handle.shutdown().await;
+}

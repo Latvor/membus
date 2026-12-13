@@ -259,6 +259,10 @@ impl SignalRing {
         if namespace == WILDCARD_NAMESPACE {
             return Arc::clone(&self.global_channel);
         }
+        self.namespace_channel(namespace)
+    }
+
+    fn namespace_channel(&self, namespace: &str) -> Arc<NamespaceChannel> {
         let shard = &self.shards[shard_index(namespace)];
         if let Some(existing) = shard.read().channels.get(namespace) {
             return Arc::clone(existing);
@@ -315,8 +319,10 @@ impl SignalPublisher for SignalRing {
         // Fast path: all events in this commit belong to a single namespace.
         let first_ns = shared[0].namespace.as_str();
         if shared.iter().all(|e| e.namespace == first_ns) {
-            let channel = self.channel_for(first_ns);
-            channel.push_batch(&shared);
+            if first_ns != WILDCARD_NAMESPACE {
+                let channel = self.namespace_channel(first_ns);
+                channel.push_batch(&shared);
+            }
             self.global_channel.push_batch(&shared);
             return;
         }
@@ -331,8 +337,10 @@ impl SignalPublisher for SignalRing {
                 .push(Arc::clone(ev));
         }
         for (ns, ns_batch) in by_ns {
-            let channel = self.channel_for(ns);
-            channel.push_batch(&ns_batch);
+            if ns != WILDCARD_NAMESPACE {
+                let channel = self.namespace_channel(ns);
+                channel.push_batch(&ns_batch);
+            }
         }
         self.global_channel.push_batch(&shared);
     }

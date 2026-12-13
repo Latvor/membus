@@ -32,8 +32,9 @@ fn trace() -> Option<&'static Trace> {
             if let Some(trace) = self::trace() {
                 let events = trace.events.lock().unwrap();
                 let data = json!({
-                    "format": "membus-counter-wal/1",
+                    "format": "membus-counter-wal/2",
                     "revision": env!("MEMBUS_COUNTER_REVISION"),
+                    "instrumentation_sha256": env!("MEMBUS_COUNTER_INSTRUMENTATION"),
                     "receipt_limit": RECEIPT_LIMIT,
                     "events": &*events,
                 });

@@ -73,6 +73,8 @@ StoredRecord = _proto.StoredRecord
 _encode_expected = _proto._encode_expected
 _from_byte_list = _proto._from_byte_list
 _parse_http_error = _proto._parse_http_error
+is_head_key_miss = _proto.is_head_key_miss
+is_key_miss = _proto.is_key_miss
 _quote_segment = _proto._quote_segment
 _strip_sse_field_value = _proto._strip_sse_field_value
 _to_byte_list = _proto._to_byte_list
@@ -99,6 +101,8 @@ __all__ = [
     "_encode_expected",
     "_from_byte_list",
     "_parse_http_error",
+    "is_head_key_miss",
+    "is_key_miss",
     "_quote_segment",
     "_strip_sse_field_value",
     "_to_byte_list",
@@ -591,7 +595,7 @@ class MembusClient(MembusControlPlaneMixin):
         try:
             res = self._request_json("GET", f"/v2/kv/{ns_enc}/{key_enc}", **options)
         except MembusError as err:
-            if err.status == 404:
+            if is_key_miss(err):
                 return None
             raise
         try:
@@ -1132,7 +1136,7 @@ class MembusClient(MembusControlPlaneMixin):
         try:
             status, raw, headers = self._request_full("GET", f"/v2/blobs/{ns_enc}/{sha_enc}")
         except MembusError as err:
-            if err.status == 404:
+            if is_key_miss(err):
                 return None
             raise
         return CasBlobRead(data=raw, status=status, headers=headers)
@@ -1141,10 +1145,10 @@ class MembusClient(MembusControlPlaneMixin):
         ns_enc = self._namespace_segment(namespace)
         sha_enc = _quote_segment(sha256_hex)
         try:
-            status, _raw = self._request_raw("HEAD", f"/v2/blobs/{ns_enc}/{sha_enc}")
+            status, _raw, _headers = self._request_full("HEAD", f"/v2/blobs/{ns_enc}/{sha_enc}")
             return status == 200
         except MembusError as err:
-            if err.status == 404:
+            if is_head_key_miss(err):
                 return False
             raise
 
@@ -1202,7 +1206,7 @@ class MembusClient(MembusControlPlaneMixin):
                 "POST", f"/v2/blobs/{ns_enc}/{sha_enc}/place-cold", replay_safe=True
             )
         except MembusError as err:
-            if err.status == 404:
+            if is_key_miss(err):
                 return False
             raise
         return 200 <= status < 300

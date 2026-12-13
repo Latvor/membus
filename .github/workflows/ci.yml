@@ -197,6 +197,11 @@ jobs:
       - name: Python OCI registry GC unit tests
         run: python3 -m unittest scripts/test_registry_gc.py -v
 
+      - name: Python counter-batch qualification unit tests & probe anchor check
+        run: |
+          python3 -m unittest discover -s scripts -p "test_counter_batch_*.py" -v
+          python3 examples/counter_batch_probe/prepare.py --check "$(git rev-parse HEAD)"
+
   semantic-budget:
     name: Semantic Budget
     runs-on: ubuntu-24.04

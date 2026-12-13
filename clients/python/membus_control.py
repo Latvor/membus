@@ -45,6 +45,7 @@ CommitResult = _proto.CommitResult
 LeaseGrant = _proto.LeaseGrant
 LeaseInfo = _proto.LeaseInfo
 MembusError = _proto.MembusError
+is_key_miss = _proto.is_key_miss
 MembusUnavailableError = _proto.MembusUnavailableError
 SignalEvent = _proto.SignalEvent
 SseMessage = _proto.SseMessage
@@ -120,7 +121,7 @@ class MembusControlPlaneMixin:
         try:
             return self._request_json("GET", f"/v2/catalog/collections/{ns_enc}")
         except MembusError as err:
-            if err.status == 404:
+            if is_key_miss(err):
                 return None
             raise
 
@@ -131,7 +132,7 @@ class MembusControlPlaneMixin:
                 "GET", f"/v2/catalog/collections/{ns_enc}/versions/{int(version)}"
             )
         except MembusError as err:
-            if err.status == 404:
+            if is_key_miss(err):
                 return None
             raise
 
@@ -402,7 +403,7 @@ class MembusControlPlaneMixin:
         try:
             res = self._request_json("GET", f"/v2/leases/{ns_enc}/{res_enc}")
         except MembusError as err:
-            if err.status == 404:
+            if is_key_miss(err):
                 return None
             raise
         if "token" in res:

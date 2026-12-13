@@ -50,7 +50,8 @@ use super::{anchor, graph_batch, graph_chain, graph_select, record_patch};
 use super::transaction::{handle_tx, HttpTxReq};
 
 /// Observe unknown top-level JSON fields and reject them when strict mode is enabled.
-/// graph/select, graph/chain, record/patch and anchor/* already reject unknown fields.
+/// graph/select, graph/chain, record/patch and anchor/* (outer and nested request types)
+/// already reject unknown fields via `deny_unknown_fields`.
 macro_rules! observed {
     ($handler:expr, $req:ty) => {
         $handler.layer(from_fn(observe::<$req, false, false>))
