@@ -493,7 +493,8 @@ fn handle_primary_write_shadow(
         _ => {
             // Any 2xx mutating request we cannot mirror (e.g., catalog/lease/search/anchor
             // OtherWrite, or parse mismatch) MUST invalidate parity rather than drifting
-            // silently. `CF_LOG` catch-up restores its records; its blobs still go out below.
+            // silently. `CF_LOG` catch-up restores KV records, while `/v2/replication/*`
+            // snapshot sync restores `CF_META` catalog/lease state; blobs still go out below.
             let rewind_seq = if origin_seq > 0 {
                 origin_seq
             } else {

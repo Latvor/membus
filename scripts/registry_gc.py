@@ -259,11 +259,22 @@ def _ensure_regular_non_symlink(path: pathlib.Path, label: str) -> None:
         raise ValueError(f"{label} must be an existing regular non-symlink file: {path}")
 
 
+class PartialDeleteError(RuntimeError):
+    """Raised when --execute fails after completing zero or more irreversible deletions."""
+
+    def __init__(self, plan: GcPlan, failed_digest: str, cause: Exception) -> None:
+        super().__init__(str(cause))
+        self.plan = plan
+        self.failed_digest = failed_digest
+        self.cause = cause
+
+
 def load_pins(
     kustomization_paths: Sequence[pathlib.Path],
     rollback_digest_file: pathlib.Path | None,
     explicit_pins: Sequence[str],
     require_dual_slot_pins: bool,
+    require_rollback_pin: bool = False,
 ) -> PinnedDigests:
     slot_a: set[str] = set()
     slot_b: set[str] = set()
@@ -319,6 +330,11 @@ def load_pins(
                 "fail-closed abort: missing required immutable @sha256: digest pins for "
                 + ", ".join(missing)
             )
+
+    if require_rollback_pin and not rollback:
+        raise ValueError(
+            "fail-closed abort: --execute requires a last-known-good rollback digest (--rollback-digest-file)"
+        )
 
     return PinnedDigests(
         slot_a=frozenset(slot_a),
@@ -409,7 +425,18 @@ def plan_registry_gc(
             raise ValueError("--execute requires a live registry deletion backend (--registry-url and --repository)")
         for decision in decisions:
             if decision.action == "delete":
-                delete_fn(decision.digest)
+                try:
+                    delete_fn(decision.digest)
+                except Exception as exc:
+                    raise PartialDeleteError(
+                        GcPlan(
+                            dry_run=dry_run,
+                            decisions=tuple(decisions),
+                            deleted_digests=tuple(deleted),
+                        ),
+                        decision.digest,
+                        exc,
+                    ) from exc
                 deleted.append(decision.digest)
 
     return GcPlan(
@@ -721,6 +748,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             rollback_digest_file=args.rollback_digest_file,
             explicit_pins=args.pin_digest,
             require_dual_slot_pins=args.execute or args.require_dual_slot_pins,
+            require_rollback_pin=args.execute,
         )
 
         client: OciRegistryClient | None = None
@@ -742,6 +770,13 @@ def main(argv: Iterable[str] | None = None) -> int:
             dry_run=dry_run,
             delete_fn=client.delete_manifest if (not dry_run and client is not None) else None,
         )
+    except PartialDeleteError as exc:
+        out = exc.plan.to_dict()
+        out["failed_digest"] = exc.failed_digest
+        out["error"] = str(exc.cause)
+        print(json.dumps(out, indent=2))
+        print(f"registry_gc error: {exc.cause}", file=sys.stderr)
+        return 2
     except Exception as exc:
         print(f"registry_gc error: {exc}", file=sys.stderr)
         return 1

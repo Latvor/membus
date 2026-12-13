@@ -285,9 +285,19 @@ images:
     def test_live_oci_client_link_pagination_and_real_delete(self) -> None:
         live_args, requests = self._start_oci_registry()
         with tempfile.TemporaryDirectory() as tmp:
-            kust = self._write_kustomization(pathlib.Path(tmp))
+            root = pathlib.Path(tmp)
+            kust = self._write_kustomization(root)
+            rollback = root / "rollback.txt"
+            rollback.write_text(f"{_digest('d')}\n", encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()) as stdout:
-                rc = registry_gc.main([*live_args, "--kustomization", str(kust), "--execute"])
+                rc = registry_gc.main([
+                    *live_args,
+                    "--kustomization",
+                    str(kust),
+                    "--rollback-digest-file",
+                    str(rollback),
+                    "--execute",
+                ])
         self.assertEqual(rc, 0)
         plan = json.loads(stdout.getvalue())
         self.assertFalse(plan["dry_run"])
@@ -527,6 +537,106 @@ images:
             with mock.patch.object(pathlib.Path, "is_symlink", fake_is_symlink):
                 with self.assertRaises(ValueError):
                     update_flux_digest.update_overlay_digest(kust, "slot-b", _digest("e"))
+
+
+    def test_execute_without_rollback_pin_fails_closed(self) -> None:
+        live_args, requests = self._start_oci_registry()
+        with tempfile.TemporaryDirectory() as tmp:
+            kust = self._write_kustomization(pathlib.Path(tmp))
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()) as stderr,
+            ):
+                rc = registry_gc.main([*live_args, "--kustomization", str(kust), "--execute"])
+        self.assertEqual(rc, 1)
+        self.assertIn("rollback digest", stderr.getvalue())
+        self.assertEqual(requests, [])
+
+    def test_execute_failure_reports_deleted_so_far_and_failed_digest(self) -> None:
+        now = dt.datetime(2026, 12, 8, 12, 0, tzinfo=dt.timezone.utc)
+        old = now - dt.timedelta(days=10)
+        d1, d2, d3 = _digest("1"), _digest("2"), _digest("3")
+        artifacts = [
+            registry_gc.RegistryArtifact(digest=d1, tags=("pr-1",), pushed_at=old),
+            registry_gc.RegistryArtifact(digest=d2, tags=("pr-2",), pushed_at=old - dt.timedelta(hours=1)),
+            registry_gc.RegistryArtifact(digest=d3, tags=("pr-3",), pushed_at=old - dt.timedelta(hours=2)),
+        ]
+        pins = registry_gc.PinnedDigests(
+            slot_a=frozenset({_digest("a")}),
+            slot_b=frozenset({_digest("b")}),
+            ab_router=frozenset({_digest("c")}),
+            rollback=frozenset({_digest("d")}),
+            extra=frozenset(),
+        )
+        calls: list[str] = []
+
+        def flaky_delete(digest: str) -> None:
+            calls.append(digest)
+            if len(calls) == 2:
+                raise RuntimeError("HTTP 500 registry unavailable")
+
+        with self.assertRaises(registry_gc.PartialDeleteError) as err:
+            registry_gc.plan_registry_gc(artifacts, pins, now=now, dry_run=False, delete_fn=flaky_delete)
+        self.assertEqual(err.exception.plan.deleted_digests, (d1,))
+        self.assertEqual(err.exception.failed_digest, d2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            kust = self._write_kustomization(root)
+            rollback = root / "rollback.txt"
+            rollback.write_text(f"{_digest('d')}\n", encoding="utf-8")
+            calls.clear()
+            fake_client = mock.MagicMock()
+            fake_client.list_artifacts.return_value = artifacts
+            fake_client.delete_manifest.side_effect = flaky_delete
+            with (
+                mock.patch.object(registry_gc, "OciRegistryClient", return_value=fake_client),
+                contextlib.redirect_stdout(io.StringIO()) as stdout,
+                contextlib.redirect_stderr(io.StringIO()) as stderr,
+            ):
+                rc = registry_gc.main([
+                    "--registry-url", "https://ghcr.io",
+                    "--repository", "example/app",
+                    "--kustomization", str(kust),
+                    "--rollback-digest-file", str(rollback),
+                    "--execute",
+                ])
+        self.assertEqual(rc, 2)
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(report["deleted_digests"], [d1])
+        self.assertEqual(report["failed_digest"], d2)
+        self.assertIn("HTTP 500", report["error"])
+        self.assertIn("HTTP 500", stderr.getvalue())
+
+    def test_update_flux_digest_records_displaced_previous_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            kust = root / "kustomization.yaml"
+            kust.write_text(
+                f"""apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+images:
+  - name: ghcr.io/oulipoly/membus-slot-a
+    newName: ghcr.io/oulipoly/membus
+    digest: {_digest('a')}
+  - name: ghcr.io/oulipoly/membus-slot-b
+    newName: ghcr.io/oulipoly/membus
+    digest: {_digest('b')}
+  - name: ghcr.io/oulipoly/membus-ab-router
+    newName: ghcr.io/oulipoly/membus
+    digest: {_digest('c')}
+""",
+                encoding="utf-8",
+            )
+            prev_file = root / "prev.txt"
+            rc = update_flux_digest.main([
+                "--kustomization", str(kust),
+                "--slot", "slot-b",
+                "--digest", _digest("f"),
+                "--write-previous-digest-file", str(prev_file),
+            ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(prev_file.read_text(encoding="utf-8").strip(), _digest("b"))
 
 
 if __name__ == "__main__":

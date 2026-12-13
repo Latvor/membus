@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::Json;
@@ -446,6 +446,64 @@ pub(super) async fn handle_replication_leases_apply(
     Ok((
         StatusCode::OK,
         Json(HttpReplicatedLeasesResp { applied, total }),
+    )
+        .into_response())
+}
+
+
+#[derive(Serialize)]
+struct HttpReplicatedCatalogResp {
+    installed: bool,
+    namespace: String,
+}
+
+pub(super) async fn handle_replication_catalog_export(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(ns): Path<String>,
+) -> Result<AxumResponse, HttpError> {
+    let principal = authenticate_http(&state, &headers)?;
+    state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
+    let catalog = Arc::clone(&state.ctx.catalog);
+    let snap = run_blocking_query(
+        state.ctx.config.query_timeout,
+        "replication_catalog_export",
+        move || catalog.export_namespace_snapshot(&ns),
+    )
+    .await?;
+    Ok(Json(snap).into_response())
+}
+
+pub(super) async fn handle_replication_catalog_install(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(ns): Path<String>,
+    Json(snap): Json<crate::catalog::ReplicatedCatalogSnapshot>,
+) -> Result<AxumResponse, HttpError> {
+    let principal = authenticate_http(&state, &headers)?;
+    state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
+    if snap.namespace != ns {
+        return Err(HttpError(MembusError::InvalidArgument(format!(
+            "replicated catalog path namespace '{ns}' differs from body namespace '{}'",
+            snap.namespace
+        ))));
+    }
+    let role_epoch = parse_role_epoch_header(&headers)?;
+    state.ctx.check_replicated_apply_allowed(role_epoch)?;
+    let ctx = state.ctx.clone();
+    let catalog = Arc::clone(&state.ctx.catalog);
+    tokio::task::spawn_blocking(move || {
+        let _fence = ctx.acquire_replicated_apply_fence(role_epoch)?;
+        catalog.install_namespace_snapshot(&snap)
+    })
+    .await
+    .map_err(|e| MembusError::Storage(format!("replication_catalog_install failed: {e}")))??;
+    Ok((
+        StatusCode::OK,
+        Json(HttpReplicatedCatalogResp {
+            installed: true,
+            namespace: ns,
+        }),
     )
         .into_response())
 }

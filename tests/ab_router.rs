@@ -1953,3 +1953,474 @@ async fn atomic_quota_and_unconditional_put_under_100_clients_match_shadow() {
     a.shutdown().await;
     b.shutdown().await;
 }
+
+
+async fn start_router(slot_a: SocketAddr, slot_b: SocketAddr, admin_token: &str) -> RouterHandle {
+    let mut cfg = RouterConfig {
+        data_listen: "127.0.0.1:0".parse().expect("data addr"),
+        admin_listen: "127.0.0.1:0".parse().expect("admin addr"),
+        slot_a: SlotEndpointConfig::new(format!("http://{slot_a}")),
+        slot_b: SlotEndpointConfig::new(format!("http://{slot_b}")),
+        admin_inline_token: Some(admin_token.to_owned()),
+        shadow: ShadowQueueConfig {
+            timeout_ms: 5_000,
+            catchup_interval_ms: 60_000,
+            ..ShadowQueueConfig::default()
+        },
+        ..RouterConfig::default()
+    };
+    cfg.slot_a.inline_token = Some("tok-router-admin".to_owned());
+    cfg.slot_b.inline_token = Some("tok-router-admin".to_owned());
+    AbRouterServer::start(cfg)
+        .await
+        .expect("start router")
+}
+
+mod swap_direction {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn cutover_retry_with_from_primary_is_refused_not_reversed() {
+        let auth = test_slot_auth();
+        let a = EphemeralSlot::start("dir-a", SlotRole::Active, auth.clone()).await;
+        let b = EphemeralSlot::start("dir-b", SlotRole::Shadow, auth).await;
+        let router = start_router(a.http_addr, b.http_addr, "adm-dir").await;
+
+        let (st, _, _) = http_json(
+            router.data_addr(),
+            Method::PUT,
+            "/v2/kv/dir_ns/k1",
+            Some("tok-client"),
+            &[],
+            Some(json!({"value_utf8": "v1", "ack": "Flush"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_status(router.admin_addr(), "adm-dir", |s| {
+            s["shadow_applied_total"].as_u64().unwrap_or(0) >= 1 && s["shadow_queue_depth"] == 0
+        })
+        .await;
+
+        // First directed cutover from slot-a -> slot-b succeeds.
+        let (st, _, first) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/cutover",
+            Some("adm-dir"),
+            &[],
+            Some(json!({"namespaces": ["dir_ns"], "from_primary": "slot-a"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{first}");
+        assert_eq!(first["new_primary"], "slot-b");
+
+        // Retrying the exact same directed cutover from slot-a returns 409 primary_mismatch
+        // naming current_primary == slot-b and does NOT reverse the swap!
+        let (st, _, second) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/cutover",
+            Some("adm-dir"),
+            &[],
+            Some(json!({"namespaces": ["dir_ns"], "from_primary": "slot-a"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{second}");
+        assert_eq!(second["error"], "primary_mismatch");
+        assert_eq!(second["current_primary"], "slot-b");
+
+        // Directed rollback from slot-a while on slot-b is also refused.
+        let (st, _, bad_rb) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/rollback",
+            Some("adm-dir"),
+            &[],
+            Some(json!({"namespaces": ["dir_ns"], "from_primary": "slot-a"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{bad_rb}");
+        assert_eq!(bad_rb["error"], "primary_mismatch");
+        assert_eq!(bad_rb["current_primary"], "slot-b");
+
+        router.shutdown().await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rollback_without_from_primary_keeps_legacy_toggle() {
+        let auth = test_slot_auth();
+        let a = EphemeralSlot::start("leg-a", SlotRole::Active, auth.clone()).await;
+        let b = EphemeralSlot::start("leg-b", SlotRole::Shadow, auth).await;
+        let router = start_router(a.http_addr, b.http_addr, "adm-leg").await;
+
+        let (st, _, _) = http_json(
+            router.data_addr(),
+            Method::PUT,
+            "/v2/kv/leg_ns/k1",
+            Some("tok-client"),
+            &[],
+            Some(json!({"value_utf8": "v1", "ack": "Flush"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_status(router.admin_addr(), "adm-leg", |s| {
+            s["shadow_applied_total"].as_u64().unwrap_or(0) >= 1 && s["shadow_queue_depth"] == 0
+        })
+        .await;
+
+        let (st, _, cut) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/cutover",
+            Some("adm-leg"),
+            &[],
+            Some(json!({"namespaces": ["leg_ns"]})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{cut}");
+        assert_eq!(cut["new_primary"], "slot-b");
+
+        let (st, _, rb) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/rollback",
+            Some("adm-leg"),
+            &[],
+            Some(json!({"namespaces": ["leg_ns"]})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{rb}");
+        assert_eq!(rb["new_primary"], "slot-a");
+
+        router.shutdown().await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+}
+
+mod swap_detach {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn client_disconnect_mid_swap_completes_or_compensates() {
+        let auth = test_slot_auth();
+        let a = EphemeralSlot::start("det-a", SlotRole::Active, auth.clone()).await;
+        let b = EphemeralSlot::start("det-b", SlotRole::Shadow, auth).await;
+
+        // Place a tiny delaying reverse proxy in front of slot-a so /v2/admin/role fencing
+        // completes, and then the next /v2/health poll is delayed long enough for our admin
+        // client to drop its TCP socket mid-swap.
+        let fenced_seen = Arc::new(AtomicBool::new(false));
+        let delay_started = Arc::new(Notify::new());
+        let release_delay = Arc::new(Notify::new());
+        let target_addr = a.http_addr;
+        let fenced_clone = Arc::clone(&fenced_seen);
+        let delay_started_clone = Arc::clone(&delay_started);
+        let release_clone = Arc::clone(&release_delay);
+
+        let proxy_app = AxumRouter::new().fallback(move |req: AxumRequest| {
+            let fenced = Arc::clone(&fenced_clone);
+            let started = Arc::clone(&delay_started_clone);
+            let release = Arc::clone(&release_clone);
+            async move {
+                let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/").to_owned();
+                let method = req.method().clone();
+                let headers = req.headers().clone();
+                let body = to_bytes(req.into_body(), 1024 * 1024).await.unwrap_or_default();
+
+                if path == "/v2/admin/role" {
+                    fenced.store(true, Ordering::SeqCst);
+                } else if path == "/v2/health" && fenced.swap(false, Ordering::SeqCst) {
+                    started.notify_one();
+                    release.notified().await;
+                }
+
+                let stream = TcpStream::connect(target_addr).await.expect("proxy connect");
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .expect("proxy handshake");
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let mut builder = Request::builder().method(method).uri(path);
+                for (k, v) in headers.iter() {
+                    builder = builder.header(k, v);
+                }
+                let upstream_req = builder.body(Full::new(body)).expect("proxy req");
+                let upstream_resp = sender.send_request(upstream_req).await.expect("proxy send");
+                let status = upstream_resp.status();
+                let resp_headers = upstream_resp.headers().clone();
+                let resp_bytes = upstream_resp.into_body().collect().await.expect("proxy body").to_bytes();
+                let mut out = AxumResponse::builder().status(status);
+                for (k, v) in resp_headers.iter() {
+                    out = out.header(k, v);
+                }
+                out.body(axum::body::Body::from(resp_bytes)).unwrap().into_response()
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("proxy bind");
+        let proxy_addr = listener.local_addr().expect("proxy addr");
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let proxy_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, proxy_app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.changed().await;
+                })
+                .await;
+        });
+
+        let router = start_router(proxy_addr, b.http_addr, "adm-det").await;
+
+        let (st, _, _) = http_json(
+            router.data_addr(),
+            Method::PUT,
+            "/v2/kv/det_ns/k1",
+            Some("tok-client"),
+            &[],
+            Some(json!({"value_utf8": "v1", "ack": "Flush"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_status(router.admin_addr(), "adm-det", |s| {
+            s["shadow_applied_total"].as_u64().unwrap_or(0) >= 1 && s["shadow_queue_depth"] == 0
+        })
+        .await;
+
+        // Fire POST /admin/cutover on a raw TCP stream, wait until post-fence health poll hits
+        // the delay gate, then abruptly drop the client socket!
+        let admin_addr = router.admin_addr();
+        let client_task = tokio::spawn(async move {
+            let stream = TcpStream::connect(admin_addr).await.expect("admin connect");
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .expect("admin hs");
+            let conn_task = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let body = json!({"namespaces": ["det_ns"], "from_primary": "slot-a"}).to_string();
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/admin/cutover")
+                .header("host", admin_addr.to_string())
+                .header(AUTHORIZATION, "Bearer adm-det")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(body)))
+                .expect("cutover req");
+            let _ = sender.send_request(req).await;
+            conn_task.abort();
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), delay_started.notified())
+            .await
+            .expect("swap did not reach post-fence health poll");
+        // Drop the admin HTTP client while the swap is mid-flight!
+        client_task.abort();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        release_delay.notify_one();
+
+        // Wait for the detached swap task to finish (slot-b becomes primary and Active, slot-a Shadow).
+        wait_for_status(router.admin_addr(), "adm-det", |s| {
+            s["primary_slot"] == "slot-b"
+        })
+        .await;
+        let (_, _, ha) = http_json(a.http_addr, Method::GET, "/v2/health", Some("tok-router-admin"), &[], None).await;
+        let (_, _, hb) = http_json(b.http_addr, Method::GET, "/v2/health", Some("tok-router-admin"), &[], None).await;
+        assert_eq!(ha["slot_role"], "shadow", "slot-a should be Shadow: {ha}");
+        assert_eq!(hb["slot_role"], "active", "slot-b should be Active: {hb}");
+
+        let _ = stop_tx.send(true);
+        let _ = proxy_task.await;
+        router.shutdown().await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+}
+
+mod catalog_mirror {
+    use super::*;
+    use base64::Engine as _;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    #[tokio::test]
+    async fn cutover_succeeds_after_catalog_registration_and_migration_through_router() {
+        let auth = test_slot_auth();
+        let a = EphemeralSlot::start("cat-a", SlotRole::Active, auth.clone()).await;
+        let b = EphemeralSlot::start("cat-b", SlotRole::Shadow, auth).await;
+        let router = start_router(a.http_addr, b.http_addr, "adm-cat").await;
+
+        let s1 = br#"{"version":1}"#;
+        let s1_sha: Vec<u8> = Sha256::digest(s1).to_vec();
+        let s2 = br#"{"version":2}"#;
+        let s2_sha: Vec<u8> = Sha256::digest(s2).to_vec();
+
+        // Register a collection through the router -> marks parity_dirty until catchup syncs catalog.
+        let (st, _, reg) = http_json(
+            router.data_addr(),
+            Method::POST,
+            "/v2/catalog/collections",
+            Some("tok-router-admin"),
+            &[],
+            Some(json!({
+                "descriptor": {
+                    "namespace": "cat_ns",
+                    "store_profile": "Kv",
+                    "schema_version": 1,
+                    "schema_sha256": s1_sha,
+                    "schema_bytes": base64::engine::general_purpose::STANDARD.encode(s1),
+                    "declared_indexes": [],
+                    "retention_policy": {"max_age_secs": null, "max_entries": null},
+                    "migration_state": "Active"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "register_collection failed: {reg}");
+
+        // Begin migration through the router -> cutover MUST be blocked while parity_dirty is true.
+        let (st, _, mig) = http_json(
+            router.data_addr(),
+            Method::POST,
+            "/v2/catalog/collections/cat_ns/migrations/begin",
+            Some("tok-router-admin"),
+            &[],
+            Some(json!({
+                "expected_version": 1,
+                "target_version": 2,
+                "target_sha256": s2_sha,
+                "target_schema_bytes": s2.to_vec()
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "begin_migration failed: {mig}");
+
+        let (st, _, blocked) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/cutover",
+            Some("adm-cat"),
+            &[],
+            Some(json!({"namespaces": ["cat_ns"]})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "expected parity_dirty block: {blocked}");
+        assert_eq!(blocked["error"], "parity_dirty");
+
+        // /admin/catchup replicates catalog + pending migration to shadow and clears parity_dirty!
+        let (st, _, catchup) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/catchup",
+            Some("adm-cat"),
+            &[],
+            Some(json!({"namespaces": ["cat_ns"]})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "catchup failed: {catchup}");
+        assert_eq!(catchup["parity_verified"], true, "{catchup}");
+        assert_eq!(catchup["parity_dirty"], false, "{catchup}");
+
+        // Now /admin/cutover succeeds and slot-b serves the migrated collection descriptor!
+        let (st, _, cut) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/cutover",
+            Some("adm-cat"),
+            &[],
+            Some(json!({"namespaces": ["cat_ns"], "from_primary": "slot-a"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "cutover failed: {cut}");
+        assert_eq!(cut["new_primary"], "slot-b");
+
+        let (st, _, col_b) = http_json(
+            b.http_addr,
+            Method::GET,
+            "/v2/catalog/collections/cat_ns",
+            Some("tok-router-admin"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{col_b}");
+        assert_eq!(col_b["migration_state"]["Migrating"]["target_version"], 2, "{col_b}");
+
+        router.shutdown().await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+}
+
+mod idem_continuity {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn keyed_inc_lost_reply_cutover_resend_replays_receipt() {
+        let auth = test_slot_auth();
+        let a = EphemeralSlot::start("idem-a", SlotRole::Active, auth.clone()).await;
+        let b = EphemeralSlot::start("idem-b", SlotRole::Shadow, auth).await;
+        let router = start_router(a.http_addr, b.http_addr, "adm-idem").await;
+
+        let req = json!({"op": "fetch_add", "amount": 1, "ack": "Flush"});
+        let (st, hdrs1, first) = http_json(
+            router.data_addr(),
+            Method::POST,
+            "/v2/kv/idem_ns/counter",
+            Some("tok-client"),
+            &[("x-membus-idempotency-key", "inc-lost-reply-1")],
+            Some(req.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{first}");
+        assert_eq!(first["swapped"], true);
+        assert!(hdrs1.get("x-membus-idempotent-replay").is_none());
+
+        wait_for_status(router.admin_addr(), "adm-idem", |s| {
+            s["shadow_applied_total"].as_u64().unwrap_or(0) >= 1 && s["shadow_queue_depth"] == 0
+        })
+        .await;
+
+        let (st, _, cut) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/cutover",
+            Some("adm-idem"),
+            &[],
+            Some(json!({"namespaces": ["idem_ns"], "from_primary": "slot-a"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{cut}");
+        assert_eq!(cut["new_primary"], "slot-b");
+
+        // Resend the exact same keyed fetch_add after cutover to slot-b: must replay original receipt!
+        let (st, hdrs2, replay) = http_json(
+            router.data_addr(),
+            Method::POST,
+            "/v2/kv/idem_ns/counter",
+            Some("tok-client"),
+            &[("x-membus-idempotency-key", "inc-lost-reply-1")],
+            Some(req),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{replay}");
+        assert_eq!(
+            hdrs2.get("x-membus-idempotent-replay").and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        assert_eq!(replay, first);
+        assert_eq!(
+            b.storage.get("idem_ns", b"counter").unwrap().unwrap().value,
+            b"1",
+            "counter must remain 1 (not double-applied)"
+        );
+
+        router.shutdown().await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+}

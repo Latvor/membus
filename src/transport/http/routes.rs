@@ -38,8 +38,10 @@ use super::leases::{
     handle_lease_validate, LeaseAcquireReq, LeaseRenewReq, LeaseTokenReq,
 };
 use super::replication::{
-    handle_replication_apply, handle_replication_leases_apply, handle_replication_leases_snapshot,
-    handle_updates_scan, HttpReplicatedLeasesReq, HttpReplicationApplyReq,
+    handle_replication_apply, handle_replication_catalog_export,
+    handle_replication_catalog_install, handle_replication_leases_apply,
+    handle_replication_leases_snapshot, handle_updates_scan, HttpReplicatedLeasesReq,
+    HttpReplicationApplyReq,
 };
 use super::request_fields::{observe, observe_query};
 use super::signals::{handle_signals_sse, SseQuery};
@@ -242,6 +244,10 @@ pub(super) fn data_routes() -> Router<HttpState> {
             "/v2/replication/leases",
             get(handle_replication_leases_snapshot)
                 .post(observed!(handle_replication_leases_apply, HttpReplicatedLeasesReq)),
+        )
+        .route(
+            "/v2/replication/catalog/{ns}",
+            get(handle_replication_catalog_export).put(handle_replication_catalog_install),
         )
         .route("/v2/updates", get(handle_updates_scan))
         .route(

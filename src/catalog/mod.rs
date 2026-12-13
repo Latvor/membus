@@ -17,12 +17,23 @@ const CAT_VERIFIED_PREFIX: &[u8] = b"cat:mig_ver:";
 /// Maximum permitted raw schema size in bytes (1 MiB).
 pub const MAX_SCHEMA_BYTES: usize = 1024 * 1024;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct PendingMigrationTarget {
-    target_version: u32,
-    target_sha256: [u8; 32],
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingMigrationTarget {
+    pub target_version: u32,
+    pub target_sha256: [u8; 32],
     #[serde(with = "crate::types::base64_bytes")]
-    target_schema_bytes: Vec<u8>,
+    pub target_schema_bytes: Vec<u8>,
+}
+
+/// Complete canonical `CF_META` catalog state for one namespace, transferred across
+/// A/B slots via `/v2/replication/catalog/{ns}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicatedCatalogSnapshot {
+    pub namespace: String,
+    pub current: Option<CollectionDescriptor>,
+    pub versions: Vec<CollectionDescriptor>,
+    pub pending_migration: Option<PendingMigrationTarget>,
+    pub verified_through: Option<u64>,
 }
 
 /// CAS-fenced versioned collection, store-profile, schema & migration catalog over `meta` CF.
@@ -197,6 +208,111 @@ impl CollectionCatalog {
         .map_err(|err| MembusError::Storage(format!("encode canonical catalog state: {err}")))?;
         let digest: [u8; 32] = Sha256::digest(&encoded).into();
         Ok(crate::types::encode_sha256_hex(&digest))
+    }
+
+    /// Export the canonical `CF_META` catalog state for `namespace` for replication to a Shadow slot.
+    pub fn export_namespace_snapshot(
+        &self,
+        namespace: &str,
+    ) -> Result<ReplicatedCatalogSnapshot, MembusError> {
+        validate_namespace(namespace)?;
+        let current = self
+            .storage
+            .meta_get(&current_key(namespace))?
+            .as_deref()
+            .map(decode_descriptor)
+            .transpose()?;
+        let pending_migration = match self.storage.meta_get(&migration_key(namespace))? {
+            Some(raw) => Some(
+                serde_json::from_slice::<PendingMigrationTarget>(&raw).map_err(|err| {
+                    MembusError::Corruption(format!("corrupt pending migration target: {err}"))
+                })?,
+            ),
+            None => None,
+        };
+        let verified_through = self.last_verified_through(namespace)?;
+        let mut ver_prefix = Vec::with_capacity(CAT_VERSION_PREFIX.len() + namespace.len() + 1);
+        ver_prefix.extend_from_slice(CAT_VERSION_PREFIX);
+        ver_prefix.extend_from_slice(namespace.as_bytes());
+        ver_prefix.push(b':');
+        let mut versions = Vec::new();
+        for (_k, v) in self.storage.meta_scan_prefix(&ver_prefix)? {
+            versions.push(decode_descriptor(&v)?);
+        }
+        versions.sort_by_key(|d| d.schema_version);
+        Ok(ReplicatedCatalogSnapshot {
+            namespace: namespace.to_owned(),
+            current,
+            versions,
+            pending_migration,
+            verified_through,
+        })
+    }
+
+    /// Atomically install a validated replicated catalog snapshot for `namespace` into `CF_META`.
+    pub fn install_namespace_snapshot(
+        &self,
+        snapshot: &ReplicatedCatalogSnapshot,
+    ) -> Result<(), MembusError> {
+        validate_namespace(&snapshot.namespace)?;
+        let ns = snapshot.namespace.as_str();
+        let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut deletes: Vec<Vec<u8>> = Vec::new();
+
+        if let Some(cur) = &snapshot.current {
+            if cur.namespace != ns {
+                return Err(MembusError::InvalidArgument(
+                    "replicated catalog current descriptor namespace mismatch".to_owned(),
+                ));
+            }
+            if cur.schema_version == 0 {
+                return Err(MembusError::InvalidArgument(
+                    "schema_version must be >= 1".to_owned(),
+                ));
+            }
+            validate_schema_bytes(&cur.schema_bytes, &cur.schema_sha256)?;
+            puts.push((current_key(ns), encode_descriptor(cur)?));
+        } else {
+            deletes.push(current_key(ns));
+        }
+
+        for ver in &snapshot.versions {
+            if ver.namespace != ns {
+                return Err(MembusError::InvalidArgument(
+                    "replicated catalog version descriptor namespace mismatch".to_owned(),
+                ));
+            }
+            if ver.schema_version == 0 {
+                return Err(MembusError::InvalidArgument(
+                    "schema_version must be >= 1".to_owned(),
+                ));
+            }
+            validate_schema_bytes(&ver.schema_bytes, &ver.schema_sha256)?;
+            puts.push((version_key(ns, ver.schema_version), encode_descriptor(ver)?));
+        }
+
+        if let Some(pm) = &snapshot.pending_migration {
+            if pm.target_version == 0 {
+                return Err(MembusError::InvalidArgument(
+                    "pending migration target_version must be >= 1".to_owned(),
+                ));
+            }
+            validate_schema_bytes(&pm.target_schema_bytes, &pm.target_sha256)?;
+            let encoded = serde_json::to_vec(pm).map_err(|err| {
+                MembusError::Storage(format!("encode pending migration failed: {err}"))
+            })?;
+            puts.push((migration_key(ns), encoded));
+        } else {
+            deletes.push(migration_key(ns));
+        }
+
+        if let Some(vt) = snapshot.verified_through {
+            puts.push((verified_key(ns), vt.to_be_bytes().to_vec()));
+        } else {
+            deletes.push(verified_key(ns));
+        }
+
+        self.storage.meta_cas_batch(&[], &puts, &deletes, true)
     }
 
     pub fn list_collections(&self) -> Result<Vec<CollectionDescriptor>, MembusError> {

@@ -80,7 +80,7 @@ def _rewrite_images_block(
     block_lines: list[str],
     target_image: str,
     digest: str,
-) -> tuple[list[str], bool]:
+) -> tuple[list[str], bool, str | None]:
     """Parse `images:` items strictly by `^(\\s*)-\\s+` item boundaries and update target item."""
     prefix_lines: list[str] = []
     items: list[list[str]] = []
@@ -97,6 +97,7 @@ def _rewrite_images_block(
             prefix_lines.append(line)
 
     updated = False
+    previous_digest: str | None = None
     rebuilt: list[str] = list(prefix_lines)
 
     for item_lines in items:
@@ -108,6 +109,7 @@ def _rewrite_images_block(
 
         digest_line_idx: int | None = None
         digest_on_dash_line = False
+        item_prev_digest: str | None = None
 
         for i, ln in enumerate(item_lines):
             stripped = ln.strip()
@@ -121,6 +123,7 @@ def _rewrite_images_block(
                     elif kv[0] == "digest":
                         digest_line_idx = 0
                         digest_on_dash_line = True
+                        item_prev_digest = kv[1]
             else:
                 kv = _extract_kv(stripped)
                 if kv is not None:
@@ -128,6 +131,7 @@ def _rewrite_images_block(
                         item_name = kv[1]
                     elif kv[0] == "digest":
                         digest_line_idx = i
+                        item_prev_digest = kv[1]
                 leading = ln[: len(ln) - len(ln.lstrip(" "))]
                 if len(leading) > len(dash_indent):
                     field_indent = leading
@@ -152,13 +156,15 @@ def _rewrite_images_block(
                 new_item[-1] = new_item[-1] + item_term
             new_item.append(f"{field_indent}digest: {digest}{item_term}")
 
+        if item_prev_digest and DIGEST_RE.match(item_prev_digest):
+            previous_digest = item_prev_digest
         rebuilt.extend(new_item)
         updated = True
 
-    return rebuilt, updated
+    return rebuilt, updated, previous_digest
 
 
-def update_overlay_digest(kustomization_path: pathlib.Path, slot: str, digest: str) -> None:
+def update_overlay_digest(kustomization_path: pathlib.Path, slot: str, digest: str) -> str | None:
     if slot not in SLOT_IMAGE_NAMES:
         raise ValueError(
             f"invalid slot {slot!r} (expected one of {', '.join(sorted(SLOT_IMAGE_NAMES))})"
@@ -192,7 +198,7 @@ def update_overlay_digest(kustomization_path: pathlib.Path, slot: str, digest: s
 
     header_line = lines[images_start]
     block_lines = lines[images_start + 1 : images_end]
-    rewritten_block, updated = _rewrite_images_block(block_lines, target_image, digest)
+    rewritten_block, updated, previous_digest = _rewrite_images_block(block_lines, target_image, digest)
     if not updated:
         raise ValueError(
             f"target image {target_image!r} for slot {slot!r} not found in {kustomization_path}"
@@ -222,6 +228,7 @@ def update_overlay_digest(kustomization_path: pathlib.Path, slot: str, digest: s
             os.close(fd)
         if not replaced:
             tmp_path.unlink(missing_ok=True)
+    return previous_digest
 
 
 def main(argv: Iterable[str] | None = None) -> int:
@@ -231,9 +238,17 @@ def main(argv: Iterable[str] | None = None) -> int:
     parser.add_argument("--kustomization", required=True, type=pathlib.Path)
     parser.add_argument("--slot", required=True, choices=sorted(SLOT_IMAGE_NAMES))
     parser.add_argument("--digest", required=True)
+    parser.add_argument(
+        "--write-previous-digest-file",
+        type=pathlib.Path,
+        default=None,
+        help="Optional path to record the displaced previous @sha256: digest for rollback retention.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
-        update_overlay_digest(args.kustomization, args.slot, args.digest.strip())
+        prev = update_overlay_digest(args.kustomization, args.slot, args.digest.strip())
+        if args.write_previous_digest_file is not None and prev is not None:
+            args.write_previous_digest_file.write_text(f"{prev}\n", encoding="utf-8")
     except Exception as exc:
         print(f"update_flux_digest error: {exc}", file=sys.stderr)
         return 1

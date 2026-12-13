@@ -42,12 +42,15 @@ struct AdminState {
 struct AdminErrorBody {
     error: &'static str,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_primary: Option<SlotId>,
 }
 
 struct AdminError {
     status: StatusCode,
     code: &'static str,
     message: String,
+    current_primary: Option<SlotId>,
 }
 
 impl IntoResponse for AdminError {
@@ -57,6 +60,7 @@ impl IntoResponse for AdminError {
             Json(AdminErrorBody {
                 error: self.code,
                 message: self.message,
+                current_primary: self.current_primary,
             }),
         )
             .into_response()
@@ -98,6 +102,8 @@ struct CutoverReq {
     namespace: Option<String>,
     #[serde(default)]
     mode: ParityDigestMode,
+    #[serde(default)]
+    from_primary: Option<SlotId>,
 }
 
 #[derive(Serialize)]
@@ -119,6 +125,8 @@ struct RollbackReq {
     namespace: Option<String>,
     #[serde(default)]
     mode: ParityDigestMode,
+    #[serde(default)]
+    from_primary: Option<SlotId>,
 }
 
 #[derive(Serialize)]
@@ -210,38 +218,50 @@ async fn handle_admin_cutover(
 ) -> Result<Response, AdminError> {
     authorize_admin(&state.runtime, &headers)?;
     let req: CutoverReq = parse_optional_json(&body)?;
-    let _guard = state.runtime.cutover_lock().lock().await;
+    let rt = Arc::clone(&state.runtime);
+    // Detach swap lifetime from the client HTTP connection so a peer disconnect mid-swap
+    // cannot cancel the future and strand a half-fenced topology.
+    let swap = tokio::spawn(async move {
+        let _guard = rt.cutover_lock().lock().await;
+        check_from_primary(&rt, req.from_primary)?;
+        if rt.is_parity_dirty() {
+            return Err(admin_error(
+                StatusCode::CONFLICT,
+                "parity_dirty",
+                "cutover blocked: parity_dirty is true; run POST /admin/catchup and verify parity first"
+                    .to_owned(),
+            ));
+        }
 
-    if state.runtime.is_parity_dirty() {
-        return Err(admin_error(
-            StatusCode::CONFLICT,
-            "parity_dirty",
-            "cutover blocked: parity_dirty is true; run POST /admin/catchup and verify parity first"
-                .to_owned(),
-        ));
-    }
+        let explicit = collect_namespaces(req.namespaces, req.namespace);
+        let namespaces = rt
+            .discover_namespaces(&explicit, &BTreeSet::new())
+            .await
+            .map_err(map_membus_error)?;
+        if namespaces.is_empty() {
+            return Err(admin_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_argument",
+                "cutover requires at least one declared or discovered namespace for parity verification"
+                    .to_owned(),
+            ));
+        }
 
-    let explicit = collect_namespaces(req.namespaces, req.namespace);
-    let namespaces = state
-        .runtime
-        .discover_namespaces(&explicit, &BTreeSet::new())
-        .await
-        .map_err(map_membus_error)?;
-    if namespaces.is_empty() {
-        return Err(admin_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_argument",
-            "cutover requires at least one declared or discovered namespace for parity verification"
-                .to_owned(),
-        ));
-    }
-
-    // Do NOT run an unfenced `verify_parity` while the outgoing Primary is still `Active`: under
-    // live concurrent writes two unsynchronised snapshots across A and B will legitimately differ,
-    // which would spuriously mark `parity_dirty = true` and deadlock cutover. `execute_fenced_slot_swap`
-    // fences the outgoing Primary first, drains tail deltas, verifies quiescent parity digests,
-    // and compensates back to Active on any genuine mismatch.
-    let swap = execute_fenced_slot_swap(&state.runtime, &namespaces, req.mode).await?;
+        // Do NOT run an unfenced `verify_parity` while the outgoing Primary is still `Active`: under
+        // live concurrent writes two unsynchronised snapshots across A and B will legitimately differ,
+        // which would spuriously mark `parity_dirty = true` and deadlock cutover. `execute_fenced_slot_swap`
+        // fences the outgoing Primary first, drains tail deltas, verifies quiescent parity digests,
+        // and compensates back to Active on any genuine mismatch.
+        execute_fenced_slot_swap(&rt, &namespaces, req.mode).await
+    })
+    .await
+    .map_err(|err| {
+        admin_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "swap_task_failed",
+            err.to_string(),
+        )
+    })??;
 
     Ok((
         StatusCode::OK,
@@ -266,33 +286,43 @@ async fn handle_admin_rollback(
 ) -> Result<Response, AdminError> {
     authorize_admin(&state.runtime, &headers)?;
     let req: RollbackReq = parse_optional_json(&body)?;
-    let _guard = state.runtime.cutover_lock().lock().await;
+    let rt = Arc::clone(&state.runtime);
+    let swap = tokio::spawn(async move {
+        let _guard = rt.cutover_lock().lock().await;
+        check_from_primary(&rt, req.from_primary)?;
+        if rt.is_parity_dirty() {
+            return Err(admin_error(
+                StatusCode::CONFLICT,
+                "parity_dirty",
+                "rollback blocked: reverse-shadow parity_dirty is true; run POST /admin/catchup first"
+                    .to_owned(),
+            ));
+        }
 
-    if state.runtime.is_parity_dirty() {
-        return Err(admin_error(
-            StatusCode::CONFLICT,
-            "parity_dirty",
-            "rollback blocked: reverse-shadow parity_dirty is true; run POST /admin/catchup first"
-                .to_owned(),
-        ));
-    }
+        let explicit = collect_namespaces(req.namespaces, req.namespace);
+        let namespaces = rt
+            .discover_namespaces(&explicit, &BTreeSet::new())
+            .await
+            .map_err(map_membus_error)?;
+        if namespaces.is_empty() {
+            return Err(admin_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_argument",
+                "rollback requires at least one declared or discovered namespace for parity verification"
+                    .to_owned(),
+            ));
+        }
 
-    let explicit = collect_namespaces(req.namespaces, req.namespace);
-    let namespaces = state
-        .runtime
-        .discover_namespaces(&explicit, &BTreeSet::new())
-        .await
-        .map_err(map_membus_error)?;
-    if namespaces.is_empty() {
-        return Err(admin_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_argument",
-            "rollback requires at least one declared or discovered namespace for parity verification"
-                .to_owned(),
-        ));
-    }
-
-    let swap = execute_fenced_slot_swap(&state.runtime, &namespaces, req.mode).await?;
+        execute_fenced_slot_swap(&rt, &namespaces, req.mode).await
+    })
+    .await
+    .map_err(|err| {
+        admin_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "swap_task_failed",
+            err.to_string(),
+        )
+    })??;
 
     Ok((
         StatusCode::OK,
@@ -307,6 +337,24 @@ async fn handle_admin_rollback(
         }),
     )
         .into_response())
+}
+
+fn check_from_primary(
+    runtime: &RouterRuntime,
+    expected: Option<SlotId>,
+) -> Result<(), AdminError> {
+    if let Some(from) = expected {
+        let cur = runtime.primary_slot();
+        if from != cur {
+            return Err(AdminError {
+                status: StatusCode::CONFLICT,
+                code: "primary_mismatch",
+                message: format!("swap from {from} requested but current primary is {cur}"),
+                current_primary: Some(cur),
+            });
+        }
+    }
+    Ok(())
 }
 
 struct FencedSwapOutcome {
@@ -615,6 +663,16 @@ async fn drain_and_verify_post_fence_parity(
         return Err(compensate_restore_primary(ctx, map_membus_error(err)).await);
     }
 
+    // Replicate `CF_META` catalog descriptors & migration state before parity verification.
+    if let Err(err) = ctx
+        .runtime
+        .sync_catalog(ctx.old_primary, &all_namespaces, ctx.candidate_epoch, ctx.timeout)
+        .await
+    {
+        ctx.runtime.mark_parity_dirty();
+        return Err(compensate_restore_primary(ctx, map_membus_error(err)).await);
+    }
+
     // `CF_LOG` replay carries records only. Copy CAS blobs (artifact chunks) the candidate
     // lacks before verifying, so promotion never strands records that name missing chunks.
     if let Err(err) = ctx
@@ -862,5 +920,6 @@ fn admin_error(status: StatusCode, code: &'static str, message: String) -> Admin
         status,
         code,
         message,
+        current_primary: None,
     }
 }

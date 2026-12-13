@@ -120,10 +120,17 @@ steps:
       : "${FLUX_OVERLAY_KUSTOMIZATION:?set FLUX_OVERLAY_KUSTOMIZATION to the target environment overlay kustomization.yaml}"
       IMAGE_DIGEST="$(buildkite-agent meta-data get "membus-image-digest")"
       TARGET_SLOT="${FLUX_TARGET_SLOT:-slot-b}"
+      PREV_DIGEST_FILE="$(mktemp)"
+      trap 'rm -f "${PREV_DIGEST_FILE}"' EXIT
       python3 scripts/update_flux_digest.py \
         --kustomization "${FLUX_OVERLAY_KUSTOMIZATION}" \
         --slot "${TARGET_SLOT}" \
-        --digest "${IMAGE_DIGEST}"
+        --digest "${IMAGE_DIGEST}" \
+        --write-previous-digest-file "${PREV_DIGEST_FILE}"
+      if [ -s "${PREV_DIGEST_FILE}" ]; then
+        DISPLACED_DIGEST="$(tr -d '[:space:]' < "${PREV_DIGEST_FILE}")"
+        buildkite-agent meta-data set "membus-rollback-digest" "${DISPLACED_DIGEST}"
+      fi
       echo "Updated ${TARGET_SLOT} pin in ${FLUX_OVERLAY_KUSTOMIZATION} to ${IMAGE_DIGEST}."
       echo "NOTE: Traffic cutover remains gated by ab-router /admin/parity + /admin/cutover."
 
@@ -139,12 +146,26 @@ steps:
         --retain-releases "${RETAIN_RELEASES}"
         --require-dual-slot-pins
       )
-      if [ -n "${ROLLBACK_DIGEST_FILE:-}" ]; then
-        if [ ! -f "${ROLLBACK_DIGEST_FILE}" ]; then
-          echo "ERROR: ROLLBACK_DIGEST_FILE='${ROLLBACK_DIGEST_FILE}' does not exist"
+      TMP_ROLLBACK_FILE=""
+      trap 'if [ -n "${TMP_ROLLBACK_FILE}" ]; then rm -f "${TMP_ROLLBACK_FILE}"; fi' EXIT
+      EFFECTIVE_ROLLBACK_FILE="${ROLLBACK_DIGEST_FILE:-}"
+      if [ -z "${EFFECTIVE_ROLLBACK_FILE}" ]; then
+        META_ROLLBACK="$(buildkite-agent meta-data get "membus-rollback-digest" --default "" || true)"
+        if [ -n "${META_ROLLBACK}" ]; then
+          TMP_ROLLBACK_FILE="$(mktemp)"
+          printf '%s\n' "${META_ROLLBACK}" > "${TMP_ROLLBACK_FILE}"
+          EFFECTIVE_ROLLBACK_FILE="${TMP_ROLLBACK_FILE}"
+        fi
+      fi
+      if [ -n "${EFFECTIVE_ROLLBACK_FILE}" ]; then
+        if [ ! -f "${EFFECTIVE_ROLLBACK_FILE}" ]; then
+          echo "ERROR: ROLLBACK_DIGEST_FILE='${EFFECTIVE_ROLLBACK_FILE}' does not exist"
           exit 1
         fi
-        GC_FLAGS+=(--rollback-digest-file "${ROLLBACK_DIGEST_FILE}")
+        GC_FLAGS+=(--rollback-digest-file "${EFFECTIVE_ROLLBACK_FILE}")
+      elif [ "${REGISTRY_GC_EXECUTE:-false}" = "true" ]; then
+        echo "ERROR: REGISTRY_GC_EXECUTE=true requires ROLLBACK_DIGEST_FILE or membus-rollback-digest meta-data"
+        exit 1
       fi
       if [ -n "${REGISTRY_INVENTORY_JSON:-}" ]; then
         GC_FLAGS+=(--inventory-json "${REGISTRY_INVENTORY_JSON}")

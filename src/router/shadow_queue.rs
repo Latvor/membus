@@ -1070,6 +1070,11 @@ impl RouterRuntime {
         self.sync_leases(primary_slot, shadow_health.role_epoch, timeout)
             .await?;
 
+        // Replicate `CF_META` collection catalog descriptors & pending migrations so catalog
+        // writes through the router converge cleanly without locking cutover/rollback.
+        self.sync_catalog(primary_slot, &verify_list, shadow_health.role_epoch, timeout)
+            .await?;
+
         // `CF_LOG` carries no CAS blobs: copy what the Shadow lacks from the Primary inventory.
         let cas_sync = self.sync_cas_blobs(&verify_list, timeout).await?;
 
@@ -1122,6 +1127,61 @@ impl RouterRuntime {
             verified_namespaces: verify_list,
             cas_sync,
         })
+    }
+
+    /// Replicate `CF_META` catalog state (current descriptor, version history, and pending
+    /// migration target) for any registered namespace from `primary_slot` to its Shadow peer.
+    pub(crate) async fn sync_catalog(
+        &self,
+        primary_slot: SlotId,
+        namespaces: &[String],
+        shadow_role_epoch: u64,
+        timeout: Duration,
+    ) -> Result<u64, MembusError> {
+        let primary = self.client_for(primary_slot);
+        let shadow = self.client_for(primary_slot.other());
+        let mut catalog_namespaces: BTreeSet<String> = BTreeSet::new();
+        if let Ok(cols) = primary.list_collections(timeout).await {
+            for col in cols {
+                catalog_namespaces.insert(col.namespace);
+            }
+        }
+        if let Ok(cols) = shadow.list_collections(timeout).await {
+            for col in cols {
+                catalog_namespaces.insert(col.namespace);
+            }
+        }
+        if catalog_namespaces.is_empty() {
+            return Ok(0);
+        }
+        let filter: BTreeSet<&str> = namespaces.iter().map(String::as_str).collect();
+        let route_origin = self.slot_route_origin(primary_slot);
+        let epoch_opt = (shadow_role_epoch > 0).then_some(shadow_role_epoch);
+        let mut synced = 0u64;
+        for ns in catalog_namespaces {
+            if !filter.is_empty() && !filter.contains(ns.as_str()) {
+                continue;
+            }
+            let Some(snap) = primary.export_replicated_catalog(&ns, timeout).await? else {
+                return Ok(synced);
+            };
+            let Some(resp) = shadow
+                .install_replicated_catalog(&ns, &snap, &route_origin, epoch_opt, timeout)
+                .await?
+            else {
+                return Ok(synced);
+            };
+            if !resp.status.is_success() {
+                return Err(MembusError::Io(format!(
+                    "shadow {} rejected replicated catalog for '{ns}' with HTTP {}: {}",
+                    shadow.slot(),
+                    resp.status.as_u16(),
+                    String::from_utf8_lossy(&resp.body).trim()
+                )));
+            }
+            synced = synced.saturating_add(1);
+        }
+        Ok(synced)
     }
 
     /// Replicate monotonic `CF_LEASE` state from `primary_slot` to its Shadow peer so active

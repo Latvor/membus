@@ -885,6 +885,57 @@ impl UpstreamClient {
         Ok(Some(resp))
     }
 
+    /// Export a namespace's canonical `CF_META` catalog snapshot via `GET /v2/replication/catalog/{ns}`.
+    /// Returns `Ok(None)` when talking to an older resident binary without this route.
+    pub(crate) async fn export_replicated_catalog(
+        &self,
+        namespace: &str,
+        timeout: Duration,
+    ) -> Result<Option<crate::catalog::ReplicatedCatalogSnapshot>, MembusError> {
+        let encoded_ns = percent_encode_segment(namespace);
+        let path = format!("/v2/replication/catalog/{encoded_ns}");
+        let resp = self
+            .send_json::<serde_json::Value>(Method::GET, &path, &[], None, timeout)
+            .await?;
+        if matches!(
+            resp.status,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            return Ok(None);
+        }
+        decode_json_response(self.slot, &path, resp).map(Some)
+    }
+
+    /// Install a canonical `CF_META` catalog snapshot via `PUT /v2/replication/catalog/{ns}`.
+    /// Returns `Ok(None)` when talking to an older resident binary without this route.
+    pub(crate) async fn install_replicated_catalog(
+        &self,
+        namespace: &str,
+        snapshot: &crate::catalog::ReplicatedCatalogSnapshot,
+        route_origin: &str,
+        role_epoch: Option<u64>,
+        timeout: Duration,
+    ) -> Result<Option<UpstreamResponse>, MembusError> {
+        let encoded_ns = percent_encode_segment(namespace);
+        let path = format!("/v2/replication/catalog/{encoded_ns}");
+        let mut extra: Vec<(&str, String)> =
+            vec![("X-Membus-Route-Origin", route_origin.to_owned())];
+        if let Some(ep) = role_epoch {
+            extra.push(("X-Membus-Role-Epoch", ep.to_string()));
+        }
+        let header_refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let resp = self
+            .send_json(Method::PUT, &path, &header_refs, Some(snapshot), timeout)
+            .await?;
+        if matches!(
+            resp.status,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            return Ok(None);
+        }
+        Ok(Some(resp))
+    }
+
     /// Fetch one CAS blob's bytes via `GET /v2/blobs/{ns}/{sha256}`. `Ok(None)` when absent.
     pub async fn get_cas_blob(
         &self,
