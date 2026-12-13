@@ -293,6 +293,7 @@ impl ServerContext {
             lease_renewal_refusals: self.renewals.refusals(),
             slot_role: role_state.role,
             role_epoch: role_state.role_epoch,
+            slot_role_flag_ignored: self.slot_role_flag_ignored().then_some(true),
             unknown_request_fields_total,
             unknown_request_fields,
             unknown_request_fields_admitted,

@@ -31,7 +31,7 @@ pub use config::{
     SlotId, DEFAULT_MAX_IN_FLIGHT, DEFAULT_ROUTER_DRAIN_TIMEOUT,
 };
 pub use shadow_queue::{
-    CasParityResult, CasParityStatus, CasSyncReport, CatchupReport, NamespaceParityResult,
+    CasParityResult, CasParityStatus, CasSyncReport, CatchupReport, DirtyReason, NamespaceParityResult,
     ParityCheckReport, RouterMetricsSnapshot, RouterRuntime, ShadowBlob, ShadowEnqueueStatus,
     VerifiedParityRecord,
 };

@@ -682,3 +682,75 @@ fn atomic_exchange_receipts_survive_reopen_and_rejected_arithmetic_writes_nothin
     ));
     assert_eq!(db.latest_seq(), seq);
 }
+
+
+#[test]
+fn namespace_digest_index_component_changes_with_postings() {
+    let dir = TempDir::new().unwrap();
+    let storage = Arc::new(
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig {
+                bg_sync_interval: None,
+                ..StorageConfig::default()
+            },
+            Arc::new(NoopPublisher),
+        )
+        .unwrap(),
+    );
+    let catalog = membus::CollectionCatalog::new(Arc::clone(&storage) as Arc<dyn StorageEngine>);
+
+    let idx = membus::IndexMutations {
+        ordered: vec![membus::OrderedIndexEntry {
+            index_id: "by_score".to_owned(),
+            sort_key: b"0010".to_vec(),
+            summary: b"s10".to_vec(),
+        }],
+        edges: Vec::new(),
+    };
+    storage
+        .put_indexed(
+            "idx_ns",
+            b"k1",
+            b"same-value",
+            Ack::Flush,
+            ExpectedVersion::Any,
+            Some(&idx),
+            None,
+        )
+        .unwrap();
+    let with_idx = membus::compute_namespace_parity_digest(
+        storage.as_ref(),
+        &catalog,
+        "node-a",
+        "idx_ns",
+        b"",
+        membus::ParityDigestMode::Full,
+    )
+    .unwrap();
+    assert!(with_idx.index_digest_hex.is_some());
+
+    // Overwrite same key with identical value bytes but NO secondary indexes.
+    storage
+        .put_indexed(
+            "idx_ns",
+            b"k1",
+            b"same-value",
+            Ack::Flush,
+            ExpectedVersion::Any,
+            None,
+            None,
+        )
+        .unwrap();
+    let without_idx = membus::compute_namespace_parity_digest(
+        storage.as_ref(),
+        &catalog,
+        "node-a",
+        "idx_ns",
+        b"",
+        membus::ParityDigestMode::Full,
+    )
+    .unwrap();
+    assert_eq!(with_idx.xor_digest_hex, without_idx.xor_digest_hex);
+    assert_ne!(with_idx.index_digest_hex, without_idx.index_digest_hex);
+}

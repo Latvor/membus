@@ -110,11 +110,30 @@ pub struct ReplicatedDelta {
     pub idempotency_receipt: Option<Box<ReplicatedIdempotencyReceipt>>,
 }
 
+/// Explicit reason why a replicated delta did or did not mutate the receiver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplyOutcome {
+    /// Incoming LWW stamp won and mutated the receiver.
+    Applied,
+    /// Incoming LWW stamp matched the existing state (idempotent duplicate / rewind replay).
+    Duplicate,
+    /// Receiver already holds a strictly newer `origin_seq` from the exact same `origin_node_id`
+    /// (concurrent live shadow reordering or rewind catch-up replaying an older commit).
+    Superseded,
+    /// Incoming LWW stamp lost to a divergent / alien newer stamp on the receiver.
+    Stale,
+    /// Incoming stamp originated from this receiver's own node identity (echo suppressed).
+    Echo,
+}
+
 /// Outcome of applying a replicated delta under deterministic LWW rules.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplicatedApplyResult {
     pub applied: bool,
     pub local_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<ApplyOutcome>,
 }
 
 /// Named active consumer watermark consulted by safe log-trimming.
@@ -333,6 +352,10 @@ pub struct NamespaceParityDigest {
     pub catalog_schema_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_state_sha256: Option<String>,
+    /// XOR over `SHA-256(key_len_be4 || key || idx_rev_manifest_bytes)` across all indexed keys
+    /// in the same MVCC snapshot so posting divergence blocks an A/B swap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_digest_hex: Option<String>,
 }
 
 /// Runtime status of the resident OS cache pressure sampler.
@@ -412,6 +435,10 @@ pub struct HealthStatus {
     pub slot_role: SlotRole,
     #[serde(default)]
     pub role_epoch: u64,
+    /// Set to `Some(true)` when the resident started on an initialized data directory whose
+    /// persisted `sys:slot_role` differed from the configured `--slot-role` / `initial_slot_role`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_role_flag_ignored: Option<bool>,
     /// Unknown top-level HTTP request fields observed since start, including strict rejections.
     #[serde(default)]
     pub unknown_request_fields_total: u64,

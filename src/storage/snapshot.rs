@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use rocksdb::{OptimisticTransactionDB, SnapshotWithThreadMode};
 
-use crate::storage::constants::CF_META;
+use crate::storage::constants::{CF_IDX_REV, CF_META};
 use crate::storage::snapshot_admission::SnapshotPermit;
 use crate::types::{validate_key, MembusError};
 
@@ -68,6 +68,16 @@ impl OwnedSnapshot {
             .ok_or_else(|| MembusError::Storage(format!("missing column family {CF_META}")))?;
         self.inner()
             .get_cf(&meta_cf, key)
+            .map_err(|err| MembusError::Storage(err.to_string()))
+    }
+
+    pub(crate) fn index_rev_get(&self, enc_kv_key: &[u8]) -> Result<Option<Vec<u8>>, MembusError> {
+        let rev_cf = self
+            ._db
+            .cf_handle(CF_IDX_REV)
+            .ok_or_else(|| MembusError::Storage(format!("missing column family {CF_IDX_REV}")))?;
+        self.inner()
+            .get_cf(&rev_cf, enc_kv_key)
             .map_err(|err| MembusError::Storage(err.to_string()))
     }
 

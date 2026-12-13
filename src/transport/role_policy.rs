@@ -30,6 +30,27 @@ fn unpack_slot_role(packed: u64) -> SlotRoleState {
 pub(super) struct RolePolicy {
     packed: AtomicU64,
     fence: RoleFence,
+    flag_ignored: bool,
+}
+
+/// Allowed server-side slot-role transition edges.
+/// Same-role transitions remain permitted for monotonic epoch bumps.
+const fn transition_allowed(from: SlotRole, to: SlotRole) -> bool {
+    use SlotRole::*;
+    (from as u8 == to as u8)
+        || matches!(
+            (from, to),
+            (Active, Shadow)
+                | (Active, ReadOnly)
+                | (Active, Draining)
+                | (Shadow, Active)
+                | (Shadow, ReadOnly)
+                | (ReadOnly, Active)
+                | (ReadOnly, Shadow)
+                | (ReadOnly, Draining)
+                | (Draining, Shadow)
+                | (Draining, ReadOnly)
+        )
 }
 
 #[derive(Default)]
@@ -103,12 +124,11 @@ impl Drop for TransitionPermit<'_> {
 
 impl RolePolicy {
     pub(super) fn new(storage: &dyn StorageEngine, initial_role: SlotRole) -> Self {
+        let (state, flag_ignored) = load_or_init_slot_role(storage, initial_role);
         Self {
-            packed: AtomicU64::new(pack_slot_role(load_or_init_slot_role(
-                storage,
-                initial_role,
-            ))),
+            packed: AtomicU64::new(pack_slot_role(state)),
             fence: RoleFence::default(),
+            flag_ignored,
         }
     }
 }
@@ -116,6 +136,10 @@ impl RolePolicy {
 impl ServerContext {
     pub fn slot_role_state(&self) -> SlotRoleState {
         unpack_slot_role(self.role_policy.packed.load(Ordering::Acquire))
+    }
+
+    pub fn slot_role_flag_ignored(&self) -> bool {
+        self.role_policy.flag_ignored
     }
 
     /// CAS-transition the resident's [`SlotRole`], monotonically incrementing `role_epoch`
@@ -190,6 +214,19 @@ impl ServerContext {
                     expected_role_epoch,
                     comparable.role.as_str(),
                     comparable.role_epoch
+                )
+                .into_bytes(),
+                expected: ExpectedVersion::Version(expected_role_epoch),
+                actual: Some(comparable.role_epoch),
+            });
+        }
+        if !transition_allowed(comparable.role, new_role) {
+            return Err(MembusError::Conflict {
+                namespace: "_sys:slot_role".to_owned(),
+                key: format!(
+                    "illegal_role_transition:{}:{}",
+                    comparable.role.as_str(),
+                    new_role.as_str()
                 )
                 .into_bytes(),
                 expected: ExpectedVersion::Version(expected_role_epoch),
@@ -371,26 +408,40 @@ fn decode_persisted_slot_role(raw: &[u8]) -> Result<SlotRoleState, String> {
     Ok(state)
 }
 
-fn load_or_init_slot_role(storage: &dyn StorageEngine, initial_role: SlotRole) -> SlotRoleState {
+fn load_or_init_slot_role(
+    storage: &dyn StorageEngine,
+    initial_role: SlotRole,
+) -> (SlotRoleState, bool) {
     let fail_closed = SlotRoleState {
         role: SlotRole::ReadOnly,
         role_epoch: 0,
     };
     match storage.meta_get(META_KEY_SLOT_ROLE) {
         Ok(Some(raw)) => match decode_persisted_slot_role(&raw) {
-            Ok(state) => state,
+            Ok(state) => {
+                let flag_ignored = state.role != initial_role;
+                if flag_ignored {
+                    eprintln!(
+                        "WARN: --slot-role '{}' ignored on initialized data dir; persisted sys:slot_role is '{}' (role_epoch={})",
+                        initial_role.as_str(),
+                        state.role.as_str(),
+                        state.role_epoch
+                    );
+                }
+                (state, flag_ignored)
+            }
             Err(err) => {
                 eprintln!(
                     "ERROR: corrupt persisted sys:slot_role metadata ({err}); failing closed into read_only"
                 );
-                fail_closed
+                (fail_closed, false)
             }
         },
         Err(err) => {
             eprintln!(
                 "ERROR: failed to read sys:slot_role metadata ({err}); failing closed into read_only"
             );
-            fail_closed
+            (fail_closed, false)
         }
         Ok(None) => {
             let initial = SlotRoleState {
@@ -399,7 +450,7 @@ fn load_or_init_slot_role(storage: &dyn StorageEngine, initial_role: SlotRole) -
             };
             let Ok(encoded) = serde_json::to_vec(&initial) else {
                 eprintln!("ERROR: failed to serialize initial sys:slot_role; failing closed into read_only");
-                return fail_closed;
+                return (fail_closed, false);
             };
             match storage.meta_cas_batch(
                 &[MetaCasGuard {
@@ -410,28 +461,28 @@ fn load_or_init_slot_role(storage: &dyn StorageEngine, initial_role: SlotRole) -
                 &[],
                 true,
             ) {
-                Ok(()) => initial,
+                Ok(()) => (initial, false),
                 Err(cas_err) => match storage.meta_get(META_KEY_SLOT_ROLE) {
                     Ok(Some(raw)) => match decode_persisted_slot_role(&raw) {
-                        Ok(state) => state,
+                        Ok(state) => (state, state.role != initial_role),
                         Err(err) => {
                             eprintln!(
                                 "ERROR: corrupt sys:slot_role after concurrent init ({err}); failing closed into read_only"
                             );
-                            fail_closed
+                            (fail_closed, false)
                         }
                     },
                     Ok(None) => {
                         eprintln!(
                             "ERROR: failed to persist initial sys:slot_role ({cas_err}); failing closed into read_only"
                         );
-                        fail_closed
+                        (fail_closed, false)
                     }
                     Err(err) => {
                         eprintln!(
                             "ERROR: failed to re-read sys:slot_role ({err}); failing closed into read_only"
                         );
-                        fail_closed
+                        (fail_closed, false)
                     }
                 },
             }

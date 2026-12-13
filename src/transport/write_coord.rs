@@ -202,6 +202,7 @@ pub(crate) fn coordinated_apply_replicated_delta(
             result: ReplicatedApplyResult {
                 applied: false,
                 local_seq: None,
+                outcome: Some(crate::types::ApplyOutcome::Echo),
             },
             echo_rejected: true,
             search_sync: SearchSyncStatus::Synced,

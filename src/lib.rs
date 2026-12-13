@@ -79,7 +79,7 @@ pub use types::{
     TraversalView, READ_CUT_CONTRACT_VERSION, ROUTING_CONTRACT_VERSION,
 };
 pub use types::{
-    sanitize_search_log_op, Ack, AclGrant, AtomicKvOp, AtomicKvResult, AuthMode, BfsResult,
+    sanitize_search_log_op, Ack, AclGrant, ApplyOutcome, AtomicKvOp, AtomicKvResult, AuthMode, BfsResult,
     CasExpected, ColdRef, CollectionDescriptor, CommitResult, CompatibilityMode, DeltaLogPage,
     ExpectedVersion, GraphDirection, GraphEdgeEntry, GraphEdgeRecord, GraphPosting,
     GraphPostingPage, HealthStatus, IdempotencyContext, IndexKind, IndexMutations, IndexSpec,

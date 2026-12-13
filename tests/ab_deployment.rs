@@ -2280,3 +2280,246 @@ async fn audit_echo_loop_duplicate_headers_and_parity_bounds() {
 
     slot.shutdown().await;
 }
+
+
+mod role_cas_source {
+    use super::*;
+
+    #[tokio::test]
+    async fn divergence_fixture_accepts_health_advertised_state() {
+        let dir = TempDir::new().unwrap();
+        // Seed disk with corrupt sys:slot_role? No, induce sentinel divergence: start server on
+        // a store whose disk has role_epoch=5, then corrupt/reload or seed via sentinel test.
+        // Specifically: open storage, put valid role Active@5, open server (Active@5), then
+        // simulate disk advance to Shadow@7 without updating packed, and verify health/CAS adopts
+        // disk cleanly AND sentinel (read_only:0) accepts health-advertised state.
+        let signal_cfg = SignalConfig::default();
+        let ring = Arc::new(SignalRing::new(signal_cfg));
+        let storage = Arc::new(
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig {
+                    bg_sync_interval: None,
+                    ..StorageConfig::default()
+                },
+                Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+            )
+            .unwrap(),
+        );
+        // Write an invalid role_epoch=0 record to trigger fail-closed sentinel (read_only:0).
+        storage
+            .meta_put(
+                membus::META_KEY_SLOT_ROLE,
+                br#"{"role":"active","role_epoch":0}"#,
+                true,
+            )
+            .unwrap();
+        let broker = Arc::new(SignalBroker::new(
+            Arc::clone(&storage) as Arc<dyn StorageEngine>,
+            ring,
+            signal_cfg,
+        ));
+        let server = MembusServer::new(
+            Arc::clone(&storage) as Arc<dyn StorageEngine>,
+            broker,
+            ServerConfig {
+                initial_slot_role: SlotRole::Active,
+                node_id: Some("cas-src-node".to_owned()),
+                ..ServerConfig::default()
+            },
+        )
+        .with_auth(ab_auth_config());
+        let handle = server
+            .bind_http("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let Endpoint::Http(addr) = *handle.endpoint() else {
+            panic!("expected http endpoint");
+        };
+
+        let (st, _, health) = http_call(addr, Method::GET, "/v2/health", Some("tok-admin"), &[], None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(health["slot_role"], "read_only");
+        assert_eq!(health["role_epoch"], 0);
+
+        // Replace raw disk metadata with a valid role_epoch=5 while memory still holds sentinel 0.
+        storage
+            .meta_put(
+                membus::META_KEY_SLOT_ROLE,
+                br#"{"role":"shadow","role_epoch":5}"#,
+                true,
+            )
+            .unwrap();
+
+        // Presenting health's advertised (read_only, 0) MUST succeed and advance epoch to 5 + 1 = 6!
+        let (st, _, resp) = http_call(
+            addr,
+            Method::POST,
+            "/v2/admin/role",
+            Some("tok-admin"),
+            &[],
+            Some(serde_json::json!({
+                "expected_role": "read_only",
+                "expected_role_epoch": 0,
+                "new_role": "active"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        assert_eq!(resp["role"], "active");
+        assert_eq!(resp["role_epoch"], 6);
+        handle.shutdown().await;
+    }
+}
+
+mod role_table {
+    use super::*;
+
+    #[tokio::test]
+    async fn illegal_role_transition_refused() {
+        let slot = SlotNode::start("role-tbl-node", SlotRole::Active, ab_auth_config()).await;
+
+        // Active (1) -> Draining (2) is legal.
+        let (st, _, resp) = http_call(
+            slot.http_addr,
+            Method::POST,
+            "/v2/admin/role",
+            Some("tok-admin"),
+            &[],
+            Some(serde_json::json!({
+                "expected_role": "active",
+                "expected_role_epoch": 1,
+                "new_role": "draining"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        assert_eq!(resp["role"], "draining");
+        assert_eq!(resp["role_epoch"], 2);
+
+        // Draining (2) -> Active is ILLEGAL and must be refused with 409 conflict!
+        let (st, _, err_body) = http_call(
+            slot.http_addr,
+            Method::POST,
+            "/v2/admin/role",
+            Some("tok-admin"),
+            &[],
+            Some(serde_json::json!({
+                "expected_role": "draining",
+                "expected_role_epoch": 2,
+                "new_role": "active"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{err_body}");
+
+        // Draining (2) -> Shadow (3) is legal, then Shadow (3) -> Active (4) is legal.
+        let (st, _, r2) = http_call(
+            slot.http_addr,
+            Method::POST,
+            "/v2/admin/role",
+            Some("tok-admin"),
+            &[],
+            Some(serde_json::json!({
+                "expected_role": "draining",
+                "expected_role_epoch": 2,
+                "new_role": "shadow"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{r2}");
+        assert_eq!(r2["role_epoch"], 3);
+
+        // Shadow (3) -> Draining is ILLEGAL and refused with 409!
+        let (st, _, err2) = http_call(
+            slot.http_addr,
+            Method::POST,
+            "/v2/admin/role",
+            Some("tok-admin"),
+            &[],
+            Some(serde_json::json!({
+                "expected_role": "shadow",
+                "expected_role_epoch": 3,
+                "new_role": "draining"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{err2}");
+
+        slot.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slot_role_flag_mismatch_reported_in_health() {
+        let dir = TempDir::new().unwrap();
+        {
+            let signal_cfg = SignalConfig::default();
+            let ring = Arc::new(SignalRing::new(signal_cfg));
+            let storage = Arc::new(
+                RocksDbStorage::open(
+                    dir.path(),
+                    StorageConfig {
+                        bg_sync_interval: None,
+                        ..StorageConfig::default()
+                    },
+                    Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+                )
+                .unwrap(),
+            );
+            let broker = Arc::new(SignalBroker::new(
+                Arc::clone(&storage) as Arc<dyn StorageEngine>,
+                ring,
+                signal_cfg,
+            ));
+            // Initialize data dir with persisted role Shadow.
+            let server = MembusServer::new(
+                Arc::clone(&storage) as Arc<dyn StorageEngine>,
+                broker,
+                ServerConfig {
+                    initial_slot_role: SlotRole::Shadow,
+                    ..ServerConfig::default()
+                },
+            );
+            let h = server.bind_http("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            h.shutdown().await;
+        }
+
+        // Reopen the SAME initialized data dir with conflicting initial_slot_role=Active.
+        let signal_cfg = SignalConfig::default();
+        let ring = Arc::new(SignalRing::new(signal_cfg));
+        let storage = Arc::new(
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig {
+                    bg_sync_interval: None,
+                    ..StorageConfig::default()
+                },
+                Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+            )
+            .unwrap(),
+        );
+        let broker = Arc::new(SignalBroker::new(
+            Arc::clone(&storage) as Arc<dyn StorageEngine>,
+            ring,
+            signal_cfg,
+        ));
+        let server = MembusServer::new(
+            Arc::clone(&storage) as Arc<dyn StorageEngine>,
+            broker,
+            ServerConfig {
+                initial_slot_role: SlotRole::Active,
+                ..ServerConfig::default()
+            },
+        )
+        .with_auth(ab_auth_config());
+        let handle = server.bind_http("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let Endpoint::Http(addr) = *handle.endpoint() else {
+            panic!("expected http endpoint");
+        };
+        let (st, _, health) = http_call(addr, Method::GET, "/v2/health", Some("tok-admin"), &[], None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(health["slot_role"], "shadow");
+        assert_eq!(health["slot_role_flag_ignored"], true);
+        handle.shutdown().await;
+    }
+}

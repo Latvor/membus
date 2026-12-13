@@ -94,7 +94,15 @@ pub struct RouterConfig {
     pub primary_timeout_ms: u64,
     pub max_body_bytes: usize,
     pub max_in_flight: usize,
+    /// Explicit assertion that a TLS-terminating reverse proxy fronts non-loopback listeners.
+    pub tls_terminated_by_proxy: bool,
+    /// Legacy alias mapped to `allow_insecure_data_non_loopback` (never lifts admin token auth).
     pub allow_insecure_non_loopback: bool,
+    /// Per-listener override permitting a plain-HTTP non-loopback data listener without TLS assertion.
+    pub allow_insecure_data_non_loopback: bool,
+    /// Per-listener override permitting a plain-HTTP non-loopback admin listener without TLS assertion
+    /// (still requires `--admin-token-file` / admin auth unconditionally).
+    pub allow_insecure_admin_non_loopback: bool,
     pub shutdown_drain_timeout: Duration,
     /// Treat a CAS comparison that cannot list a slot's inventory (an older binary) as a match
     /// while no blob copy has failed. Off by default: the router cannot see blobs written before
@@ -120,7 +128,10 @@ impl Default for RouterConfig {
             primary_timeout_ms: DEFAULT_PRIMARY_TIMEOUT_MS,
             max_body_bytes: DEFAULT_MAX_FRAME_BODY,
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+            tls_terminated_by_proxy: false,
             allow_insecure_non_loopback: false,
+            allow_insecure_data_non_loopback: false,
+            allow_insecure_admin_non_loopback: false,
             shutdown_drain_timeout: DEFAULT_ROUTER_DRAIN_TIMEOUT,
             accept_unverified_cas: false,
         }
@@ -184,7 +195,10 @@ OPTIONS:
     --slot-a-tls-server-name <NAME>     Optional TLS SNI server name override for Slot A
     --slot-b-tls-server-name <NAME>     Optional TLS SNI server name override for Slot B
     --max-in-flight <N>                 Maximum concurrent data-plane requests (default: 1024)
-    --allow-insecure-non-loopback       Explicit override allowing non-loopback binds without auth
+    --tls-terminated-by-proxy           Assert a TLS proxy fronts non-loopback data/admin listeners
+    --allow-insecure-data-non-loopback  Allow non-loopback plain-HTTP data listener without TLS assertion
+    --allow-insecure-admin-non-loopback Allow non-loopback plain-HTTP admin listener (still requires admin token)
+    --allow-insecure-non-loopback       Deprecated alias for --allow-insecure-data-non-loopback
     --accept-unverified-cas             Accept CAS parity for a slot whose binary cannot list its
                                         CAS inventory, while no blob copy has failed (assert the
                                         shadow was seeded after this router began fronting the primary)
@@ -395,8 +409,21 @@ where
                     "--max-in-flight",
                 )?;
             }
+            "--tls-terminated-by-proxy" => {
+                cfg.tls_terminated_by_proxy = true;
+            }
+            "--allow-insecure-data-non-loopback" => {
+                cfg.allow_insecure_data_non_loopback = true;
+            }
+            "--allow-insecure-admin-non-loopback" => {
+                cfg.allow_insecure_admin_non_loopback = true;
+            }
             "--allow-insecure-non-loopback" => {
+                eprintln!(
+                    "WARN: --allow-insecure-non-loopback is deprecated and applies only to the data listener; use --tls-terminated-by-proxy or --allow-insecure-data-non-loopback / --allow-insecure-admin-non-loopback"
+                );
                 cfg.allow_insecure_non_loopback = true;
+                cfg.allow_insecure_data_non_loopback = true;
             }
             "--accept-unverified-cas" => {
                 cfg.accept_unverified_cas = true;
@@ -482,24 +509,45 @@ pub fn validate_router_config(cfg: &RouterConfig) -> Result<(), MembusError> {
     validate_router_bind_security(cfg)
 }
 
-/// Fail-closed bind guard rejecting non-loopback data or admin listeners without authentication
-/// unless `--allow-insecure-non-loopback` is explicitly set.
+/// Fail-closed bind guard matching the resident security rule:
+/// - Non-loopback admin listener ALWAYS requires `--admin-token-file` (no override lifts it)
+///   AND requires `--tls-terminated-by-proxy` or `--allow-insecure-admin-non-loopback`.
+/// - Non-loopback data listener requires upstream slot auth plus `--tls-terminated-by-proxy`,
+///   or `--allow-insecure-data-non-loopback` (or deprecated `--allow-insecure-non-loopback`).
 pub fn validate_router_bind_security(cfg: &RouterConfig) -> Result<(), MembusError> {
     let admin_auth = cfg.has_admin_auth_configured();
     let slots_auth = cfg.slot_a.has_auth_configured() && cfg.slot_b.has_auth_configured();
+    let allow_data_insecure =
+        cfg.allow_insecure_data_non_loopback || cfg.allow_insecure_non_loopback;
 
-    if !cfg.data_listen.ip().is_loopback() && !slots_auth && !cfg.allow_insecure_non_loopback {
-        return Err(MembusError::InvalidArgument(format!(
-            "refusing to bind data listener on non-loopback address {} without upstream slot auth tokens configured; provide --slot-a-token-file and --slot-b-token-file or pass --allow-insecure-non-loopback",
-            cfg.data_listen
-        )));
+    if !cfg.data_listen.ip().is_loopback() {
+        if !slots_auth && !allow_data_insecure {
+            return Err(MembusError::InvalidArgument(format!(
+                "refusing to bind data listener on non-loopback address {} without upstream slot auth tokens configured; provide --slot-a-token-file and --slot-b-token-file or pass --allow-insecure-data-non-loopback",
+                cfg.data_listen
+            )));
+        }
+        if !cfg.tls_terminated_by_proxy && !allow_data_insecure {
+            return Err(MembusError::InvalidArgument(format!(
+                "refusing to bind plain-HTTP data listener on non-loopback address {} without TLS termination assertion; pass --tls-terminated-by-proxy or --allow-insecure-data-non-loopback",
+                cfg.data_listen
+            )));
+        }
     }
 
-    if !cfg.admin_listen.ip().is_loopback() && !admin_auth && !cfg.allow_insecure_non_loopback {
-        return Err(MembusError::InvalidArgument(format!(
-            "refusing to bind admin listener on non-loopback address {} without --admin-token-file configured; provide --admin-token-file or pass --allow-insecure-non-loopback",
-            cfg.admin_listen
-        )));
+    if !cfg.admin_listen.ip().is_loopback() {
+        if !admin_auth {
+            return Err(MembusError::InvalidArgument(format!(
+                "refusing to bind admin listener on non-loopback address {} without --admin-token-file configured (unconditional requirement)",
+                cfg.admin_listen
+            )));
+        }
+        if !cfg.tls_terminated_by_proxy && !cfg.allow_insecure_admin_non_loopback {
+            return Err(MembusError::InvalidArgument(format!(
+                "refusing to bind plain-HTTP admin listener on non-loopback address {} without TLS termination assertion; pass --tls-terminated-by-proxy or --allow-insecure-admin-non-loopback",
+                cfg.admin_listen
+            )));
+        }
     }
 
     Ok(())
@@ -669,10 +717,34 @@ fn apply_env_defaults(
             cfg.accept_unverified_cas = parse_bool_flag(v.trim(), "AB_ACCEPT_UNVERIFIED_CAS")?;
         }
     }
+    if let Ok(v) = std::env::var("AB_TLS_TERMINATED_BY_PROXY") {
+        if !v.trim().is_empty() {
+            cfg.tls_terminated_by_proxy =
+                parse_bool_flag(v.trim(), "AB_TLS_TERMINATED_BY_PROXY")?;
+        }
+    }
+    if let Ok(v) = std::env::var("AB_ALLOW_INSECURE_DATA_NON_LOOPBACK") {
+        if !v.trim().is_empty() {
+            cfg.allow_insecure_data_non_loopback =
+                parse_bool_flag(v.trim(), "AB_ALLOW_INSECURE_DATA_NON_LOOPBACK")?;
+        }
+    }
+    if let Ok(v) = std::env::var("AB_ALLOW_INSECURE_ADMIN_NON_LOOPBACK") {
+        if !v.trim().is_empty() {
+            cfg.allow_insecure_admin_non_loopback =
+                parse_bool_flag(v.trim(), "AB_ALLOW_INSECURE_ADMIN_NON_LOOPBACK")?;
+        }
+    }
     if let Ok(v) = std::env::var("AB_ALLOW_INSECURE_NON_LOOPBACK") {
         if !v.trim().is_empty() {
-            cfg.allow_insecure_non_loopback =
-                parse_bool_flag(v.trim(), "AB_ALLOW_INSECURE_NON_LOOPBACK")?;
+            let legacy = parse_bool_flag(v.trim(), "AB_ALLOW_INSECURE_NON_LOOPBACK")?;
+            cfg.allow_insecure_non_loopback = legacy;
+            if legacy {
+                eprintln!(
+                    "WARN: AB_ALLOW_INSECURE_NON_LOOPBACK is deprecated and applies only to the data listener"
+                );
+                cfg.allow_insecure_data_non_loopback = true;
+            }
         }
     }
     Ok(())

@@ -715,6 +715,32 @@ impl UpstreamClient {
                 }
             }
         }
+        if resp.status == StatusCode::GONE {
+            let mut earliest_available_seq = 0u64;
+            let mut current_epoch = 0u64;
+            if let Ok(err_json) = serde_json::from_slice::<serde_json::Value>(&resp.body) {
+                if let Some(detail) = err_json.get("detail") {
+                    earliest_available_seq = detail
+                        .get("earliest_available_seq")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    current_epoch = detail
+                        .get("current_epoch")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                }
+                if earliest_available_seq == 0 {
+                    if let Some(msg) = err_json.get("message").and_then(|v| v.as_str()) {
+                        earliest_available_seq = parse_u64_after(msg, "earliest available seq ").unwrap_or(0);
+                        current_epoch = parse_u64_after(msg, "epoch ").unwrap_or(current_epoch);
+                    }
+                }
+            }
+            return Err(MembusError::Gap {
+                earliest_available_seq,
+                current_epoch,
+            });
+        }
         if !resp.status.is_success() {
             let msg = String::from_utf8_lossy(&resp.body);
             return Err(MembusError::Io(format!(
@@ -936,6 +962,50 @@ impl UpstreamClient {
         Ok(Some(resp))
     }
 
+    /// Deliver standalone search ops via `POST /v2/replication/search_ops`.
+    /// Returns `Ok(None)` when talking to an older resident binary without this route.
+    pub(crate) async fn apply_replicated_search_ops(
+        &self,
+        stamp: &crate::types::ReplicationStamp,
+        ops: &[crate::types::SearchLogOp],
+        route_origin: &str,
+        role_epoch: Option<u64>,
+        timeout: Duration,
+    ) -> Result<Option<UpstreamResponse>, MembusError> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            stamp: &'a crate::types::ReplicationStamp,
+            ops: &'a [crate::types::SearchLogOp],
+            ack: Ack,
+        }
+        let mut extra: Vec<(&str, String)> =
+            vec![("X-Membus-Route-Origin", route_origin.to_owned())];
+        if let Some(ep) = role_epoch {
+            extra.push(("X-Membus-Role-Epoch", ep.to_string()));
+        }
+        let header_refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let resp = self
+            .send_json(
+                Method::POST,
+                "/v2/replication/search_ops",
+                &header_refs,
+                Some(&Req {
+                    stamp,
+                    ops,
+                    ack: Ack::Fast,
+                }),
+                timeout,
+            )
+            .await?;
+        if matches!(
+            resp.status,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            return Ok(None);
+        }
+        Ok(Some(resp))
+    }
+
     /// Fetch one CAS blob's bytes via `GET /v2/blobs/{ns}/{sha256}`. `Ok(None)` when absent.
     pub async fn get_cas_blob(
         &self,
@@ -1008,6 +1078,17 @@ impl UpstreamClient {
 pub struct CasBlobPage {
     pub sha256_hex: Vec<String>,
     pub next_after: Option<String>,
+}
+
+fn parse_u64_after(haystack: &str, marker: &str) -> Option<u64> {
+    let idx = haystack.find(marker)?;
+    let rest = &haystack[idx + marker.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
 }
 
 fn decode_json_response<T: DeserializeOwned>(

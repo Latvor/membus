@@ -255,15 +255,22 @@ fn cli_help_config_validation_and_fail_closed_ipv4_ipv6_bind_guard() {
         };
         assert!(validate_router_bind_security(&cfg_admin).is_err());
 
+        // Non-loopback admin listener without token MUST stay refused even with overrides.
         cfg_admin.allow_insecure_non_loopback = true;
+        cfg_admin.allow_insecure_admin_non_loopback = true;
+        assert!(validate_router_bind_security(&cfg_admin).is_err());
+
+        // With admin token + per-listener admin override, non-loopback admin validates.
+        cfg_admin.admin_inline_token = Some("tok-adm".to_owned());
         assert!(validate_router_bind_security(&cfg_admin).is_ok());
     }
 
-    // Succeeds on IPv6 [::] when auth tokens are configured on both surfaces.
+    // Succeeds on IPv6 [::] when auth tokens AND TLS-termination assertion are configured.
     let mut cfg_authed = RouterConfig {
         data_listen: SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8080),
         admin_listen: SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8081),
         admin_inline_token: Some("tok-adm".to_owned()),
+        tls_terminated_by_proxy: true,
         ..RouterConfig::default()
     };
     cfg_authed.slot_a.inline_token = Some("tok-a".to_owned());
@@ -2422,5 +2429,776 @@ mod idem_continuity {
         router.shutdown().await;
         a.shutdown().await;
         b.shutdown().await;
+    }
+}
+
+mod kv_atomic_mirror {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn indexed_key_atomic_exchange_keeps_shadow_postings() {
+        let auth = test_slot_auth();
+        let a = EphemeralSlot::start("atomic-idx-a", SlotRole::Active, auth.clone()).await;
+        let b = EphemeralSlot::start("atomic-idx-b", SlotRole::Shadow, auth).await;
+        let router = start_router(a.http_addr, b.http_addr, "adm-atomic-idx").await;
+
+        // 1. Indexed PUT creating an ordered index posting on both A and B.
+        let (st, _, body) = http_json(
+            router.data_addr(),
+            Method::PUT,
+            "/v2/kv/at_ns/counter",
+            Some("tok-client"),
+            &[],
+            Some(json!({
+                "value_utf8": "10",
+                "ack": "Flush",
+                "indexes": {
+                    "ordered": [{"index_id": "ranks", "sort_key": [0, 42], "summary": []}],
+                    "edges": []
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+
+        wait_for_status(router.admin_addr(), "adm-atomic-idx", |s| {
+            s["shadow_applied_total"].as_u64().unwrap_or(0) >= 1 && s["shadow_queue_depth"] == 0
+        })
+        .await;
+
+        // 2. Swapped atomic KV exchange (fetch_add +5) through router MUST preserve shadow postings!
+        let (st, _, swap_body) = http_json(
+            router.data_addr(),
+            Method::POST,
+            "/v2/kv/at_ns/counter",
+            Some("tok-client"),
+            &[],
+            Some(json!({"op": "fetch_add", "amount": 5, "ack": "Flush"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{swap_body}");
+        assert_eq!(swap_body["swapped"], true);
+
+        wait_for_status(router.admin_addr(), "adm-atomic-idx", |s| {
+            s["shadow_applied_total"].as_u64().unwrap_or(0) >= 2 && s["shadow_queue_depth"] == 0
+        })
+        .await;
+
+        // Verify both A and B retain the ordered index posting for `counter`!
+        let snap_a = a.storage.open_snapshot().unwrap();
+        let snap_b = b.storage.open_snapshot().unwrap();
+        let ord_a = a
+            .storage
+            .query_ordered_index(&snap_a, "at_ns", "ranks", &membus::OrderedQueryOptions::default())
+            .unwrap();
+        let ord_b = b
+            .storage
+            .query_ordered_index(&snap_b, "at_ns", "ranks", &membus::OrderedQueryOptions::default())
+            .unwrap();
+        assert_eq!(ord_a.entries.len(), 1);
+        assert_eq!(ord_b.entries.len(), 1);
+        assert_eq!(ord_b.entries[0].primary_key, b"counter");
+        assert_eq!(b.storage.get("at_ns", b"counter").unwrap().unwrap().value, b"15");
+
+        router.shutdown().await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+}
+
+mod lease_continuity {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn lease_held_on_a_survives_cutover_and_blocks_second_holder() {
+        let auth = test_slot_auth();
+        let a = EphemeralSlot::start("lease-a", SlotRole::Active, auth.clone()).await;
+        let b = EphemeralSlot::start("lease-b", SlotRole::Shadow, auth).await;
+        let router = start_router(a.http_addr, b.http_addr, "adm-lease").await;
+
+        // 1. Holder 1 acquires a lease through the router (lands on slot-a).
+        let (st, _, grant) = http_json(
+            router.data_addr(),
+            Method::POST,
+            "/v2/leases/acquire",
+            Some("tok-client"),
+            &[],
+            Some(json!({
+                "namespace": "lease_ns",
+                "resource": "lock-1",
+                "holder": "holder-1",
+                "ttl_ms": 30000
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{grant}");
+        let gen1 = grant["generation"].as_u64().unwrap();
+        assert!(gen1 >= 1);
+
+        // 2. Catch-up + cutover A -> B carries CF_LEASE state & generation to slot-b.
+        let (st, _, cu) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/catchup",
+            Some("adm-lease"),
+            &[],
+            Some(json!({"namespaces": ["lease_ns"]})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{cu}");
+
+        let (st, _, cut) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/cutover",
+            Some("adm-lease"),
+            &[],
+            Some(json!({"namespaces": ["lease_ns"], "from_primary": "slot-a"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{cut}");
+        assert_eq!(cut["new_primary"], "slot-b");
+
+        // 3. Second holder attempting to acquire the still-live lease on slot-b MUST be refused (409)!
+        let (st, _, conflict) = http_json(
+            router.data_addr(),
+            Method::POST,
+            "/v2/leases/acquire",
+            Some("tok-client"),
+            &[],
+            Some(json!({
+                "namespace": "lease_ns",
+                "resource": "lock-1",
+                "holder": "holder-2",
+                "ttl_ms": 30000
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{conflict}");
+        assert_eq!(conflict["error"], "lease_held");
+
+        router.shutdown().await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+}
+
+mod parity_index {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn posting_divergence_blocks_swap() {
+        let auth = test_slot_auth();
+        let a = EphemeralSlot::start("pidx-a", SlotRole::Active, auth.clone()).await;
+        let b = EphemeralSlot::start("pidx-b", SlotRole::Shadow, auth).await;
+        let router = start_router(a.http_addr, b.http_addr, "adm-pidx").await;
+
+        // Indexed write through router mirrors cleanly to both A and B.
+        let (st, _, _) = http_json(
+            router.data_addr(),
+            Method::PUT,
+            "/v2/kv/pidx_ns/k1",
+            Some("tok-client"),
+            &[],
+            Some(json!({
+                "value_utf8": "same-bytes",
+                "ack": "Flush",
+                "indexes": {
+                    "ordered": [{"index_id": "score", "sort_key": [0, 7], "summary": []}],
+                    "edges": []
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_status(router.admin_addr(), "adm-pidx", |s| {
+            s["shadow_applied_total"].as_u64().unwrap_or(0) >= 1 && s["shadow_queue_depth"] == 0
+        })
+        .await;
+
+        // Induce posting divergence directly on shadow B via Admin replicated apply with
+        // identical value bytes, preserve_indexes=false, and indexes=null.
+        let val_sha: [u8; 32] = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(b"same-bytes").into()
+        };
+        let (st, _, aresp) = http_json(
+            b.http_addr,
+            Method::POST,
+            "/v2/replication/apply",
+            Some("tok-router-admin"),
+            &[],
+            Some(json!({
+                "delta": {
+                    "stamp": {
+                        "timestamp_ms": 9_999_999_999_999u64,
+                        "origin_node_id": "admin-drift",
+                        "origin_seq": 99,
+                        "value_sha256": val_sha.to_vec()
+                    },
+                    "namespace": "pidx_ns",
+                    "key": b"k1".to_vec(),
+                    "op": {"Put": {"value": b"same-bytes".to_vec()}},
+                    "preserve_indexes": false,
+                    "indexes": null,
+                    "search_op": null
+                },
+                "ack": "Flush"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{aresp}");
+        assert_eq!(aresp["applied"], true);
+
+        // /admin/parity MUST report match=false despite identical KV bytes!
+        let (st, _, par) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/parity",
+            Some("adm-pidx"),
+            &[],
+            Some(json!({"namespaces": ["pidx_ns"]})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{par}");
+        assert_eq!(par["match"], false, "{par}");
+
+        // /admin/cutover MUST refuse with 409 conflict due to index-digest parity mismatch!
+        let (st, _, cut) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/cutover",
+            Some("adm-pidx"),
+            &[],
+            Some(json!({"namespaces": ["pidx_ns"], "from_primary": "slot-a"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{cut}");
+        assert_eq!(cut["error"], "conflict", "{cut}");
+
+        router.shutdown().await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+}
+
+mod apply_outcome {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn shadow_holding_newer_stamp_marks_parity_dirty() {
+        let auth = test_slot_auth();
+        let a = EphemeralSlot::start("ao-a", SlotRole::Active, auth.clone()).await;
+        let b = EphemeralSlot::start("ao-b", SlotRole::Shadow, auth).await;
+
+        let router = start_router(a.http_addr, b.http_addr, "adm-ao").await;
+
+        // Seed shadow B directly with a far-future LWW stamp for `ao_ns/k1` while router is clean.
+        let future_val = b"shadow-newer".to_vec();
+        let future_sha: [u8; 32] = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(&future_val).into()
+        };
+        let (st, _, aresp) = http_json(
+            b.http_addr,
+            Method::POST,
+            "/v2/replication/apply",
+            Some("tok-router-admin"),
+            &[],
+            Some(json!({
+                "delta": {
+                    "stamp": {
+                        "timestamp_ms": 9_999_999_999_000u64,
+                        "origin_node_id": "future-peer",
+                        "origin_seq": 1,
+                        "value_sha256": future_sha.to_vec()
+                    },
+                    "namespace": "ao_ns",
+                    "key": b"k1".to_vec(),
+                    "op": {"Put": {"value": future_val}},
+                    "preserve_indexes": false,
+                    "indexes": null,
+                    "search_op": null
+                },
+                "ack": "Flush"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{aresp}");
+        assert_eq!(aresp["outcome"], "applied");
+
+        // Write `ao_ns/k1` through router (Primary A has normal wall-clock HLC < far-future stamp).
+        let (st, _, _) = http_json(
+            router.data_addr(),
+            Method::PUT,
+            "/v2/kv/ao_ns/k1",
+            Some("tok-client"),
+            &[],
+            Some(json!({"value_utf8": "primary-older", "ack": "Flush"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Shadow rejects as `outcome: "stale"`, incrementing shadow_unapplied_total & setting parity_dirty!
+        wait_for_status(router.admin_addr(), "adm-ao", |s| {
+            s["shadow_unapplied_total"].as_u64().unwrap_or(0) >= 1 && s["parity_dirty"] == true
+        })
+        .await;
+
+        router.shutdown().await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rewind_replay_duplicates_do_not_dirty_parity() {
+        let auth = test_slot_auth();
+        let a = EphemeralSlot::start("dup-a", SlotRole::Active, auth.clone()).await;
+        let b = EphemeralSlot::start("dup-b", SlotRole::Shadow, auth).await;
+        let router = start_router(a.http_addr, b.http_addr, "adm-dup").await;
+
+        let (st, _, _) = http_json(
+            router.data_addr(),
+            Method::PUT,
+            "/v2/kv/dup_ns/k1",
+            Some("tok-client"),
+            &[],
+            Some(json!({"value_utf8": "v1", "ack": "Flush"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_status(router.admin_addr(), "adm-dup", |s| {
+            s["shadow_applied_total"].as_u64().unwrap_or(0) >= 1 && s["shadow_queue_depth"] == 0
+        })
+        .await;
+
+        // Rewind catch-up from seq 0 replays the exact same stamp -> Duplicate outcome -> stays clean!
+        let (st, _, cu) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/catchup",
+            Some("adm-dup"),
+            &[],
+            Some(json!({"namespaces": ["dup_ns"], "from_seq": 0})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{cu}");
+        assert_eq!(cu["parity_dirty"], false);
+
+        let (st, _, status) = http_json(
+            router.admin_addr(),
+            Method::GET,
+            "/admin/status",
+            Some("adm-dup"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(status["shadow_unapplied_total"], 0);
+        assert_eq!(status["parity_dirty"], false);
+
+        router.shutdown().await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+}
+
+mod bind_guard {
+    use super::*;
+
+    #[test]
+    fn non_loopback_admin_without_token_refused_even_with_override() {
+        let cfg = RouterConfig {
+            admin_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8081),
+            allow_insecure_non_loopback: true,
+            allow_insecure_admin_non_loopback: true,
+            tls_terminated_by_proxy: true,
+            ..RouterConfig::default()
+        };
+        assert!(validate_router_bind_security(&cfg).is_err());
+
+        let mut with_token = cfg.clone();
+        with_token.admin_inline_token = Some("adm-secret".to_owned());
+        assert!(validate_router_bind_security(&with_token).is_ok());
+
+        let mut no_tls = RouterConfig {
+            admin_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8081),
+            admin_inline_token: Some("adm-secret".to_owned()),
+            ..RouterConfig::default()
+        };
+        assert!(validate_router_bind_security(&no_tls).is_err());
+        no_tls.allow_insecure_admin_non_loopback = true;
+        assert!(validate_router_bind_security(&no_tls).is_ok());
+    }
+
+    #[test]
+    fn non_loopback_data_requires_tls_assertion_or_data_override() {
+        let mut cfg = RouterConfig {
+            data_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8080),
+            ..RouterConfig::default()
+        };
+        cfg.slot_a.inline_token = Some("tok-a".to_owned());
+        cfg.slot_b.inline_token = Some("tok-b".to_owned());
+        // Upstream slot tokens alone are NOT enough without TLS assertion or data override.
+        assert!(validate_router_bind_security(&cfg).is_err());
+
+        let mut with_tls_assert = cfg.clone();
+        with_tls_assert.tls_terminated_by_proxy = true;
+        assert!(validate_router_bind_security(&with_tls_assert).is_ok());
+
+        let mut with_data_override = cfg;
+        with_data_override.allow_insecure_data_non_loopback = true;
+        assert!(validate_router_bind_security(&with_data_override).is_ok());
+    }
+}
+
+mod restart {
+    use super::*;
+    use membus::{Ack, ExpectedVersion};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn fresh_router_starts_dirty_and_clears_after_verified_catchup() {
+        let auth = test_slot_auth();
+        let a = EphemeralSlot::start("rst-a", SlotRole::Active, auth.clone()).await;
+        let b = EphemeralSlot::start("rst-b", SlotRole::Shadow, auth).await;
+
+        // Seed divergent state with EQUAL latest_seq == 1 on both slots!
+        a.storage
+            .put("rst_ns", b"k1", b"from-a", Ack::Flush, ExpectedVersion::Any)
+            .unwrap();
+        let b_val = b"from-b".to_vec();
+        let b_sha: [u8; 32] = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(&b_val).into()
+        };
+        b.storage
+            .apply_replicated_delta(
+                "rst-b",
+                &membus::ReplicatedDelta {
+                    stamp: membus::ReplicationStamp {
+                        timestamp_ms: 1,
+                        origin_node_id: "seed-old".to_owned(),
+                        origin_seq: 1,
+                        value_sha256: b_sha,
+                    },
+                    namespace: "rst_ns".to_owned(),
+                    key: b"k1".to_vec(),
+                    op: membus::MutationOp::Put { value: b_val },
+                    preserve_indexes: false,
+                    indexes: None,
+                    search_op: None,
+                    idempotency_receipt: None,
+                },
+                Ack::Flush,
+            )
+            .unwrap();
+        assert_eq!(a.storage.latest_seq(), 1);
+        assert_eq!(b.storage.latest_seq(), 1);
+
+        // Start a fresh router with long catchup interval so we observe immediate startup state.
+        let mut cfg = RouterConfig {
+            data_listen: "127.0.0.1:0".parse().unwrap(),
+            admin_listen: "127.0.0.1:0".parse().unwrap(),
+            slot_a: SlotEndpointConfig::new(format!("http://{}", a.http_addr)),
+            slot_b: SlotEndpointConfig::new(format!("http://{}", b.http_addr)),
+            initial_primary: SlotId::SlotA,
+            admin_inline_token: Some("adm-rst".to_owned()),
+            shadow: ShadowQueueConfig {
+                catchup_interval_ms: 60_000,
+                ..ShadowQueueConfig::default()
+            },
+            ..RouterConfig::default()
+        };
+        cfg.slot_a.inline_token = Some("tok-router-admin".to_owned());
+        cfg.slot_b.inline_token = Some("tok-router-admin".to_owned());
+        let router = AbRouterServer::start(cfg).await.unwrap();
+
+        let (st, _, status) = http_json(
+            router.admin_addr(),
+            Method::GET,
+            "/admin/status",
+            Some("adm-rst"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(status["parity_dirty"], true, "{status}");
+        assert_eq!(status["cas_dirty"], true, "{status}");
+        assert_eq!(status["dirty_reason"], "startup", "{status}");
+
+        // Cutover MUST be refused while startup parity is dirty.
+        let (st, _, cut_err) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/cutover",
+            Some("adm-rst"),
+            &[],
+            Some(json!({"namespaces": ["rst_ns"], "from_primary": "slot-a"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{cut_err}");
+        assert_eq!(cut_err["error"], "parity_dirty");
+
+        // Verified catch-up replays A -> B, verifies Full parity, and clears dirty state!
+        let (st, _, cu) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/catchup",
+            Some("adm-rst"),
+            &[],
+            Some(json!({"namespaces": ["rst_ns"]})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{cu}");
+        assert_eq!(cu["parity_dirty"], false);
+        assert_eq!(cu["parity_verified"], true);
+        assert_eq!(b.storage.get("rst_ns", b"k1").unwrap().unwrap().value, b"from-a");
+
+        router.shutdown().await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn catchup_below_log_horizon_reports_log_gap() {
+        let auth = test_slot_auth();
+        let a = EphemeralSlot::start("gap-a", SlotRole::Active, auth.clone()).await;
+        let b = EphemeralSlot::start("gap-b", SlotRole::Shadow, auth).await;
+
+        // Seed 3 commits on A and mirror k1..k3 onto B, then trim A's log past seq 2.
+        for i in 1..=3u64 {
+            let k = format!("k{i}");
+            let v = format!("v{i}");
+            a.storage
+                .put("gap_ns", k.as_bytes(), v.as_bytes(), Ack::Flush, ExpectedVersion::Any)
+                .unwrap();
+            let v_sha: [u8; 32] = {
+                use sha2::{Digest, Sha256};
+                Sha256::digest(v.as_bytes()).into()
+            };
+            b.storage
+                .apply_replicated_delta(
+                    "gap-b",
+                    &membus::ReplicatedDelta {
+                        stamp: membus::ReplicationStamp {
+                            timestamp_ms: 1000 + i,
+                            origin_node_id: "gap-a".to_owned(),
+                            origin_seq: i,
+                            value_sha256: v_sha,
+                        },
+                        namespace: "gap_ns".to_owned(),
+                        key: k.into_bytes(),
+                        op: membus::MutationOp::Put {
+                            value: v.into_bytes(),
+                        },
+                        preserve_indexes: false,
+                        indexes: None,
+                        search_op: None,
+                        idempotency_receipt: None,
+                    },
+                    Ack::Flush,
+                )
+                .unwrap();
+        }
+        a.storage.trim_log_before(3).unwrap();
+
+        let mut cfg = RouterConfig {
+            data_listen: "127.0.0.1:0".parse().unwrap(),
+            admin_listen: "127.0.0.1:0".parse().unwrap(),
+            slot_a: SlotEndpointConfig::new(format!("http://{}", a.http_addr)),
+            slot_b: SlotEndpointConfig::new(format!("http://{}", b.http_addr)),
+            initial_primary: SlotId::SlotA,
+            admin_inline_token: Some("adm-gap".to_owned()),
+            shadow: ShadowQueueConfig {
+                catchup_interval_ms: 60_000,
+                ..ShadowQueueConfig::default()
+            },
+            ..RouterConfig::default()
+        };
+        cfg.slot_a.inline_token = Some("tok-router-admin".to_owned());
+        cfg.slot_b.inline_token = Some("tok-router-admin".to_owned());
+        let router = AbRouterServer::start(cfg).await.unwrap();
+
+        // Catch-up from seq 0 hits A's trimmed horizon (2) and MUST return 409 log_gap!
+        let (st, _, gap_err) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/catchup",
+            Some("adm-gap"),
+            &[],
+            Some(json!({"namespaces": ["gap_ns"]})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{gap_err}");
+        assert_eq!(gap_err["error"], "log_gap", "{gap_err}");
+        assert!(
+            gap_err["message"].as_str().unwrap_or("").contains("earliest_available_seq=3"),
+            "{gap_err}"
+        );
+
+        // Skipping gap with from_seq=2 WITHOUT full_verify=true MUST be refused (400)!
+        let (st, _, bad_skip) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/catchup",
+            Some("adm-gap"),
+            &[],
+            Some(json!({"namespaces": ["gap_ns"], "from_seq": 2})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_skip}");
+
+        // Skipping gap WITH full_verify=true verifies Full digest + CAS and clears parity_dirty!
+        let (st, _, ok_skip) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/catchup",
+            Some("adm-gap"),
+            &[],
+            Some(json!({"namespaces": ["gap_ns"], "from_seq": 2, "full_verify": true})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{ok_skip}");
+        assert_eq!(ok_skip["parity_dirty"], false);
+        assert_eq!(ok_skip["parity_verified"], true);
+
+        router.shutdown().await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+}
+
+mod search_ops {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn search_write_through_router_then_catchup_then_cutover_succeeds() {
+        let auth = test_slot_auth();
+        let dir_a = TempDir::new().unwrap();
+        let dir_b = TempDir::new().unwrap();
+
+        let make_slot = |dir: &TempDir, node_id: &str, role: SlotRole, auth_cfg: AuthConfig| {
+            let signal_cfg = SignalConfig::default();
+            let ring = Arc::new(SignalRing::new(signal_cfg));
+            let storage = Arc::new(
+                RocksDbStorage::open(
+                    dir.path(),
+                    StorageConfig {
+                        bg_sync_interval: None,
+                        ..StorageConfig::default()
+                    },
+                    Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+                )
+                .unwrap(),
+            );
+            let search = Arc::new(
+                membus::SearchEngine::open(
+                    dir.path(),
+                    Arc::clone(&storage) as Arc<dyn StorageEngine>,
+                    membus::SearchConfig::default(),
+                )
+                .unwrap(),
+            );
+            let broker = Arc::new(SignalBroker::new(
+                Arc::clone(&storage) as Arc<dyn StorageEngine>,
+                ring,
+                signal_cfg,
+            ));
+            let server = MembusServer::new(
+                Arc::clone(&storage) as Arc<dyn StorageEngine>,
+                broker,
+                ServerConfig {
+                    initial_slot_role: role,
+                    node_id: Some(node_id.to_owned()),
+                    ..ServerConfig::default()
+                },
+            )
+            .with_auth(auth_cfg)
+            .with_search(Arc::clone(&search));
+            (search, server)
+        };
+
+        let (_search_a, srv_a) = make_slot(&dir_a, "sops-a", SlotRole::Active, auth.clone());
+        let (search_b, srv_b) = make_slot(&dir_b, "sops-b", SlotRole::Shadow, auth);
+        let h_a = srv_a.bind_http("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let h_b = srv_b.bind_http("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let Endpoint::Http(addr_a) = *h_a.endpoint() else { panic!() };
+        let Endpoint::Http(addr_b) = *h_b.endpoint() else { panic!() };
+
+        let router = start_router(addr_a, addr_b, "adm-sops").await;
+
+        // 1. Standalone POST /v2/search/documents through the router.
+        let (st, _, sresp) = http_json(
+            router.data_addr(),
+            Method::POST,
+            "/v2/search/documents",
+            Some("tok-client"),
+            &[],
+            Some(json!({
+                "doc": {
+                    "namespace": "sops_ns",
+                    "doc_id": "standalone-1",
+                    "kind": "note",
+                    "title": "Standalone Doc",
+                    "tags": ["ab"],
+                    "body": "StandaloneSearchReplicationToken",
+                    "visibility": "Public"
+                },
+                "ack": "Flush"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{sresp}");
+
+        // 2. /admin/catchup delivers entry.search_ops via POST /v2/replication/search_ops and clears parity_dirty!
+        let (st, _, cu) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/catchup",
+            Some("adm-sops"),
+            &[],
+            Some(json!({"namespaces": ["sops_ns"]})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{cu}");
+        assert_eq!(cu["parity_dirty"], false);
+
+        // 3. /admin/cutover succeeds and slot B returns the replicated search document!
+        let (st, _, cut) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/cutover",
+            Some("adm-sops"),
+            &[],
+            Some(json!({"namespaces": ["sops_ns"], "from_primary": "slot-a"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{cut}");
+        assert_eq!(cut["new_primary"], "slot-b");
+
+        search_b.flush_sync().unwrap();
+        let hits = search_b
+            .search(&membus::types::SearchQuery {
+                query: "StandaloneSearchReplicationToken".to_owned(),
+                mode: membus::types::SearchMode::LiteralSubstring,
+                namespace: Some("sops_ns".to_owned()),
+                kind: None,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(hits.hits.len(), 1);
+        assert_eq!(hits.hits[0].doc_id, "standalone-1");
+
+        router.shutdown().await;
+        h_a.shutdown().await;
+        h_b.shutdown().await;
     }
 }

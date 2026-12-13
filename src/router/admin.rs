@@ -93,6 +93,8 @@ struct CatchupReq {
     #[serde(default)]
     mode: ParityDigestMode,
     from_seq: Option<u64>,
+    #[serde(default)]
+    full_verify: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -205,7 +207,7 @@ async fn handle_admin_catchup(
     let namespaces = collect_namespaces(req.namespaces, req.namespace);
     let report = state
         .runtime
-        .run_catchup(&namespaces, req.mode, req.from_seq)
+        .run_catchup_with_options(&namespaces, req.mode, req.from_seq, req.full_verify)
         .await
         .map_err(map_membus_error)?;
     Ok((StatusCode::OK, Json(report)).into_response())
@@ -908,6 +910,16 @@ fn map_membus_error(err: MembusError) -> AdminError {
         MembusError::Unauthorized(msg) => {
             admin_error(StatusCode::UNAUTHORIZED, "unauthorized", msg)
         }
+        MembusError::Gap {
+            earliest_available_seq,
+            current_epoch,
+        } => admin_error(
+            StatusCode::CONFLICT,
+            "log_gap",
+            format!(
+                "primary CF_LOG trimmed past catch-up cursor (earliest_available_seq={earliest_available_seq}, epoch={current_epoch}); retry with from_seq >= {earliest_available_seq} and full_verify=true"
+            ),
+        ),
         MembusError::Conflict { .. } | MembusError::RoleFenced { .. } => {
             admin_error(StatusCode::CONFLICT, "conflict", err.to_string())
         }

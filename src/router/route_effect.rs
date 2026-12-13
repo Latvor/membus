@@ -106,6 +106,7 @@ pub(super) enum RouteId {
     ReplicationBlobs,
     ReplicationLeases,
     ReplicationCatalog,
+    ReplicationSearchOps,
     Updates,
     SearchDocuments,
     SearchDocument,
@@ -192,6 +193,7 @@ const TEMPLATES: &[(RouteId, &str)] = &[
     (RouteId::ReplicationBlobs, "/v2/replication/blobs/{ns}"),
     (RouteId::ReplicationLeases, "/v2/replication/leases"),
     (RouteId::ReplicationCatalog, "/v2/replication/catalog/{ns}"),
+    (RouteId::ReplicationSearchOps, "/v2/replication/search_ops"),
     (RouteId::Updates, "/v2/updates"),
     (RouteId::SearchDocuments, "/v2/search/documents"),
     (
@@ -320,6 +322,7 @@ const ROWS: &[Row] = {
         row(Post, R::ReplicationLeases, OtherWrite, Always),
         row(Get, R::ReplicationCatalog, Read, Always),
         row(Put, R::ReplicationCatalog, OtherWrite, Always),
+        row(Post, R::ReplicationSearchOps, OtherWrite, Always),
         row(Get, R::Updates, Read, Always),
         row(Post, R::SearchDocuments, OtherWrite, Never),
         row(Delete, R::SearchDocument, OtherWrite, Never),

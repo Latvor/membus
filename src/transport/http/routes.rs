@@ -40,6 +40,7 @@ use super::leases::{
 use super::replication::{
     handle_replication_apply, handle_replication_catalog_export,
     handle_replication_catalog_install, handle_replication_leases_apply,
+    handle_replication_search_ops,
     handle_replication_leases_snapshot, handle_updates_scan, HttpReplicatedLeasesReq,
     HttpReplicationApplyReq,
 };
@@ -248,6 +249,10 @@ pub(super) fn data_routes() -> Router<HttpState> {
         .route(
             "/v2/replication/catalog/{ns}",
             get(handle_replication_catalog_export).put(handle_replication_catalog_install),
+        )
+        .route(
+            "/v2/replication/search_ops",
+            post(handle_replication_search_ops),
         )
         .route("/v2/updates", get(handle_updates_scan))
         .route(

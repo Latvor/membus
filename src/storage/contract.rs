@@ -554,6 +554,16 @@ pub trait StorageEngine: Send + Sync {
     ) -> Result<Option<Vec<u8>>, MembusError> {
         snapshot.meta_get(key)
     }
+    /// Read a key's raw `CF_IDX_REV` reverse-postings manifest from the same pinned MVCC cut.
+    fn index_rev_manifest_in_snapshot(
+        &self,
+        snapshot: &OwnedSnapshot,
+        namespace: &str,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, MembusError> {
+        let enc = crate::storage::codec::encode_kv_key(namespace, key);
+        snapshot.index_rev_get(&enc)
+    }
     fn meta_put(&self, key: &[u8], value: &[u8], sync: bool) -> Result<(), MembusError>;
     fn meta_scan_prefix(&self, prefix: &[u8]) -> Result<Vec<RawKeyValue>, MembusError>;
     fn meta_cas_batch(

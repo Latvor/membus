@@ -31,8 +31,8 @@ pub fn compute_namespace_xor_digest_with_mode(
 ) -> Result<(DigestResponse, u64), MembusError> {
     let snap = open_namespace_snapshot(storage, namespace, key_prefix, deadline)?;
     let log_horizon_seq = storage.log_horizon_seq();
-    let digest = digest_at_snapshot(
-        storage, &snap, node_id, namespace, key_prefix, mode, deadline,
+    let (digest, _index_xor) = digest_at_snapshot(
+        storage, &snap, node_id, namespace, key_prefix, mode, deadline, false,
     )?;
     Ok((digest, log_horizon_seq))
 }
@@ -54,6 +54,7 @@ fn open_namespace_snapshot(
     storage.open_snapshot()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn digest_at_snapshot(
     storage: &dyn StorageEngine,
     snap: &OwnedSnapshot,
@@ -62,9 +63,11 @@ fn digest_at_snapshot(
     key_prefix: &[u8],
     mode: ParityDigestMode,
     deadline: Option<Instant>,
-) -> Result<DigestResponse, MembusError> {
+    include_index_digest: bool,
+) -> Result<(DigestResponse, [u8; 32]), MembusError> {
     let mut after_key: Option<Vec<u8>> = None;
     let mut xor_digest = [0u8; 32];
+    let mut index_xor_digest = [0u8; 32];
     let mut entry_count = 0u64;
 
     loop {
@@ -98,6 +101,20 @@ fn digest_at_snapshot(
             for i in 0..32 {
                 xor_digest[i] ^= item_hash[i];
             }
+            if include_index_digest {
+                if let Some(rev_manifest) =
+                    storage.index_rev_manifest_in_snapshot(snap, namespace, &rec.key)?
+                {
+                    let mut idx_hasher = Sha256::new();
+                    idx_hasher.update((rec.key.len() as u32).to_be_bytes());
+                    idx_hasher.update(&rec.key);
+                    idx_hasher.update(&rev_manifest);
+                    let idx_item: [u8; 32] = idx_hasher.finalize().into();
+                    for i in 0..32 {
+                        index_xor_digest[i] ^= idx_item[i];
+                    }
+                }
+            }
             entry_count = entry_count.saturating_add(1);
         }
         if !page.truncated {
@@ -109,13 +126,16 @@ fn digest_at_snapshot(
         }
     }
 
-    Ok(DigestResponse {
-        node_id: node_id.to_owned(),
-        epoch: storage.epoch(),
-        latest_seq: snap.snapshot_seq(),
-        entry_count,
-        xor_digest,
-    })
+    Ok((
+        DigestResponse {
+            node_id: node_id.to_owned(),
+            epoch: storage.epoch(),
+            latest_seq: snap.snapshot_seq(),
+            entry_count,
+            xor_digest,
+        },
+        index_xor_digest,
+    ))
 }
 
 /// Compute the full `(key, value_sha256)` XOR anti-entropy digest shared by mesh reconciliation
@@ -167,8 +187,8 @@ pub fn compute_namespace_parity_digest_with_timeout(
     let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
     let snapshot = open_namespace_snapshot(storage, namespace, key_prefix, deadline)?;
     let log_horizon_seq = storage.log_horizon_seq();
-    let digest = digest_at_snapshot(
-        storage, &snapshot, node_id, namespace, key_prefix, mode, deadline,
+    let (digest, index_xor) = digest_at_snapshot(
+        storage, &snapshot, node_id, namespace, key_prefix, mode, deadline, true,
     )?;
     check_digest_deadline(deadline)?;
     let catalog_schema_version = catalog
@@ -184,6 +204,7 @@ pub fn compute_namespace_parity_digest_with_timeout(
         xor_digest_hex: encode_sha256_hex(&digest.xor_digest),
         catalog_schema_version,
         catalog_state_sha256,
+        index_digest_hex: Some(encode_sha256_hex(&index_xor)),
     })
 }
 

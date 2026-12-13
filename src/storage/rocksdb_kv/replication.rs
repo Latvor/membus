@@ -27,7 +27,7 @@ use crate::storage::rocksdb_kv::index_apply::{
 };
 use crate::storage::rocksdb_kv::state::{LocalNodeIdentityHistory, RocksDbStorage};
 use crate::types::{
-    sanitize_search_log_op, validate_key, validate_namespace, validate_value, Ack, CommitResult,
+    sanitize_search_log_op, validate_key, validate_namespace, validate_value, Ack, ApplyOutcome, CommitResult,
     ExpectedVersion, LogMutationDelta, MembusError, MutationOp, ReplicatedApplyResult,
     ReplicatedDelta, ReplicatedIdempotencyReceipt, ReplicationStamp, SearchLogOp, SignalEvent,
     SignalKind,
@@ -206,6 +206,7 @@ impl RocksDbStorage {
             return Ok(ReplicatedApplyResult {
                 applied: false,
                 local_seq: None,
+                outcome: Some(ApplyOutcome::Echo),
             });
         }
         let validated = self.validate_replicated_delta(delta)?;
@@ -226,7 +227,7 @@ impl RocksDbStorage {
 
         for _ in 0..32 {
             let tx = self.db.transaction_opt(&write_opts, &tx_opts);
-            let (lww_won, install_receipt) = {
+            let (lww_ord, same_origin_superseded, install_receipt) = {
                 let tx_snap = tx.snapshot();
                 let mut read_opts = ReadOptions::default();
                 read_opts.set_snapshot(&tx_snap);
@@ -247,9 +248,16 @@ impl RocksDbStorage {
                     &read_opts,
                     delta.idempotency_receipt.as_deref(),
                 )?;
-                let won = current_stamp
+                let ord = current_stamp
                     .as_ref()
-                    .is_none_or(|cur| delta.stamp.cmp_lww(cur) == std::cmp::Ordering::Greater);
+                    .map_or(std::cmp::Ordering::Greater, |cur| delta.stamp.cmp_lww(cur));
+                let superseded = current_stamp.as_ref().is_some_and(|cur| {
+                    ord == std::cmp::Ordering::Less
+                        && cur.origin_node_id == delta.stamp.origin_node_id
+                        && cur.origin_seq > delta.stamp.origin_seq
+                        && cur.timestamp_ms >= delta.stamp.timestamp_ms
+                });
+                let won = ord == std::cmp::Ordering::Greater;
                 if won && !(delta.preserve_indexes && matches!(&delta.op, MutationOp::Put { .. })) {
                     let applied_indexes = match &delta.op {
                         MutationOp::Put { .. } => delta.indexes.as_ref(),
@@ -274,9 +282,9 @@ impl RocksDbStorage {
                         self.config.graph_owner_factoring,
                     )?;
                 }
-                (won, receipt_needed)
+                (ord, superseded, receipt_needed)
             };
-            if !lww_won {
+            if lww_ord != std::cmp::Ordering::Greater {
                 if install_receipt {
                     if let Some(receipt) = delta.idempotency_receipt.as_deref() {
                         let ord_ticket = self.sequencer.reserve();
@@ -292,9 +300,16 @@ impl RocksDbStorage {
                         }
                     }
                 }
+                let outcome = match lww_ord {
+                    std::cmp::Ordering::Equal => ApplyOutcome::Duplicate,
+                    std::cmp::Ordering::Less if same_origin_superseded => ApplyOutcome::Superseded,
+                    std::cmp::Ordering::Less => ApplyOutcome::Stale,
+                    std::cmp::Ordering::Greater => unreachable!(),
+                };
                 return Ok(ReplicatedApplyResult {
                     applied: false,
                     local_seq: None,
+                    outcome: Some(outcome),
                 });
             }
 
@@ -326,6 +341,7 @@ impl RocksDbStorage {
                     return Ok(ReplicatedApplyResult {
                         applied: true,
                         local_seq: Some(seq),
+                        outcome: Some(ApplyOutcome::Applied),
                     });
                 }
                 Err(MembusError::TxConflict(_)) => continue,
@@ -355,6 +371,7 @@ impl RocksDbStorage {
             return Ok(ReplicatedApplyResult {
                 applied: false,
                 local_seq: None,
+                outcome: Some(ApplyOutcome::Duplicate),
             });
         }
         let dedup_key = encode_prefixed_key(
@@ -405,6 +422,7 @@ impl RocksDbStorage {
                     return Ok(ReplicatedApplyResult {
                         applied: false,
                         local_seq: None,
+                        outcome: Some(ApplyOutcome::Duplicate),
                     });
                 }
             }
@@ -433,6 +451,7 @@ impl RocksDbStorage {
                     return Ok(ReplicatedApplyResult {
                         applied: true,
                         local_seq: Some(seq),
+                        outcome: Some(ApplyOutcome::Applied),
                     });
                 }
                 Err(MembusError::TxConflict(_)) if attempt + 1 < 16 => continue,

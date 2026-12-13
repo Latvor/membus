@@ -507,3 +507,62 @@ pub(super) async fn handle_replication_catalog_install(
     )
         .into_response())
 }
+
+
+fn default_search_ops_ack() -> Ack {
+    Ack::Fast
+}
+
+#[derive(Deserialize)]
+pub(crate) struct HttpReplicatedSearchOpsReq {
+    pub(crate) stamp: ReplicationStamp,
+    pub(crate) ops: Vec<crate::types::SearchLogOp>,
+    #[serde(default = "default_search_ops_ack")]
+    pub(crate) ack: Ack,
+}
+
+#[derive(Serialize)]
+struct HttpReplicatedSearchOpsResp {
+    applied: bool,
+    local_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outcome: Option<crate::types::ApplyOutcome>,
+}
+
+pub(super) async fn handle_replication_search_ops(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<HttpReplicatedSearchOpsReq>,
+) -> Result<AxumResponse, HttpError> {
+    let principal = authenticate_http(&state, &headers)?;
+    state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
+    let role_epoch = parse_role_epoch_header(&headers)?;
+    state.ctx.check_replicated_apply_allowed(role_epoch)?;
+    let ctx = state.ctx.clone();
+    let storage = Arc::clone(&state.ctx.storage);
+    let search = state.ctx.search.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _fence = ctx.acquire_replicated_apply_fence(role_epoch)?;
+        let applied = storage.append_replicated_search_ops(&req.stamp, &req.ops, req.ack)?;
+        if applied.applied {
+            if let (Some(engine), Some(local_seq)) = (search.as_ref(), applied.local_seq) {
+                let ep = storage.epoch();
+                for (idx, op) in req.ops.iter().enumerate() {
+                    let _ = engine.ingest_committed_op(local_seq, idx as u32, ep, op.clone());
+                }
+            }
+        }
+        Ok::<crate::types::ReplicatedApplyResult, MembusError>(applied)
+    })
+    .await
+    .map_err(|e| MembusError::Storage(format!("replication_search_ops failed: {e}")))??;
+    Ok((
+        StatusCode::OK,
+        Json(HttpReplicatedSearchOpsResp {
+            applied: res.applied,
+            local_seq: res.local_seq,
+            outcome: res.outcome,
+        }),
+    )
+        .into_response())
+}

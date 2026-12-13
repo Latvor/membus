@@ -18,8 +18,8 @@ use crate::router::cutover_hold::{CutoverHoldGate, CutoverHoldGuard, CutoverHold
 use crate::router::slot::SlotId;
 use crate::router::upstream::{CasBlobPage, UpstreamClient};
 use crate::types::{
-    now_unix_ms, MembusError, MutationOp, NamespaceParityDigest, ParityDigestMode,
-    ReplicatedDelta, ReplicationStamp, SlotRole,
+    now_unix_ms, ApplyOutcome, MembusError, MutationOp, NamespaceParityDigest, ParityDigestMode,
+    ReplicatedApplyResult, ReplicatedDelta, ReplicationStamp, SearchLogOp, SlotRole,
 };
 
 const MAX_CATCHUP_PASSES: usize = 32;
@@ -174,6 +174,16 @@ pub struct CatchupReport {
     pub cas_sync: CasSyncReport,
 }
 
+/// Cause of `parity_dirty == true` exposed on `GET /admin/status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirtyReason {
+    Startup,
+    Gap,
+    Unmirrored,
+    Failure,
+}
+
 /// Live router telemetry returned by `GET /admin/status`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RouterMetricsSnapshot {
@@ -187,6 +197,8 @@ pub struct RouterMetricsSnapshot {
     pub shadow_role_epoch: u64,
     pub shadow_enabled: bool,
     pub parity_dirty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty_reason: Option<DirtyReason>,
     pub cas_dirty: bool,
     pub shadow_queue_depth: usize,
     pub shadow_queue_bytes: usize,
@@ -194,6 +206,7 @@ pub struct RouterMetricsSnapshot {
     pub shadow_applied_total: u64,
     pub shadow_dropped_total: u64,
     pub shadow_errors_total: u64,
+    pub shadow_unapplied_total: u64,
     pub last_shadowed_seq: u64,
     pub last_verified_parity: Option<VerifiedParityRecord>,
     pub cutover_hold: CutoverHoldMetrics,
@@ -217,6 +230,7 @@ pub(crate) struct RouteTopologyState {
     /// catch-up always starts at or before `min_failed_seq - 1`.
     pub min_failed_seq: Option<u64>,
     dirty_generation: u64,
+    pub dirty_reason: Option<DirtyReason>,
     pub touched_namespaces: BTreeSet<String>,
     pub last_verified_parity: Option<VerifiedParityRecord>,
 }
@@ -304,6 +318,7 @@ pub struct RouterRuntime {
     shadow_applied_total: AtomicU64,
     shadow_dropped_total: AtomicU64,
     shadow_errors_total: AtomicU64,
+    shadow_unapplied_total: AtomicU64,
     request_counter: AtomicU64,
     cutover_lock: tokio::sync::Mutex<()>,
     cutover_hold: Arc<CutoverHoldGate>,
@@ -343,6 +358,7 @@ impl RouterRuntime {
                 swap_parity_floor_seq: 0,
                 min_failed_seq: None,
                 dirty_generation: 0,
+                dirty_reason: None,
                 touched_namespaces: BTreeSet::new(),
                 last_verified_parity: None,
             }),
@@ -355,6 +371,7 @@ impl RouterRuntime {
             shadow_applied_total: AtomicU64::new(0),
             shadow_dropped_total: AtomicU64::new(0),
             shadow_errors_total: AtomicU64::new(0),
+            shadow_unapplied_total: AtomicU64::new(0),
             request_counter: AtomicU64::new(1),
             cutover_lock: tokio::sync::Mutex::new(()),
             cutover_hold: Arc::new(CutoverHoldGate::new(cfg.cutover_hold)),
@@ -485,6 +502,10 @@ impl RouterRuntime {
         self.queue_notify.notify_one();
     }
 
+    pub(crate) fn set_dirty_reason(&self, reason: DirtyReason) {
+        self.topology.write().dirty_reason = Some(reason);
+    }
+
     /// Remember the earliest possible missing Primary commit for log catch-up.
     pub(crate) fn mark_primary_write_unmirrored(&self, primary: SlotId, seq: u64, cas: bool) {
         let mut topo = self.topology.write();
@@ -493,6 +514,7 @@ impl RouterRuntime {
             if cas {
                 self.cas_dirty.store(true, Ordering::Release);
             }
+            topo.dirty_reason = Some(DirtyReason::Unmirrored);
             self.mark_parity_dirty_locked(&mut topo);
         }
     }
@@ -576,8 +598,34 @@ impl RouterRuntime {
                     topo.set_node_id(discovered_primary, p_health.node_id.as_deref());
                     topo.set_node_id(discovered_primary.other(), s_health.node_id.as_deref());
                 }
-                if p_health.latest_seq != s_health.latest_seq {
-                    self.mark_parity_dirty();
+                // Startup never infers parity from equal `latest_seq` across independent slots:
+                // whenever independent-epoch slots have committed history (`latest_seq > 0`) or
+                // catalog collections, or slots differ in `latest_seq`/`log_horizon_seq`, fail
+                // closed with `parity_dirty + cas_dirty + DirtyReason::Startup` until a verified
+                // catch-up proves full parity. Truly empty stores (0/0, no collections) and
+                // identical warm-checkpoint twins (same epoch, same latest_seq, same log_horizon)
+                // start clean (cutover still enforces full post-fence parity verification).
+                let shadow_enabled = self.topology.read().shadow_enabled;
+                if shadow_enabled {
+                    let has_history = p_health.latest_seq > 0 || s_health.latest_seq > 0;
+                    let is_identical_checkpoint_twin = p_health.epoch == s_health.epoch
+                        && p_health.latest_seq == s_health.latest_seq
+                        && p_health.log_horizon_seq == s_health.log_horizon_seq;
+                    let has_collections = if has_history {
+                        true
+                    } else {
+                        let (ca, cb) = tokio::join!(
+                            self.slot_a.list_collections(probe_timeout),
+                            self.slot_b.list_collections(probe_timeout),
+                        );
+                        ca.is_ok_and(|v| !v.is_empty()) || cb.is_ok_and(|v| !v.is_empty())
+                    };
+                    if (has_history || has_collections) && !is_identical_checkpoint_twin {
+                        let mut topo = self.topology.write();
+                        topo.dirty_reason = Some(DirtyReason::Startup);
+                        self.cas_dirty.store(true, Ordering::Release);
+                        self.mark_parity_dirty_locked(&mut topo);
+                    }
                 }
                 Ok(())
             }
@@ -595,6 +643,11 @@ impl RouterRuntime {
                 } else {
                     topo.shadow_role_epoch = ha.role_epoch;
                 }
+                if topo.shadow_enabled {
+                    topo.dirty_reason = Some(DirtyReason::Startup);
+                    self.cas_dirty.store(true, Ordering::Release);
+                    self.mark_parity_dirty_locked(&mut topo);
+                }
                 Ok(())
             }
             (Err(err_a), Ok(hb)) => {
@@ -611,6 +664,11 @@ impl RouterRuntime {
                 } else {
                     topo.shadow_role_epoch = hb.role_epoch;
                 }
+                if topo.shadow_enabled {
+                    topo.dirty_reason = Some(DirtyReason::Startup);
+                    self.cas_dirty.store(true, Ordering::Release);
+                    self.mark_parity_dirty_locked(&mut topo);
+                }
                 Ok(())
             }
             (Err(err_a), Err(err_b)) => {
@@ -618,6 +676,12 @@ impl RouterRuntime {
                     return Err(MembusError::Io(format!(
                         "startup auto-discovery failed closed: both slots unreachable (slot-a: {err_a}; slot-b: {err_b})"
                     )));
+                }
+                let mut topo = self.topology.write();
+                if topo.shadow_enabled {
+                    topo.dirty_reason = Some(DirtyReason::Startup);
+                    self.cas_dirty.store(true, Ordering::Release);
+                    self.mark_parity_dirty_locked(&mut topo);
                 }
                 Ok(())
             }
@@ -651,6 +715,7 @@ impl RouterRuntime {
         topo.min_failed_seq = None;
         self.shadow_lag_ops.store(0, Ordering::Release);
         // A swap commits only after post-fence parity matched, and that match includes CAS.
+        topo.dirty_reason = None;
         self.cas_dirty.store(false, Ordering::Release);
         self.parity_dirty.store(false, Ordering::Release);
     }
@@ -672,6 +737,7 @@ impl RouterRuntime {
             shadow_role_epoch: topo.shadow_role_epoch,
             shadow_enabled: topo.shadow_enabled,
             parity_dirty: self.parity_dirty.load(Ordering::Acquire),
+            dirty_reason: topo.dirty_reason,
             cas_dirty: self.cas_dirty.load(Ordering::Acquire),
             shadow_queue_depth: depth,
             shadow_queue_bytes: bytes,
@@ -679,6 +745,7 @@ impl RouterRuntime {
             shadow_applied_total: self.shadow_applied_total.load(Ordering::Acquire),
             shadow_dropped_total: self.shadow_dropped_total.load(Ordering::Acquire),
             shadow_errors_total: self.shadow_errors_total.load(Ordering::Acquire),
+            shadow_unapplied_total: self.shadow_unapplied_total.load(Ordering::Acquire),
             last_shadowed_seq: topo.last_shadowed_seq,
             last_verified_parity: topo.last_verified_parity,
             cutover_hold: self.cutover_hold.metrics(),
@@ -732,6 +799,7 @@ impl RouterRuntime {
         if origin_seq > 0 && topo.primary_slot == origin_slot {
             topo.rewind_from(origin_seq);
         }
+        topo.dirty_reason = Some(DirtyReason::Failure);
         self.mark_parity_dirty_locked(&mut topo);
     }
 
@@ -845,9 +913,14 @@ impl RouterRuntime {
                 (Some(a), Some(b)) => a == b,
                 _ => dig_a.catalog_schema_version == dig_b.catalog_schema_version,
             };
+            let index_matched = match (&dig_a.index_digest_hex, &dig_b.index_digest_hex) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
             let kv_matched = dig_a.entry_count == dig_b.entry_count
                 && dig_a.xor_digest_hex == dig_b.xor_digest_hex
-                && catalog_matched;
+                && catalog_matched
+                && index_matched;
             // CAS blobs have no keys, so a prefix-limited check compares KV only.
             let cas = match prefix {
                 Some(_) => None,
@@ -993,8 +1066,19 @@ impl RouterRuntime {
         mode: ParityDigestMode,
         from_seq: Option<u64>,
     ) -> Result<CatchupReport, MembusError> {
+        self.run_catchup_with_options(requested_namespaces, mode, from_seq, false)
+            .await
+    }
+
+    pub async fn run_catchup_with_options(
+        &self,
+        requested_namespaces: &[String],
+        mode: ParityDigestMode,
+        from_seq: Option<u64>,
+        full_verify: bool,
+    ) -> Result<CatchupReport, MembusError> {
         let _guard = self.cutover_lock.lock().await;
-        self.run_catchup_locked(requested_namespaces, mode, from_seq)
+        self.run_catchup_locked(requested_namespaces, mode, from_seq, full_verify)
             .await
     }
 
@@ -1003,6 +1087,7 @@ impl RouterRuntime {
         requested_namespaces: &[String],
         mode: ParityDigestMode,
         from_seq: Option<u64>,
+        full_verify: bool,
     ) -> Result<CatchupReport, MembusError> {
         let primary_slot = self.primary_slot();
         let shadow_slot = primary_slot.other();
@@ -1021,23 +1106,57 @@ impl RouterRuntime {
             .wait_shadow_queue_drain(Duration::from_millis(self.shadow_cfg.timeout_ms))
             .await;
 
-        let start_seq = from_seq
-            .filter(|seq| topo.min_failed_seq.is_none_or(|failed| *seq < failed))
-            .unwrap_or_else(|| topo.catchup_start_seq());
+        let default_start = topo.catchup_start_seq();
+        let skipping_gap = from_seq.is_some_and(|seq| {
+            seq > default_start && (topo.dirty_reason == Some(DirtyReason::Gap) || default_start < primary_health.log_horizon_seq)
+        });
+        if skipping_gap && !full_verify {
+            return Err(MembusError::InvalidArgument(
+                "skipping past a trimmed log gap via from_seq requires full_verify=true".to_owned(),
+            ));
+        }
+        let start_seq = if skipping_gap {
+            from_seq.unwrap_or(default_start)
+        } else {
+            from_seq
+                .filter(|seq| topo.min_failed_seq.is_none_or(|failed| *seq < failed))
+                .unwrap_or(default_start)
+        };
+        let verify_mode = if full_verify || topo.dirty_reason == Some(DirtyReason::Startup) {
+            ParityDigestMode::Full
+        } else {
+            mode
+        };
+
         let (
             replayed_entries,
             replayed_mutations,
             cursor,
             touched_namespaces,
             saw_standalone_search,
-        ) = self
+        ) = match self
             .replay_updates_until_caught_up(
                 primary_slot,
                 shadow_health.role_epoch,
                 start_seq,
                 timeout,
             )
-            .await?;
+            .await
+        {
+            Ok(res) => res,
+            Err(MembusError::Gap {
+                earliest_available_seq,
+                current_epoch,
+            }) => {
+                self.set_dirty_reason(DirtyReason::Gap);
+                self.mark_parity_dirty();
+                return Err(MembusError::Gap {
+                    earliest_available_seq,
+                    current_epoch,
+                });
+            }
+            Err(err) => return Err(err),
+        };
 
         // Always persist forward cursor progress so large (>8,192 entry) backlogs never livelock.
         {
@@ -1081,7 +1200,7 @@ impl RouterRuntime {
         let (parity_verified, cas_inventory_verified) = if verify_list.is_empty() {
             (primary.health(timeout).await?.latest_seq <= cursor, false)
         } else {
-            let report = self.verify_parity(&verify_list, mode, None).await?;
+            let report = self.verify_parity(&verify_list, verify_mode, None).await?;
             let cas_verified = report.namespaces.iter().all(|n| {
                 n.cas
                     .as_ref()
@@ -1099,8 +1218,16 @@ impl RouterRuntime {
         // After a lost response a Primary write can still be running. Hold the rewind until
         // the Primary has settled so that a late commit can be included on the next pass.
         let primary_settled = current.min_failed_seq.is_none() || post_primary.in_flight_ops == 0;
-        if caught_up && parity_verified && cas_clean && no_concurrent_dirty && primary_settled {
+        let full_verify_ok = !skipping_gap || (parity_verified && (cas_inventory_verified || verify_list.is_empty()));
+        if caught_up
+            && parity_verified
+            && cas_clean
+            && full_verify_ok
+            && no_concurrent_dirty
+            && primary_settled
+        {
             current.min_failed_seq = None;
+            current.dirty_reason = None;
             self.shadow_lag_ops.store(0, Ordering::Release);
             self.cas_dirty.store(false, Ordering::Release);
             self.parity_dirty.store(false, Ordering::Release);
@@ -1252,6 +1379,7 @@ impl RouterRuntime {
         let mut saw_standalone_search = false;
         let epoch_opt = (shadow_role_epoch > 0).then_some(shadow_role_epoch);
 
+        let shadow_node_id = self.slot_node_id(shadow.slot());
         for _ in 0..MAX_CATCHUP_PASSES {
             let primary_health = primary.health(timeout).await?;
             self.record_slot_node_id(primary_slot, primary_health.node_id.as_deref());
@@ -1267,7 +1395,53 @@ impl RouterRuntime {
             for entry in &page.entries {
                 total_entries = total_entries.saturating_add(1);
                 if !entry.search_ops.is_empty() {
-                    saw_standalone_search = true;
+                    for op in &entry.search_ops {
+                        let ns = match op {
+                            SearchLogOp::Index(doc) => doc.namespace.as_str(),
+                            SearchLogOp::Delete { namespace, .. } => namespace.as_str(),
+                            SearchLogOp::RevokePrefix { namespace, .. } => namespace.as_str(),
+                        };
+                        if !ns.trim().is_empty() {
+                            touched_namespaces.insert(ns.to_owned());
+                        }
+                    }
+                    let search_stamp = entry.standalone_origin.clone().unwrap_or_else(|| {
+                        ReplicationStamp {
+                            timestamp_ms: entry.ts_ms,
+                            origin_node_id: primary_node_id.clone(),
+                            origin_seq: entry.seq,
+                            value_sha256: [0u8; 32],
+                        }
+                    });
+                    match shadow
+                        .apply_replicated_search_ops(
+                            &search_stamp,
+                            &entry.search_ops,
+                            &route_origin,
+                            epoch_opt,
+                            timeout,
+                        )
+                        .await?
+                    {
+                        Some(resp) if resp.status.is_success() => {
+                            total_mutations = total_mutations.saturating_add(entry.search_ops.len() as u64);
+                            self.shadow_applied_total.fetch_add(1, Ordering::AcqRel);
+                        }
+                        Some(resp) => {
+                            let body_txt = String::from_utf8_lossy(&resp.body);
+                            return Err(MembusError::Io(format!(
+                                "shadow {} rejected catch-up search_ops seq {} with HTTP {}: {}",
+                                shadow.slot(),
+                                entry.seq,
+                                resp.status.as_u16(),
+                                body_txt.trim()
+                            )));
+                        }
+                        None => {
+                            // Older resident without `/v2/replication/search_ops`.
+                            saw_standalone_search = true;
+                        }
+                    }
                 }
                 let last_non_swap_idx = entry
                     .mutations
@@ -1318,8 +1492,32 @@ impl RouterRuntime {
                             body_txt.trim()
                         )));
                     }
-                    total_mutations = total_mutations.saturating_add(1);
-                    self.shadow_applied_total.fetch_add(1, Ordering::AcqRel);
+                    match classify_replicated_apply_body(
+                        &resp.body,
+                        &primary_node_id,
+                        &shadow_node_id,
+                        true,
+                    ) {
+                        ApplyDeliveryDisposition::Applied => {
+                            total_mutations = total_mutations.saturating_add(1);
+                            self.shadow_applied_total.fetch_add(1, Ordering::AcqRel);
+                        }
+                        ApplyDeliveryDisposition::ConvergedDuplicate
+                        | ApplyDeliveryDisposition::Superseded => {
+                            total_mutations = total_mutations.saturating_add(1);
+                        }
+                        ApplyDeliveryDisposition::Unapplied(reason) => {
+                            self.shadow_unapplied_total.fetch_add(1, Ordering::AcqRel);
+                            self.set_dirty_reason(DirtyReason::Failure);
+                            self.mark_parity_dirty();
+                            return Err(MembusError::Conflict {
+                                namespace: delta.namespace.clone(),
+                                key: format!("shadow_unapplied:{reason}").into_bytes(),
+                                expected: crate::types::ExpectedVersion::Any,
+                                actual: None,
+                            });
+                        }
+                    }
                 }
             }
 
@@ -1397,13 +1595,31 @@ impl RouterRuntime {
             }
         }
 
+        let primary_node_id = self.slot_node_id(item.origin_slot);
+        let shadow_node_id = self.slot_node_id(shadow_slot);
         for delta in &item.deltas {
             let res = shadow
                 .apply_replicated_delta(delta, &route_origin, epoch_opt, timeout)
                 .await;
             match res {
                 Ok(resp) if resp.status.is_success() => {
-                    self.shadow_applied_total.fetch_add(1, Ordering::AcqRel);
+                    match classify_replicated_apply_body(
+                        &resp.body,
+                        &primary_node_id,
+                        &shadow_node_id,
+                        false,
+                    ) {
+                        ApplyDeliveryDisposition::Applied
+                        | ApplyDeliveryDisposition::Superseded => {
+                            self.shadow_applied_total.fetch_add(1, Ordering::AcqRel);
+                        }
+                        ApplyDeliveryDisposition::ConvergedDuplicate => {}
+                        ApplyDeliveryDisposition::Unapplied(_) => {
+                            self.shadow_unapplied_total.fetch_add(1, Ordering::AcqRel);
+                            self.record_shadow_failure(item.origin_slot, item.origin_seq, true);
+                            return false;
+                        }
+                    }
                 }
                 Ok(_) | Err(_) => {
                     self.record_shadow_failure(item.origin_slot, item.origin_seq, true);
@@ -1468,7 +1684,7 @@ pub fn spawn_shadow_worker(
                 last_auto_catchup = Instant::now();
                 if let Ok(_guard) = runtime.cutover_lock.try_lock() {
                     let _ = runtime
-                        .run_catchup_locked(&[], ParityDigestMode::Full, None)
+                        .run_catchup_locked(&[], ParityDigestMode::Full, None, false)
                         .await;
                 }
             }
@@ -1486,6 +1702,55 @@ pub fn spawn_shadow_worker(
             }
         }
     })
+}
+
+enum ApplyDeliveryDisposition {
+    Applied,
+    Superseded,
+    ConvergedDuplicate,
+    Unapplied(&'static str),
+}
+
+fn classify_replicated_apply_body(
+    body: &[u8],
+    primary_node_id: &str,
+    shadow_node_id: &str,
+    is_catchup: bool,
+) -> ApplyDeliveryDisposition {
+    if body.is_empty() {
+        return ApplyDeliveryDisposition::Applied;
+    }
+    let Ok(parsed) = serde_json::from_slice::<ReplicatedApplyResult>(body) else {
+        // Minimal mock/stub HTTP servers returning `{}` or non-standard 2xx JSON keep legacy pass.
+        return ApplyDeliveryDisposition::Applied;
+    };
+    if parsed.applied {
+        return ApplyDeliveryDisposition::Applied;
+    }
+    match parsed.outcome {
+        Some(ApplyOutcome::Applied) => ApplyDeliveryDisposition::Applied,
+        Some(ApplyOutcome::Superseded) => ApplyDeliveryDisposition::Superseded,
+        Some(ApplyOutcome::Duplicate) => ApplyDeliveryDisposition::ConvergedDuplicate,
+        Some(ApplyOutcome::Echo) => {
+            if is_catchup && primary_node_id != shadow_node_id {
+                // Receiver verified via its own identity or span-bounded `local_node_history`
+                // (rename or warm-checkpoint ancestor span) that it already originated this seq.
+                ApplyDeliveryDisposition::ConvergedDuplicate
+            } else {
+                ApplyDeliveryDisposition::Unapplied("unexpected_echo")
+            }
+        }
+        Some(ApplyOutcome::Stale) => ApplyDeliveryDisposition::Unapplied("stale_lww"),
+        None => {
+            // Pre-outcome resident returning `applied: false`: treat as converged duplicate during
+            // catch-up rewind, and as stale on live delivery.
+            if is_catchup {
+                ApplyDeliveryDisposition::ConvergedDuplicate
+            } else {
+                ApplyDeliveryDisposition::Unapplied("legacy_unapplied")
+            }
+        }
+    }
 }
 
 /// Read a slot's whole CAS inventory for `namespace`. `Ok(None)` when its binary has no

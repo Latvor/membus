@@ -789,6 +789,17 @@ impl StorageEngine for RocksDbStorage {
         snapshot.meta_get(key)
     }
 
+    fn index_rev_manifest_in_snapshot(
+        &self,
+        snapshot: &OwnedSnapshot,
+        namespace: &str,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, MembusError> {
+        snapshot.verify_owner(&self.db)?;
+        let enc = crate::storage::codec::encode_kv_key(namespace, key);
+        snapshot.index_rev_get(&enc)
+    }
+
     fn meta_put(&self, key: &[u8], value: &[u8], sync: bool) -> Result<(), MembusError> {
         self.meta_put_impl(key, value, sync)
     }

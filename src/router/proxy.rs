@@ -29,7 +29,7 @@ use crate::transport::http::graph_write::{
     normalize_indexes, normalize_mutations, HttpIndexedMutation, HttpIndexes, GRAPH_OWNER_PREFIX,
 };
 use crate::types::{
-    now_unix_ms, MutationOp, ReplicatedDelta, ReplicatedIdempotencyReceipt, ReplicationStamp,
+    MutationOp, ReplicatedDelta, ReplicatedIdempotencyReceipt, ReplicationStamp,
     SearchLogOp,
 };
 
@@ -238,7 +238,6 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
             attempt_headers.remove(&HEADER_INCLUDE_RECEIPT);
         }
 
-        let pre_commit_ts_ms = now_unix_ms();
         let first_possible_seq = topo.last_shadowed_seq.saturating_add(1);
 
         let primary_client = state.runtime.client_for(primary_slot);
@@ -318,7 +317,6 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
                     req_body: &body,
                     resp_headers: &upstream_resp.headers,
                     resp_body: &upstream_resp.body,
-                    fallback_ts_ms: pre_commit_ts_ms,
                     first_possible_seq,
                 },
             )
@@ -410,7 +408,6 @@ struct PrimaryWriteContext<'a> {
     req_body: &'a [u8],
     resp_headers: &'a HeaderMap,
     resp_body: &'a [u8],
-    fallback_ts_ms: u64,
     first_possible_seq: u64,
 }
 
@@ -460,8 +457,6 @@ fn handle_primary_write_shadow(
         return Some(ShadowEnqueueStatus::Deferred);
     }
 
-    let commit_ts_ms = parse_commit_ts_ms(ctx.resp_headers).unwrap_or(ctx.fallback_ts_ms);
-
     // CAS blobs the request stored. They are not in `CF_LOG`, so they are copied by digest.
     let stored = extract_blobs(ctx.class, ctx.raw_route, ctx.req_body);
     if let Some(ns) = &stored.namespace {
@@ -479,6 +474,27 @@ fn handle_primary_write_shadow(
         None => runtime.slot_node_id(ctx.primary_slot),
     };
 
+    // Never stamp live shadow deltas with the router's local clock: if the Primary omitted
+    // `X-Membus-Commit-Ts-Ms` (except complete blob-only writes), defer to `CF_LOG` catch-up
+    // so the Shadow receives the Primary's exact committed HLC stamp.
+    let commit_ts_ms = match parse_commit_ts_ms(ctx.resp_headers) {
+        Some(ts) => ts,
+        None if stored.complete => 0,
+        None => {
+            let rewind_seq = if origin_seq > 0 {
+                origin_seq
+            } else {
+                ctx.first_possible_seq
+            };
+            runtime.mark_primary_write_unmirrored(ctx.primary_slot, rewind_seq, false);
+            if !stored.blobs.is_empty() {
+                let _ = runtime.enqueue_shadow(blob_item(ctx, origin_node_id.clone(), stored.blobs));
+            }
+            return Some(ShadowEnqueueStatus::Deferred);
+        }
+    };
+
+    let preserve_indexes = ctx.class == EffectClass::KvAtomic;
     let mut deltas = match extract_deltas(
         &origin_node_id,
         delta_class,
@@ -487,6 +503,7 @@ fn handle_primary_write_shadow(
         delta_body,
         origin_seq,
         commit_ts_ms,
+        preserve_indexes,
     ) {
         Ok(d) if !d.is_empty() => d,
         _ if stored.complete => Vec::new(),
@@ -793,6 +810,7 @@ struct TxShadowBody {
     mutations: Vec<HttpIndexedMutation>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_deltas(
     origin_node_id: &str,
     class: EffectClass,
@@ -801,6 +819,7 @@ fn extract_deltas(
     req_body: &[u8],
     origin_seq: u64,
     ts_ms: u64,
+    preserve_indexes: bool,
 ) -> Result<Vec<ReplicatedDelta>, ()> {
     let origin_node_id = origin_node_id.to_owned();
     let route = raw_route.map(|found| found.route);
@@ -826,9 +845,13 @@ fn extract_deltas(
                 namespace,
                 key,
                 op,
-                preserve_indexes: false,
-                indexes: normalize_indexes(parsed.indexes, route == Some(RouteId::GraphOwner))
-                    .map_err(|_| ())?,
+                preserve_indexes,
+                indexes: if preserve_indexes {
+                    None
+                } else {
+                    normalize_indexes(parsed.indexes, route == Some(RouteId::GraphOwner))
+                        .map_err(|_| ())?
+                },
                 search_op: parsed.search_op,
                 idempotency_receipt: None,
             }])
