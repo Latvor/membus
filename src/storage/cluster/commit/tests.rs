@@ -239,3 +239,118 @@ fn voter_and_lineage_cannot_be_rebound_or_used_as_quorum() {
     let (committed, _) = commit(&a, &b, &append);
     assert!(foreign.apply(&committed).is_err());
 }
+
+#[test]
+fn restored_voter_cannot_grant_second_vote_or_elect_without_acked_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let disk_a = storage(root.path(), 1);
+    let disk_b = storage(root.path(), 2);
+    let disk_c = storage(root.path(), 3);
+    let a = replica(&disk_a, 1);
+    let b = replica(&disk_b, 2);
+    let c = replica(&disk_c, 3);
+
+    // Back up voter B BEFORE A commits X with B's durable ack.
+    let backup_b = root.path().join("backup_b");
+    crate::backup::create_full_backup(&disk_b, &backup_b).unwrap();
+
+    // A wins election with B, proposes and commits X using B's ack.
+    let leader_a = elect(&a, &b);
+    let append_x = a
+        .propose(&leader_a, Some(tx("committed-x", 99, ExpectedVersion::Absent)))
+        .unwrap();
+    let (_, outcome) = commit(&a, &b, &append_x);
+    assert_eq!(outcome.unwrap().result, ShardResult::Applied);
+
+    // Restore voter B from the pre-commit backup (clean-room restore rotates db_epoch).
+    let restored_b_dir = root.path().join("restored_b");
+    let report = crate::backup::restore_clean_room(&backup_b, &[], &restored_b_dir).unwrap();
+    assert_ne!(report.db_epoch, disk_b.epoch());
+    let disk_b_restored = RocksDbStorage::open(
+        &restored_b_dir,
+        StorageConfig::default(),
+        Arc::new(NoopPublisher),
+    )
+    .unwrap();
+    let b_restored = ShardReplica::open(&disk_b_restored, LINEAGE, 2, MEMBERS).unwrap();
+    assert!(b_restored.is_quarantined());
+
+    // A fails; C campaigns without X; restored B MUST refuse to vote, append, or campaign.
+    let c_req = c.campaign().unwrap();
+    let vote_err = b_restored.vote(&c_req).unwrap_err();
+    assert!(matches!(
+        vote_err,
+        MembusError::ShardRefused {
+            class: ShardRefusal::Quarantined,
+            ..
+        }
+    ));
+    assert!(matches!(
+        b_restored.campaign().unwrap_err(),
+        MembusError::ShardRefused {
+            class: ShardRefusal::Quarantined,
+            ..
+        }
+    ));
+    assert!(matches!(
+        b_restored.append(&append_x).unwrap_err(),
+        MembusError::ShardRefused {
+            class: ShardRefusal::Quarantined,
+            ..
+        }
+    ));
+    assert!(matches!(
+        b_restored.propose(&leader_a, None).unwrap_err(),
+        MembusError::ShardRefused {
+            class: ShardRefusal::Quarantined,
+            ..
+        }
+    ));
+
+    // Rejoining under a fresh generation (> max_shard_generation_at_cut) succeeds cleanly.
+    let fresh_lineage = ShardLineage {
+        group: LINEAGE.group,
+        generation: LINEAGE.generation + 1,
+    };
+    let b_rejoined = ShardReplica::open(&disk_b_restored, fresh_lineage, 2, MEMBERS).unwrap();
+    assert!(!b_rejoined.is_quarantined());
+    assert!(b_rejoined.campaign().is_ok());
+}
+
+#[test]
+fn legacy_hard_state_without_incarnation_is_stamped_once() {
+    let root = tempfile::tempdir().unwrap();
+    let disk = storage(root.path(), 1);
+    let mut key = b"sys:shard-raft:v1:".to_vec();
+    key.extend_from_slice(&LINEAGE.group.0.to_be_bytes());
+    key.extend_from_slice(&LINEAGE.generation.to_be_bytes());
+    key.push(b'H');
+
+    // Write a legacy pre-fence HardState JSON omitting the `incarnation` field.
+    let zero_hash = [0u8; 32];
+    let legacy_json = serde_json::json!({
+        "voter": 1,
+        "members": MEMBERS,
+        "term": 4,
+        "voted_for": 1,
+        "tail": { "index": 0, "term": 0, "sha256": zero_hash },
+        "committed": { "index": 0, "term": 0, "sha256": zero_hash },
+        "applied": { "index": 0, "term": 0, "sha256": zero_hash }
+    });
+    disk.meta_put(&key, &serde_json::to_vec(&legacy_json).unwrap(), true)
+        .unwrap();
+
+    let rep = ShardReplica::open(&disk, LINEAGE, 1, MEMBERS).unwrap();
+    assert!(!rep.is_quarantined());
+
+    // Confirm the persisted HardState now carries the store's current db_epoch incarnation.
+    let raw = disk.meta_get(&key).unwrap().unwrap();
+    let persisted: HardState = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(persisted.incarnation, disk.epoch());
+    assert_eq!(persisted.term, 4);
+
+    // Reopening in the same incarnation stays unfenced and retains the exact same stamp.
+    let rep2 = ShardReplica::open(&disk, LINEAGE, 1, MEMBERS).unwrap();
+    assert!(!rep2.is_quarantined());
+    assert!(rep2.campaign().is_ok());
+}

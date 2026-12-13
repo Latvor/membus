@@ -6,7 +6,7 @@ use tantivy::{Index, IndexReader};
 
 use crate::search::overlay::Tier0Overlay;
 use crate::storage::StorageEngine;
-use crate::types::SearchSyncStatus;
+use crate::types::{MembusError, SearchSyncStatus};
 
 use super::schema::SearchSchemaFields;
 use super::worker_state::WorkerState;
@@ -26,6 +26,7 @@ pub struct SearchEngine {
     pub(super) fail_ingest_remaining: Arc<AtomicUsize>,
     pub(super) fail_flush_remaining: Arc<AtomicUsize>,
     pub(super) worker_state: Arc<(Mutex<WorkerState>, Condvar)>,
+    pub(super) pause_lock: Mutex<()>,
     pub(super) worker_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -74,6 +75,55 @@ impl SearchEngine {
     /// Whether the search index currently has deferred post-commit operations pending `CF_LOG` replay.
     pub fn is_dirty(&self) -> bool {
         self.search_dirty.load(Ordering::Acquire)
+    }
+
+    /// Flush all settled search ops, pause background commits and switch the Tantivy writer to
+    /// `NoMergePolicy` while `f` executes, then restore the default merge policy and resume.
+    /// Used by online backup to capture a point-in-time `search/` copy matching `search:checkpoint`.
+    pub fn with_commits_paused<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, MembusError>,
+    ) -> Result<T, MembusError> {
+        let _pause_guard = self.pause_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.flush_sync()?;
+
+        struct UnpauseGuard<'a> {
+            worker_state: &'a (Mutex<WorkerState>, Condvar),
+        }
+        impl Drop for UnpauseGuard<'_> {
+            fn drop(&mut self) {
+                let (lock, cv) = self.worker_state;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.pause_requested = false;
+                cv.notify_all();
+                while state.worker_paused && !state.shutdown {
+                    state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+
+        let (lock, cv) = &*self.worker_state;
+        {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutdown {
+                return Err(MembusError::Closed);
+            }
+            state.pause_requested = true;
+            cv.notify_all();
+        }
+        let _unpause = UnpauseGuard {
+            worker_state: &self.worker_state,
+        };
+        {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !state.worker_paused && !state.shutdown {
+                state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            if state.shutdown {
+                return Err(MembusError::Closed);
+            }
+        }
+        f()
     }
 
     /// Inject deterministic post-commit ingest failures for testing deferred search recovery.

@@ -271,6 +271,17 @@ fn set_fixture_progress(storage: &RocksDbStorage) {
     for key in [b"search:checkpoint".as_slice(), b"backup:last_seq"] {
         storage.meta_put(key, &stamp, true).unwrap();
     }
+    if let Some(dir) = storage.data_dir() {
+        let search_dir = dir.join("search");
+        if search_dir.is_dir() {
+            if let Some(index_id) = crate::search::tantivy_engine::read_search_index_id(storage).unwrap() {
+                let mmap = tantivy::directory::MmapDirectory::open(&search_dir).unwrap();
+                let index = tantivy::Index::open(mmap).unwrap();
+                let mut writer: tantivy::IndexWriter = index.writer(15 * 1024 * 1024).unwrap();
+                crate::search::tantivy_engine::commit_stamped(&mut writer, index_id, seq).unwrap();
+            }
+        }
+    }
     set_peer(storage, seq);
 }
 

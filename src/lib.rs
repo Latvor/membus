@@ -51,7 +51,7 @@ pub use signals::{
 pub use storage::{
     compute_namespace_parity_digest, compute_namespace_parity_digest_with_timeout,
     compute_namespace_xor_digest, compute_namespace_xor_digest_with_mode, AdmissionConfig,
-    AdmissionGate, MetaCasGuard, NoopPublisher, OsCacheStats, OwnedSnapshot, RocksDbStorage,
+    AdmissionGate, MetaCasGuard, NoopPublisher, OsCacheStats, OwnedSnapshot, RestoreLineageEntry, RocksDbStorage, META_KEY_RESTORE_LINEAGE,
     SignalPublisher, StorageConfig, StorageEngine, StorageTierConfig, TierReadStats, OS_CACHE_MAX_REQUEST_BYTES,
 };
 pub use storage::cluster::local::LocalGroups;
@@ -75,7 +75,7 @@ pub use types::{
     GroupTarget, KeyRange, LeaderLease, LeaseContract, LeaseReadDecision, LogicalEdge,
     NamespaceLayout, PartitionMap, PartitionMapHistory, Placement, PrefixCursor, PrefixPlan,
     QuorumAck, RangeSplit, ReadBarrier, ReadCut, ReadIndexRound, ReplicaRole, ReplicaState,
-    RouteStamp, RoutingScope, SessionFloor, ShardLineage, ShardPosition, StalenessToken,
+    RouteStamp, RoutingScope, SessionFloor, ShardLineage, ShardPosition, ShardRefusal, StalenessToken,
     TraversalView, READ_CUT_CONTRACT_VERSION, ROUTING_CONTRACT_VERSION,
 };
 pub use types::{

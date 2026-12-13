@@ -4,6 +4,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use tantivy::merge_policy::{LogMergePolicy, NoMergePolicy};
 use tantivy::query::TermQuery;
 use tantivy::schema::{IndexRecordOption, TantivyDocument};
 use tantivy::{IndexReader, IndexWriter, Term};
@@ -19,7 +20,75 @@ use super::schema::SearchSchemaFields;
 use super::worker_state::{maybe_clear_dirty, SearchConfig, WorkerState};
 
 const SEARCH_CHECKPOINT_META_KEY: &[u8] = b"search:checkpoint";
+pub(crate) const SEARCH_INDEX_ID_META_KEY: &[u8] = b"search:index_id";
 pub(super) const LOG_REPLAY_PAGE_LIMIT: usize = 512;
+
+const SEARCH_STAMP_PREFIX: &str = "membus-search-index/1";
+
+/// Commit payload identity stamped into Tantivy's `meta.json` on every commit so
+/// `SearchEngine::open` and backup verification bind `search/` to `CF_META`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SearchCommitStamp {
+    pub(crate) index_id: u64,
+    pub(crate) seq: Option<u64>,
+}
+
+pub(crate) fn format_search_commit_stamp(index_id: u64, seq: u64) -> String {
+    format!("{SEARCH_STAMP_PREFIX} {index_id:016x} {seq}")
+}
+
+pub(crate) fn parse_search_commit_stamp(payload: Option<&str>) -> Option<SearchCommitStamp> {
+    let raw = payload?.trim();
+    let mut parts = raw.split_ascii_whitespace();
+    if parts.next()? != SEARCH_STAMP_PREFIX {
+        return None;
+    }
+    let id_hex = parts.next()?;
+    let index_id = u64::from_str_radix(id_hex, 16).ok()?;
+    let seq = match parts.next() {
+        Some(seq_str) => Some(seq_str.parse::<u64>().ok()?),
+        None => None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(SearchCommitStamp { index_id, seq })
+}
+
+/// Commit Tantivy segments while explicitly preserving the bound `(index_id, seq)` payload.
+/// Plain `IndexWriter::commit()` resets `meta.json` payload to `None` in Tantivy 0.22.
+pub(crate) fn commit_stamped(
+    writer: &mut IndexWriter,
+    index_id: u64,
+    seq: u64,
+) -> Result<(), MembusError> {
+    let mut prepared = writer.prepare_commit().map_err(map_tantivy_err)?;
+    prepared.set_payload(&format_search_commit_stamp(index_id, seq));
+    prepared.commit().map_err(map_tantivy_err)?;
+    Ok(())
+}
+
+pub(crate) fn read_search_index_id(
+    storage: &dyn StorageEngine,
+) -> Result<Option<u64>, MembusError> {
+    let Some(bytes) = storage.meta_get(SEARCH_INDEX_ID_META_KEY)? else {
+        return Ok(None);
+    };
+    if bytes.len() != 8 {
+        return Err(MembusError::Corruption(format!(
+            "search index id expected 8 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    Ok(Some(u64::from_be_bytes(bytes[0..8].try_into().unwrap())))
+}
+
+pub(crate) fn persist_search_index_id(
+    storage: &dyn StorageEngine,
+    index_id: u64,
+) -> Result<(), MembusError> {
+    storage.meta_put(SEARCH_INDEX_ID_META_KEY, &index_id.to_be_bytes(), true)
+}
 
 pub(super) struct StagedDoc {
     namespace: String,
@@ -52,6 +121,8 @@ pub(super) struct CommitWorkerContext {
     pub(super) search_dirty: Arc<AtomicBool>,
     pub(super) worker_state: Arc<(Mutex<WorkerState>, Condvar)>,
     pub(super) epoch: u64,
+    pub(super) accepted_log_epochs: Arc<[u64]>,
+    pub(super) index_id: u64,
     pub(super) config: SearchConfig,
 }
 
@@ -66,13 +137,18 @@ pub(super) fn spawn_commit_worker(
         .spawn(move || {
             let mut last_commit = Instant::now();
             loop {
-                let (want_commit, shutting_down) = wait_for_commit_trigger(
+                handle_pause_if_requested(&mut ctx);
+                let (want_commit, pause_req, shutting_down) = wait_for_commit_trigger(
                     &ctx.worker_state,
                     &ctx.search_dirty,
                     max_buffered,
                     commit_interval,
                     last_commit,
                 );
+                if pause_req && !shutting_down {
+                    handle_pause_if_requested(&mut ctx);
+                    continue;
+                }
                 if want_commit {
                     run_commit_step(&mut ctx, shutting_down, &mut last_commit);
                 }
@@ -86,16 +162,42 @@ pub(super) fn spawn_commit_worker(
         })
 }
 
+fn handle_pause_if_requested(ctx: &mut CommitWorkerContext) {
+    let (lock, cv) = &*ctx.worker_state;
+    {
+        let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.pause_requested || state.shutdown {
+            return;
+        }
+    }
+    ctx.writer.set_merge_policy(Box::new(NoMergePolicy));
+    {
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.worker_paused = true;
+        cv.notify_all();
+        while state.pause_requested && !state.shutdown {
+            state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    ctx.writer
+        .set_merge_policy(Box::new(LogMergePolicy::default()));
+    {
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.worker_paused = false;
+        cv.notify_all();
+    }
+}
+
 fn wait_for_commit_trigger(
     worker_state: &(Mutex<WorkerState>, Condvar),
     search_dirty: &AtomicBool,
     max_buffered: usize,
     commit_interval: Duration,
     last_commit: Instant,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let (lock, cv) = worker_state;
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while !state.shutdown {
+    while !state.shutdown && !state.pause_requested {
         let dirty = search_dirty.load(Ordering::Acquire);
         let has_pending = state.pending_hint_seq > state.committed_seq || dirty;
         let explicit_flush = state.flush_requested_seq > state.committed_seq;
@@ -114,11 +216,12 @@ fn wait_for_commit_trigger(
             state = guard;
         }
     }
-    let want = state.pending_hint_seq > state.committed_seq
-        || state.flush_requested_seq > state.committed_seq
-        || state.pending_count > 0
-        || search_dirty.load(Ordering::Acquire);
-    (want, state.shutdown)
+    let want = !state.pause_requested
+        && (state.pending_hint_seq > state.committed_seq
+            || state.flush_requested_seq > state.committed_seq
+            || state.pending_count > 0
+            || search_dirty.load(Ordering::Acquire));
+    (want, state.pause_requested, state.shutdown)
 }
 
 fn run_commit_step(ctx: &mut CommitWorkerContext, shutting_down: bool, last_commit: &mut Instant) {
@@ -144,6 +247,8 @@ fn run_commit_step(ctx: &mut CommitWorkerContext, shutting_down: bool, last_comm
         ctx.fields,
         ctx.storage.as_ref(),
         ctx.epoch,
+        &ctx.accepted_log_epochs,
+        ctx.index_id,
         current_committed,
         settled_seq,
     );
@@ -180,12 +285,15 @@ fn run_commit_step(ctx: &mut CommitWorkerContext, shutting_down: bool, last_comm
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit_settled_log_batch(
     writer: &mut IndexWriter,
     reader: &IndexReader,
     fields: SearchSchemaFields,
     storage: &dyn StorageEngine,
     epoch: u64,
+    accepted_log_epochs: &[u64],
+    index_id: u64,
     start_after_seq: u64,
     settled_seq: u64,
 ) -> Result<u64, MembusError> {
@@ -196,7 +304,7 @@ fn commit_settled_log_batch(
     while cursor < settled_seq {
         let page = storage.scan_search_log_after(cursor, LOG_REPLAY_PAGE_LIMIT)?;
         for rec in &page.records {
-            if rec.epoch != epoch || rec.seq > settled_seq {
+            if !accepted_log_epochs.contains(&rec.epoch) || rec.seq > settled_seq {
                 continue;
             }
             let mut op_ctx = OpWriteContext {
@@ -220,10 +328,10 @@ fn commit_settled_log_batch(
         cursor = next_cursor;
     }
 
-    if applied_any {
-        // Durability order: flush RocksDB WAL BEFORE committing Tantivy segments.
+    if applied_any || cursor > start_after_seq {
+        // Durability order: flush RocksDB WAL BEFORE committing Tantivy segments/stamp.
         storage.flush_wal(true)?;
-        writer.commit().map_err(map_tantivy_err)?;
+        commit_stamped(writer, index_id, cursor)?;
         reader.reload().map_err(map_tantivy_err)?;
     }
     persist_search_checkpoint(storage, epoch, cursor)?;

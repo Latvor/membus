@@ -44,6 +44,9 @@ pub use key_directory::KeyDirectoryOpen;
 pub use log_reclamation::{
     LogCompactionReceipt, LogFlushReceipt, LogReclamationReceipt, LogTrimReceipt,
 };
+pub use helpers::META_KEY_RESTORE_LINEAGE;
+pub(crate) use opening::{generate_unique_epoch, rotate_restored_incarnation};
+pub use opening::{accepted_lineage_epochs, decode_restore_lineage, RestoreLineageEntry};
 pub use state::RocksDbStorage;
 use state::LEASE_LOCK_STRIPES;
 

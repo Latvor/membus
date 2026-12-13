@@ -42,7 +42,8 @@ pub use parity::{
     compute_namespace_xor_digest, compute_namespace_xor_digest_with_mode, encode_sha256_hex,
 };
 pub use rocksdb_kv::{
-    KeyDirectoryOpen, LogCompactionReceipt, LogFlushReceipt, LogReclamationReceipt, LogTrimReceipt,
-    RocksDbStorage,
+    accepted_lineage_epochs, decode_restore_lineage, KeyDirectoryOpen, LogCompactionReceipt,
+    LogFlushReceipt, LogReclamationReceipt, LogTrimReceipt, RestoreLineageEntry, RocksDbStorage,
+    META_KEY_RESTORE_LINEAGE,
 };
 pub use snapshot::OwnedSnapshot;

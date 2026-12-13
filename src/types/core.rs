@@ -257,6 +257,47 @@ pub struct WalBatch {
 }
 
 /// Unified error type across storage, index, auth, catalog, search, signals, protocol, transport, and client boundaries.
+/// Typed consensus/fence refusal class returned by embedded shard-raft replicas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShardRefusal {
+    NotLeader,
+    Deposed,
+    Stale,
+    ConfigMismatch,
+    ForeignLineage,
+    Exhausted,
+    Quarantined,
+}
+
+impl ShardRefusal {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            ShardRefusal::NotLeader => 1,
+            ShardRefusal::Deposed => 2,
+            ShardRefusal::Stale => 3,
+            ShardRefusal::ConfigMismatch => 4,
+            ShardRefusal::ForeignLineage => 5,
+            ShardRefusal::Exhausted => 6,
+            ShardRefusal::Quarantined => 7,
+        }
+    }
+
+    pub fn from_u8(code: u8) -> Result<Self, MembusError> {
+        match code {
+            1 => Ok(ShardRefusal::NotLeader),
+            2 => Ok(ShardRefusal::Deposed),
+            3 => Ok(ShardRefusal::Stale),
+            4 => Ok(ShardRefusal::ConfigMismatch),
+            5 => Ok(ShardRefusal::ForeignLineage),
+            6 => Ok(ShardRefusal::Exhausted),
+            7 => Ok(ShardRefusal::Quarantined),
+            other => Err(MembusError::Protocol(format!(
+                "invalid shard refusal class code: {other}"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Error, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MembusError {
     #[error("invalid argument: {0}")]
@@ -335,6 +376,10 @@ pub enum MembusError {
     /// The replica cannot serve the requested read consistency at this time.
     #[error("read refused: {0}")]
     ReadRefused(String),
+
+    /// A shard-raft replica refused an operation with a typed consensus/fence class.
+    #[error("shard refused ({class:?}): {reason}")]
+    ShardRefused { class: ShardRefusal, reason: String },
 
     /// A page budget cannot hold the next entry, so no page could advance the cursor.
     /// Retry with `budget` of at least `required_bytes`.

@@ -32,6 +32,8 @@ pub(super) struct WorkerState {
     // Successful idempotent projections remain here until covered by the durable watermark.
     pub(super) projected_idempotent_seqs: BTreeSet<u64>,
     pub(super) last_error: Option<String>,
+    pub(super) pause_requested: bool,
+    pub(super) worker_paused: bool,
     pub(super) shutdown: bool,
 }
 

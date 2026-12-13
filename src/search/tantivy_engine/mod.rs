@@ -17,6 +17,10 @@ use tantivy::directory::MmapDirectory;
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy};
 
 use crate::search::overlay::Tier0Overlay;
+use crate::storage::rocksdb_kv::{
+    accepted_lineage_epochs, decode_restore_lineage, generate_unique_epoch,
+    META_KEY_RESTORE_LINEAGE,
+};
 use crate::storage::StorageEngine;
 use crate::types::MembusError;
 
@@ -26,6 +30,10 @@ pub use worker_state::SearchConfig;
 use error::map_tantivy_err;
 use schema::{build_schema, SearchSchemaFields};
 use worker_state::WorkerState;
+pub(crate) use writer::{
+    commit_stamped, parse_search_commit_stamp, persist_search_index_id, read_search_index_id,
+    SEARCH_INDEX_ID_META_KEY,
+};
 use writer::{
     apply_op_to_writer, persist_search_checkpoint, read_search_checkpoint, spawn_commit_worker,
     CommitWorkerContext, OpStamp, OpWriteContext, StagedDoc, LOG_REPLAY_PAGE_LIMIT,
@@ -59,14 +67,22 @@ impl SearchEngine {
             .map_err(|err| MembusError::Storage(format!("open tantivy reader failed: {err}")))?;
 
         let current_epoch = storage.epoch();
-        let start_seq =
-            resolve_initial_checkpoint(storage.as_ref(), &mut writer, &reader, current_epoch)?;
+        let accepted_log_epochs = load_accepted_log_epochs(storage.as_ref(), current_epoch)?;
+        let (start_seq, index_id) = resolve_initial_checkpoint(
+            storage.as_ref(),
+            &index,
+            &mut writer,
+            &reader,
+            current_epoch,
+        )?;
         let last_indexed_seq = replay_startup_log(
             storage.as_ref(),
             &mut writer,
             &reader,
             fields,
             current_epoch,
+            &accepted_log_epochs,
+            index_id,
             start_seq,
         )?;
 
@@ -85,6 +101,8 @@ impl SearchEngine {
                 committed_seq: last_indexed_seq,
                 projected_idempotent_seqs: Default::default(),
                 last_error: None,
+                pause_requested: false,
+                worker_paused: false,
                 shutdown: false,
             }),
             Condvar::new(),
@@ -100,6 +118,8 @@ impl SearchEngine {
             search_dirty: Arc::clone(&search_dirty),
             worker_state: Arc::clone(&worker_state),
             epoch: current_epoch,
+            accepted_log_epochs,
+            index_id,
             config,
         })?;
 
@@ -116,46 +136,97 @@ impl SearchEngine {
             fail_ingest_remaining,
             fail_flush_remaining,
             worker_state,
+            pause_lock: Mutex::new(()),
             worker_handle: Mutex::new(Some(handle)),
         })
     }
 }
 
+fn load_accepted_log_epochs(
+    storage: &dyn StorageEngine,
+    current_epoch: u64,
+) -> Result<Arc<[u64]>, MembusError> {
+    let lineage = match storage.meta_get(META_KEY_RESTORE_LINEAGE)? {
+        Some(raw) => decode_restore_lineage(&raw)?,
+        None => Vec::new(),
+    };
+    Ok(Arc::from(accepted_lineage_epochs(current_epoch, &lineage)))
+}
+
 fn resolve_initial_checkpoint(
     storage: &dyn StorageEngine,
+    index: &Index,
     writer: &mut IndexWriter,
     reader: &IndexReader,
     current_epoch: u64,
-) -> Result<u64, MembusError> {
-    match read_search_checkpoint(storage)? {
-        Some((saved_epoch, saved_seq)) if saved_epoch == current_epoch => {
-            // Fail closed if `CF_LOG` was trimmed past the persisted search checkpoint.
-            let horizon = storage.log_horizon_seq();
-            if saved_seq < horizon {
-                return Err(MembusError::Gap {
-                    earliest_available_seq: horizon.saturating_add(1),
-                    current_epoch,
-                });
+) -> Result<(u64, u64), MembusError> {
+    let stored_id = read_search_index_id(storage)?;
+    let metas = index.load_metas().map_err(map_tantivy_err)?;
+    let stamp = parse_search_commit_stamp(metas.payload.as_deref());
+
+    if let Some((saved_epoch, saved_seq)) = read_search_checkpoint(storage)? {
+        if saved_epoch == current_epoch {
+            match (stored_id, stamp) {
+                (Some(expected_id), Some(st)) if st.index_id == expected_id => {
+                    // Case (a): same-epoch checkpoint bound to this exact Tantivy directory.
+                    let horizon = storage.log_horizon_seq();
+                    if saved_seq < horizon {
+                        return Err(MembusError::Gap {
+                            earliest_available_seq: horizon.saturating_add(1),
+                            current_epoch,
+                        });
+                    }
+                    return Ok((saved_seq, expected_id));
+                }
+                (None, None) => {
+                    // Case (b): pre-patch legacy index with a same-epoch checkpoint.
+                    let horizon = storage.log_horizon_seq();
+                    if saved_seq < horizon {
+                        return Err(MembusError::Gap {
+                            earliest_available_seq: horizon.saturating_add(1),
+                            current_epoch,
+                        });
+                    }
+                    let new_id = generate_unique_epoch();
+                    commit_stamped(writer, new_id, saved_seq)?;
+                    reader.reload().map_err(map_tantivy_err)?;
+                    persist_search_index_id(storage, new_id)?;
+                    return Ok((saved_seq, new_id));
+                }
+                _ => {
+                    // Case (c): mismatched/recreated search/ directory -> rebuild below.
+                }
             }
-            Ok(saved_seq)
-        }
-        _ => {
-            // Fresh DB or epoch change: clear any stale Tantivy state cleanly.
-            writer.delete_all_documents().map_err(map_tantivy_err)?;
-            writer.commit().map_err(map_tantivy_err)?;
-            reader.reload().map_err(map_tantivy_err)?;
-            persist_search_checkpoint(storage, current_epoch, 0)?;
-            Ok(0)
         }
     }
+
+    // Case (c): fresh DB, epoch change, or orphaned/recreated search/ directory.
+    // Fail closed if CF_LOG was already trimmed past seq 0 so earlier docs are never silently dropped.
+    let horizon = storage.log_horizon_seq();
+    if horizon > 0 {
+        return Err(MembusError::Gap {
+            earliest_available_seq: horizon.saturating_add(1),
+            current_epoch,
+        });
+    }
+    let new_id = generate_unique_epoch();
+    writer.delete_all_documents().map_err(map_tantivy_err)?;
+    commit_stamped(writer, new_id, 0)?;
+    reader.reload().map_err(map_tantivy_err)?;
+    persist_search_index_id(storage, new_id)?;
+    persist_search_checkpoint(storage, current_epoch, 0)?;
+    Ok((0, new_id))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay_startup_log(
     storage: &dyn StorageEngine,
     writer: &mut IndexWriter,
     reader: &IndexReader,
     fields: SearchSchemaFields,
     current_epoch: u64,
+    accepted_log_epochs: &[u64],
+    index_id: u64,
     start_seq: u64,
 ) -> Result<u64, MembusError> {
     let mut last_indexed_seq = start_seq;
@@ -167,7 +238,7 @@ fn replay_startup_log(
             break;
         }
         for rec in &page.records {
-            if rec.epoch == current_epoch {
+            if accepted_log_epochs.contains(&rec.epoch) {
                 let mut op_ctx = OpWriteContext {
                     writer,
                     reader,
@@ -189,10 +260,10 @@ fn replay_startup_log(
             break;
         }
     }
-    if replayed_any {
+    if replayed_any || last_indexed_seq > start_seq {
         // Flush RocksDB WAL BEFORE committing Tantivy so Tantivy never outpaces RocksDB WAL.
         storage.flush_wal(true)?;
-        writer.commit().map_err(map_tantivy_err)?;
+        commit_stamped(writer, index_id, last_indexed_seq)?;
         reader.reload().map_err(map_tantivy_err)?;
     }
     persist_search_checkpoint(storage, current_epoch, last_indexed_seq)?;

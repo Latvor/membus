@@ -339,6 +339,19 @@ impl IntoResponse for HttpError {
             MembusError::StaleRoute { .. } => (StatusCode::CONFLICT, "stale_route"),
             MembusError::CutExpired(_) => (StatusCode::GONE, "cut_expired"),
             MembusError::ReadRefused(_) => (StatusCode::SERVICE_UNAVAILABLE, "read_refused"),
+            MembusError::ShardRefused { class, .. } => {
+                use crate::types::ShardRefusal;
+                let st = match class {
+                    ShardRefusal::NotLeader | ShardRefusal::Deposed => {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                    ShardRefusal::Stale | ShardRefusal::Quarantined => StatusCode::CONFLICT,
+                    ShardRefusal::ConfigMismatch
+                    | ShardRefusal::ForeignLineage
+                    | ShardRefusal::Exhausted => StatusCode::UNPROCESSABLE_ENTITY,
+                };
+                (st, "shard_refused")
+            }
             MembusError::SizeBudgetTooSmall { .. } => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "size_budget_too_small")
             }

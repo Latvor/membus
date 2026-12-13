@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -9,15 +10,24 @@ use rocksdb::{IteratorMode, Options, DB, DEFAULT_COLUMN_FAMILY_NAME};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use tantivy::directory::MmapDirectory;
+use tantivy::query::RangeQuery;
+use tantivy::Index;
+
+use crate::search::tantivy_engine::{
+    commit_stamped, parse_search_commit_stamp, persist_search_index_id, read_search_index_id,
+    SEARCH_INDEX_ID_META_KEY,
+};
 use crate::search::{SearchConfig, SearchEngine};
 use crate::storage::codec::RECORD_FLAG_COLD_REF;
+use crate::storage::rocksdb_kv::{generate_unique_epoch, rotate_restored_incarnation};
 use crate::storage::{
-    NoopPublisher, RocksDbStorage, StorageConfig, StorageEngine, ALL_COLUMN_FAMILIES, CF_BLOB,
-    CF_KV, CF_LEASE, CF_LOG, CF_META,
+    MetaCasGuard, NoopPublisher, RocksDbStorage, StorageConfig, StorageEngine,
+    ALL_COLUMN_FAMILIES, CF_BLOB, CF_KV, CF_LEASE, CF_LOG, CF_META,
 };
 use crate::types::{
     now_unix_ms, Ack, ColdRef, ExpectedVersion, IndexedMutation, LogDeltaEntry, MembusError,
-    MutationOp, WriteMutation,
+    MutationOp, ReplicatedDelta, WriteMutation,
 };
 
 /// `CF_META` watermark key storing `(db_epoch_be8 || last_backed_up_seq_be8)`.
@@ -77,12 +87,20 @@ pub struct DeltaBundle {
 /// Verification and replay summary produced by [`restore_clean_room`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreReport {
+    /// Fresh `db_epoch` incarnation minted for the restored database.
     pub db_epoch: u64,
+    /// Original `db_epoch` recorded in the source backup manifest.
+    #[serde(default)]
+    pub origin_epoch: u64,
     pub checkpoint_seq: u64,
     pub restored_seq: u64,
     pub files_verified: usize,
     pub deltas_replayed: usize,
     pub search_committed_seq: u64,
+    /// True when the restored search directory had a missing or mismatched commit stamp
+    /// and documents above the restored `search:checkpoint` were reconciled.
+    #[serde(default)]
+    pub search_index_reconciled: bool,
 }
 
 /// Create a zero-downtime online full backup inside `dest_dir`:
@@ -194,12 +212,39 @@ fn capture_full_backup(
         fs::create_dir_all(dest_dir)?;
     }
 
-    if let Some(engine) = search {
-        engine.flush_sync()?;
+    let checkpoint_dir = dest_dir.join("checkpoint");
+    let dst_search = dest_dir.join("search");
+    let src_search_opt = storage
+        .data_dir()
+        .map(|d| d.join("search"))
+        .filter(|p| p.exists());
+    if let Some(src_search) = &src_search_opt {
+        reject_symlink(src_search, "source search directory")?;
     }
 
-    let checkpoint_dir = dest_dir.join("checkpoint");
-    let checkpoint_seq = storage.create_checkpoint(&checkpoint_dir)?;
+    let (checkpoint_seq, copied_search) = if let Some(engine) = search {
+        engine.with_commits_paused(|| {
+            let ckpt_seq = storage.create_checkpoint(&checkpoint_dir)?;
+            let mut copied = false;
+            if let Some(src_search) = &src_search_opt {
+                if src_search.is_dir() {
+                    copy_search_dir_stable(src_search, &dst_search)?;
+                    copied = true;
+                }
+            }
+            Ok((ckpt_seq, copied))
+        })?
+    } else {
+        let ckpt_seq = storage.create_checkpoint(&checkpoint_dir)?;
+        let mut copied = false;
+        if let Some(src_search) = &src_search_opt {
+            if src_search.is_dir() {
+                copy_search_dir_stable(src_search, &dst_search)?;
+                copied = true;
+            }
+        }
+        (ckpt_seq, copied)
+    };
     let db_epoch = storage.epoch();
 
     // Count logical entries BEFORE hashing checkpoint files so manifest hashes cover final files.
@@ -208,17 +253,10 @@ fn capture_full_backup(
     let files = collect_dir_checksums(&checkpoint_dir)?;
 
     let mut search_files = Vec::new();
-    if let Some(data_dir) = storage.data_dir() {
-        let src_search = data_dir.join("search");
-        if src_search.exists() {
-            reject_symlink(&src_search, "source search directory")?;
-            if src_search.is_dir() {
-                let dst_search = dest_dir.join("search");
-                copy_search_dir(&src_search, &dst_search)?;
-                sync_tree_files(&dst_search)?;
-                search_files = collect_dir_checksums(&dst_search)?;
-            }
-        }
+    if copied_search {
+        verify_copied_search_stamp(&dst_search, &checkpoint_dir, db_epoch)?;
+        sync_tree_files(&dst_search)?;
+        search_files = collect_dir_checksums(&dst_search)?;
     }
 
     let manifest = BackupManifest {
@@ -629,20 +667,38 @@ fn restore_staged_database(
     storage.flush_wal(true)?;
     let restored_seq = storage.latest_seq();
 
-    // Preserve the backed-up search checkpoint across log trimming.
-    // Without a backed-up index, catch-up must be able to replay from sequence zero.
+    // Preserve the backed-up search checkpoint across log trimming and reconcile any
+    // copied search index whose commit stamp does not match `search:checkpoint`.
+    let mut search_index_reconciled = false;
     if manifest.search_files.is_empty() {
         if storage.log_horizon_seq() == 0 {
             let mut zero_cp = [0u8; 16];
             zero_cp[..8].copy_from_slice(&manifest.db_epoch.to_be_bytes());
             zero_cp[8..16].copy_from_slice(&0u64.to_be_bytes());
             storage.meta_put(META_KEY_SEARCH_CHECKPOINT, &zero_cp, true)?;
+            if let Some(existing_id) = storage.meta_get(SEARCH_INDEX_ID_META_KEY)? {
+                storage.meta_cas_batch(
+                    &[MetaCasGuard {
+                        key: SEARCH_INDEX_ID_META_KEY.to_vec(),
+                        expected: Some(existing_id),
+                    }],
+                    &[],
+                    &[SEARCH_INDEX_ID_META_KEY.to_vec()],
+                    true,
+                )?;
+            }
         } else {
             return Err(MembusError::Gap {
                 earliest_available_seq: storage.log_horizon_seq().saturating_add(1),
                 current_epoch: manifest.db_epoch,
             });
         }
+    } else {
+        search_index_reconciled = reconcile_restored_search_dir(
+            &staging_dir.join("search"),
+            storage.as_ref(),
+            manifest.db_epoch,
+        )?;
     }
 
     let search = SearchEngine::open(
@@ -655,20 +711,80 @@ fn restore_staged_database(
     storage.flush_wal(true)?;
     drop(storage);
 
+    let (new_epoch, _lineage) = rotate_restored_incarnation(
+        staging_dir,
+        manifest.db_epoch,
+        manifest.checkpoint_seq,
+        covered_seq,
+        restored_seq,
+    )?;
+
     Ok(RestoreReport {
-        db_epoch: manifest.db_epoch,
+        db_epoch: new_epoch,
+        origin_epoch: manifest.db_epoch,
         checkpoint_seq: manifest.checkpoint_seq,
         restored_seq,
         files_verified: manifest.files.len() + manifest.search_files.len(),
         deltas_replayed,
         search_committed_seq,
+        search_index_reconciled,
     })
 }
 
+const RESTORE_REPLAY_NODE_ID: &str = "__membus_restore_replay__";
+const RESTORE_REPLAY_NODE_ID_ALT: &str = "__membus_restore_replay_alt__";
+
 fn replay_delta_entry(storage: &dyn StorageEngine, entry: &LogDeltaEntry) -> Result<(), MembusError> {
     if entry.mutations.is_empty() {
+        if let Some(stamp) = &entry.standalone_origin {
+            if !entry.search_ops.is_empty() {
+                storage.append_replicated_search_ops(stamp, &entry.search_ops, Ack::Flush)?;
+            }
+            return Ok(());
+        }
         for op in &entry.search_ops {
             storage.append_search_log_op(op.clone(), Ack::Flush)?;
+        }
+        return Ok(());
+    }
+
+    // Preserve replication provenance (origin_stamp, replicated=true, LWW metadata, and any
+    // carried idempotency receipt) for replicated entries.
+    if entry.replicated && entry.mutations.iter().all(|m| m.origin_stamp.is_some()) {
+        for (idx, m) in entry.mutations.iter().enumerate() {
+            let stamp = m
+                .origin_stamp
+                .clone()
+                .expect("checked all mutations carry origin_stamp");
+            let local_node_id = if stamp.origin_node_id == RESTORE_REPLAY_NODE_ID {
+                RESTORE_REPLAY_NODE_ID_ALT
+            } else {
+                RESTORE_REPLAY_NODE_ID
+            };
+            let delta = ReplicatedDelta {
+                stamp,
+                namespace: m.namespace.clone(),
+                key: m.key.clone(),
+                op: m.op.clone(),
+                preserve_indexes: m.preserve_indexes,
+                indexes: m.indexes.clone(),
+                search_op: m.search_op.clone(),
+                idempotency_receipt: if idx == 0 {
+                    entry.idempotency_receipt.clone().map(Box::new)
+                } else {
+                    None
+                },
+            };
+            storage.apply_replicated_delta(local_node_id, &delta, Ack::Flush)?;
+        }
+        if !entry.search_ops.is_empty() {
+            if let Some(stamp) = &entry.standalone_origin {
+                storage.append_replicated_search_ops(stamp, &entry.search_ops, Ack::Flush)?;
+            } else {
+                for op in &entry.search_ops {
+                    storage.append_search_log_op(op.clone(), Ack::Flush)?;
+                }
+            }
         }
         return Ok(());
     }
@@ -785,6 +901,190 @@ impl Drop for StagingDirGuard {
 fn copy_search_dir(src_root: &Path, dst_root: &Path) -> Result<(), MembusError> {
     fs::create_dir_all(dst_root)?;
     copy_search_recursive(src_root, dst_root)
+}
+
+/// Copy `search/` and retry if `meta.json` changed during the copy (e.g., an already-scheduled
+/// background merge finishing right after `NoMergePolicy` was installed).
+fn copy_search_dir_stable(src_root: &Path, dst_root: &Path) -> Result<(), MembusError> {
+    let meta_path = src_root.join("meta.json");
+    for attempt in 0..3 {
+        let before = fs::read(&meta_path).ok();
+        if dst_root.exists() {
+            fs::remove_dir_all(dst_root)?;
+        }
+        copy_search_dir(src_root, dst_root)?;
+        let after = fs::read(&meta_path).ok();
+        if before == after {
+            return Ok(());
+        }
+        if attempt == 2 {
+            return Err(MembusError::Corruption(
+                "source search meta.json changed concurrently during backup copy".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Read `(search:checkpoint, search:index_id)` from the offline checkpoint directory and verify
+/// that the copied Tantivy `search/` directory opens cleanly and matches them.
+fn verify_copied_search_stamp(
+    dst_search: &Path,
+    checkpoint_dir: &Path,
+    expected_epoch: u64,
+) -> Result<(), MembusError> {
+    let mut db_opts = Options::default();
+    db_opts.create_if_missing(false);
+    let mut cf_names = vec![DEFAULT_COLUMN_FAMILY_NAME];
+    cf_names.extend_from_slice(&ALL_COLUMN_FAMILIES);
+    let db = DB::open_cf_for_read_only(&db_opts, checkpoint_dir, &cf_names, false)
+        .map_err(|err| MembusError::Corruption(format!("open checkpoint for search verify failed: {err}")))?;
+    let meta_cf = db
+        .cf_handle(CF_META)
+        .ok_or_else(|| MembusError::Corruption("checkpoint missing CF_META".to_owned()))?;
+    let cp_raw = db
+        .get_cf(&meta_cf, META_KEY_SEARCH_CHECKPOINT)
+        .map_err(|err| MembusError::Corruption(format!("read checkpoint search:checkpoint failed: {err}")))?;
+    let id_raw = db
+        .get_cf(&meta_cf, SEARCH_INDEX_ID_META_KEY)
+        .map_err(|err| MembusError::Corruption(format!("read checkpoint search:index_id failed: {err}")))?;
+    drop(meta_cf);
+    drop(db);
+
+    let mmap_dir = MmapDirectory::open(dst_search).map_err(|err| {
+        MembusError::Corruption(format!("open copied search dir failed: {err}"))
+    })?;
+    let index = Index::open(mmap_dir).map_err(|err| {
+        MembusError::Corruption(format!("open copied tantivy index failed: {err}"))
+    })?;
+    let metas = index.load_metas().map_err(|err| {
+        MembusError::Corruption(format!("load copied tantivy metas failed: {err}"))
+    })?;
+
+    let Some(cp_bytes) = cp_raw else {
+        return Ok(());
+    };
+    if cp_bytes.len() != 16 {
+        return Err(MembusError::Corruption(format!(
+            "corrupt checkpoint search:checkpoint length: {}",
+            cp_bytes.len()
+        )));
+    }
+    let cp_epoch = u64::from_be_bytes(cp_bytes[0..8].try_into().unwrap());
+    let cp_seq = u64::from_be_bytes(cp_bytes[8..16].try_into().unwrap());
+    if cp_epoch != expected_epoch {
+        return Err(MembusError::Corruption(format!(
+            "checkpoint search:checkpoint epoch {cp_epoch} mismatches db_epoch {expected_epoch}"
+        )));
+    }
+    let expected_id = match id_raw {
+        Some(bytes) if bytes.len() == 8 => Some(u64::from_be_bytes(bytes[0..8].try_into().unwrap())),
+        Some(bytes) => {
+            return Err(MembusError::Corruption(format!(
+                "corrupt checkpoint search:index_id length: {}",
+                bytes.len()
+            )));
+        }
+        None => None,
+    };
+
+    let stamp = parse_search_commit_stamp(metas.payload.as_deref()).ok_or_else(|| {
+        MembusError::Corruption(
+            "copied search index is missing a valid commit payload stamp".to_owned(),
+        )
+    })?;
+    if let Some(exp_id) = expected_id {
+        if stamp.index_id != exp_id {
+            return Err(MembusError::Corruption(format!(
+                "copied search index id {:016x} mismatches checkpoint search:index_id {:016x}",
+                stamp.index_id, exp_id
+            )));
+        }
+    }
+    if stamp.seq != Some(cp_seq) {
+        return Err(MembusError::Corruption(format!(
+            "copied search commit stamp seq {:?} mismatches checkpoint search:checkpoint seq {cp_seq}",
+            stamp.seq
+        )));
+    }
+    Ok(())
+}
+
+/// Inspect a restored `search/` directory against `search:checkpoint` and `search:index_id`.
+/// If the commit stamp seq differs from `search:checkpoint` (or the index predates commit stamps),
+/// delete all documents with `doc_seq > checkpoint_seq` via `RangeQuery` and re-stamp the index.
+fn reconcile_restored_search_dir(
+    search_dir: &Path,
+    storage: &dyn StorageEngine,
+    origin_epoch: u64,
+) -> Result<bool, MembusError> {
+    let cp_seq = match storage.meta_get(META_KEY_SEARCH_CHECKPOINT)? {
+        Some(bytes) if bytes.len() == 16 => {
+            let ep = u64::from_be_bytes(bytes[0..8].try_into().unwrap());
+            let seq = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
+            if ep == origin_epoch {
+                Some(seq)
+            } else {
+                None
+            }
+        }
+        Some(bytes) => {
+            return Err(MembusError::Corruption(format!(
+                "corrupt restored search:checkpoint length: {}",
+                bytes.len()
+            )));
+        }
+        None => None,
+    };
+    let stored_id = read_search_index_id(storage)?;
+
+    let mmap_dir = MmapDirectory::open(search_dir).map_err(|err| {
+        MembusError::Corruption(format!("open restored search dir failed: {err}"))
+    })?;
+    let index = Index::open(mmap_dir).map_err(|err| {
+        MembusError::Corruption(format!("open restored tantivy index failed: {err}"))
+    })?;
+    let metas = index.load_metas().map_err(|err| {
+        MembusError::Corruption(format!("load restored tantivy metas failed: {err}"))
+    })?;
+    let stamp = parse_search_commit_stamp(metas.payload.as_deref());
+
+    if stamp.is_none() && storage.log_horizon_seq() > 0 {
+        return Err(MembusError::Gap {
+            earliest_available_seq: storage.log_horizon_seq().saturating_add(1),
+            current_epoch: origin_epoch,
+        });
+    }
+
+    let Some(target_seq) = cp_seq else {
+        return Ok(false);
+    };
+
+    let exact_match = matches!(
+        (stored_id, stamp),
+        (Some(id), Some(st)) if st.index_id == id && st.seq == Some(target_seq)
+    );
+    if exact_match {
+        return Ok(false);
+    }
+
+    let mut writer: tantivy::IndexWriter = index.writer(15 * 1024 * 1024).map_err(|err| {
+        MembusError::Storage(format!("open restored tantivy writer for reconcile failed: {err}"))
+    })?;
+    let upper_query = RangeQuery::new_u64_bounds(
+        "doc_seq".to_owned(),
+        Bound::Excluded(target_seq),
+        Bound::Unbounded,
+    );
+    writer.delete_query(Box::new(upper_query)).map_err(|err| {
+        MembusError::Storage(format!("reconcile delete_query above checkpoint failed: {err}"))
+    })?;
+    let reconciled_id = stored_id.unwrap_or_else(generate_unique_epoch);
+    commit_stamped(&mut writer, reconciled_id, target_seq)?;
+    drop(writer);
+    drop(index);
+    persist_search_index_id(storage, reconciled_id)?;
+    Ok(true)
 }
 
 fn copy_search_recursive(src: &Path, dst: &Path) -> Result<(), MembusError> {

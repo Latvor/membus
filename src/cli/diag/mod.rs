@@ -21,8 +21,8 @@ use crate::storage::codec::{
     RECORD_FLAG_COLD_REF,
 };
 use crate::storage::{
-    ALL_COLUMN_FAMILIES, CF_BLOB, CF_IDX_EDGE, CF_IDX_ORD, CF_IDX_REV, CF_KV, CF_LEASE, CF_LOG,
-    CF_META,
+    accepted_lineage_epochs, decode_restore_lineage, ALL_COLUMN_FAMILIES, CF_BLOB, CF_IDX_EDGE,
+    CF_IDX_ORD, CF_IDX_REV, CF_KV, CF_LEASE, CF_LOG, CF_META, META_KEY_RESTORE_LINEAGE,
 };
 use crate::types::{
     now_unix_ms, ColdRef, CollectionDescriptor, LeaseInfo, MembusError, MigrationState,
@@ -340,6 +340,13 @@ pub fn verify_data_dir(data_dir: &Path) -> Result<DiagVerifyReport, MembusError>
     let meta_cf = cf(db, CF_META)?;
     let db_epoch = read_u64_meta(db, &meta_cf, META_KEY_EPOCH)?.unwrap_or(0);
     let log_horizon_seq = read_u64_meta(db, &meta_cf, META_KEY_LOG_HORIZON)?.unwrap_or(0);
+    let accepted_epochs = match db
+        .get_cf(&meta_cf, META_KEY_RESTORE_LINEAGE)
+        .map_err(|err| MembusError::Storage(err.into_string()))?
+    {
+        Some(raw) => accepted_lineage_epochs(db_epoch, &decode_restore_lineage(&raw)?),
+        None => vec![db_epoch],
+    };
 
     let mut errors = Vec::new();
 
@@ -422,10 +429,10 @@ pub fn verify_data_dir(data_dir: &Path) -> Result<DiagVerifyReport, MembusError>
                         entry.seq
                     ));
                 }
-                if db_epoch != 0 && entry.epoch != db_epoch {
+                if db_epoch != 0 && !accepted_epochs.contains(&entry.epoch) {
                     errors.push(format!(
-                        "log entry seq {key_seq} epoch {} mismatches db_epoch {db_epoch}",
-                        entry.epoch
+                        "log entry seq {key_seq} epoch {} mismatches db_epoch {db_epoch} (accepted lineage: {:?})",
+                        entry.epoch, accepted_epochs
                     ));
                 }
             }

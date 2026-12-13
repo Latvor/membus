@@ -8,9 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rocksdb::{
     BlockBasedOptions, BoundColumnFamily, Cache, ColumnFamilyDescriptor, DBCompressionType,
-    Direction, IteratorMode, OptimisticTransactionDB, Options, ReadOptions, SliceTransform,
-    WriteBufferManager, WriteOptions, DEFAULT_COLUMN_FAMILY_NAME,
+    Direction, IteratorMode, OptimisticTransactionDB, OptimisticTransactionOptions, Options,
+    ReadOptions, SliceTransform, WriteBufferManager, WriteOptions, DEFAULT_COLUMN_FAMILY_NAME,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::storage::codec::{
     decode_log_entry_delta, decode_log_seq, kv_prefix_in_domain, kv_prefix_transform,
@@ -20,12 +21,15 @@ use crate::storage::constants::{
     CF_META,
 };
 use crate::storage::contract::StorageConfig;
-use crate::types::MembusError;
+use crate::storage::mesh_replication::META_PREFIX_MESH_PEER;
+use crate::types::{now_unix_ms, MembusError};
 
 use super::helpers::{
-    map_rocksdb_err, META_KEY_EPOCH, META_KEY_LOCAL_NODE_HISTORY, META_KEY_LOG_HORIZON,
+    decode_epoch_seq_meta, map_rocksdb_err, map_tx_err, META_KEY_EPOCH,
+    META_KEY_LOCAL_NODE_HISTORY, META_KEY_LOG_HORIZON, META_KEY_RESTORE_LINEAGE,
     META_PREFIX_IDEM_ORD,
 };
+use super::log_meta::EPOCH_KEYED_WATERMARKS;
 use super::state::LocalNodeIdentityHistory;
 
 static EPOCH_ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -280,7 +284,215 @@ fn read_last_log_seq_and_ts(
     }
 }
 
-fn generate_unique_epoch() -> u64 {
+/// Recorded lineage hop written to `CF_META["restore:lineage"]` when clean-room restore
+/// mints a fresh `db_epoch` incarnation for a restored database.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreLineageEntry {
+    pub origin_epoch: u64,
+    pub new_epoch: u64,
+    pub checkpoint_seq: u64,
+    pub covered_origin_seq: u64,
+    pub restored_seq: u64,
+    #[serde(default)]
+    pub max_shard_generation_at_cut: u64,
+    pub created_at_ms: u64,
+}
+
+/// Decode `CF_META["restore:lineage"]`, accepting either the canonical JSON array or a
+/// single legacy entry object.
+pub fn decode_restore_lineage(raw: &[u8]) -> Result<Vec<RestoreLineageEntry>, MembusError> {
+    if let Ok(list) = serde_json::from_slice::<Vec<RestoreLineageEntry>>(raw) {
+        return Ok(list);
+    }
+    let single: RestoreLineageEntry = serde_json::from_slice(raw).map_err(|err| {
+        MembusError::Corruption(format!("corrupt restore:lineage metadata: {err}"))
+    })?;
+    Ok(vec![single])
+}
+
+/// Return all `CF_LOG` epochs belonging to this store's lineage (`current_epoch` plus every
+/// origin and rotated epoch recorded in `restore:lineage`).
+pub fn accepted_lineage_epochs(
+    current_epoch: u64,
+    lineage: &[RestoreLineageEntry],
+) -> Vec<u64> {
+    let mut epochs = Vec::with_capacity(1 + lineage.len() * 2);
+    epochs.push(current_epoch);
+    for entry in lineage {
+        if !epochs.contains(&entry.origin_epoch) {
+            epochs.push(entry.origin_epoch);
+        }
+        if !epochs.contains(&entry.new_epoch) {
+            epochs.push(entry.new_epoch);
+        }
+    }
+    epochs
+}
+
+const SHARD_RAFT_META_PREFIX: &[u8] = b"sys:shard-raft:v1:";
+
+/// Atomically mint a fresh `db_epoch` incarnation on a closed staged restore directory:
+/// - verifies current `db_epoch == expected_origin_epoch` (idempotent re-run guard)
+/// - re-keys every scalar watermark in `EPOCH_KEYED_WATERMARKS` from `expected_origin_epoch`
+///   to `new_epoch` with unchanged sequence
+/// - rewrites `local_epoch` in every `META_PREFIX_MESH_PEER` row matching `expected_origin_epoch`
+/// - scans `sys:shard-raft:v1:` keys to record `max_shard_generation_at_cut`
+/// - appends a [`RestoreLineageEntry`] to `CF_META["restore:lineage"]`
+///
+/// All updates commit in ONE synced `CF_META` transaction.
+pub(crate) fn rotate_restored_incarnation(
+    data_dir: &Path,
+    expected_origin_epoch: u64,
+    checkpoint_seq: u64,
+    covered_origin_seq: u64,
+    restored_seq: u64,
+) -> Result<(u64, RestoreLineageEntry), MembusError> {
+    let config = StorageConfig {
+        bg_sync_interval: None,
+        ..Default::default()
+    };
+    let (db, metadata) = open(data_dir, &config)?;
+    if metadata.epoch != expected_origin_epoch {
+        return Err(MembusError::Corruption(format!(
+            "cannot rotate restored incarnation: stored db_epoch {} != expected origin_epoch {}",
+            metadata.epoch, expected_origin_epoch
+        )));
+    }
+    let meta_cf = db
+        .cf_handle(CF_META)
+        .ok_or_else(|| MembusError::Storage("missing meta column family".to_owned()))?;
+
+    let mut lineage = match db
+        .get_cf(&meta_cf, META_KEY_RESTORE_LINEAGE)
+        .map_err(map_rocksdb_err)?
+    {
+        Some(raw) => decode_restore_lineage(&raw)?,
+        None => Vec::new(),
+    };
+    let prior_epochs = accepted_lineage_epochs(expected_origin_epoch, &lineage);
+    let new_epoch = loop {
+        let candidate = generate_unique_epoch();
+        if !prior_epochs.contains(&candidate) {
+            break candidate;
+        }
+    };
+
+    // Scan persisted shard-raft metadata keys to bound unfenced fresh-generation opens.
+    let mut max_shard_generation_at_cut = lineage
+        .iter()
+        .map(|entry| entry.max_shard_generation_at_cut)
+        .max()
+        .unwrap_or(0);
+    {
+        let mut ro = ReadOptions::default();
+        ro.fill_cache(false);
+        for item in db.iterator_cf_opt(
+            &meta_cf,
+            ro,
+            IteratorMode::From(SHARD_RAFT_META_PREFIX, Direction::Forward),
+        ) {
+            let (k, _) = item.map_err(map_rocksdb_err)?;
+            if !k.starts_with(SHARD_RAFT_META_PREFIX) {
+                break;
+            }
+            let gen_offset = SHARD_RAFT_META_PREFIX.len() + 8;
+            if k.len() >= gen_offset + 8 {
+                let gen_val = u64::from_be_bytes(
+                    k[gen_offset..gen_offset + 8]
+                        .try_into()
+                        .expect("8-byte generation slice"),
+                );
+                max_shard_generation_at_cut = max_shard_generation_at_cut.max(gen_val);
+            }
+        }
+    }
+
+    // Collect every scalar watermark in EPOCH_KEYED_WATERMARKS matching expected_origin_epoch.
+    let mut meta_updates: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for &(name, key) in EPOCH_KEYED_WATERMARKS {
+        if let Some(raw) = db.get_cf(&meta_cf, key).map_err(map_rocksdb_err)? {
+            let (ep, seq) = decode_epoch_seq_meta(&raw).ok_or_else(|| {
+                MembusError::Corruption(format!(
+                    "corrupt log watermark '{name}' during epoch rotation: expected 16 bytes, got {}",
+                    raw.len()
+                ))
+            })?;
+            if ep == expected_origin_epoch {
+                let mut rewritten = [0u8; 16];
+                rewritten[..8].copy_from_slice(&new_epoch.to_be_bytes());
+                rewritten[8..16].copy_from_slice(&seq.to_be_bytes());
+                meta_updates.push((key.to_vec(), rewritten.to_vec()));
+            }
+        }
+    }
+
+    // Collect every META_PREFIX_MESH_PEER row whose local_epoch matches expected_origin_epoch.
+    {
+        let mut ro = ReadOptions::default();
+        ro.fill_cache(false);
+        for item in db.iterator_cf_opt(
+            &meta_cf,
+            ro,
+            IteratorMode::From(META_PREFIX_MESH_PEER, Direction::Forward),
+        ) {
+            let (k, v) = item.map_err(map_rocksdb_err)?;
+            if !k.starts_with(META_PREFIX_MESH_PEER) {
+                break;
+            }
+            let peer_name = String::from_utf8_lossy(&k).into_owned();
+            let mut json: serde_json::Value = serde_json::from_slice(&v).map_err(|err| {
+                MembusError::Corruption(format!(
+                    "corrupt mesh peer watermark '{peer_name}' during epoch rotation: {err}"
+                ))
+            })?;
+            if json.get("local_epoch").and_then(|x| x.as_u64()) == Some(expected_origin_epoch) {
+                if let Some(obj) = json.as_object_mut() {
+                    obj.insert("local_epoch".to_owned(), serde_json::json!(new_epoch));
+                }
+                let encoded = serde_json::to_vec(&json).map_err(|err| {
+                    MembusError::Storage(format!(
+                        "encode rotated mesh peer watermark '{peer_name}' failed: {err}"
+                    ))
+                })?;
+                meta_updates.push((k.to_vec(), encoded));
+            }
+        }
+    }
+
+    let entry = RestoreLineageEntry {
+        origin_epoch: expected_origin_epoch,
+        new_epoch,
+        checkpoint_seq,
+        covered_origin_seq,
+        restored_seq,
+        max_shard_generation_at_cut,
+        created_at_ms: now_unix_ms(),
+    };
+    lineage.push(entry.clone());
+    let lineage_bytes = serde_json::to_vec(&lineage).map_err(|err| {
+        MembusError::Storage(format!("encode restore:lineage failed: {err}"))
+    })?;
+
+    let mut wo = WriteOptions::default();
+    wo.set_sync(true);
+    let mut tx_opts = OptimisticTransactionOptions::default();
+    tx_opts.set_snapshot(true);
+    let tx = db.transaction_opt(&wo, &tx_opts);
+    tx.put_cf(&meta_cf, META_KEY_EPOCH, new_epoch.to_be_bytes())
+        .map_err(map_tx_err)?;
+    for (k, v) in &meta_updates {
+        tx.put_cf(&meta_cf, k, v).map_err(map_tx_err)?;
+    }
+    tx.put_cf(&meta_cf, META_KEY_RESTORE_LINEAGE, &lineage_bytes)
+        .map_err(map_tx_err)?;
+    tx.commit().map_err(map_tx_err)?;
+    db.flush_wal(true).map_err(map_rocksdb_err)?;
+    drop(meta_cf);
+    drop(db);
+    Ok((new_epoch, entry))
+}
+
+pub(crate) fn generate_unique_epoch() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)

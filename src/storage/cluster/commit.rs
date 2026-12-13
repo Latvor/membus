@@ -15,10 +15,12 @@ use std::collections::BTreeSet;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::storage::{MetaCasGuard, OwnedSnapshot, StorageEngine};
+use crate::storage::{
+    decode_restore_lineage, MetaCasGuard, OwnedSnapshot, StorageEngine, META_KEY_RESTORE_LINEAGE,
+};
 use crate::types::{
     validate_key, validate_namespace, ExpectedVersion, MembusError, MutationOp, ShardLineage,
-    ShardPosition, VersionGuard, WriteMutation,
+    ShardPosition, ShardRefusal, VersionGuard, WriteMutation,
 };
 
 const MAX_ID_BYTES: usize = 128;
@@ -43,6 +45,9 @@ struct HardState {
     tail: LogPoint,
     committed: LogPoint,
     applied: LogPoint,
+    /// Storage `db_epoch` incarnation that created this hard state (`0` for pre-fence legacy rows).
+    #[serde(default)]
+    incarnation: u64,
 }
 
 /// A request to elect one voter, at its exact persisted log tip.
@@ -225,6 +230,7 @@ pub struct ShardReplica<'a> {
     prefix: Vec<u8>,
     voter: u64,
     members: [u64; 3],
+    quarantined: bool,
 }
 
 impl<'a> ShardReplica<'a> {
@@ -248,15 +254,32 @@ impl<'a> ShardReplica<'a> {
         let mut prefix = b"sys:shard-raft:v1:".to_vec();
         prefix.extend_from_slice(&lineage.group.0.to_be_bytes());
         prefix.extend_from_slice(&lineage.generation.to_be_bytes());
-        let replica = Self {
+        let mut replica = Self {
             storage,
             lineage,
             prefix,
             voter,
             members,
+            quarantined: false,
+        };
+        let current_epoch = storage.epoch();
+        let restore_lineage = match storage.meta_get(META_KEY_RESTORE_LINEAGE)? {
+            Some(raw) => decode_restore_lineage(&raw)?,
+            None => Vec::new(),
         };
         let key = replica.key(b'H', &[]);
         if replica.storage.meta_get(&key)?.is_none() {
+            let max_restored_gen = restore_lineage
+                .iter()
+                .map(|entry| entry.max_shard_generation_at_cut)
+                .max()
+                .unwrap_or(0);
+            if !restore_lineage.is_empty() && lineage.generation <= max_restored_gen {
+                // This lineage generation existed before a clean-room restore; refuse amnesia
+                // initialization. The embedder must rejoin under a newly minted generation.
+                replica.quarantined = true;
+                return Ok(replica);
+            }
             let initial = HardState {
                 voter,
                 members,
@@ -265,17 +288,54 @@ impl<'a> ShardReplica<'a> {
                 tail: LogPoint::default(),
                 committed: LogPoint::default(),
                 applied: LogPoint::default(),
+                incarnation: current_epoch,
             };
             match replica.save(None, &initial, Vec::new(), Vec::new()) {
                 Ok(()) | Err(MembusError::TxConflict(_)) => {}
                 Err(err) => return Err(err),
+            }
+        } else {
+            let (raw, mut state) = replica.load()?;
+            if state.incarnation == 0 {
+                if !restore_lineage.is_empty() {
+                    replica.quarantined = true;
+                    return Ok(replica);
+                }
+                // One-time upgrade for pre-fence legacy HardState on an un-restored store.
+                state.incarnation = current_epoch;
+                replica.save(Some(raw), &state, Vec::new(), Vec::new())?;
+            } else if state.incarnation != current_epoch {
+                // HardState came from an earlier storage incarnation (e.g., backup restore).
+                // Quarantine this replica so it cannot vote, append, or lead; rejoining
+                // requires a fresh lineage.generation chosen by the embedder.
+                replica.quarantined = true;
+                return Ok(replica);
             }
         }
         replica.recover()?;
         Ok(replica)
     }
 
+    /// True when this replica's persisted hard state belongs to an earlier storage incarnation
+    /// (such as a clean-room restore) and cannot safely vote, append, or lead. Rejoining requires
+    /// opening a fresh `lineage.generation` via embedder membership change.
+    pub fn is_quarantined(&self) -> bool {
+        self.quarantined
+    }
+
+    fn check_not_quarantined(&self) -> Result<(), MembusError> {
+        if self.quarantined {
+            return Err(MembusError::ShardRefused {
+                class: ShardRefusal::Quarantined,
+                reason: "restored shard replica is quarantined and must rejoin under a new generation"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn campaign(&self) -> Result<VoteRequest, MembusError> {
+        self.check_not_quarantined()?;
         let (_, state) = self.load()?;
         let term = state
             .term
@@ -292,6 +352,7 @@ impl<'a> ShardReplica<'a> {
 
     /// Persist a new term even when the candidate's log is too old.
     pub fn vote(&self, request: &VoteRequest) -> Result<Option<DurableVote>, MembusError> {
+        self.check_not_quarantined()?;
         self.check_scope(request)?;
         let (raw, mut state) = self.load()?;
         let previous = state.clone();
@@ -327,6 +388,7 @@ impl<'a> ShardReplica<'a> {
         leadership: &ShardLeadership,
         transaction: Option<ShardTransaction>,
     ) -> Result<ShardAppend, MembusError> {
+        self.check_not_quarantined()?;
         if let Some(transaction) = &transaction {
             transaction.validate()?;
         }
@@ -358,6 +420,7 @@ impl<'a> ShardReplica<'a> {
         leadership: &ShardLeadership,
         index: u64,
     ) -> Result<ShardAppend, MembusError> {
+        self.check_not_quarantined()?;
         let (raw, state) = self.load()?;
         self.check_leader(leadership, &state)?;
         let entry = self.entry(&state, index)?;
@@ -375,6 +438,7 @@ impl<'a> ShardReplica<'a> {
     /// Persist a prefix append. A gap, a different parent, or a conflict with the
     /// committed prefix refuses. An uncommitted conflicting suffix can be replaced.
     pub fn append(&self, append: &ShardAppend) -> Result<DurableAppend, MembusError> {
+        self.check_not_quarantined()?;
         let leader = &append.leadership.0;
         self.check_scope(leader)?;
         let (mut raw, mut state) = self.load()?;
@@ -425,6 +489,7 @@ impl<'a> ShardReplica<'a> {
         append: &ShardAppend,
         acknowledgements: &[DurableAppend],
     ) -> Result<(ShardCommit, Option<ShardOutcome>), MembusError> {
+        self.check_not_quarantined()?;
         let leader = &append.leadership.0;
         let (raw, mut state) = self.load()?;
         self.check_leader(&append.leadership, &state)?;
@@ -480,6 +545,7 @@ impl<'a> ShardReplica<'a> {
 
     /// Apply a committed prefix on a follower after catching up its journal.
     pub fn apply(&self, commit: &ShardCommit) -> Result<(), MembusError> {
+        self.check_not_quarantined()?;
         if commit.lineage != self.lineage || commit.members != self.members {
             return Err(refused("commit belongs to another shard lineage"));
         }

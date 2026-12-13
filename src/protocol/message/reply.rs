@@ -1,6 +1,6 @@
 use crate::types::{
-    sanitize_score, CommitResult, HealthStatus, MembusError, RecordMeta, ScanPage, SignalEvent,
-    SignalKind, SlotRole, StoredRecord,
+    sanitize_score, CommitResult, HealthStatus, MembusError, RecordMeta, ScanPage, ShardRefusal,
+    SignalEvent, SignalKind, SlotRole, StoredRecord,
 };
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::Serialize;
@@ -64,6 +64,7 @@ const ERR_READ_REFUSED: u8 = 19;
 const ERR_SIZE_BUDGET_TOO_SMALL: u8 = 20;
 const ERR_RECORD_BUDGET_REFUSED: u8 = 21;
 const ERR_POINTER_CONFLICT: u8 = 22;
+const ERR_SHARD_REFUSED: u8 = 23;
 
 pub fn encode_response(resp: &Response) -> Bytes {
     let mut buf = BytesMut::with_capacity(128);
@@ -530,6 +531,11 @@ fn put_error(buf: &mut BytesMut, err: &MembusError) {
             buf.put_u8(ERR_READ_REFUSED);
             put_str(buf, msg);
         }
+        MembusError::ShardRefused { class, reason } => {
+            buf.put_u8(ERR_SHARD_REFUSED);
+            buf.put_u8(class.as_u8());
+            put_str(buf, reason);
+        }
         MembusError::SizeBudgetTooSmall {
             budget,
             required_bytes,
@@ -610,6 +616,10 @@ fn take_error(cur: &mut &[u8]) -> Result<MembusError, MembusError> {
         }),
         ERR_CUT_EXPIRED => Ok(MembusError::CutExpired(take_string(cur)?)),
         ERR_READ_REFUSED => Ok(MembusError::ReadRefused(take_string(cur)?)),
+        ERR_SHARD_REFUSED => Ok(MembusError::ShardRefused {
+            class: ShardRefusal::from_u8(take_u8(cur)?)?,
+            reason: take_string(cur)?,
+        }),
         ERR_SIZE_BUDGET_TOO_SMALL => Ok(MembusError::SizeBudgetTooSmall {
             budget: take_string(cur)?,
             required_bytes: take_u64(cur)?,

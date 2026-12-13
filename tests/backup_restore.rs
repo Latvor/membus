@@ -115,7 +115,8 @@ fn full_backup_incremental_delta_and_clean_room_restore_with_tantivy() {
     // Clean-room restore into fresh target directory.
     let target = restore_dir.path().join("restored_db");
     let report = restore_clean_room(&full_dest, &[delta_file], &target).unwrap();
-    assert_eq!(report.db_epoch, manifest.db_epoch);
+    assert_eq!(report.origin_epoch, manifest.db_epoch);
+    assert_ne!(report.db_epoch, manifest.db_epoch);
     assert_eq!(report.files_verified, manifest.files.len());
     assert_eq!(report.deltas_replayed, 2);
 
@@ -127,7 +128,7 @@ fn full_backup_incremental_delta_and_clean_room_restore_with_tantivy() {
     let restored_storage = Arc::new(
         RocksDbStorage::open(&target, rcfg, Arc::new(NoopPublisher)).expect("open restored db"),
     );
-    assert_eq!(restored_storage.epoch(), manifest.db_epoch);
+    assert_eq!(restored_storage.epoch(), report.db_epoch);
     assert_eq!(
         restored_storage.get("app", b"k1").unwrap().unwrap().value,
         b"v1-updated"
