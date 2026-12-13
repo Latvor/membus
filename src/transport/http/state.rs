@@ -436,7 +436,7 @@ pub(super) fn parse_idempotency_key_header(
     Ok(Some(s.to_owned()))
 }
 
-fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+pub(super) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = raw.split_once(' ')?;
     if scheme.eq_ignore_ascii_case("bearer") {
@@ -454,17 +454,31 @@ pub(super) fn authenticate_http(
     Ok(state.ctx.auth.authenticate_token(token)?)
 }
 
-pub(super) struct AuthPrincipal(pub(super) Option<Principal>);
+pub(super) struct WsUpgradeAuth {
+    pub(super) principal: Option<Principal>,
+    pub(super) token_digest: Option<[u8; 32]>,
+    pub(super) auth_generation: u64,
+}
 
-impl FromRequestParts<HttpState> for AuthPrincipal {
+impl FromRequestParts<HttpState> for WsUpgradeAuth {
     type Rejection = HttpError;
 
     async fn from_request_parts(
         parts: &mut Parts,
         state: &HttpState,
     ) -> Result<Self, Self::Rejection> {
-        let principal = authenticate_http(state, &parts.headers)?;
-        Ok(Self(principal))
+        use sha2::{Digest, Sha256};
+        let auth_generation = state.ctx.auth.generation();
+        let token = extract_bearer_token(&parts.headers);
+        let principal = state.ctx.auth.authenticate_token(token)?;
+        let token_digest = token
+            .filter(|t| !t.is_empty())
+            .map(|t| Sha256::digest(t.as_bytes()).into());
+        Ok(Self {
+            principal,
+            token_digest,
+            auth_generation,
+        })
     }
 }
 

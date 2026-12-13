@@ -1,6 +1,6 @@
 use crate::auth::AuthStore;
 use crate::protocol::Request;
-use crate::types::{AuthMode, MembusError, Permission, Principal};
+use crate::types::{AuthMode, ExpectedVersion, MembusError, Permission, Principal};
 
 pub(super) fn authorize_request(
     auth: &AuthStore,
@@ -12,6 +12,7 @@ pub(super) fn authorize_request(
     }
     match req {
         Request::Authenticate { .. } => Ok(()),
+        Request::WithWriteOptions { inner, .. } => authorize_request(auth, principal, inner),
         Request::AtomicKv { namespace, key, .. } => {
             auth.authorize(principal, namespace, key, Permission::Read)?;
             auth.authorize(principal, namespace, key, Permission::Write)
@@ -63,6 +64,7 @@ pub(super) fn authorize_request(
         | Request::GetCasBlob { .. }
         | Request::HasCasBlob { .. }
         | Request::AcquireLease { .. }
+        | Request::AcquireLeaseRecoverable { .. }
         | Request::RenewLease { .. }
         | Request::ReleaseLease { .. }
         | Request::InspectLease { .. }
@@ -107,17 +109,36 @@ fn authorize_kv_tx_request(
                 Ok(())
             }
         }
-        Request::Put { namespace, key, .. } | Request::Remove { namespace, key, .. } => {
-            auth.authorize(principal, namespace, key, Permission::Write)
+        Request::Put {
+            namespace,
+            key,
+            expected,
+            ..
+        }
+        | Request::Remove {
+            namespace,
+            key,
+            expected,
+            ..
+        } => {
+            auth.authorize(principal, namespace, key, Permission::Write)?;
+            if !matches!(expected, ExpectedVersion::Any) {
+                auth.authorize(principal, namespace, key, Permission::Read)?;
+            }
+            Ok(())
         }
         Request::PutIndexed {
             namespace,
             key,
+            expected,
             indexes,
             search_op,
             ..
         } => {
             auth.authorize(principal, namespace, key, Permission::Write)?;
+            if !matches!(expected, ExpectedVersion::Any) {
+                auth.authorize(principal, namespace, key, Permission::Read)?;
+            }
             if let Some(idx) = indexes {
                 auth.authorize_index_mutations(principal, namespace, idx)?;
             }
@@ -129,10 +150,14 @@ fn authorize_kv_tx_request(
         Request::RemoveIndexed {
             namespace,
             key,
+            expected,
             search_op,
             ..
         } => {
             auth.authorize(principal, namespace, key, Permission::Write)?;
+            if !matches!(expected, ExpectedVersion::Any) {
+                auth.authorize(principal, namespace, key, Permission::Read)?;
+            }
             if let Some(op) = search_op {
                 auth.authorize_search_op(principal, op)?;
             }
@@ -238,6 +263,11 @@ fn authorize_domain_request(
             auth.authorize(principal, namespace, b"", Permission::Write)
         }
         Request::AcquireLease {
+            namespace,
+            resource,
+            ..
+        }
+        | Request::AcquireLeaseRecoverable {
             namespace,
             resource,
             ..

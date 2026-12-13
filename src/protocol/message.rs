@@ -21,6 +21,13 @@ use crate::types::{
     SlotRole, SlotRoleState, StoredRecord, VersionGuard, WriteMutation,
 };
 
+/// Optional write-outcome envelope carried by `Request::WithWriteOptions`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WriteOptions {
+    pub idempotency_key: Option<String>,
+    pub role_epoch: Option<u64>,
+}
+
 /// Strongly-typed RPC request carried in `FrameKind::Request`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -173,6 +180,17 @@ pub enum Request {
         resource: String,
         holder: String,
         ttl_ms: u64,
+    },
+    AcquireLeaseRecoverable {
+        namespace: String,
+        resource: String,
+        holder: String,
+        ttl_ms: u64,
+        recovery_secret: String,
+    },
+    WithWriteOptions {
+        options: WriteOptions,
+        inner: Box<Request>,
     },
     RenewLease {
         namespace: String,

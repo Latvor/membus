@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit};
 use crate::protocol::message::{OP_AUTHENTICATE, OP_RENEW_LEASE, OP_SUBSCRIBE_EACH, OP_SUBSCRIBE_LIVE};
 use crate::protocol::{
     decode_request, read_frame, run_batched_frame_writer, Frame, FrameKind, Request, Response,
+    WriteOptions,
 };
 use crate::transport::helpers::ConnectionGuard;
 use crate::transport::ServerContext;
@@ -189,6 +190,9 @@ async fn handle_inbound_frame(
                 }
             };
 
+            // Snapshot auth on the reader loop in frame order (re-resolving against current
+            // AuthStore generation) so pipelined frames before re-auth bind to their prior principal.
+            let admitted_auth = conn.snapshot_auth();
             let conn_ref = Arc::clone(conn);
             let task_shutdown = shutdown_rx.clone();
             tokio::spawn(async move {
@@ -197,6 +201,7 @@ async fn handle_inbound_frame(
                     conn_ref,
                     frame.stream_id,
                     frame.payload,
+                    admitted_auth,
                     task_shutdown,
                     renewal_permit,
                     reserved_cancel_rx,
@@ -221,6 +226,7 @@ async fn handle_request_frame(
     conn: Arc<ConnectionState>,
     stream_id: u64,
     payload: Bytes,
+    admitted_auth: (Option<Principal>, u64),
     mut shutdown_rx: watch::Receiver<bool>,
     renewal_permit: Option<OwnedSemaphorePermit>,
     mut reserved_cancel_rx: Option<oneshot::Receiver<StreamEndReason>>,
@@ -238,7 +244,7 @@ async fn handle_request_frame(
         }
     };
 
-    let (principal, captured_auth_epoch) = conn.snapshot_auth();
+    let (principal, captured_auth_epoch) = admitted_auth;
     if let Err(err) = authorize_request(&conn.ctx.auth, principal.as_ref(), &request) {
         if reserved_cancel_rx.is_some() {
             conn.release_stream(stream_id);
@@ -337,43 +343,51 @@ async fn dispatch_unary(
     req: Request,
     renewal_permit: Option<OwnedSemaphorePermit>,
 ) -> Response {
-    match req {
+    let (opts, inner_req) = match req {
+        Request::WithWriteOptions { options, inner } => (options, *inner),
+        other => (WriteOptions::default(), other),
+    };
+    match inner_req {
         Request::Authenticate { token } => apply_authenticate_inline(conn, &token),
+        Request::WithWriteOptions { .. } => Response::Error(MembusError::Protocol(
+            "nested WithWriteOptions frames are not permitted".to_owned(),
+        )),
         Request::Get { .. }
         | Request::GetMany { .. }
         | Request::AtomicKv { .. }
         | Request::Put { .. }
         | Request::PutIndexed { .. }
         | Request::Remove { .. }
-        | Request::RemoveIndexed { .. } => kv::dispatch_kv_rw(conn, req).await,
+        | Request::RemoveIndexed { .. } => kv::dispatch_kv_rw(conn, principal, inner_req, opts).await,
         Request::CommitTx { .. }
         | Request::CommitIndexedTx { .. }
-        | Request::CommitIndexedTxWithLeases { .. } => kv::dispatch_tx(conn, req).await,
+        | Request::CommitIndexedTxWithLeases { .. } => kv::dispatch_tx(conn, principal, inner_req, opts).await,
         Request::OpenSnapshot
         | Request::CloseSnapshot { .. }
         | Request::ScanPrefix { .. }
-        | Request::ScanRange { .. } => kv::dispatch_snapshot_scan(conn, req).await,
+        | Request::ScanRange { .. } => kv::dispatch_snapshot_scan(conn, inner_req).await,
         Request::PutBlob { .. }
         | Request::GetBlob { .. }
         | Request::PutCasBlob { .. }
         | Request::GetCasBlob { .. }
-        | Request::HasCasBlob { .. } => kv::dispatch_blob(conn, req).await,
+        | Request::HasCasBlob { .. } => kv::dispatch_blob(conn, inner_req).await,
         Request::QueryOrderedIndex { .. }
         | Request::QueryNeighbors { .. }
         | Request::BfsTraverse { .. }
         | Request::BatchNeighbors { .. } => {
-            index_search::dispatch_index_query(conn, principal, req).await
+            index_search::dispatch_index_query(conn, principal, inner_req).await
         }
         Request::IndexDocument { .. }
         | Request::DeleteSearchDocument { .. }
         | Request::RevokeSearchPrefix { .. }
-        | Request::Search(_) => index_search::dispatch_search(conn, req).await,
+        | Request::Search(_) => index_search::dispatch_search(conn, inner_req).await,
         Request::AcquireLease { .. }
+        | Request::AcquireLeaseRecoverable { .. }
         | Request::RenewLease { .. }
         | Request::ReleaseLease { .. }
         | Request::InspectLease { .. }
         | Request::ValidateLease { .. } => {
-            leases_catalog::dispatch_lease(conn, req, renewal_permit).await
+            leases_catalog::dispatch_lease(conn, principal, inner_req, opts, renewal_permit).await
         }
         Request::RegisterCollection { .. }
         | Request::GetCollection { .. }
@@ -386,14 +400,14 @@ async fn dispatch_unary(
         | Request::EnterReverseShadow { .. }
         | Request::RollbackMigration { .. }
         | Request::ContractMigration { .. } => {
-            leases_catalog::dispatch_catalog(conn, principal, req).await
+            leases_catalog::dispatch_catalog(conn, principal, inner_req).await
         }
         Request::Checkpoint { .. }
         | Request::Health
         | Request::HealthV2
         | Request::NamespaceDigest { .. }
         | Request::TransitionSlotRole { .. }
-        | Request::ApplyReplicatedDelta { .. } => signals_admin::dispatch_admin(conn, req).await,
+        | Request::ApplyReplicatedDelta { .. } => signals_admin::dispatch_admin(conn, inner_req).await,
         Request::SubscribeEachChange { .. } | Request::SubscribeLive { .. } => {
             Response::Error(MembusError::Protocol(
                 "subscription request misrouted to unary dispatch".to_owned(),

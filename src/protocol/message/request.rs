@@ -14,8 +14,9 @@ use super::wire::{
 use crate::index::MAX_BATCH_FRONTIER;
 use super::{
     BatchNeighborOptions, BfsOptions, NeighborQueryOptions, OrderedKeyFilter, OrderedQueryOptions,
-    Request,
+    Request, WriteOptions,
 };
+use crate::types::MAX_IDEMPOTENCY_KEY_BYTES;
 
 const OP_GET: u8 = 1;
 const OP_GET_MANY: u8 = 2;
@@ -69,10 +70,40 @@ const OP_APPLY_REPLICATED_DELTA: u8 = 49;
 const OP_COMMIT_INDEXED_TX_LEASED: u8 = 50;
 const OP_ATOMIC_KV: u8 = 51;
 const OP_BATCH_NEIGHBORS: u8 = 52;
+const OP_WITH_WRITE_OPTIONS: u8 = 53;
+const OP_ACQUIRE_LEASE_RECOVERABLE: u8 = 54;
 
 pub fn encode_request(req: &Request) -> Result<Bytes, MembusError> {
     let mut buf = BytesMut::with_capacity(128);
     match req {
+        Request::WithWriteOptions { options, inner } => {
+            validate_write_options(options, inner)?;
+            buf.put_u8(OP_WITH_WRITE_OPTIONS);
+            match &options.idempotency_key {
+                Some(k) => {
+                    buf.put_u8(1);
+                    put_str(&mut buf, k);
+                }
+                None => buf.put_u8(0),
+            }
+            put_opt_u64(&mut buf, options.role_epoch);
+            let encoded_inner = encode_request(inner)?;
+            put_bytes(&mut buf, &encoded_inner);
+        }
+        Request::AcquireLeaseRecoverable {
+            namespace,
+            resource,
+            holder,
+            ttl_ms,
+            recovery_secret,
+        } => {
+            buf.put_u8(OP_ACQUIRE_LEASE_RECOVERABLE);
+            put_str(&mut buf, namespace);
+            put_str(&mut buf, resource);
+            put_str(&mut buf, holder);
+            buf.put_u64(*ttl_ms);
+            put_str(&mut buf, recovery_secret);
+        }
         Request::AtomicKv {
             namespace,
             key,
@@ -671,6 +702,37 @@ pub fn decode_request(raw: &[u8]) -> Result<Request, MembusError> {
     let mut cur = raw;
     let op = take_u8(&mut cur)?;
     let req = match op {
+        OP_WITH_WRITE_OPTIONS => {
+            let has_key = take_u8(&mut cur)?;
+            let idempotency_key = match has_key {
+                0 => None,
+                1 => Some(take_string(&mut cur)?),
+                other => {
+                    return Err(MembusError::Protocol(format!(
+                        "invalid idempotency_key flag {other}"
+                    )));
+                }
+            };
+            let role_epoch = take_opt_u64(&mut cur)?;
+            let inner_bytes = take_bytes(&mut cur)?;
+            let inner = decode_request(&inner_bytes)?;
+            let options = WriteOptions {
+                idempotency_key,
+                role_epoch,
+            };
+            validate_write_options(&options, &inner)?;
+            Request::WithWriteOptions {
+                options,
+                inner: Box::new(inner),
+            }
+        }
+        OP_ACQUIRE_LEASE_RECOVERABLE => Request::AcquireLeaseRecoverable {
+            namespace: take_string(&mut cur)?,
+            resource: take_string(&mut cur)?,
+            holder: take_string(&mut cur)?,
+            ttl_ms: take_u64(&mut cur)?,
+            recovery_secret: take_string(&mut cur)?,
+        },
         OP_ATOMIC_KV => Request::AtomicKv {
             namespace: take_string(&mut cur)?,
             key: take_bytes(&mut cur)?,
@@ -1388,5 +1450,41 @@ impl WireBatchNeighborOptions {
             limit: self.limit as usize,
             max_bytes: usize::try_from(self.max_bytes).unwrap_or(usize::MAX),
         }
+    }
+}
+
+
+fn validate_write_options(options: &WriteOptions, inner: &Request) -> Result<(), MembusError> {
+    if let Some(key) = &options.idempotency_key {
+        if key.is_empty() || key.len() > MAX_IDEMPOTENCY_KEY_BYTES {
+            return Err(MembusError::InvalidArgument(format!(
+                "idempotency_key length must be 1..={MAX_IDEMPOTENCY_KEY_BYTES} bytes"
+            )));
+        }
+        if key.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(MembusError::InvalidArgument(
+                "idempotency_key must not contain ASCII control characters".to_owned(),
+            ));
+        }
+    }
+    match inner {
+        Request::WithWriteOptions { .. } => Err(MembusError::Protocol(
+            "nested WithWriteOptions frames are not permitted".to_owned(),
+        )),
+        Request::Put { .. }
+        | Request::Remove { .. }
+        | Request::PutIndexed { .. }
+        | Request::RemoveIndexed { .. }
+        | Request::CommitTx { .. }
+        | Request::CommitIndexedTx { .. }
+        | Request::CommitIndexedTxWithLeases { .. }
+        | Request::AtomicKv { .. }
+        | Request::AcquireLease { .. }
+        | Request::AcquireLeaseRecoverable { .. }
+        | Request::RenewLease { .. }
+        | Request::ReleaseLease { .. } => Ok(()),
+        _ => Err(MembusError::Protocol(
+            "WithWriteOptions may wrap only write or lease-mutation requests".to_owned(),
+        )),
     }
 }

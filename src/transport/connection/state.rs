@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 
 use crate::protocol::{encode_response, Frame, FrameFlags, FrameKind, Response};
@@ -19,6 +20,8 @@ pub(super) enum StreamEndReason {
 pub(super) struct StreamTable {
     pub(super) closed: bool,
     pub(super) auth_epoch: u64,
+    pub(super) auth_generation: u64,
+    pub(super) token_digest: Option<[u8; 32]>,
     pub(super) authenticated: Option<Principal>,
     /// Value is `Some(cancel_tx)` until signaled (`Option::take()`), while the entry remains
     /// reserved until the owning stream task finishes queuing `StreamEnd` (owner release).
@@ -96,6 +99,8 @@ impl ConnectionState {
             active_streams: Arc::new(Mutex::new(StreamTable {
                 closed: false,
                 auth_epoch: 0,
+                auth_generation: 0,
+                token_digest: None,
                 authenticated: None,
                 streams: HashMap::new(),
             })),
@@ -104,7 +109,24 @@ impl ConnectionState {
     }
 
     pub(super) fn snapshot_auth(&self) -> (Option<Principal>, u64) {
-        let table = self.active_streams.lock();
+        let cur_gen = self.ctx.auth.generation();
+        let mut table = self.active_streams.lock();
+        if table.auth_generation != cur_gen {
+            let resolved = match table.token_digest.as_ref() {
+                Some(dig) => self.ctx.auth.authenticate_digest(dig).ok().flatten(),
+                None => None,
+            };
+            if resolved != table.authenticated {
+                table.authenticated = resolved;
+                table.auth_epoch = table.auth_epoch.saturating_add(1);
+                for slot in table.streams.values_mut() {
+                    if let Some(cancel_tx) = slot.take() {
+                        let _ = cancel_tx.send(StreamEndReason::AuthChanged);
+                    }
+                }
+            }
+            table.auth_generation = cur_gen;
+        }
         (table.authenticated.clone(), table.auth_epoch)
     }
 
@@ -182,13 +204,17 @@ impl ConnectionState {
 }
 
 pub(super) fn apply_authenticate_inline(conn: &ConnectionState, token: &str) -> Response {
+    let auth_gen = conn.ctx.auth.generation();
     let auth_res = conn.ctx.auth.authenticate_token(Some(token));
+    let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     let mut table = conn.active_streams.lock();
+    table.auth_generation = auth_gen;
     match auth_res {
         Ok(Some(p)) => {
             let principal_id = p.id.clone();
             let changed = table.authenticated.as_ref() != Some(&p);
             table.authenticated = Some(p);
+            table.token_digest = Some(digest);
             if changed {
                 table.auth_epoch = table.auth_epoch.saturating_add(1);
                 for slot in table.streams.values_mut() {
@@ -199,11 +225,15 @@ pub(super) fn apply_authenticate_inline(conn: &ConnectionState, token: &str) -> 
             }
             Response::Authenticated { principal_id }
         }
-        Ok(None) => Response::Authenticated {
-            principal_id: "anonymous".to_owned(),
-        },
+        Ok(None) => {
+            table.token_digest = None;
+            Response::Authenticated {
+                principal_id: "anonymous".to_owned(),
+            }
+        }
         Err(err) => {
             table.authenticated = None;
+            table.token_digest = None;
             table.auth_epoch = table.auth_epoch.saturating_add(1);
             for slot in table.streams.values_mut() {
                 if let Some(cancel_tx) = slot.take() {

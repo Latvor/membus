@@ -13,8 +13,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::transport::http::state::{
     default_ack, default_expected, wait_shutdown_ref, HttpState, StreamSub,
 };
+use sha2::{Digest, Sha256};
+
 use crate::types::{
-    Ack, ExpectedVersion, IndexMutations, MembusError, Principal, SearchLogOp, SearchQuery,
+    Ack, ExpectedVersion, IndexMutations, MembusError, Permission, Principal, SearchLogOp,
+    SearchQuery,
 };
 
 #[derive(Deserialize)]
@@ -113,11 +116,43 @@ pub(super) async fn run_ws_writer(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WsCancelReason {
+    ClientCancel,
+    AuthChanged,
+}
+
 pub(super) struct WsStreamTable {
     pub(super) closed: bool,
     pub(super) auth_epoch: u64,
+    pub(super) auth_generation: u64,
+    pub(super) token_digest: Option<[u8; 32]>,
     pub(super) authenticated: Option<Principal>,
-    pub(super) streams: HashMap<u64, oneshot::Sender<()>>,
+    /// Stream ids reserved from frame admission until the owning task has queued its final
+    /// frame. `None` means cancellation was already signalled; the id stays reserved (and
+    /// cannot be reused) until its owner releases it.
+    pub(super) streams: HashMap<u64, Option<oneshot::Sender<WsCancelReason>>>,
+}
+
+impl WsStreamTable {
+    /// Signal cancellation for `stream_id`; returns whether the id is reserved.
+    pub(super) fn cancel(&mut self, stream_id: u64) -> bool {
+        let Some(slot) = self.streams.get_mut(&stream_id) else {
+            return false;
+        };
+        if let Some(tx) = slot.take() {
+            let _ = tx.send(WsCancelReason::ClientCancel);
+        }
+        true
+    }
+
+    pub(super) fn cancel_all(&mut self, reason: WsCancelReason) {
+        for slot in self.streams.values_mut() {
+            if let Some(tx) = slot.take() {
+                let _ = tx.send(reason);
+            }
+        }
+    }
 }
 
 pub(super) struct WsConnState {
@@ -131,22 +166,92 @@ pub(super) struct WsConnState {
 
 impl WsConnState {
     pub(super) fn snapshot_auth(&self) -> (Option<Principal>, u64) {
-        let table = self.active_streams.lock();
+        let cur_gen = self.http.ctx.auth.generation();
+        let mut table = self.active_streams.lock();
+        if table.auth_generation != cur_gen {
+            let resolved = match table.token_digest.as_ref() {
+                Some(dig) => self.http.ctx.auth.authenticate_digest(dig).ok().flatten(),
+                None => None,
+            };
+            if resolved != table.authenticated {
+                table.authenticated = resolved;
+                table.auth_epoch = table.auth_epoch.saturating_add(1);
+                table.cancel_all(WsCancelReason::AuthChanged);
+            }
+            table.auth_generation = cur_gen;
+        }
         (table.authenticated.clone(), table.auth_epoch)
     }
 
     pub(super) fn close_all_streams(&self) {
         let mut table = self.active_streams.lock();
         table.closed = true;
-        for (_id, tx) in table.streams.drain() {
-            let _ = tx.send(());
-        }
+        table.cancel_all(WsCancelReason::ClientCancel);
     }
+
+    /// Reserve `stream_id` on the reader loop, in frame order, before its open task is spawned,
+    /// so a following `cancel` or re-`authenticate` always finds it.
+    pub(super) fn reserve_stream(
+        self: &Arc<Self>,
+        stream_id: u64,
+    ) -> Result<WsStreamSlot, MembusError> {
+        let (cancel_tx, cancel_rx) = oneshot::channel::<WsCancelReason>();
+        let mut table = self.active_streams.lock();
+        if table.closed {
+            return Err(MembusError::Closed);
+        }
+        if table.streams.contains_key(&stream_id) {
+            return Err(MembusError::Protocol(format!(
+                "duplicate ws stream_id {stream_id}"
+            )));
+        }
+        if table.streams.len() >= self.http.ctx.config.max_subscriptions_per_conn {
+            return Err(MembusError::Busy {
+                retry_after_ms: 10,
+                reason: "ws per-connection subscription limit reached".to_owned(),
+            });
+        }
+        table.streams.insert(stream_id, Some(cancel_tx));
+        drop(table);
+        Ok(WsStreamSlot {
+            conn: Arc::clone(self),
+            stream_id,
+            cancel_rx,
+        })
+    }
+}
+
+/// Owns one reserved WS stream id. Only the owner removes the id on drop, so a stale cleanup
+/// can never release a reused id; drop it only after `stream_end` is queued on `data_tx`.
+pub(super) struct WsStreamSlot {
+    conn: Arc<WsConnState>,
+    stream_id: u64,
+    cancel_rx: oneshot::Receiver<WsCancelReason>,
+}
+
+impl Drop for WsStreamSlot {
+    fn drop(&mut self) {
+        self.conn.active_streams.lock().streams.remove(&self.stream_id);
+    }
+}
+
+pub(super) fn ws_stream_end_msg(stream_id: u64, error: Option<String>) -> Message {
+    Message::Text(
+        serde_json::json!({
+            "id": stream_id,
+            "kind": "stream_end",
+            "error": error,
+        })
+        .to_string()
+        .into(),
+    )
 }
 
 pub(super) struct WsSubscriptionMeta {
     pub(super) stream_id: u64,
     pub(super) captured_auth_epoch: u64,
+    pub(super) namespace: String,
+    pub(super) key_prefix: Vec<u8>,
     pub(super) epoch: u64,
     pub(super) start_seq: u64,
 }
@@ -192,18 +297,20 @@ pub(super) async fn send_ws_or_shutdown(
 }
 
 pub(super) fn apply_ws_authenticate_inline(conn: &WsConnState, id: u64, token: &str) -> Message {
+    let auth_gen = conn.http.ctx.auth.generation();
     let auth_res = conn.http.ctx.auth.authenticate_token(Some(token));
+    let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     let mut table = conn.active_streams.lock();
+    table.auth_generation = auth_gen;
     match auth_res {
         Ok(Some(p)) => {
             let pid = p.id.clone();
             let changed = table.authenticated.as_ref() != Some(&p);
             table.authenticated = Some(p);
+            table.token_digest = Some(digest);
             if changed {
                 table.auth_epoch = table.auth_epoch.saturating_add(1);
-                for (_id, tx) in table.streams.drain() {
-                    let _ = tx.send(());
-                }
+                table.cancel_all(WsCancelReason::AuthChanged);
             }
             ws_ok_msg(
                 id,
@@ -211,17 +318,19 @@ pub(super) fn apply_ws_authenticate_inline(conn: &WsConnState, id: u64, token: &
                 serde_json::json!({ "principal_id": pid }),
             )
         }
-        Ok(None) => ws_ok_msg(
-            id,
-            "authenticated",
-            serde_json::json!({ "principal_id": "anonymous" }),
-        ),
+        Ok(None) => {
+            table.token_digest = None;
+            ws_ok_msg(
+                id,
+                "authenticated",
+                serde_json::json!({ "principal_id": "anonymous" }),
+            )
+        }
         Err(err) => {
             table.authenticated = None;
+            table.token_digest = None;
             table.auth_epoch = table.auth_epoch.saturating_add(1);
-            for (_id, tx) in table.streams.drain() {
-                let _ = tx.send(());
-            }
+            table.cancel_all(WsCancelReason::AuthChanged);
             ws_err_msg(id, &err)
         }
     }
@@ -230,6 +339,7 @@ pub(super) fn apply_ws_authenticate_inline(conn: &WsConnState, id: u64, token: &
 pub(super) async fn launch_ws_subscription(
     conn: Arc<WsConnState>,
     meta: WsSubscriptionMeta,
+    mut slot: WsStreamSlot,
     mut sub: StreamSub,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -246,31 +356,17 @@ pub(super) async fn launch_ws_subscription(
             return;
         }
     };
-    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-    let register_result = {
-        let mut table = conn.active_streams.lock();
-        if table.closed {
-            return;
-        }
-        if table.auth_epoch != meta.captured_auth_epoch {
-            Err(MembusError::Unauthorized(
-                "ws connection authentication changed while opening subscription".to_owned(),
-            ))
-        } else if table.streams.contains_key(&stream_id) {
-            Err(MembusError::Protocol(format!(
-                "duplicate ws stream_id {stream_id}"
-            )))
-        } else if table.streams.len() >= conn.http.ctx.config.max_subscriptions_per_conn {
-            Err(MembusError::Busy {
-                retry_after_ms: 10,
-                reason: "ws per-connection subscription limit reached".to_owned(),
-            })
-        } else {
-            table.streams.insert(stream_id, cancel_tx);
-            Ok(())
-        }
+    let (closed, auth_unchanged) = {
+        let table = conn.active_streams.lock();
+        (table.closed, table.auth_epoch == meta.captured_auth_epoch)
     };
-    if let Err(err) = register_result {
+    if closed {
+        return;
+    }
+    if !auth_unchanged {
+        let err = MembusError::Unauthorized(
+            "ws connection authentication changed while opening subscription".to_owned(),
+        );
         let _ = send_ws_or_shutdown(
             &conn.control_tx,
             ws_err_msg(stream_id, &err),
@@ -279,24 +375,72 @@ pub(super) async fn launch_ws_subscription(
         .await;
         return;
     }
+    match slot.cancel_rx.try_recv() {
+        Ok(WsCancelReason::ClientCancel) | Err(oneshot::error::TryRecvError::Closed) => {
+            let _ = send_ws_or_shutdown(
+                &conn.data_tx,
+                ws_stream_end_msg(stream_id, None),
+                &mut shutdown_rx,
+            )
+            .await;
+            return;
+        }
+        Ok(WsCancelReason::AuthChanged) => {
+            let err = MembusError::Unauthorized("ws connection authentication changed".to_owned());
+            let _ = send_ws_or_shutdown(
+                &conn.data_tx,
+                ws_stream_end_msg(stream_id, Some(err.to_string())),
+                &mut shutdown_rx,
+            )
+            .await;
+            return;
+        }
+        Err(oneshot::error::TryRecvError::Empty) => {}
+    }
 
+    // Per-stream FIFO lifecycle: `subscribed`, `signal*`, and `stream_end` all travel on `data_tx`
+    // so `stream_end` is guaranteed to be the final frame for `stream_id`.
     let ack = ws_ok_msg(
         stream_id,
         "subscribed",
         serde_json::json!({ "epoch": meta.epoch, "start_seq": meta.start_seq }),
     );
-    if !send_ws_or_shutdown(&conn.control_tx, ack, &mut shutdown_rx).await {
-        conn.active_streams.lock().streams.remove(&stream_id);
+    if !send_ws_or_shutdown(&conn.data_tx, ack, &mut shutdown_rx).await {
         return;
     }
 
+    let mut auth_gen_rx = conn.http.ctx.auth.subscribe_generation();
+    let sub_ns = meta.namespace;
+    let sub_prefix = meta.key_prefix;
     tokio::spawn(async move {
         let _stream_guard = stream_guard;
         let end_err: Option<String> = loop {
             tokio::select! {
                 biased;
-                _ = &mut cancel_rx => break None,
+                reason = &mut slot.cancel_rx => {
+                    break match reason {
+                        Ok(WsCancelReason::AuthChanged) => Some(
+                            MembusError::Unauthorized("ws connection authentication changed".to_owned())
+                                .to_string(),
+                        ),
+                        Ok(WsCancelReason::ClientCancel) | Err(_) => None,
+                    };
+                }
                 _ = wait_shutdown_ref(&mut shutdown_rx) => break None,
+                res = auth_gen_rx.changed() => {
+                    if res.is_err() {
+                        break None;
+                    }
+                    let (cur_p, _) = conn.snapshot_auth();
+                    if let Err(err) = conn.http.ctx.auth.authorize(
+                        cur_p.as_ref(),
+                        &sub_ns,
+                        &sub_prefix,
+                        Permission::Read,
+                    ) {
+                        break Some(err.to_string());
+                    }
+                }
                 next = sub.next_event() => match next {
                     Ok(Some(ev)) => {
                         let msg = Message::Text(
@@ -322,17 +466,14 @@ pub(super) async fn launch_ws_subscription(
                 }
             }
         };
-        conn.active_streams.lock().streams.remove(&stream_id);
-        let end = Message::Text(
-            serde_json::json!({
-                "id": stream_id,
-                "kind": "stream_end",
-                "error": end_err,
-            })
-            .to_string()
-            .into(),
-        );
-        // Send `stream_end` on the priority control channel so overflowed data queues never drop it.
-        let _ = send_ws_or_shutdown(&conn.control_tx, end, &mut shutdown_rx).await;
+        let _ = send_ws_or_shutdown(
+            &conn.data_tx,
+            ws_stream_end_msg(stream_id, end_err),
+            &mut shutdown_rx,
+        )
+        .await;
+        // Release the reserved stream_id strictly after `stream_end` is queued so a subsequent
+        // reuse cannot race ahead of the terminal frame.
+        drop(slot);
     });
 }

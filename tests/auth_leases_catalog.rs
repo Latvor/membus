@@ -1274,3 +1274,141 @@ async fn same_id_narrower_grant_reauth_revokes_streams_and_pending_migration_use
     drop((client, client2));
     tcp_handle.shutdown().await;
 }
+
+
+#[tokio::test]
+async fn binary_acquire_recovery_returns_same_grant_after_lost_reply() {
+    let dir = TempDir::new().unwrap();
+    let signal_cfg = SignalConfig::default();
+    let ring = Arc::new(SignalRing::new(signal_cfg));
+    let storage = Arc::new(
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+        )
+        .unwrap(),
+    );
+    let broker = Arc::new(SignalBroker::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        ring,
+        signal_cfg,
+    ));
+    let auth = AuthConfig::enforced(vec![TokenBinding {
+        token: "tok-lease-alpha".to_owned(),
+        principal: Principal {
+            id: "holder-principal-a".to_owned(),
+            grants: vec![AclGrant {
+                namespace_pattern: "leases".to_owned(),
+                key_prefix: Vec::new(),
+                permissions: vec![Permission::Read, Permission::Write],
+            }],
+        },
+    }]);
+    let server = MembusServer::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        broker,
+        ServerConfig::default(),
+    )
+    .with_auth(auth);
+    let handle = server.bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap();
+
+    let secret = membus::generate_recovery_secret().unwrap();
+    let c1 = Client::connect(handle.endpoint()).await.unwrap();
+    c1.authenticate("tok-lease-alpha").await.unwrap();
+    let first = c1
+        .acquire_lease_with_recovery("leases", "lock-1", "worker-1", 30_000, &secret)
+        .await
+        .unwrap();
+    drop(c1);
+
+    // Reconnect as the same principal and retry with the same secret: MUST recover exact grant!
+    let c2 = Client::connect(handle.endpoint()).await.unwrap();
+    c2.authenticate("tok-lease-alpha").await.unwrap();
+    let recovered = c2
+        .acquire_lease_with_recovery("leases", "lock-1", "worker-1", 30_000, &secret)
+        .await
+        .unwrap();
+    assert_eq!(recovered.generation, first.generation);
+    assert_eq!(recovered.token, first.token);
+
+    // Wrong secret MUST be refused with LeaseHeld!
+    let wrong_secret = membus::generate_recovery_secret().unwrap();
+    let err = c2
+        .acquire_lease_with_recovery("leases", "lock-1", "worker-1", 30_000, &wrong_secret)
+        .await
+        .expect_err("wrong secret must be refused");
+    assert!(matches!(err, MembusError::LeaseHeld { .. }), "{err:?}");
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn binary_acquire_recovery_rejects_other_principal() {
+    let dir = TempDir::new().unwrap();
+    let signal_cfg = SignalConfig::default();
+    let ring = Arc::new(SignalRing::new(signal_cfg));
+    let storage = Arc::new(
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+        )
+        .unwrap(),
+    );
+    let broker = Arc::new(SignalBroker::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        ring,
+        signal_cfg,
+    ));
+    let auth = AuthConfig::enforced(vec![
+        TokenBinding {
+            token: "tok-lease-p1".to_owned(),
+            principal: Principal {
+                id: "principal-1".to_owned(),
+                grants: vec![AclGrant {
+                    namespace_pattern: "leases".to_owned(),
+                    key_prefix: Vec::new(),
+                    permissions: vec![Permission::Read, Permission::Write],
+                }],
+            },
+        },
+        TokenBinding {
+            token: "tok-lease-p2".to_owned(),
+            principal: Principal {
+                id: "principal-2".to_owned(),
+                grants: vec![AclGrant {
+                    namespace_pattern: "leases".to_owned(),
+                    key_prefix: Vec::new(),
+                    permissions: vec![Permission::Read, Permission::Write],
+                }],
+            },
+        },
+    ]);
+    let server = MembusServer::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        broker,
+        ServerConfig::default(),
+    )
+    .with_auth(auth);
+    let handle = server.bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap();
+
+    let secret = membus::generate_recovery_secret().unwrap();
+    let c1 = Client::connect(handle.endpoint()).await.unwrap();
+    c1.authenticate("tok-lease-p1").await.unwrap();
+    let _first = c1
+        .acquire_lease_with_recovery("leases", "lock-x", "worker-1", 30_000, &secret)
+        .await
+        .unwrap();
+
+    // Different principal presenting the EXACT same recovery_secret MUST be refused!
+    let c2 = Client::connect(handle.endpoint()).await.unwrap();
+    c2.authenticate("tok-lease-p2").await.unwrap();
+    let err = c2
+        .acquire_lease_with_recovery("leases", "lock-x", "worker-1", 30_000, &secret)
+        .await
+        .expect_err("other principal must not recover another principal's lease");
+    assert!(matches!(err, MembusError::LeaseHeld { .. }), "{err:?}");
+
+    handle.shutdown().await;
+}

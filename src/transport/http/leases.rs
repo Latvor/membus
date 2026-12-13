@@ -125,7 +125,7 @@ pub(super) struct LeaseAcquireReq {
 
 impl RequestFields for LeaseAcquireReq {}
 
-fn recovery_digest(
+pub(crate) fn recovery_digest(
     secret: &str,
     principal: Option<&Principal>,
     ttl_ms: u64,

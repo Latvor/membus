@@ -167,6 +167,12 @@ pub(super) async fn handle_kv_put(
         .ctx
         .auth
         .authorize(principal.as_ref(), &ns, key.as_bytes(), Permission::Write)?;
+    if !matches!(req.expected, ExpectedVersion::Any) {
+        state
+            .ctx
+            .auth
+            .authorize(principal.as_ref(), &ns, key.as_bytes(), Permission::Read)?;
+    }
     let indexes = normalize_indexes(req.indexes, path.as_str() == GRAPH_OWNER_ROUTE)?;
     if let Some(idx) = &indexes {
         state
@@ -302,6 +308,12 @@ pub(super) async fn handle_kv_delete(
             MembusError::InvalidArgument(format!("invalid delete request JSON: {err}"))
         })?
     };
+    if !matches!(req.expected, ExpectedVersion::Any) {
+        state
+            .ctx
+            .auth
+            .authorize(principal.as_ref(), &ns, key.as_bytes(), Permission::Read)?;
+    }
     if let Some(op) = &req.search_op {
         state.ctx.auth.authorize_search_op(principal.as_ref(), op)?;
     }

@@ -174,6 +174,25 @@ impl AuthConfig {
         }
     }
 
+    /// Re-resolve a principal by the SHA-256 digest of its previously authenticated bearer token.
+    pub fn authenticate_digest(&self, digest: &[u8; 32]) -> Result<Option<Principal>, MembusError> {
+        match self.mode {
+            AuthMode::Disabled => Ok(None),
+            AuthMode::Enforced => {
+                let mut matched: Option<Principal> = None;
+                for binding in &self.tokens {
+                    let expected_hash: [u8; 32] = Sha256::digest(binding.token.as_bytes()).into();
+                    if bool::from(digest.ct_eq(&expected_hash)) {
+                        matched = Some(binding.principal.clone());
+                    }
+                }
+                matched
+                    .map(Some)
+                    .ok_or_else(|| MembusError::Unauthorized("revoked or unknown bearer token".to_owned()))
+            }
+        }
+    }
+
     /// Authorize `required` permission on `(namespace, key)` for an authenticated principal.
     pub fn authorize(
         &self,

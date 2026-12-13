@@ -1,4 +1,4 @@
-use crate::protocol::{Request, Response};
+use crate::protocol::{Request, Response, WriteOptions};
 use crate::types::{
     Ack, CommitResult, ExpectedVersion, IndexMutations, IndexedMutation, LeaseGuard, MembusError,
     ScanOptions, ScanPage, SearchLogOp, StoredRecord, VersionGuard, WriteMutation,
@@ -81,6 +81,93 @@ impl Client {
             Response::Error(e) => Err(e),
             other => Err(MembusError::Protocol(format!(
                 "unexpected response for put/cas: {other:?}"
+            ))),
+        }
+    }
+
+    /// Execute `put`/`cas` with optional `idempotency_key` and/or `role_epoch`.
+    pub async fn put_with_options(
+        &self,
+        namespace: &str,
+        key: &[u8],
+        value: &[u8],
+        ack: Ack,
+        expected: ExpectedVersion,
+        options: WriteOptions,
+    ) -> Result<CommitResult, MembusError> {
+        let resp = self
+            .call(Request::WithWriteOptions {
+                options,
+                inner: Box::new(Request::Put {
+                    namespace: namespace.to_owned(),
+                    key: key.to_vec(),
+                    value: value.to_vec(),
+                    ack,
+                    expected,
+                }),
+            })
+            .await?;
+        match resp {
+            Response::Commit(c) => Ok(c),
+            Response::Error(e) => Err(e),
+            other => Err(MembusError::Protocol(format!(
+                "unexpected response for put_with_options: {other:?}"
+            ))),
+        }
+    }
+
+    /// Execute `atomic_kv` with optional `idempotency_key` and/or `role_epoch`.
+    pub async fn atomic_kv_with_options(
+        &self,
+        namespace: &str,
+        key: &[u8],
+        op: crate::types::AtomicKvOp,
+        ack: Ack,
+        options: WriteOptions,
+    ) -> Result<crate::types::AtomicKvResult, MembusError> {
+        let resp = self
+            .call(Request::WithWriteOptions {
+                options,
+                inner: Box::new(Request::AtomicKv {
+                    namespace: namespace.to_owned(),
+                    key: key.to_vec(),
+                    op,
+                    ack,
+                }),
+            })
+            .await?;
+        match resp {
+            Response::AtomicKv(result) => Ok(result),
+            Response::Error(e) => Err(e),
+            other => Err(MembusError::Protocol(format!(
+                "unexpected response for atomic_kv_with_options: {other:?}"
+            ))),
+        }
+    }
+
+    /// Execute `commit_tx` with optional `idempotency_key` and/or `role_epoch`.
+    pub async fn commit_tx_with_options(
+        &self,
+        ack: Ack,
+        guards: Vec<VersionGuard>,
+        mutations: Vec<WriteMutation>,
+        options: WriteOptions,
+    ) -> Result<CommitResult, MembusError> {
+        let resp = self
+            .call(Request::WithWriteOptions {
+                options,
+                inner: Box::new(Request::CommitTx {
+                    ack,
+                    guards,
+                    mutations,
+                }),
+            })
+            .await?;
+        match resp {
+            Response::Commit(c) => Ok(c),
+            Response::Error(e) => Err(e),
+            other => Err(MembusError::Protocol(format!(
+                "unexpected response for commit_tx_with_options: {other:?}"
             ))),
         }
     }

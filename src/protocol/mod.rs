@@ -7,5 +7,5 @@ pub use frame::{
 };
 pub use message::{
     decode_request, decode_response, decode_signal_event, decode_stream_end, encode_request,
-    encode_response, encode_signal_event, encode_stream_end, Request, Response,
+    encode_response, encode_signal_event, encode_stream_end, Request, Response, WriteOptions,
 };

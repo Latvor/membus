@@ -1295,3 +1295,578 @@ async fn prefix_scan_pressure_splits_snapshot_storage_and_encode_clocks() {
         let _ = clock("queue_ns");
     }
 }
+
+
+#[tokio::test]
+async fn ws_reused_id_survives_stale_cleanup() {
+    let dir = TempDir::new().expect("tempdir");
+    let (_storage, server) = build_full_server(&dir, None);
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("bind http");
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected http endpoint");
+    };
+
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v2/ws"))
+        .await
+        .expect("ws connect");
+    let (mut ws_tx, mut ws_rx) = ws.split();
+
+    for round in 0..40u64 {
+        ws_tx
+            .send(WsMessage::Text(
+                r#"{"id":100,"op":"subscribe_each","namespace":"reuse_ns","prefix_utf8":""}"#.into(),
+            ))
+            .await
+            .expect("send sub1");
+        ws_tx
+            .send(WsMessage::Text(
+                r#"{"id":200,"op":"cancel","stream_id":100}"#.into(),
+            ))
+            .await
+            .expect("send cancel");
+
+        // Drain until stream_end(100) arrives, then immediately reuse stream_id 100.
+        let mut saw_end = false;
+        while !saw_end {
+            let txt = timeout(Duration::from_secs(3), ws_rx.next())
+                .await
+                .expect("wait end")
+                .expect("some")
+                .expect("ok")
+                .into_text()
+                .expect("text");
+            let v: serde_json::Value = serde_json::from_str(&txt).expect("json");
+            if v["kind"] == "cancelled" && v["id"] == 200 {
+                assert_eq!(v["data"]["found"], true, "round {round}: {v}");
+            }
+            if v["kind"] == "stream_end" && v["id"] == 100 {
+                saw_end = true;
+            }
+        }
+
+        // Reuse id 100 (retry if duplicate while slot drop completes).
+        loop {
+            ws_tx
+                .send(WsMessage::Text(
+                    r#"{"id":100,"op":"subscribe_each","namespace":"reuse_ns","prefix_utf8":""}"#
+                        .into(),
+                ))
+                .await
+                .expect("send sub2");
+            let txt = timeout(Duration::from_secs(3), ws_rx.next())
+                .await
+                .expect("wait sub2")
+                .expect("some")
+                .expect("ok")
+                .into_text()
+                .expect("text");
+            let v: serde_json::Value = serde_json::from_str(&txt).expect("json");
+            if v["kind"] == "subscribed" && v["id"] == 100 {
+                break;
+            }
+            assert!(
+                v["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("duplicate ws stream_id"),
+                "unexpected reply on reuse: {v}"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        // A PUT must deliver a signal on the reused subscription 100 with NO spurious stream_end.
+        let put_msg = format!(
+            r#"{{"id":300,"op":"put","namespace":"reuse_ns","key_utf8":"k{round}","value_utf8":"v{round}"}}"#
+        );
+        ws_tx
+            .send(WsMessage::Text(put_msg.into()))
+            .await
+            .expect("send put");
+        let mut saw_sig = false;
+        while !saw_sig {
+            let txt = timeout(Duration::from_secs(3), ws_rx.next())
+                .await
+                .expect("wait sig")
+                .expect("some")
+                .expect("ok")
+                .into_text()
+                .expect("text");
+            let v: serde_json::Value = serde_json::from_str(&txt).expect("json");
+            assert!(
+                !(v["kind"] == "stream_end" && v["id"] == 100),
+                "stale cleanup killed reused stream_id 100 on round {round}: {v}"
+            );
+            if v["kind"] == "signal" && v["id"] == 100 {
+                saw_sig = true;
+            }
+        }
+
+        // Cleanly cancel for next iteration.
+        ws_tx
+            .send(WsMessage::Text(
+                r#"{"id":201,"op":"cancel","stream_id":100}"#.into(),
+            ))
+            .await
+            .expect("send cancel2");
+        loop {
+            let txt = timeout(Duration::from_secs(3), ws_rx.next())
+                .await
+                .expect("wait end2")
+                .expect("some")
+                .expect("ok")
+                .into_text()
+                .expect("text");
+            let v: serde_json::Value = serde_json::from_str(&txt).expect("json");
+            if v["kind"] == "stream_end" && v["id"] == 100 {
+                break;
+            }
+        }
+    }
+
+    let _ = ws_tx.close().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn ws_subscribe_cancel_pipelined_releases_slot() {
+    let dir = TempDir::new().expect("tempdir");
+    let (_storage, server) = build_full_server(&dir, None);
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("bind http");
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected http endpoint");
+    };
+
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v2/ws"))
+        .await
+        .expect("ws connect");
+    let (mut ws_tx, mut ws_rx) = ws.split();
+
+    for i in 0..30u64 {
+        let sid = 500 + i;
+        ws_tx
+            .send(WsMessage::Text(
+                format!(
+                    r#"{{"id":{sid},"op":"subscribe_each","namespace":"pipe_ns","prefix_utf8":""}}"#
+                )
+                .into(),
+            ))
+            .await
+            .expect("sub");
+        ws_tx
+            .send(WsMessage::Text(
+                format!(r#"{{"id":{},"op":"cancel","stream_id":{sid}}}"#, 1000 + i).into(),
+            ))
+            .await
+            .expect("cancel");
+
+        let mut end_count = 0usize;
+        let mut saw_cancel_ack = false;
+        while !(end_count >= 1 && saw_cancel_ack) {
+            let txt = timeout(Duration::from_secs(3), ws_rx.next())
+                .await
+                .expect("wait end")
+                .expect("some")
+                .expect("ok")
+                .into_text()
+                .expect("text");
+            let v: serde_json::Value = serde_json::from_str(&txt).expect("json");
+            if v["kind"] == "cancelled" && v["id"] == 1000 + i {
+                assert_eq!(v["data"]["found"], true, "{v}");
+                saw_cancel_ack = true;
+            }
+            if v["kind"] == "stream_end" && v["id"] == sid {
+                end_count += 1;
+            }
+        }
+        assert_eq!(end_count, 1);
+    }
+
+    // Health active_streams must return to 0.
+    ws_tx
+        .send(WsMessage::Text(r#"{"id":9999,"op":"health"}"#.into()))
+        .await
+        .expect("health");
+    let txt = timeout(Duration::from_secs(3), ws_rx.next())
+        .await
+        .expect("health reply")
+        .expect("some")
+        .expect("ok")
+        .into_text()
+        .expect("text");
+    let v: serde_json::Value = serde_json::from_str(&txt).expect("json");
+    assert_eq!(v["kind"], "health");
+    assert_eq!(v["data"]["active_streams"], 0, "{v}");
+
+    let _ = ws_tx.close().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn ws_put_before_reauth_uses_prior_principal() {
+    let dir = TempDir::new().expect("tempdir");
+    let auth = AuthConfig::enforced(vec![
+        TokenBinding {
+            token: "tok-ws-wide".to_owned(),
+            principal: Principal {
+                id: "wide".to_owned(),
+                grants: vec![AclGrant {
+                    namespace_pattern: "app".to_owned(),
+                    key_prefix: Vec::new(),
+                    permissions: vec![Permission::Read, Permission::Write],
+                }],
+            },
+        },
+        TokenBinding {
+            token: "tok-ws-narrow".to_owned(),
+            principal: Principal {
+                id: "narrow".to_owned(),
+                grants: vec![AclGrant {
+                    namespace_pattern: "other".to_owned(),
+                    key_prefix: Vec::new(),
+                    permissions: vec![Permission::Read],
+                }],
+            },
+        },
+    ]);
+    let (_storage, server) = build_full_server(&dir, None);
+    let server = server.with_auth(auth);
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("bind http");
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected http endpoint");
+    };
+
+    let req = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(format!("ws://{addr}/v2/ws"))
+        .header("host", addr.to_string())
+        .header("authorization", "Bearer tok-ws-wide")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .body(())
+        .unwrap();
+    let (ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("ws connect");
+    let (mut ws_tx, mut ws_rx) = ws.split();
+
+    for i in 0..40u64 {
+        let put_id = 10 + i * 3;
+        let narrow_id = 11 + i * 3;
+        let wide_id = 12 + i * 3;
+        ws_tx
+            .send(WsMessage::Text(
+                format!(
+                    r#"{{"id":{put_id},"op":"put","namespace":"app","key_utf8":"x","value_utf8":"v{i}"}}"#
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+        ws_tx
+            .send(WsMessage::Text(
+                format!(
+                    r#"{{"id":{narrow_id},"op":"authenticate","token":"tok-ws-narrow"}}"#
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+        ws_tx
+            .send(WsMessage::Text(
+                format!(
+                    r#"{{"id":{wide_id},"op":"authenticate","token":"tok-ws-wide"}}"#
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut got_put = false;
+        let mut got_narrow = false;
+        let mut got_wide = false;
+        while !(got_put && got_narrow && got_wide) {
+            let txt = timeout(Duration::from_secs(3), ws_rx.next())
+                .await
+                .expect("wait frame")
+                .expect("some")
+                .expect("ok")
+                .into_text()
+                .expect("text");
+            let v: serde_json::Value = serde_json::from_str(&txt).expect("json");
+            if v["id"] == put_id {
+                assert_eq!(v["ok"], true, "pipelined put before narrow auth failed on iter {i}: {v}");
+                assert_eq!(v["kind"], "commit");
+                got_put = true;
+            } else if v["id"] == narrow_id {
+                assert_eq!(v["ok"], true);
+                got_narrow = true;
+            } else if v["id"] == wide_id {
+                assert_eq!(v["ok"], true);
+                got_wide = true;
+            }
+        }
+    }
+
+    let _ = ws_tx.close().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn ws_reauth_resubscribe_keeps_streaming() {
+    let dir = TempDir::new().expect("tempdir");
+    let auth = AuthConfig::enforced(vec![
+        TokenBinding {
+            token: "tok-ws-alpha".to_owned(),
+            principal: Principal {
+                id: "alpha".to_owned(),
+                grants: vec![AclGrant {
+                    namespace_pattern: "shared".to_owned(),
+                    key_prefix: Vec::new(),
+                    permissions: vec![Permission::Read, Permission::Write],
+                }],
+            },
+        },
+        TokenBinding {
+            token: "tok-ws-beta".to_owned(),
+            principal: Principal {
+                id: "beta".to_owned(),
+                grants: vec![AclGrant {
+                    namespace_pattern: "shared".to_owned(),
+                    key_prefix: Vec::new(),
+                    permissions: vec![Permission::Read, Permission::Write],
+                }],
+            },
+        },
+    ]);
+    let (_storage, server) = build_full_server(&dir, None);
+    let server = server.with_auth(auth);
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("bind http");
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected http endpoint");
+    };
+
+    let req = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(format!("ws://{addr}/v2/ws"))
+        .header("host", addr.to_string())
+        .header("authorization", "Bearer tok-ws-alpha")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .body(())
+        .unwrap();
+    let (ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("ws connect");
+    let (mut ws_tx, mut ws_rx) = ws.split();
+
+    ws_tx
+        .send(WsMessage::Text(
+            r#"{"id":77,"op":"subscribe_each","namespace":"shared","prefix_utf8":""}"#.into(),
+        ))
+        .await
+        .unwrap();
+    let sub1: serde_json::Value = serde_json::from_str(
+        &timeout(Duration::from_secs(3), ws_rx.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sub1["kind"], "subscribed");
+
+    // Re-authenticate to beta -> old stream 77 ends cleanly with AuthChanged.
+    ws_tx
+        .send(WsMessage::Text(
+            r#"{"id":2,"op":"authenticate","token":"tok-ws-beta"}"#.into(),
+        ))
+        .await
+        .unwrap();
+    let mut saw_end = false;
+    let mut saw_auth = false;
+    while !(saw_end && saw_auth) {
+        let v: serde_json::Value = serde_json::from_str(
+            &timeout(Duration::from_secs(3), ws_rx.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap(),
+        )
+        .unwrap();
+        if v["kind"] == "authenticated" && v["id"] == 2 {
+            saw_auth = true;
+        }
+        if v["kind"] == "stream_end" && v["id"] == 77 {
+            saw_end = true;
+        }
+    }
+
+    // Resubscribe id 77 under beta and confirm signals keep flowing!
+    loop {
+        ws_tx
+            .send(WsMessage::Text(
+                r#"{"id":77,"op":"subscribe_each","namespace":"shared","prefix_utf8":""}"#.into(),
+            ))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(
+            &timeout(Duration::from_secs(3), ws_rx.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap(),
+        )
+        .unwrap();
+        if v["kind"] == "subscribed" && v["id"] == 77 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    ws_tx
+        .send(WsMessage::Text(
+            r#"{"id":3,"op":"put","namespace":"shared","key_utf8":"k","value_utf8":"beta-val"}"#
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let mut saw_signal = false;
+    while !saw_signal {
+        let v: serde_json::Value = serde_json::from_str(
+            &timeout(Duration::from_secs(3), ws_rx.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !(v["kind"] == "stream_end" && v["id"] == 77),
+            "re-subscribed stream 77 unexpectedly ended: {v}"
+        );
+        if v["kind"] == "signal" && v["id"] == 77 {
+            saw_signal = true;
+        }
+    }
+
+    let _ = ws_tx.close().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn ws_overflow_single_stream_end_is_last() {
+    let dir = TempDir::new().expect("tempdir");
+    let signal_cfg = SignalConfig::default();
+    let ring = Arc::new(SignalRing::new(signal_cfg));
+    let storage = Arc::new(
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+        )
+        .expect("open storage"),
+    );
+    let broker = Arc::new(SignalBroker::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        ring,
+        signal_cfg,
+    ));
+    let server = MembusServer::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        broker,
+        ServerConfig {
+            outbound_queue_capacity: 2,
+            ..ServerConfig::default()
+        },
+    );
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("bind http");
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected http endpoint");
+    };
+
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v2/ws"))
+        .await
+        .expect("ws connect");
+    let (mut ws_tx, mut ws_rx) = ws.split();
+
+    ws_tx
+        .send(WsMessage::Text(
+            r#"{"id":77,"op":"subscribe_each","namespace":"ovf","prefix_utf8":""}"#.into(),
+        ))
+        .await
+        .unwrap();
+    let sub_ack: serde_json::Value = serde_json::from_str(
+        &timeout(Duration::from_secs(3), ws_rx.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sub_ack["kind"], "subscribed");
+
+    // Pause reading on the WS client while bursting 120 puts to guarantee `data_tx` overflow!
+    for i in 0..120u32 {
+        storage
+            .put(
+                "ovf",
+                format!("k{i}").as_bytes(),
+                b"payload-bytes-for-overflow",
+                Ack::Fast,
+                ExpectedVersion::Any,
+            )
+            .unwrap();
+    }
+
+    let mut saw_end = false;
+    let mut end_count = 0usize;
+    loop {
+        match timeout(Duration::from_millis(400), ws_rx.next()).await {
+            Ok(Some(Ok(msg))) if msg.is_text() => {
+                let v: serde_json::Value = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+                if v["id"] == 77 {
+                    assert!(
+                        !saw_end,
+                        "received id=77 frame AFTER stream_end (FIFO violated): {v}"
+                    );
+                    if v["kind"] == "stream_end" {
+                        saw_end = true;
+                        end_count += 1;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    assert_eq!(end_count, 1, "expected exactly one stream_end for id=77");
+
+    let _ = ws_tx.close().await;
+    handle.shutdown().await;
+}

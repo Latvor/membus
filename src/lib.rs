@@ -33,7 +33,8 @@ pub use backup::{
     DeltaBundle, FileChecksum, RestoreReport,
 };
 pub use catalog::CollectionCatalog;
-pub use client::{Client, ClientSnapshot, ClientSubscription};
+pub use client::{generate_recovery_secret, CallOutcome, Client, ClientSnapshot, ClientSubscription};
+pub use protocol::WriteOptions;
 pub use index::{
     BatchNeighborOptions, BfsOptions, GraphPostingQueryOptions, NeighborQueryOptions, OrderedKeyFilter,
     OrderedQueryOptions,

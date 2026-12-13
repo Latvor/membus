@@ -12,20 +12,21 @@ use tokio::sync::{mpsc, watch, Semaphore};
 
 use self::stream::{
     apply_ws_authenticate_inline, launch_ws_subscription, run_ws_writer, send_ws_or_shutdown,
-    ws_err_msg, ws_ok_msg, WsConnState, WsEnvelope, WsOp, WsStreamTable, WsSubscriptionMeta,
+    ws_err_msg, ws_ok_msg, WsConnState, WsEnvelope, WsOp, WsStreamSlot, WsStreamTable,
+    WsSubscriptionMeta,
 };
 use crate::transport::helpers::{run_blocking_query, ConnectionGuard};
 use crate::transport::http::state::{
-    decode_bytes_field, require_value, wait_shutdown_ref, AuthPrincipal, HttpCommitResp, HttpError,
-    HttpState, StreamSub,
+    decode_bytes_field, require_value, wait_shutdown_ref, HttpCommitResp, HttpError, HttpState,
+    StreamSub, WsUpgradeAuth,
 };
 use crate::transport::write_coord::{
     coordinated_put_indexed, coordinated_remove_indexed, CoordinatedPutArgs, CoordinatedRemoveArgs,
 };
-use crate::types::{MembusError, Permission, Principal, SearchQuery};
+use crate::types::{ExpectedVersion, MembusError, Permission, Principal, SearchQuery};
 
 pub(super) async fn handle_ws_upgrade(
-    AuthPrincipal(initial_principal): AuthPrincipal,
+    initial_auth: WsUpgradeAuth,
     State(state): State<HttpState>,
     ws: WebSocketUpgrade,
 ) -> Result<AxumResponse, HttpError> {
@@ -33,13 +34,13 @@ pub(super) async fn handle_ws_upgrade(
     Ok(ws
         .max_message_size(max_msg)
         .max_frame_size(max_msg)
-        .on_upgrade(move |socket| handle_ws_socket(socket, state, initial_principal)))
+        .on_upgrade(move |socket| handle_ws_socket(socket, state, initial_auth)))
 }
 
 async fn handle_ws_socket(
     socket: WebSocket,
     state: HttpState,
-    initial_principal: Option<Principal>,
+    initial_auth: WsUpgradeAuth,
 ) {
     let _conn_guard = ConnectionGuard::acquire(&state.ctx.active_connections);
     let (ws_tx, mut ws_rx) = socket.split();
@@ -68,7 +69,9 @@ async fn handle_ws_socket(
         active_streams: Mutex::new(WsStreamTable {
             closed: false,
             auth_epoch: 0,
-            authenticated: initial_principal,
+            auth_generation: initial_auth.auth_generation,
+            token_digest: initial_auth.token_digest,
+            authenticated: initial_auth.principal,
             streams: HashMap::new(),
         }),
         control_tx,
@@ -80,6 +83,8 @@ async fn handle_ws_socket(
         let next_msg = tokio::select! {
             biased;
             _ = wait_shutdown_ref(&mut shutdown_rx) => break,
+            // Writer exited (send timeout or error): stop admitting frames and free the slot.
+            _ = conn.control_tx.closed() => break,
             item = ws_rx.next() => item,
         };
 
@@ -126,13 +131,11 @@ async fn handle_ws_text_frame(
             return send_ws_or_shutdown(&conn.control_tx, reply, shutdown_rx).await;
         }
         WsOp::Cancel { stream_id } => {
-            if let Some(tx) = conn.active_streams.lock().streams.remove(&stream_id) {
-                let _ = tx.send(());
-            }
+            let found = conn.active_streams.lock().cancel(stream_id);
             let ack = ws_ok_msg(
                 env.id,
                 "cancelled",
-                serde_json::json!({ "stream_id": stream_id }),
+                serde_json::json!({ "stream_id": stream_id, "found": found }),
             );
             return send_ws_or_shutdown(&conn.control_tx, ack, shutdown_rx).await;
         }
@@ -153,11 +156,23 @@ async fn handle_ws_text_frame(
         }
     };
 
+    let slot = match &env.op {
+        WsOp::SubscribeEach { .. } | WsOp::SubscribeLive { .. } => match conn.reserve_stream(env.id) {
+            Ok(slot) => Some(slot),
+            Err(err) => {
+                return send_ws_or_shutdown(&conn.control_tx, ws_err_msg(env.id, &err), shutdown_rx).await;
+            }
+        },
+        _ => None,
+    };
+    // Bind the frame to the principal in effect when the reader admitted it (re-resolved against
+    // current AuthStore generation) so a pipelined re-authenticate cannot re-authorize it.
+    let admitted_auth = conn.snapshot_auth();
     let conn_ref = Arc::clone(conn);
     let task_shutdown = shutdown_rx.clone();
     tokio::spawn(async move {
         let _permit = permit;
-        handle_ws_envelope(conn_ref, env, task_shutdown).await;
+        handle_ws_envelope(conn_ref, env, admitted_auth, slot, task_shutdown).await;
     });
     true
 }
@@ -178,10 +193,12 @@ async fn send_ws_op_result(
 async fn handle_ws_envelope(
     conn: Arc<WsConnState>,
     env: WsEnvelope,
+    admitted_auth: (Option<Principal>, u64),
+    slot: Option<WsStreamSlot>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let id = env.id;
-    let (principal, captured_auth_epoch) = conn.snapshot_auth();
+    let (principal, captured_auth_epoch) = admitted_auth;
     match env.op {
         WsOp::Ping => {
             let _ = send_ws_or_shutdown(
@@ -191,10 +208,8 @@ async fn handle_ws_envelope(
             )
             .await;
         }
-        WsOp::Authenticate { token } => {
-            let reply = apply_ws_authenticate_inline(&conn, id, &token);
-            let _ = send_ws_or_shutdown(&conn.control_tx, reply, &mut shutdown_rx).await;
-        }
+        // Handled inline on the reader loop; never spawned.
+        WsOp::Authenticate { .. } | WsOp::Cancel { .. } => {}
         WsOp::Health => {
             let res = handle_ws_health(&conn, principal.as_ref());
             send_ws_op_result(&conn, id, res, &mut shutdown_rx).await;
@@ -208,17 +223,19 @@ async fn handle_ws_envelope(
             send_ws_op_result(&conn, id, res, &mut shutdown_rx).await;
         }
         WsOp::SubscribeEach { .. } | WsOp::SubscribeLive { .. } => {
-            handle_ws_subscribe(
-                conn,
-                id,
-                principal.as_ref(),
-                captured_auth_epoch,
-                env.op,
-                shutdown_rx,
-            )
-            .await;
+            if let Some(slot) = slot {
+                handle_ws_subscribe(
+                    conn,
+                    id,
+                    principal.as_ref(),
+                    captured_auth_epoch,
+                    slot,
+                    env.op,
+                    shutdown_rx,
+                )
+                .await;
+            }
         }
-        WsOp::Cancel { .. } => {}
     }
 }
 
@@ -270,6 +287,12 @@ async fn handle_ws_kv(
                 .ctx
                 .auth
                 .authorize(principal, &namespace, &key, Permission::Write)?;
+            if !matches!(expected, ExpectedVersion::Any) {
+                conn.http
+                    .ctx
+                    .auth
+                    .authorize(principal, &namespace, &key, Permission::Read)?;
+            }
             if let Some(idx) = &indexes {
                 conn.http
                     .ctx
@@ -318,6 +341,12 @@ async fn handle_ws_kv(
                 .ctx
                 .auth
                 .authorize(principal, &namespace, &key, Permission::Write)?;
+            if !matches!(expected, ExpectedVersion::Any) {
+                conn.http
+                    .ctx
+                    .auth
+                    .authorize(principal, &namespace, &key, Permission::Read)?;
+            }
             if let Some(op) = &search_op {
                 conn.http.ctx.auth.authorize_search_op(principal, op)?;
             }
@@ -376,10 +405,11 @@ async fn handle_ws_subscribe(
     id: u64,
     principal: Option<&Principal>,
     captured_auth_epoch: u64,
+    slot: WsStreamSlot,
     op: WsOp,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let open_res: Result<(u64, u64, StreamSub), MembusError> = match op {
+    let open_res: Result<(String, Vec<u8>, u64, u64, StreamSub), MembusError> = match op {
         WsOp::SubscribeEach {
             namespace,
             prefix_utf8,
@@ -398,10 +428,10 @@ async fn handle_ws_subscribe(
                 .http
                 .ctx
                 .broker
-                .subscribe_each_change(&namespace, prefix, ep, since)?;
+                .subscribe_each_change(&namespace, prefix.clone(), ep, since)?;
             let ep_out = sub.epoch();
             let seq_out = sub.cursor_seq();
-            Ok((ep_out, seq_out, StreamSub::EachChange(sub)))
+            Ok((namespace, prefix, ep_out, seq_out, StreamSub::EachChange(sub)))
         })(),
         WsOp::SubscribeLive {
             namespace,
@@ -418,10 +448,10 @@ async fn handle_ws_subscribe(
                 .http
                 .ctx
                 .broker
-                .subscribe_live(&namespace, prefix, max_pending)?;
+                .subscribe_live(&namespace, prefix.clone(), max_pending)?;
             let ep_out = sub.epoch();
             let seq_out = conn.http.ctx.storage.latest_seq();
-            Ok((ep_out, seq_out, StreamSub::Live(sub)))
+            Ok((namespace, prefix, ep_out, seq_out, StreamSub::Live(sub)))
         })(),
         _ => Err(MembusError::Protocol(
             "unexpected op in ws subscribe handler".to_owned(),
@@ -429,15 +459,18 @@ async fn handle_ws_subscribe(
     };
 
     match open_res {
-        Ok((epoch, start_seq, sub)) => {
+        Ok((namespace, key_prefix, epoch, start_seq, sub)) => {
             launch_ws_subscription(
                 conn,
                 WsSubscriptionMeta {
                     stream_id: id,
                     captured_auth_epoch,
+                    namespace,
+                    key_prefix,
                     epoch,
                     start_seq,
                 },
+                slot,
                 sub,
                 shutdown_rx,
             )
@@ -446,6 +479,7 @@ async fn handle_ws_subscribe(
         Err(err) => {
             let _ =
                 send_ws_or_shutdown(&conn.control_tx, ws_err_msg(id, &err), &mut shutdown_rx).await;
+            drop(slot);
         }
     }
 }

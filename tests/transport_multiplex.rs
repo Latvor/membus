@@ -739,3 +739,152 @@ async fn dropping_client_closes_server_connection_promptly() {
 
     handle.shutdown().await;
 }
+
+
+#[tokio::test]
+async fn binary_fetch_add_retry_with_key_replays_receipt() {
+    let dir = TempDir::new().unwrap();
+    let (storage, server) = build_server(&dir, StorageConfig::default(), ServerConfig::default());
+    let handle = server.bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap();
+
+    let opts = membus::WriteOptions {
+        idempotency_key: Some("bin-inc-key-1".to_owned()),
+        role_epoch: None,
+    };
+
+    let c1 = Client::connect(handle.endpoint()).await.unwrap();
+    let first = c1
+        .atomic_kv_with_options(
+            "bin_idem",
+            b"counter",
+            membus::AtomicKvOp::FetchAdd {
+                amount: 1,
+                max_cap: None,
+            },
+            Ack::Flush,
+            opts.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(first.swapped);
+    assert_eq!(first.actual, None);
+    assert_eq!(first.value.as_deref(), Some(&b"1"[..]));
+    drop(c1);
+
+    // Retry on a fresh connection with the same idempotency key: MUST replay receipt (counter stays 1!).
+    let c2 = Client::connect(handle.endpoint()).await.unwrap();
+    let replay = c2
+        .atomic_kv_with_options(
+            "bin_idem",
+            b"counter",
+            membus::AtomicKvOp::FetchAdd {
+                amount: 1,
+                max_cap: None,
+            },
+            Ack::Flush,
+            opts,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.version, first.version);
+    assert_eq!(replay.actual, first.actual);
+    assert_eq!(replay.value, first.value);
+    assert_eq!(
+        storage.get("bin_idem", b"counter").unwrap().unwrap().value,
+        b"1"
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn binary_call_reports_not_sent_vs_in_doubt() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    // 1. Server that accepts one TCP connection, reads the request frame, then drops without replying -> InDoubt!
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let drop_task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 256];
+        let _ = sock.read(&mut buf).await;
+        drop(sock);
+    });
+
+    let client = Client::connect(&Endpoint::Tcp(addr)).await.unwrap();
+    let outcome = client
+        .call_outcome(Request::Put {
+            namespace: "ns".to_owned(),
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+            ack: Ack::Flush,
+            expected: ExpectedVersion::Any,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, membus::CallOutcome::InDoubt),
+        "expected InDoubt after post-send drop, got {outcome:?}"
+    );
+    drop_task.await.unwrap();
+
+    // 2. Subsequent call on the now-closed client MUST report NotSent!
+    let outcome2 = client
+        .call_outcome(Request::Put {
+            namespace: "ns".to_owned(),
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+            ack: Ack::Flush,
+            expected: ExpectedVersion::Any,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome2, membus::CallOutcome::NotSent),
+        "expected NotSent on closed client, got {outcome2:?}"
+    );
+}
+
+#[tokio::test]
+async fn binary_write_with_stale_role_epoch_is_fenced() {
+    let dir = TempDir::new().unwrap();
+    let (_storage, server) = build_server(&dir, StorageConfig::default(), ServerConfig::default());
+    let handle = server.bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let client = Client::connect(handle.endpoint()).await.unwrap();
+
+    // Default initial role_epoch is 1; supply stale role_epoch=0 (< 1) -> MUST be RoleFenced!
+    let err = client
+        .put_with_options(
+            "fence_ns",
+            b"k1",
+            b"v1",
+            Ack::Flush,
+            ExpectedVersion::Any,
+            membus::WriteOptions {
+                idempotency_key: None,
+                role_epoch: Some(0),
+            },
+        )
+        .await
+        .expect_err("stale role_epoch must be fenced");
+    assert!(matches!(err, MembusError::RoleFenced { .. }), "{err:?}");
+
+    // Matching role_epoch=1 succeeds!
+    client
+        .put_with_options(
+            "fence_ns",
+            b"k1",
+            b"v1",
+            Ack::Flush,
+            ExpectedVersion::Any,
+            membus::WriteOptions {
+                idempotency_key: Some("ok-epoch-1".to_owned()),
+                role_epoch: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+
+    handle.shutdown().await;
+}

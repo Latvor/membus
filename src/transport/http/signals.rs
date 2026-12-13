@@ -10,8 +10,11 @@ use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::transport::helpers::ConnectionGuard;
+use sha2::{Digest, Sha256};
+
 use crate::transport::http::state::{
-    authenticate_http, decode_bytes_field, wait_shutdown_ref, HttpError, HttpState, StreamSub,
+    authenticate_http, decode_bytes_field, extract_bearer_token, wait_shutdown_ref, HttpError,
+    HttpState, StreamSub,
 };
 use super::request_fields::{struct_fields, RequestFields};
 use crate::types::{MembusError, Permission};
@@ -40,6 +43,9 @@ pub(super) async fn handle_signals_sse(
     Query(q): Query<SseQuery>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
+    let token_digest: Option<[u8; 32]> = extract_bearer_token(&headers)
+        .filter(|t| !t.is_empty())
+        .map(|t| Sha256::digest(t.as_bytes()).into());
     let key_prefix = decode_bytes_field(q.prefix, q.prefix_b64, "prefix")?;
     state.ctx.auth.authorize(
         principal.as_ref(),
@@ -47,6 +53,10 @@ pub(super) async fn handle_signals_sse(
         &key_prefix,
         Permission::Read,
     )?;
+    let auth_ns = ns.clone();
+    let auth_prefix = key_prefix.clone();
+    let auth_store = Arc::clone(&state.ctx.auth);
+    let mut auth_gen_rx = auth_store.subscribe_generation();
 
     let mode = q.mode.as_deref().unwrap_or("each");
     let (mut sub, epoch, start_seq) = if mode.eq_ignore_ascii_case("live") {
@@ -121,6 +131,35 @@ pub(super) async fn handle_signals_sse(
                 biased;
                 _ = wait_shutdown_ref(&mut shutdown_rx) => break,
                 _ = tx.closed() => break,
+                res = auth_gen_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    let reauth = match token_digest.as_ref() {
+                        Some(dig) => auth_store.authenticate_digest(dig),
+                        None => auth_store.authenticate_token(None),
+                    };
+                    let still_allowed = match reauth {
+                        Ok(p) => auth_store
+                            .authorize(p.as_ref(), &auth_ns, &auth_prefix, Permission::Read)
+                            .is_ok(),
+                        Err(_) => false,
+                    };
+                    if !still_allowed {
+                        let payload = serde_json::json!({
+                            "error": MembusError::Unauthorized("subscription authorization revoked".to_owned()).to_string()
+                        })
+                        .to_string();
+                        let _ = send_sse_bounded(
+                            &tx,
+                            Ok(Event::default().event("error").data(payload)),
+                            &mut shutdown_rx,
+                            send_stall,
+                        )
+                        .await;
+                        break;
+                    }
+                }
                 next = sub.next_event() => match next {
                     Ok(Some(ev)) => {
                         let Ok(data) = serde_json::to_string(&ev) else {

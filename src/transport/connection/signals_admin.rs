@@ -12,7 +12,7 @@ use crate::transport::connection::state::{
 };
 use crate::transport::helpers::{resolve_checkpoint_path, run_blocking_query};
 use crate::transport::write_coord::coordinated_apply_replicated_delta;
-use crate::types::{MembusError, SignalEvent};
+use crate::types::{MembusError, Permission, SignalEvent};
 
 pub(super) async fn dispatch_admin(conn: &Arc<ConnectionState>, req: Request) -> Response {
     let storage = Arc::clone(&conn.ctx.storage);
@@ -155,6 +155,8 @@ pub(super) async fn start_each_change_stream(
     mut stream_ctx: SubscriptionStreamCtx,
     params: EachChangeParams,
 ) {
+    let ns = params.namespace.clone();
+    let prefix = params.key_prefix.clone();
     match stream_ctx.conn.ctx.broker.subscribe_each_change(
         &params.namespace,
         params.key_prefix,
@@ -166,6 +168,8 @@ pub(super) async fn start_each_change_stream(
             let start_seq = sub.cursor_seq();
             launch_subscription_stream(
                 stream_ctx,
+                ns,
+                prefix,
                 epoch,
                 start_seq,
                 ActiveSubscription::EachChange(sub),
@@ -193,6 +197,8 @@ pub(super) async fn start_live_stream(
     mut stream_ctx: SubscriptionStreamCtx,
     params: LiveStreamParams,
 ) {
+    let ns = params.namespace.clone();
+    let prefix = params.key_prefix.clone();
     match stream_ctx.conn.ctx.broker.subscribe_live(
         &params.namespace,
         params.key_prefix,
@@ -201,8 +207,15 @@ pub(super) async fn start_live_stream(
         Ok(sub) => {
             let epoch = sub.epoch();
             let start_seq = stream_ctx.conn.ctx.storage.latest_seq();
-            launch_subscription_stream(stream_ctx, epoch, start_seq, ActiveSubscription::Live(sub))
-                .await;
+            launch_subscription_stream(
+                stream_ctx,
+                ns,
+                prefix,
+                epoch,
+                start_seq,
+                ActiveSubscription::Live(sub),
+            )
+            .await;
         }
         Err(err) => {
             let reply = build_response_frame(
@@ -232,6 +245,8 @@ fn end_error_for_cancel(reason: Result<StreamEndReason, oneshot::error::RecvErro
 
 async fn launch_subscription_stream(
     mut stream_ctx: SubscriptionStreamCtx,
+    namespace: String,
+    key_prefix: Vec<u8>,
     epoch: u64,
     start_seq: u64,
     mut sub: ActiveSubscription,
@@ -282,6 +297,8 @@ async fn launch_subscription_stream(
     let outbound_tx = conn.outbound_tx.clone();
     let active_streams = Arc::clone(&conn.active_streams);
     let mut shutdown_rx = stream_ctx.shutdown_rx;
+    let mut auth_gen_rx = conn.ctx.auth.subscribe_generation();
+    let conn_auth = Arc::clone(&conn);
     tokio::spawn(async move {
         let _stream_guard = stream_guard;
         let end_err = loop {
@@ -291,6 +308,20 @@ async fn launch_subscription_stream(
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         break None;
+                    }
+                }
+                res = auth_gen_rx.changed() => {
+                    if res.is_err() {
+                        break None;
+                    }
+                    let (cur_p, _) = conn_auth.snapshot_auth();
+                    if let Err(err) = conn_auth.ctx.auth.authorize(
+                        cur_p.as_ref(),
+                        &namespace,
+                        &key_prefix,
+                        Permission::Read,
+                    ) {
+                        break Some(err);
                     }
                 }
                 next = sub.next_event() => match next {

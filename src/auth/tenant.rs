@@ -2,6 +2,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::RwLock;
+use tokio::sync::watch;
 use subtle::ConstantTimeEq;
 
 use crate::auth::{AuthConfig, TokenBinding};
@@ -152,19 +153,32 @@ pub fn tenant_token_binding(
 pub struct AuthStore {
     inner: RwLock<AuthConfig>,
     generation: AtomicU64,
+    gen_tx: watch::Sender<u64>,
 }
 
 impl AuthStore {
     pub fn new(config: AuthConfig) -> Self {
+        let (gen_tx, _gen_rx) = watch::channel(1u64);
         Self {
             inner: RwLock::new(config),
             generation: AtomicU64::new(1),
+            gen_tx,
         }
     }
 
     /// Monotonic configuration generation incremented on every effective mutation or reload.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    /// Subscribe to live [`AuthStore`] generation updates so open streams observe revocation/narrowing.
+    pub fn subscribe_generation(&self) -> watch::Receiver<u64> {
+        self.gen_tx.subscribe()
+    }
+
+    fn publish_generation(&self, next: u64) {
+        self.generation.store(next, Ordering::Release);
+        let _ = self.gen_tx.send(next);
     }
 
     /// Construct an [`AuthStore`] after verifying `config.validate()` (rejects duplicate token digests).
@@ -220,7 +234,7 @@ impl AuthStore {
         let current = self.check_expected_generation(expected_generation)?;
         *guard = new_config;
         let next = current.saturating_add(1);
-        self.generation.store(next, Ordering::Release);
+        self.publish_generation(next);
         Ok(next)
     }
 
@@ -253,7 +267,7 @@ impl AuthStore {
             .retain(|b| !bool::from(b.token.as_bytes().ct_eq(binding.token.as_bytes())));
         guard.tokens.push(binding);
         let next = current.saturating_add(1);
-        self.generation.store(next, Ordering::Release);
+        self.publish_generation(next);
         Ok(next)
     }
 
@@ -282,7 +296,7 @@ impl AuthStore {
         let removed = guard.tokens.len() < before;
         let next = if removed {
             let g = current.saturating_add(1);
-            self.generation.store(g, Ordering::Release);
+            self.publish_generation(g);
             g
         } else {
             current
@@ -310,7 +324,7 @@ impl AuthStore {
         let removed = before - guard.tokens.len();
         let next = if removed > 0 {
             let g = current.saturating_add(1);
-            self.generation.store(g, Ordering::Release);
+            self.publish_generation(g);
             g
         } else {
             current
@@ -327,6 +341,13 @@ impl AuthStore {
         token: Option<&str>,
     ) -> Result<Option<Principal>, MembusError> {
         self.inner.read().authenticate_token(token)
+    }
+
+    pub fn authenticate_digest(
+        &self,
+        digest: &[u8; 32],
+    ) -> Result<Option<Principal>, MembusError> {
+        self.inner.read().authenticate_digest(digest)
     }
 
     pub fn authorize(

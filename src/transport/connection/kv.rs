@@ -1,23 +1,138 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use crate::protocol::{Request, Response};
+use sha2::{Digest, Sha256};
+
+use crate::protocol::{Request, Response, WriteOptions};
 use crate::transport::connection::state::{ConnectionState, SnapshotReservationGuard};
 use crate::transport::helpers::run_blocking_query;
 use crate::transport::write_coord::{
     coordinated_commit_indexed_tx, coordinated_commit_indexed_tx_idempotent_with_leases,
     coordinated_put_indexed, coordinated_remove_indexed, CoordinatedPutArgs, CoordinatedRemoveArgs,
 };
-use crate::types::MembusError;
+use crate::types::{
+    encode_sha256_hex, AuthMode, ExpectedVersion, IdempotencyContext, IndexMutations,
+    IndexedMutation, LeaseGuard, MembusError, Principal, SearchLogOp, VersionGuard,
+};
 
-pub(super) async fn dispatch_kv_rw(conn: &Arc<ConnectionState>, req: Request) -> Response {
+fn idem_principal_id(conn: &ConnectionState, principal: Option<&Principal>) -> Option<String> {
+    if conn.ctx.auth.mode() == AuthMode::Enforced {
+        principal.map(|p| p.id.clone())
+    } else {
+        None
+    }
+}
+
+fn fp_kv_put(
+    ns: &str,
+    key: &[u8],
+    value: &[u8],
+    expected: ExpectedVersion,
+    indexes: Option<&IndexMutations>,
+    search_op: Option<&SearchLogOp>,
+) -> Result<[u8; 32], MembusError> {
+    let mut h = Sha256::new();
+    h.update(b"membus:idem:kv_put:v1\0");
+    h.update((ns.len() as u32).to_be_bytes());
+    h.update(ns.as_bytes());
+    h.update((key.len() as u32).to_be_bytes());
+    h.update(key);
+    h.update((value.len() as u32).to_be_bytes());
+    h.update(value);
+    let aux = serde_json::to_vec(&(expected, indexes, search_op))
+        .map_err(|err| MembusError::Storage(format!("fingerprint encode failed: {err}")))?;
+    h.update((aux.len() as u32).to_be_bytes());
+    h.update(&aux);
+    Ok(h.finalize().into())
+}
+
+fn fp_kv_delete(
+    ns: &str,
+    key: &[u8],
+    expected: ExpectedVersion,
+    search_op: Option<&SearchLogOp>,
+) -> Result<[u8; 32], MembusError> {
+    let mut h = Sha256::new();
+    h.update(b"membus:idem:kv_delete:v1\0");
+    h.update((ns.len() as u32).to_be_bytes());
+    h.update(ns.as_bytes());
+    h.update((key.len() as u32).to_be_bytes());
+    h.update(key);
+    let aux = serde_json::to_vec(&(expected, search_op))
+        .map_err(|err| MembusError::Storage(format!("fingerprint encode failed: {err}")))?;
+    h.update((aux.len() as u32).to_be_bytes());
+    h.update(&aux);
+    Ok(h.finalize().into())
+}
+
+fn fp_tx(
+    guards: &[VersionGuard],
+    lease_guards: &[LeaseGuard],
+    mutations: &[IndexedMutation],
+) -> Result<(String, [u8; 32]), MembusError> {
+    let mut namespaces: Vec<&str> =
+        Vec::with_capacity(guards.len() + lease_guards.len() + mutations.len());
+    for g in guards {
+        namespaces.push(g.namespace.as_str());
+    }
+    for lg in lease_guards {
+        namespaces.push(lg.namespace.as_str());
+    }
+    for m in mutations {
+        namespaces.push(m.mutation.namespace.as_str());
+    }
+    namespaces.sort_unstable();
+    namespaces.dedup();
+    let mut sh = Sha256::new();
+    sh.update(b"membus:idem:tx_scope:v1\0");
+    sh.update((namespaces.len() as u32).to_be_bytes());
+    for ns in namespaces {
+        sh.update((ns.len() as u32).to_be_bytes());
+        sh.update(ns.as_bytes());
+    }
+    let scope_dig: [u8; 32] = sh.finalize().into();
+
+    let mut h = Sha256::new();
+    h.update(b"membus:idem:tx:v1\0");
+    let body = serde_json::to_vec(&(guards, mutations))
+        .map_err(|err| MembusError::Storage(format!("fingerprint encode failed: {err}")))?;
+    h.update((body.len() as u32).to_be_bytes());
+    h.update(&body);
+    if !lease_guards.is_empty() {
+        h.update(b"membus:idem:tx_lease_guards:v1\0");
+        let lease_ids: Vec<(&str, &str, &str, u64)> = lease_guards
+            .iter()
+            .map(|lg| {
+                (
+                    lg.namespace.as_str(),
+                    lg.resource.as_str(),
+                    lg.holder.as_str(),
+                    lg.generation,
+                )
+            })
+            .collect();
+        let lease_bytes = serde_json::to_vec(&lease_ids).map_err(|err| {
+            MembusError::Storage(format!("lease fingerprint encode failed: {err}"))
+        })?;
+        h.update((lease_bytes.len() as u32).to_be_bytes());
+        h.update(&lease_bytes);
+    }
+    Ok((encode_sha256_hex(&scope_dig), h.finalize().into()))
+}
+
+pub(super) async fn dispatch_kv_rw(
+    conn: &Arc<ConnectionState>,
+    principal: Option<&Principal>,
+    req: Request,
+    opts: WriteOptions,
+) -> Response {
     match req {
         Request::Get { .. } | Request::GetMany { .. } => dispatch_kv_read(conn, req).await,
         Request::AtomicKv { .. }
         | Request::Put { .. }
         | Request::PutIndexed { .. }
         | Request::Remove { .. }
-        | Request::RemoveIndexed { .. } => dispatch_kv_write(conn, req).await,
+        | Request::RemoveIndexed { .. } => dispatch_kv_write(conn, principal, req, opts).await,
         _ => Response::Error(MembusError::Protocol(
             "unexpected request in kv_rw dispatch".to_owned(),
         )),
@@ -73,8 +188,15 @@ async fn dispatch_kv_read(conn: &Arc<ConnectionState>, req: Request) -> Response
     }
 }
 
-async fn dispatch_kv_write(conn: &Arc<ConnectionState>, req: Request) -> Response {
+async fn dispatch_kv_write(
+    conn: &Arc<ConnectionState>,
+    principal: Option<&Principal>,
+    req: Request,
+    opts: WriteOptions,
+) -> Response {
     let storage = Arc::clone(&conn.ctx.storage);
+    let role_epoch = opts.role_epoch;
+    let principal_id = idem_principal_id(conn, principal);
     match req {
         Request::AtomicKv {
             namespace,
@@ -82,11 +204,31 @@ async fn dispatch_kv_write(conn: &Arc<ConnectionState>, req: Request) -> Respons
             op,
             ack,
         } => {
+            let idem = match opts.idempotency_key {
+                None => None,
+                Some(idem_key) => {
+                    let mut digest = Sha256::new();
+                    digest.update(b"membus:idem:atomic:v1\0");
+                    let key_str = String::from_utf8_lossy(&key);
+                    let fp_res = serde_json::to_writer(&mut digest, &(&namespace, &key_str, &op))
+                        .map_err(|e| MembusError::Storage(e.to_string()));
+                    if let Err(err) = fp_res {
+                        return Response::Error(err);
+                    }
+                    Some(IdempotencyContext {
+                        scope_namespace: namespace.clone(),
+                        principal_id,
+                        is_tx: false,
+                        key: idem_key,
+                        request_fingerprint_sha256: digest.finalize().into(),
+                    })
+                }
+            };
             let ctx = conn.ctx.clone();
             tokio::task::spawn_blocking(move || {
-                let _permit = ctx.acquire_client_write_fence(None)?;
+                let _permit = ctx.acquire_client_write_fence(role_epoch)?;
                 storage
-                    .atomic_kv(&namespace, &key, &op, ack, None)
+                    .atomic_kv(&namespace, &key, &op, ack, idem.as_ref())
                     .map(|(res, _)| Response::AtomicKv(res))
             })
             .await
@@ -100,10 +242,43 @@ async fn dispatch_kv_write(conn: &Arc<ConnectionState>, req: Request) -> Respons
             ack,
             expected,
         } => {
+            let idem = match opts.idempotency_key {
+                None => None,
+                Some(idem_key) => match fp_kv_put(&namespace, &key, &value, expected, None, None) {
+                    Ok(fp) => Some(IdempotencyContext {
+                        scope_namespace: namespace.clone(),
+                        principal_id,
+                        is_tx: false,
+                        key: idem_key,
+                        request_fingerprint_sha256: fp,
+                    }),
+                    Err(err) => return Response::Error(err),
+                },
+            };
             let ctx = conn.ctx.clone();
+            let search = conn.ctx.search.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let _fence = ctx.acquire_client_write_fence(None)?;
-                storage.put(&namespace, &key, &value, ack, expected)
+                let _fence = ctx.acquire_client_write_fence(role_epoch)?;
+                if idem.is_some() {
+                    coordinated_put_indexed(
+                        &storage,
+                        search.as_ref(),
+                        CoordinatedPutArgs {
+                            namespace: &namespace,
+                            key: &key,
+                            value: &value,
+                            ack,
+                            expected,
+                            indexes: None,
+                            search_op: None,
+                            idempotency: idem.as_ref(),
+                            lease_guard: None,
+                        },
+                    )
+                    .map(|coord| coord.commit)
+                } else {
+                    storage.put(&namespace, &key, &value, ack, expected)
+                }
             })
             .await
             .unwrap_or_else(|e| Err(MembusError::Storage(format!("put task failed: {e}"))));
@@ -121,10 +296,30 @@ async fn dispatch_kv_write(conn: &Arc<ConnectionState>, req: Request) -> Respons
             indexes,
             search_op,
         } => {
+            let idem = match opts.idempotency_key {
+                None => None,
+                Some(idem_key) => match fp_kv_put(
+                    &namespace,
+                    &key,
+                    &value,
+                    expected,
+                    indexes.as_ref(),
+                    search_op.as_ref(),
+                ) {
+                    Ok(fp) => Some(IdempotencyContext {
+                        scope_namespace: namespace.clone(),
+                        principal_id,
+                        is_tx: false,
+                        key: idem_key,
+                        request_fingerprint_sha256: fp,
+                    }),
+                    Err(err) => return Response::Error(err),
+                },
+            };
             let ctx = conn.ctx.clone();
             let search = conn.ctx.search.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let _fence = ctx.acquire_client_write_fence(None)?;
+                let _fence = ctx.acquire_client_write_fence(role_epoch)?;
                 coordinated_put_indexed(
                     &storage,
                     search.as_ref(),
@@ -136,7 +331,7 @@ async fn dispatch_kv_write(conn: &Arc<ConnectionState>, req: Request) -> Respons
                         expected,
                         indexes: indexes.as_ref(),
                         search_op,
-                        idempotency: None,
+                        idempotency: idem.as_ref(),
                         lease_guard: None,
                     },
                 )
@@ -154,10 +349,41 @@ async fn dispatch_kv_write(conn: &Arc<ConnectionState>, req: Request) -> Respons
             ack,
             expected,
         } => {
+            let idem = match opts.idempotency_key {
+                None => None,
+                Some(idem_key) => match fp_kv_delete(&namespace, &key, expected, None) {
+                    Ok(fp) => Some(IdempotencyContext {
+                        scope_namespace: namespace.clone(),
+                        principal_id,
+                        is_tx: false,
+                        key: idem_key,
+                        request_fingerprint_sha256: fp,
+                    }),
+                    Err(err) => return Response::Error(err),
+                },
+            };
             let ctx = conn.ctx.clone();
+            let search = conn.ctx.search.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let _fence = ctx.acquire_client_write_fence(None)?;
-                storage.remove(&namespace, &key, ack, expected)
+                let _fence = ctx.acquire_client_write_fence(role_epoch)?;
+                if idem.is_some() {
+                    coordinated_remove_indexed(
+                        &storage,
+                        search.as_ref(),
+                        CoordinatedRemoveArgs {
+                            namespace: &namespace,
+                            key: &key,
+                            ack,
+                            expected,
+                            search_op: None,
+                            idempotency: idem.as_ref(),
+                            lease_guard: None,
+                        },
+                    )
+                    .map(|coord| coord.commit)
+                } else {
+                    storage.remove(&namespace, &key, ack, expected)
+                }
             })
             .await
             .unwrap_or_else(|e| Err(MembusError::Storage(format!("remove task failed: {e}"))));
@@ -173,10 +399,25 @@ async fn dispatch_kv_write(conn: &Arc<ConnectionState>, req: Request) -> Respons
             expected,
             search_op,
         } => {
+            let idem = match opts.idempotency_key {
+                None => None,
+                Some(idem_key) => {
+                    match fp_kv_delete(&namespace, &key, expected, search_op.as_ref()) {
+                        Ok(fp) => Some(IdempotencyContext {
+                            scope_namespace: namespace.clone(),
+                            principal_id,
+                            is_tx: false,
+                            key: idem_key,
+                            request_fingerprint_sha256: fp,
+                        }),
+                        Err(err) => return Response::Error(err),
+                    }
+                }
+            };
             let ctx = conn.ctx.clone();
             let search = conn.ctx.search.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let _fence = ctx.acquire_client_write_fence(None)?;
+                let _fence = ctx.acquire_client_write_fence(role_epoch)?;
                 coordinated_remove_indexed(
                     &storage,
                     search.as_ref(),
@@ -186,7 +427,7 @@ async fn dispatch_kv_write(conn: &Arc<ConnectionState>, req: Request) -> Respons
                         ack,
                         expected,
                         search_op,
-                        idempotency: None,
+                        idempotency: idem.as_ref(),
                         lease_guard: None,
                     },
                 )
@@ -204,8 +445,15 @@ async fn dispatch_kv_write(conn: &Arc<ConnectionState>, req: Request) -> Respons
     }
 }
 
-pub(super) async fn dispatch_tx(conn: &Arc<ConnectionState>, req: Request) -> Response {
+pub(super) async fn dispatch_tx(
+    conn: &Arc<ConnectionState>,
+    principal: Option<&Principal>,
+    req: Request,
+    opts: WriteOptions,
+) -> Response {
     let storage = Arc::clone(&conn.ctx.storage);
+    let role_epoch = opts.role_epoch;
+    let principal_id = idem_principal_id(conn, principal);
     match req {
         Request::CommitTx {
             ack,
@@ -213,9 +461,49 @@ pub(super) async fn dispatch_tx(conn: &Arc<ConnectionState>, req: Request) -> Re
             mutations,
         } => {
             let ctx = conn.ctx.clone();
+            let search = conn.ctx.search.clone();
+            let indexed_if_idem = if let Some(idem_key) = opts.idempotency_key {
+                let idx_muts: Vec<IndexedMutation> = mutations
+                    .iter()
+                    .cloned()
+                    .map(|mutation| IndexedMutation {
+                        mutation,
+                        indexes: None,
+                        search_op: None,
+                    })
+                    .collect();
+                match fp_tx(&guards, &[], &idx_muts) {
+                    Ok((scope_namespace, fp)) => Some((
+                        idx_muts,
+                        IdempotencyContext {
+                            scope_namespace,
+                            principal_id,
+                            is_tx: true,
+                            key: idem_key,
+                            request_fingerprint_sha256: fp,
+                        },
+                    )),
+                    Err(err) => return Response::Error(err),
+                }
+            } else {
+                None
+            };
             let result = tokio::task::spawn_blocking(move || {
-                let _fence = ctx.acquire_client_write_fence(None)?;
-                storage.commit_tx(&guards, &mutations, ack)
+                let _fence = ctx.acquire_client_write_fence(role_epoch)?;
+                if let Some((idx_muts, idem)) = indexed_if_idem {
+                    coordinated_commit_indexed_tx_idempotent_with_leases(
+                        &storage,
+                        search.as_ref(),
+                        &guards,
+                        &[],
+                        idx_muts,
+                        ack,
+                        Some(&idem),
+                    )
+                    .map(|coord| coord.commit)
+                } else {
+                    storage.commit_tx(&guards, &mutations, ack)
+                }
             })
             .await
             .unwrap_or_else(|e| Err(MembusError::Storage(format!("commit_tx task failed: {e}"))));
@@ -229,11 +517,36 @@ pub(super) async fn dispatch_tx(conn: &Arc<ConnectionState>, req: Request) -> Re
             guards,
             mutations,
         } => {
+            let idem = match opts.idempotency_key {
+                None => None,
+                Some(idem_key) => match fp_tx(&guards, &[], &mutations) {
+                    Ok((scope_namespace, fp)) => Some(IdempotencyContext {
+                        scope_namespace,
+                        principal_id,
+                        is_tx: true,
+                        key: idem_key,
+                        request_fingerprint_sha256: fp,
+                    }),
+                    Err(err) => return Response::Error(err),
+                },
+            };
             let ctx = conn.ctx.clone();
             let search = conn.ctx.search.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let _fence = ctx.acquire_client_write_fence(None)?;
-                coordinated_commit_indexed_tx(&storage, search.as_ref(), &guards, mutations, ack)
+                let _fence = ctx.acquire_client_write_fence(role_epoch)?;
+                if let Some(idem_ctx) = idem.as_ref() {
+                    coordinated_commit_indexed_tx_idempotent_with_leases(
+                        &storage,
+                        search.as_ref(),
+                        &guards,
+                        &[],
+                        mutations,
+                        ack,
+                        Some(idem_ctx),
+                    )
+                } else {
+                    coordinated_commit_indexed_tx(&storage, search.as_ref(), &guards, mutations, ack)
+                }
             })
             .await
             .unwrap_or_else(|e| {
@@ -252,10 +565,23 @@ pub(super) async fn dispatch_tx(conn: &Arc<ConnectionState>, req: Request) -> Re
             lease_guards,
             mutations,
         } => {
+            let idem = match opts.idempotency_key {
+                None => None,
+                Some(idem_key) => match fp_tx(&guards, &lease_guards, &mutations) {
+                    Ok((scope_namespace, fp)) => Some(IdempotencyContext {
+                        scope_namespace,
+                        principal_id,
+                        is_tx: true,
+                        key: idem_key,
+                        request_fingerprint_sha256: fp,
+                    }),
+                    Err(err) => return Response::Error(err),
+                },
+            };
             let ctx = conn.ctx.clone();
             let search = conn.ctx.search.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let _fence = ctx.acquire_client_write_fence(None)?;
+                let _fence = ctx.acquire_client_write_fence(role_epoch)?;
                 coordinated_commit_indexed_tx_idempotent_with_leases(
                     &storage,
                     search.as_ref(),
@@ -263,7 +589,7 @@ pub(super) async fn dispatch_tx(conn: &Arc<ConnectionState>, req: Request) -> Re
                     &lease_guards,
                     mutations,
                     ack,
-                    None,
+                    idem.as_ref(),
                 )
             })
             .await

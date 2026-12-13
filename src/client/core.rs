@@ -74,6 +74,20 @@ pub(super) struct ClientInner {
 /// Cheaply cloneable: hundreds or thousands of concurrent async tasks can share one
 /// underlying TCP, TLS/mTLS TCP, or Windows Named Pipe connection with full RPC pipelining
 /// and live subscription push streams multiplexed by `stream_id`.
+/// Distinguishes an unsent request (safe to retry unconditionally) from an in-doubt
+/// request whose connection closed after enqueueing (retry safely only with an idempotency key
+/// or lease recovery secret).
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum CallOutcome {
+    /// Connection was already closed or outbound queue closed before the request was handed off.
+    NotSent,
+    /// Frame was handed to the outbound transport, then the connection closed before a reply arrived.
+    InDoubt,
+    /// Resident returned a decoded response frame.
+    Reply(Response),
+}
+
 #[derive(Clone)]
 pub struct Client {
     pub(super) inner: Arc<ClientInner>,
@@ -199,7 +213,8 @@ impl Client {
         res
     }
 
-    pub(super) async fn call(&self, req: Request) -> Result<Response, MembusError> {
+    /// Send a request and explicitly distinguish [`CallOutcome::NotSent`] from [`CallOutcome::InDoubt`].
+    pub async fn call_outcome(&self, req: Request) -> Result<CallOutcome, MembusError> {
         let encoded = encode_request(&req)?;
         self.check_frame_size(&encoded)?;
 
@@ -208,7 +223,7 @@ impl Client {
         {
             let mut state = self.inner.state.lock();
             if state.closed {
-                return Err(MembusError::Closed);
+                return Ok(CallOutcome::NotSent);
             }
             state.pending_rpcs.insert(stream_id, tx);
         }
@@ -220,12 +235,30 @@ impl Client {
 
         let frame = Frame::new(FrameKind::Request, stream_id, encoded);
         if self.inner.outbound_tx.send(frame).await.is_err() {
-            return Err(MembusError::Closed);
+            return Ok(CallOutcome::NotSent);
         }
 
-        let res = rx.await.map_err(|_| MembusError::Closed)?;
-        guard.active = false;
-        res
+        match rx.await {
+            Ok(Ok(resp)) => {
+                guard.active = false;
+                Ok(CallOutcome::Reply(resp))
+            }
+            Ok(Err(MembusError::Closed)) | Err(_) => {
+                guard.active = false;
+                Ok(CallOutcome::InDoubt)
+            }
+            Ok(Err(err)) => {
+                guard.active = false;
+                Err(err)
+            }
+        }
+    }
+
+    pub(super) async fn call(&self, req: Request) -> Result<Response, MembusError> {
+        match self.call_outcome(req).await? {
+            CallOutcome::Reply(resp) => Ok(resp),
+            CallOutcome::NotSent | CallOutcome::InDoubt => Err(MembusError::Closed),
+        }
     }
 
     pub(super) fn check_frame_size(&self, payload: &Bytes) -> Result<(), MembusError> {

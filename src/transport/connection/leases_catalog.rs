@@ -3,15 +3,19 @@ use std::sync::Arc;
 use tokio::sync::{oneshot, OwnedSemaphorePermit};
 
 use crate::catalog::CollectionCatalog;
-use crate::protocol::{Request, Response};
+use crate::protocol::{Request, Response, WriteOptions};
+use crate::transport::http::leases::recovery_digest;
 use crate::transport::connection::state::ConnectionState;
 use crate::types::{AuthMode, CollectionDescriptor, MembusError, Permission, Principal};
 
 pub(super) async fn dispatch_lease(
     conn: &Arc<ConnectionState>,
+    principal: Option<&Principal>,
     req: Request,
+    opts: WriteOptions,
     renewal_permit: Option<OwnedSemaphorePermit>,
 ) -> Response {
+    let role_epoch = opts.role_epoch;
     match req {
         Request::AcquireLease {
             namespace,
@@ -22,11 +26,45 @@ pub(super) async fn dispatch_lease(
             let ctx = conn.ctx.clone();
             let leases = Arc::clone(&conn.ctx.leases);
             let result = tokio::task::spawn_blocking(move || {
-                let _fence = ctx.acquire_client_write_fence(None)?;
+                let _fence = ctx.acquire_client_write_fence(role_epoch)?;
                 leases.acquire_lease(&namespace, &resource, &holder, ttl_ms)
             })
             .await
             .unwrap_or_else(|e| Err(MembusError::Storage(format!("acquire_lease failed: {e}"))));
+            match result {
+                Ok(grant) => Response::Lease(grant),
+                Err(e) => Response::Error(e),
+            }
+        }
+        Request::AcquireLeaseRecoverable {
+            namespace,
+            resource,
+            holder,
+            ttl_ms,
+            recovery_secret,
+        } => {
+            let recovery = match recovery_digest(&recovery_secret, principal, ttl_ms) {
+                Ok(dig) => dig,
+                Err(e) => return Response::Error(e),
+            };
+            let ctx = conn.ctx.clone();
+            let leases = Arc::clone(&conn.ctx.leases);
+            let result = tokio::task::spawn_blocking(move || {
+                let _fence = ctx.acquire_client_write_fence(role_epoch)?;
+                leases.acquire_lease_with_recovery(
+                    &namespace,
+                    &resource,
+                    &holder,
+                    ttl_ms,
+                    Some(recovery),
+                )
+            })
+            .await
+            .unwrap_or_else(|e| {
+                Err(MembusError::Storage(format!(
+                    "acquire_lease_recoverable failed: {e}"
+                )))
+            });
             match result {
                 Ok(grant) => Response::Lease(grant),
                 Err(e) => Response::Error(e),
@@ -51,7 +89,7 @@ pub(super) async fn dispatch_lease(
             let (reply, result_rx) = oneshot::channel();
             if let Err(e) = conn.ctx.renewals.submit(Box::new(move || {
                 let _permit = permit;
-                let res = ctx.acquire_client_write_fence(None).and_then(|_fence| {
+                let res = ctx.acquire_client_write_fence(role_epoch).and_then(|_fence| {
                     ctx.leases.renew_lease(
                         &namespace, &resource, &holder, generation, &token, ttl_ms,
                     )
@@ -78,7 +116,7 @@ pub(super) async fn dispatch_lease(
             let ctx = conn.ctx.clone();
             let leases = Arc::clone(&conn.ctx.leases);
             let result = tokio::task::spawn_blocking(move || {
-                let _fence = ctx.acquire_client_write_fence(None)?;
+                let _fence = ctx.acquire_client_write_fence(role_epoch)?;
                 leases.release_lease(&namespace, &resource, &holder, generation, &token)
             })
             .await

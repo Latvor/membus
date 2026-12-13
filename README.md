@@ -363,7 +363,9 @@ membus serve --data-dir <STATE_DIR> --http-listen 127.0.0.1:7480 --checkpoint-ro
 membus serve --data-dir <STATE_DIR> --http-listen 127.0.0.1:7480 --mesh-node-id node-a --mesh-listen tcp/127.0.0.1:7447 --mesh-connect tcp/127.0.0.1:7448
 ```
 
-Optional transitional binary TCP (plaintext or TLS/mTLS) and Named Pipe listeners:
+Guarded single-key writes (`expected != Any`, including `Absent` create-only and versioned CAS) require both `Read` and `Write` permissions on HTTP, WebSocket, and binary transports so Write-only principals cannot probe key existence or versions.
+
+Optional transitional binary TCP (plaintext or TLS/mTLS) and Named Pipe listeners (supports `WriteOptions` for idempotency keys & role-epoch fencing, `Client::call_outcome` distinguishing `NotSent` vs `InDoubt`, and `Client::acquire_lease_with_recovery` for ambiguous-reply lease recovery):
 
 ```text
 membus serve --data-dir <STATE_DIR> --tcp 127.0.0.1:7420 --tls-cert <CERT_PEM> --tls-key <KEY_PEM> --tls-client-ca <CA_PEM> --auth-config <AUTH_JSON>
