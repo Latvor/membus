@@ -36,7 +36,10 @@ use super::leases::{
     handle_lease_acquire, handle_lease_inspect, handle_lease_release, handle_lease_renew,
     handle_lease_validate, LeaseAcquireReq, LeaseRenewReq, LeaseTokenReq,
 };
-use super::replication::{handle_replication_apply, handle_updates_scan, HttpReplicationApplyReq};
+use super::replication::{
+    handle_replication_apply, handle_replication_leases_apply, handle_replication_leases_snapshot,
+    handle_updates_scan, HttpReplicatedLeasesReq, HttpReplicationApplyReq,
+};
 use super::request_fields::observe;
 use super::signals::handle_signals_sse;
 use super::ws::handle_ws_upgrade;
@@ -222,6 +225,11 @@ pub(super) fn data_routes() -> Router<HttpState> {
             "/v2/replication/blobs/{ns}",
             put(handle_replicated_blob_put),
         )
+        .route(
+            "/v2/replication/leases",
+            get(handle_replication_leases_snapshot)
+                .post(observed!(handle_replication_leases_apply, HttpReplicatedLeasesReq)),
+        )
         .route("/v2/updates", get(handle_updates_scan))
         .route(
             "/v2/search/documents",
@@ -282,6 +290,7 @@ mod tests {
             row!(HttpNamespaceDigestReq),
             row!(HttpNeighborsReq),
             row!(HttpOrderedQueryReq),
+            row!(HttpReplicatedLeasesReq),
             row!(HttpReplicationApplyReq),
             row!(HttpScanPrefixReq),
             row!(HttpScanRangeReq),

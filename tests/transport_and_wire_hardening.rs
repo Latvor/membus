@@ -320,6 +320,7 @@ async fn replication_wire_base64_delivers_16mib_under_defaults_and_enforces_max_
         preserve_indexes: false,
         indexes: None,
         search_op: None,
+        idempotency_receipt: None,
     };
     let legacy_body = serde_json::to_vec(&serde_json::json!({
         "delta": legacy_delta,

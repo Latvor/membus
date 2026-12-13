@@ -254,6 +254,7 @@ fn mutate_every_path(storage: &RocksDbStorage) {
                     preserve_indexes: false,
                     indexes: None,
                     search_op: None,
+                    idempotency_receipt: None,
                 },
                 Ack::Fast,
             )

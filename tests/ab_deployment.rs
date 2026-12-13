@@ -257,6 +257,7 @@ async fn mirror_delta(
         preserve_indexes: false,
         indexes: None,
         search_op: None,
+        idempotency_receipt: None,
     };
     let route_origin = format!("router:{origin_node}");
     http_call(
@@ -1245,6 +1246,7 @@ async fn binary_rpc_and_ws_ab_primitives_and_role_fencing() {
         preserve_indexes: false,
         indexes: None,
         search_op: None,
+        idempotency_receipt: None,
     };
     let writer_rep_err = writer
         .apply_replicated_delta(rep_delta.clone(), Ack::Fast, Some("router:peer-slot".to_owned()))
@@ -1279,6 +1281,7 @@ async fn binary_rpc_and_ws_ab_primitives_and_role_fencing() {
                 preserve_indexes: false,
                 indexes: None,
                 search_op: None,
+                idempotency_receipt: None,
             },
             Ack::Fast,
             None,

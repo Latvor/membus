@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::types::{
-    base64_bytes, sanitize_search_log_op, DeltaLogPage, GraphEdgeEntry, IndexMutations,
-    LogDeltaEntry, LogMutationDelta, MembusError, MutationOp, OrderedIndexEntry, ReplicatedDelta,
-    ReplicationStamp, SearchLogOp,
+    base64_bytes, sanitize_search_log_op, AtomicKvResult, DeltaLogPage, GraphEdgeEntry,
+    IndexMutations, LogDeltaEntry, LogMutationDelta, MembusError, MutationOp, OrderedIndexEntry,
+    ReplicatedDelta, ReplicatedIdempotencyReceipt, ReplicationStamp, SearchLogOp,
 };
 
 /// `CF_META` key storing `(db_epoch_be8 || published_local_seq_be8)` for the outbound mesh publisher.
@@ -204,6 +204,48 @@ impl From<WireMutationOp> for MutationOp {
     }
 }
 
+/// Compact base64 wire representation of [`ReplicatedIdempotencyReceipt`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireReplicatedIdempotencyReceipt {
+    #[serde(with = "base64_bytes")]
+    pub lookup_key: Vec<u8>,
+    pub request_fingerprint_sha256: [u8; 32],
+    pub committed_seq: u64,
+    pub committed_epoch: u64,
+    pub committed_version: u64,
+    pub committed_versions: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atomic_result: Option<AtomicKvResult>,
+}
+
+impl From<ReplicatedIdempotencyReceipt> for WireReplicatedIdempotencyReceipt {
+    fn from(r: ReplicatedIdempotencyReceipt) -> Self {
+        Self {
+            lookup_key: r.lookup_key,
+            request_fingerprint_sha256: r.request_fingerprint_sha256,
+            committed_seq: r.committed_seq,
+            committed_epoch: r.committed_epoch,
+            committed_version: r.committed_version,
+            committed_versions: r.committed_versions,
+            atomic_result: r.atomic_result,
+        }
+    }
+}
+
+impl From<WireReplicatedIdempotencyReceipt> for ReplicatedIdempotencyReceipt {
+    fn from(r: WireReplicatedIdempotencyReceipt) -> Self {
+        Self {
+            lookup_key: r.lookup_key,
+            request_fingerprint_sha256: r.request_fingerprint_sha256,
+            committed_seq: r.committed_seq,
+            committed_epoch: r.committed_epoch,
+            committed_version: r.committed_version,
+            committed_versions: r.committed_versions,
+            atomic_result: r.atomic_result,
+        }
+    }
+}
+
 /// Compact base64 wire representation of [`ReplicatedDelta`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireReplicatedDelta {
@@ -218,6 +260,8 @@ pub struct WireReplicatedDelta {
     pub indexes: Option<WireIndexMutations>,
     #[serde(default)]
     pub search_op: Option<SearchLogOp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_receipt: Option<WireReplicatedIdempotencyReceipt>,
 }
 
 impl From<ReplicatedDelta> for WireReplicatedDelta {
@@ -230,6 +274,9 @@ impl From<ReplicatedDelta> for WireReplicatedDelta {
             preserve_indexes: d.preserve_indexes,
             indexes: d.indexes.as_ref().map(WireIndexMutations::from),
             search_op: d.search_op,
+            idempotency_receipt: d
+                .idempotency_receipt
+                .map(|r| WireReplicatedIdempotencyReceipt::from(*r)),
         }
     }
 }
@@ -244,6 +291,9 @@ impl From<WireReplicatedDelta> for ReplicatedDelta {
             preserve_indexes: d.preserve_indexes,
             indexes: d.indexes.map(IndexMutations::from),
             search_op: d.search_op,
+            idempotency_receipt: d
+                .idempotency_receipt
+                .map(|r| Box::new(ReplicatedIdempotencyReceipt::from(r))),
         }
     }
 }
@@ -312,6 +362,8 @@ pub struct WireLogDeltaEntry {
     pub search_ops: Vec<SearchLogOp>,
     #[serde(default)]
     pub standalone_origin: Option<ReplicationStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_receipt: Option<WireReplicatedIdempotencyReceipt>,
 }
 
 impl From<LogDeltaEntry> for WireLogDeltaEntry {
@@ -324,6 +376,9 @@ impl From<LogDeltaEntry> for WireLogDeltaEntry {
             mutations: e.mutations.into_iter().map(WireLogMutationDelta::from).collect(),
             search_ops: e.search_ops,
             standalone_origin: e.standalone_origin,
+            idempotency_receipt: e
+                .idempotency_receipt
+                .map(WireReplicatedIdempotencyReceipt::from),
         }
     }
 }
@@ -338,6 +393,9 @@ impl From<WireLogDeltaEntry> for LogDeltaEntry {
             mutations: e.mutations.into_iter().map(LogMutationDelta::from).collect(),
             search_ops: e.search_ops,
             standalone_origin: e.standalone_origin,
+            idempotency_receipt: e
+                .idempotency_receipt
+                .map(ReplicatedIdempotencyReceipt::from),
         }
     }
 }
@@ -494,7 +552,11 @@ pub(in crate::mesh) fn build_envelope_from_log_entry(
             preserve_indexes: m.preserve_indexes,
             indexes: m.indexes.clone(),
             search_op,
+            idempotency_receipt: None,
         }));
+    }
+    if let (Some(receipt), Some(last)) = (entry.idempotency_receipt.as_ref(), deltas.last_mut()) {
+        last.idempotency_receipt = Some(WireReplicatedIdempotencyReceipt::from(receipt.clone()));
     }
 
     let mut standalone_search_ops = Vec::with_capacity(entry.search_ops.len());

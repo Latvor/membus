@@ -16,6 +16,8 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::mesh::WireReplicatedIdempotencyReceipt;
+use crate::router::cutover_hold::CutoverHoldError;
 use crate::router::http_headers::{is_hop_by_hop, strip_hop_by_hop_headers};
 use crate::router::route_effect::{self, Disposition, EffectClass, RouteId, RouteMatch};
 use crate::router::shadow_queue::{
@@ -25,7 +27,10 @@ use crate::router::slot::SlotId;
 use crate::transport::http::graph_write::{
     normalize_indexes, normalize_mutations, HttpIndexedMutation, HttpIndexes, GRAPH_OWNER_PREFIX,
 };
-use crate::types::{now_unix_ms, MutationOp, ReplicatedDelta, ReplicationStamp, SearchLogOp};
+use crate::types::{
+    now_unix_ms, MutationOp, ReplicatedDelta, ReplicatedIdempotencyReceipt, ReplicationStamp,
+    SearchLogOp,
+};
 
 const HEADER_ROUTE_PRIMARY: HeaderName = HeaderName::from_static("x-route-primary");
 const HEADER_ROUTE_SHADOW_SYNC: HeaderName = HeaderName::from_static("x-route-shadow-sync");
@@ -35,6 +40,10 @@ const HEADER_COMMIT_TS_MS: HeaderName = HeaderName::from_static("x-membus-commit
 const HEADER_ROLE_EPOCH: HeaderName = HeaderName::from_static("x-membus-role-epoch");
 const HEADER_ROUTE_ORIGIN: HeaderName = HeaderName::from_static("x-membus-route-origin");
 const HEADER_ECHO_LOOP: HeaderName = HeaderName::from_static("x-membus-echo-loop");
+const HEADER_INCLUDE_RECEIPT: HeaderName = HeaderName::from_static("x-membus-include-receipt");
+const HEADER_IDEMPOTENCY_RECEIPT: HeaderName =
+    HeaderName::from_static("x-membus-idempotency-receipt");
+const HEADER_DEADLINE_MS: HeaderName = HeaderName::from_static("x-membus-deadline-ms");
 
 #[derive(Clone)]
 struct ProxyState {
@@ -127,10 +136,8 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
         return err_resp;
     }
 
-    let topo = state.runtime.topology_snapshot();
-    let primary_slot = topo.primary_slot;
-
     if class == EffectClass::Read {
+        let primary_slot = state.runtime.primary_slot();
         return forward_read(
             &state.runtime,
             primary_slot,
@@ -141,6 +148,41 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
         )
         .await;
     }
+
+    // Hold writes cleanly across a planned fenced slot swap, charging each waiter under a unique
+    // monotonic entry ID so duplicate concurrent IDs never collide in retained byte accounting.
+    let caller_deadline_ms = parse_deadline_ms_header(&headers);
+    let charged_bytes = body.len().saturating_add(path_and_query.len()).max(1);
+    if let Err(err) = state
+        .runtime
+        .cutover_hold()
+        .wait_if_holding(charged_bytes, caller_deadline_ms)
+        .await
+    {
+        return match err {
+            CutoverHoldError::Saturated {
+                waiting_ops,
+                waiting_bytes,
+                max_ops,
+                max_bytes,
+            } => proxy_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cutover_hold_saturated",
+                format!(
+                    "cutover hold queue saturated (ops={waiting_ops}/{max_ops}, bytes={waiting_bytes}/{max_bytes})"
+                ),
+            ),
+            CutoverHoldError::Expired => proxy_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "cutover_hold_expired",
+                "request deadline expired during cutover hold; dispatch refused".to_owned(),
+            ),
+        };
+    }
+
+    // Read fresh topology AFTER cutover hold release so held writes route directly to the new Primary.
+    let topo = state.runtime.topology_snapshot();
+    let primary_slot = topo.primary_slot;
 
     // Mirroring reads the raw path the Primary routed, not the normalized one.
     let raw_route = route_effect::lookup(&path);
@@ -167,6 +209,13 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
         if let Ok(val) = HeaderValue::from_str(&topo.primary_role_epoch.to_string()) {
             headers.insert(HEADER_ROLE_EPOCH, val);
         }
+    }
+    // Ask the Primary to return the authoritative ReplicatedIdempotencyReceipt header so live
+    // shadow write-tee transfers receipt custody alongside the mutation.
+    if topo.shadow_enabled && headers.contains_key(&HEADER_IDEMPOTENCY_KEY) {
+        headers.insert(HEADER_INCLUDE_RECEIPT, HeaderValue::from_static("true"));
+    } else {
+        headers.remove(&HEADER_INCLUDE_RECEIPT);
     }
 
     let pre_commit_ts_ms = now_unix_ms();
@@ -371,7 +420,7 @@ fn handle_primary_write_shadow(
         runtime.mark_cas_dirty();
     }
 
-    let deltas = match extract_deltas(
+    let mut deltas = match extract_deltas(
         ctx.primary_slot,
         delta_class,
         ctx.raw_route,
@@ -398,6 +447,12 @@ fn handle_primary_write_shadow(
             return Some(ShadowEnqueueStatus::Deferred);
         }
     };
+
+    if let Some(receipt) = parse_idempotency_receipt_header(ctx.resp_headers) {
+        if let Some(last) = deltas.last_mut() {
+            last.idempotency_receipt = Some(Box::new(receipt));
+        }
+    }
 
     for delta in &deltas {
         runtime.record_touched_namespace(&delta.namespace);
@@ -709,6 +764,7 @@ fn extract_deltas(
                 indexes: normalize_indexes(parsed.indexes, route == Some(RouteId::GraphOwner))
                     .map_err(|_| ())?,
                 search_op: parsed.search_op,
+                idempotency_receipt: None,
             }])
         }
         EffectClass::KvDelete => {
@@ -733,6 +789,7 @@ fn extract_deltas(
                 preserve_indexes: false,
                 indexes: None,
                 search_op: parsed.search_op,
+                idempotency_receipt: None,
             }])
         }
         EffectClass::Tx => {
@@ -756,6 +813,7 @@ fn extract_deltas(
                     preserve_indexes: false,
                     indexes: item.indexes,
                     search_op: item.search_op,
+                    idempotency_receipt: None,
                 });
             }
             Ok(out)
@@ -830,7 +888,7 @@ fn build_client_response(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
 
     for (name, value) in &upstream_headers {
-        if !is_hop_by_hop(name) {
+        if !is_hop_by_hop(name) && name != HEADER_IDEMPOTENCY_RECEIPT {
             resp.headers_mut().append(name.clone(), value.clone());
         }
     }
@@ -856,4 +914,18 @@ fn proxy_error(status: StatusCode, code: &'static str, message: String) -> Respo
         }),
     )
         .into_response()
+}
+
+fn parse_deadline_ms_header(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(&HEADER_DEADLINE_MS)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn parse_idempotency_receipt_header(headers: &HeaderMap) -> Option<ReplicatedIdempotencyReceipt> {
+    let raw = headers.get(&HEADER_IDEMPOTENCY_RECEIPT)?.to_str().ok()?;
+    let bytes = B64.decode(raw.trim()).ok()?;
+    let wire: WireReplicatedIdempotencyReceipt = serde_json::from_slice(&bytes).ok()?;
+    Some(ReplicatedIdempotencyReceipt::from(wire))
 }

@@ -756,6 +756,121 @@ impl RocksDbStorage {
         Ok(())
     }
 
+    pub(crate) fn lease_scan_after_impl(
+        &self,
+        after_key: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<RawKeyValue>, MembusError> {
+        if limit == 0 {
+            return Err(MembusError::InvalidArgument(
+                "lease_scan_after limit must be > 0".to_owned(),
+            ));
+        }
+        let lease_cf = self.cf(CF_LEASE)?;
+        let mut ro = ReadOptions::default();
+        ro.fill_cache(false);
+        let start = after_key.map(crate::storage::codec::next_key_after);
+        let mode = match &start {
+            Some(s) => IteratorMode::From(s, Direction::Forward),
+            None => IteratorMode::Start,
+        };
+        let iter = self.db.iterator_cf_opt(&lease_cf, ro, mode);
+        let mut out = Vec::with_capacity(limit.min(256));
+        for item in iter {
+            let (k, v) = item.map_err(map_rocksdb_err)?;
+            out.push((k.to_vec(), v.to_vec()));
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn merge_replicated_lease_impl(
+        &self,
+        key: &[u8],
+        raw_record: &[u8],
+    ) -> Result<bool, MembusError> {
+        validate_key(key)?;
+        validate_value(raw_record, self.config.max_value_bytes)?;
+        let (namespace, resource_bytes) = crate::storage::codec::decode_kv_key(key)?;
+        crate::types::validate_namespace(namespace)?;
+        if resource_bytes.is_empty() {
+            return Err(MembusError::InvalidArgument(
+                "replicated lease resource key must not be empty".to_owned(),
+            ));
+        }
+        let incoming = crate::storage::rocksdb_kv::helpers::decode_lease_record(raw_record)?;
+        if incoming.generation == 0 || incoming.holder.is_empty() || incoming.token.is_empty() {
+            return Err(MembusError::InvalidArgument(
+                "replicated lease record has invalid generation, holder, or token".to_owned(),
+            ));
+        }
+
+        let _stripe_guard = self.lock_lease_stripe(key);
+        let lease_cf = self.cf(CF_LEASE)?;
+        let mut wo = WriteOptions::default();
+        wo.set_sync(true);
+        let mut tx_opts = OptimisticTransactionOptions::default();
+        tx_opts.set_snapshot(true);
+
+        for _ in 0..16 {
+            let tx = self.db.transaction_opt(&wo, &tx_opts);
+            let should_apply = {
+                let tx_snap = tx.snapshot();
+                let mut read_opts = ReadOptions::default();
+                read_opts.set_snapshot(&tx_snap);
+                let current_raw = tx
+                    .get_pinned_for_update_cf_opt(&lease_cf, key, true, &read_opts)
+                    .map_err(map_tx_err)?;
+                match current_raw {
+                    None => true,
+                    Some(raw) => {
+                        let cur =
+                            crate::storage::rocksdb_kv::helpers::decode_lease_record(raw.as_ref())?;
+                        if incoming.generation > cur.generation {
+                            true
+                        } else if incoming.generation < cur.generation {
+                            false
+                        } else if incoming.released && !cur.released {
+                            // Release dominates active lease at the same generation.
+                            true
+                        } else if !incoming.released
+                            && !cur.released
+                            && incoming.holder == cur.holder
+                            && incoming.token == cur.token
+                            && incoming.expires_at_ms > cur.expires_at_ms
+                        {
+                            // Renewal extending deadline for the exact same active grant.
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+            };
+            if !should_apply {
+                return Ok(false);
+            }
+            tx.put_cf(&lease_cf, key, raw_record).map_err(map_tx_err)?;
+            let before = self.db.latest_sequence_number();
+            match tx.commit().map_err(map_tx_err) {
+                Ok(()) => {
+                    let after = self.db.latest_sequence_number();
+                    self.recent_lease_writes
+                        .lock()
+                        .record(before, after, namespace);
+                    return Ok(true);
+                }
+                Err(MembusError::TxConflict(_)) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(MembusError::TxConflict(
+            "replicated lease merge contention".to_owned(),
+        ))
+    }
+
     pub(crate) fn create_checkpoint_impl(&self, dest_dir: &Path) -> Result<u64, MembusError> {
         let ckpt_seq = self.sequencer.published_seq();
         let checkpoint = Checkpoint::new(&*self.db)

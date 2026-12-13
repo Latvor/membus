@@ -26,6 +26,10 @@ pub(super) const HEADER_IDEMPOTENCY_KEY: HeaderName =
     HeaderName::from_static("x-membus-idempotency-key");
 pub(super) const HEADER_IDEMPOTENT_REPLAY: HeaderName =
     HeaderName::from_static("x-membus-idempotent-replay");
+pub(super) const HEADER_INCLUDE_RECEIPT: HeaderName =
+    HeaderName::from_static("x-membus-include-receipt");
+pub(super) const HEADER_IDEMPOTENCY_RECEIPT: HeaderName =
+    HeaderName::from_static("x-membus-idempotency-receipt");
 pub(super) const HEADER_COMMIT_TS_MS: HeaderName = HeaderName::from_static("x-membus-commit-ts-ms");
 pub(super) const HEADER_ROUTE_ORIGIN: HeaderName = HeaderName::from_static("x-membus-route-origin");
 pub(super) const HEADER_ECHO_LOOP: HeaderName = HeaderName::from_static("x-membus-echo-loop");
@@ -100,6 +104,40 @@ pub(super) fn coordinated_commit_response_with_ts(
             .insert(HEADER_IDEMPOTENT_REPLAY, HeaderValue::from_static("true"));
     }
     resp
+}
+
+pub(super) fn wants_idempotency_receipt(headers: &HeaderMap) -> bool {
+    headers
+        .get(&HEADER_INCLUDE_RECEIPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("true") || s.trim() == "1")
+}
+
+pub(super) fn attach_idempotency_receipt_header(
+    resp: &mut AxumResponse,
+    idempotency: Option<&crate::types::IdempotencyContext>,
+    commit: &CommitResult,
+    atomic_result: Option<crate::types::AtomicKvResult>,
+) {
+    let Some(idem) = idempotency else {
+        return;
+    };
+    let receipt = crate::types::ReplicatedIdempotencyReceipt {
+        lookup_key: crate::storage::metadata::encode_idempotency_key(idem),
+        request_fingerprint_sha256: idem.request_fingerprint_sha256,
+        committed_seq: commit.seq,
+        committed_epoch: commit.epoch,
+        committed_version: commit.seq,
+        committed_versions: commit.versions.clone(),
+        atomic_result,
+    };
+    let wire = crate::mesh::WireReplicatedIdempotencyReceipt::from(receipt);
+    if let Ok(json_bytes) = serde_json::to_vec(&wire) {
+        let encoded = B64.encode(json_bytes);
+        if let Ok(val) = HeaderValue::from_str(&encoded) {
+            resp.headers_mut().insert(HEADER_IDEMPOTENCY_RECEIPT, val);
+        }
+    }
 }
 
 #[derive(Serialize)]

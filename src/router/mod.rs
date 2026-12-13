@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod config;
+pub mod cutover_hold;
 mod endpoint;
 mod http_headers;
 pub mod proxy;
@@ -25,7 +26,8 @@ use crate::types::MembusError;
 
 pub use config::{
     load_secret_file, parse_router_args, router_usage_text, validate_router_bind_security,
-    validate_router_config, RouterCliCommand, RouterConfig, ShadowQueueConfig, SlotEndpointConfig,
+    validate_router_config, CutoverHoldConfig, RouterCliCommand, RouterConfig, ShadowQueueConfig,
+    SlotEndpointConfig,
     SlotId, DEFAULT_MAX_IN_FLIGHT, DEFAULT_ROUTER_DRAIN_TIMEOUT,
 };
 pub use shadow_queue::{
@@ -33,6 +35,7 @@ pub use shadow_queue::{
     ParityCheckReport, RouterMetricsSnapshot, RouterRuntime, ShadowBlob, ShadowEnqueueStatus,
     VerifiedParityRecord,
 };
+pub use cutover_hold::{CutoverHoldError, CutoverHoldGate, CutoverHoldGuard, CutoverHoldMetrics};
 pub use upstream::{CasBlobPage, UpstreamClient, UpstreamResponse};
 
 /// Running handle to a live [`AbRouterServer`] exposing separate data and admin listeners.

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::atomic_kv::AtomicKvResult;
 use super::core::{MembusError, MutationOp, SlotRole};
 use super::index_search::{IndexMutations, SearchLogOp};
 
@@ -24,6 +25,29 @@ pub struct LogMutationDelta {
     pub origin_stamp: Option<ReplicationStamp>,
 }
 
+/// Durable operation-result receipt carried alongside committed mutations in `CF_LOG`,
+/// `/v2/updates`, and `/v2/replication/apply` so warm tail replay and A/B shadow cutover
+/// preserve exact idempotent replay custody (`200 idempotent_replay=true` /
+/// `409 idempotency_conflict`) across independently created lineages and later checkpoints.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicatedIdempotencyReceipt {
+    /// Encoded `CF_META` idempotency lookup key (`idem:k:...`).
+    pub lookup_key: Vec<u8>,
+    /// Canonical SHA-256 request fingerprint bound to the idempotency key.
+    pub request_fingerprint_sha256: [u8; 32],
+    /// Original authoritative commit sequence.
+    pub committed_seq: u64,
+    /// Original authoritative storage epoch.
+    pub committed_epoch: u64,
+    /// Original primary version.
+    pub committed_version: u64,
+    /// Original per-mutation versions vector.
+    pub committed_versions: Vec<u64>,
+    /// Original `AtomicKvResult` when the committed operation was an atomic KV exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atomic_result: Option<AtomicKvResult>,
+}
+
 /// Full committed log record decoded from `CF_LOG` for backup & mesh replication.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogDeltaEntry {
@@ -37,6 +61,9 @@ pub struct LogDeltaEntry {
     /// Original replication stamp when this entry is a replicated standalone search commit.
     #[serde(default)]
     pub standalone_origin: Option<ReplicationStamp>,
+    /// Retained idempotency receipt when this commit was issued with an idempotency key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_receipt: Option<ReplicatedIdempotencyReceipt>,
 }
 
 /// Paginated delta log scan result reporting the exact contiguous sequence scanned through.
@@ -78,6 +105,9 @@ pub struct ReplicatedDelta {
     pub preserve_indexes: bool,
     pub indexes: Option<IndexMutations>,
     pub search_op: Option<SearchLogOp>,
+    /// Optional durable idempotency receipt transferred atomically with this mutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_receipt: Option<Box<ReplicatedIdempotencyReceipt>>,
 }
 
 /// Outcome of applying a replicated delta under deterministic LWW rules.

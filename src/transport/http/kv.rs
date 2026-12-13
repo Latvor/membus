@@ -16,17 +16,18 @@ use super::pressure::{elapsed_ns, Meter, Mode, ReadCost};
 use crate::storage::{OwnedSnapshot, StorageEngine};
 use crate::transport::helpers::run_blocking_query;
 use crate::transport::http::state::{
-    authenticate_http, coordinated_commit_response_with_ts, decode_bytes_field,
-    decode_opt_bytes_field, default_ack, default_expected, parse_idempotency_key_header,
-    parse_role_epoch_header, HttpError, HttpState,
+    attach_idempotency_receipt_header, authenticate_http, coordinated_commit_response_with_ts,
+    decode_bytes_field, decode_opt_bytes_field, default_ack, default_expected,
+    parse_idempotency_key_header, parse_role_epoch_header, wants_idempotency_receipt, HttpError,
+    HttpState,
 };
 use crate::transport::write_coord::{
     coordinated_put_indexed, coordinated_remove_indexed, lookup_commit_ts_ms, CoordinatedPutArgs,
     CoordinatedRemoveArgs,
 };
 use crate::types::{
-    Ack, AuthMode, ExpectedVersion, IdempotencyContext, IndexMutations, MembusError, Permission,
-    RecordMeta, ScanOptions, ScanPage, SearchLogOp, StoredRecord,
+    Ack, AuthMode, ExpectedVersion, IdempotencyContext, IndexMutations, LeaseGuard, MembusError,
+    Permission, RecordMeta, ScanOptions, ScanPage, SearchLogOp, StoredRecord,
 };
 
 use super::graph_write::{normalize_indexes, HttpIndexes, GRAPH_OWNER_ROUTE};
@@ -41,6 +42,7 @@ fn fingerprint_kv_put(
     expected: ExpectedVersion,
     indexes: Option<&IndexMutations>,
     search_op: Option<&SearchLogOp>,
+    lease_guard: Option<&LeaseGuard>,
 ) -> Result<[u8; 32], MembusError> {
     let mut h = Sha256::new();
     h.update(b"membus:idem:kv_put:v1\0");
@@ -54,6 +56,19 @@ fn fingerprint_kv_put(
         .map_err(|err| MembusError::Storage(format!("fingerprint encode failed: {err}")))?;
     h.update((aux.len() as u32).to_be_bytes());
     h.update(&aux);
+    if let Some(lg) = lease_guard {
+        h.update(b"membus:idem:kv_lease_guard:v1\0");
+        let lg_id = (
+            lg.namespace.as_str(),
+            lg.resource.as_str(),
+            lg.holder.as_str(),
+            lg.generation,
+        );
+        let lg_bytes = serde_json::to_vec(&lg_id)
+            .map_err(|err| MembusError::Storage(format!("lease fingerprint encode failed: {err}")))?;
+        h.update((lg_bytes.len() as u32).to_be_bytes());
+        h.update(&lg_bytes);
+    }
     Ok(h.finalize().into())
 }
 
@@ -62,6 +77,7 @@ fn fingerprint_kv_delete(
     key: &[u8],
     expected: ExpectedVersion,
     search_op: Option<&SearchLogOp>,
+    lease_guard: Option<&LeaseGuard>,
 ) -> Result<[u8; 32], MembusError> {
     let mut h = Sha256::new();
     h.update(b"membus:idem:kv_delete:v1\0");
@@ -73,6 +89,19 @@ fn fingerprint_kv_delete(
         .map_err(|err| MembusError::Storage(format!("fingerprint encode failed: {err}")))?;
     h.update((aux.len() as u32).to_be_bytes());
     h.update(&aux);
+    if let Some(lg) = lease_guard {
+        h.update(b"membus:idem:kv_lease_guard:v1\0");
+        let lg_id = (
+            lg.namespace.as_str(),
+            lg.resource.as_str(),
+            lg.holder.as_str(),
+            lg.generation,
+        );
+        let lg_bytes = serde_json::to_vec(&lg_id)
+            .map_err(|err| MembusError::Storage(format!("lease fingerprint encode failed: {err}")))?;
+        h.update((lg_bytes.len() as u32).to_be_bytes());
+        h.update(&lg_bytes);
+    }
     Ok(h.finalize().into())
 }
 
@@ -119,6 +148,8 @@ pub(super) struct HttpKvPutReq {
     expected: ExpectedVersion,
     indexes: Option<HttpIndexes>,
     search_op: Option<SearchLogOp>,
+    #[serde(default)]
+    lease_guard: Option<LeaseGuard>,
 }
 
 impl RequestFields for HttpKvPutReq {}
@@ -145,9 +176,18 @@ pub(super) async fn handle_kv_put(
     if let Some(op) = &req.search_op {
         state.ctx.auth.authorize_search_op(principal.as_ref(), op)?;
     }
+    if let Some(lg) = &req.lease_guard {
+        state.ctx.auth.authorize(
+            principal.as_ref(),
+            &lg.namespace,
+            lg.resource.as_bytes(),
+            Permission::Write,
+        )?;
+    }
     let role_epoch = parse_role_epoch_header(&headers)?;
     state.ctx.check_client_write_allowed(role_epoch)?;
     let idem_key = parse_idempotency_key_header(&headers)?;
+    let include_receipt = wants_idempotency_receipt(&headers);
     if req.value_utf8.is_none() && req.value_b64.is_none() {
         return Ok(HttpError::missing_value(accepted_fields::<HttpKvPutReq>()));
     }
@@ -170,10 +210,17 @@ pub(super) async fn handle_kv_put(
                 req.expected,
                 indexes.as_ref(),
                 req.search_op.as_ref(),
+                req.lease_guard.as_ref(),
             )?,
         }),
         None => None,
     };
+    let receipt_idem = if include_receipt {
+        idempotency.clone()
+    } else {
+        None
+    };
+    let lease_guard = req.lease_guard;
     let ctx = state.ctx.clone();
     let storage = Arc::clone(&state.ctx.storage);
     let search = state.ctx.search.clone();
@@ -195,6 +242,7 @@ pub(super) async fn handle_kv_put(
                     indexes: indexes.as_ref(),
                     search_op: req.search_op,
                     idempotency: idempotency.as_ref(),
+                    lease_guard: lease_guard.as_ref(),
                 },
             )?;
             let ts_ms = lookup_commit_ts_ms(storage.as_ref(), coord.commit.seq);
@@ -202,7 +250,12 @@ pub(super) async fn handle_kv_put(
         },
     )
     .await?;
-    Ok(coordinated_commit_response_with_ts(coord, commit_ts_ms))
+    let commit_copy = coord.commit.clone();
+    let mut resp = coordinated_commit_response_with_ts(coord, commit_ts_ms);
+    if include_receipt {
+        attach_idempotency_receipt_header(&mut resp, receipt_idem.as_ref(), &commit_copy, None);
+    }
+    Ok(resp)
 }
 
 #[derive(Deserialize)]
@@ -212,6 +265,8 @@ pub(super) struct HttpKvDeleteReq {
     #[serde(default = "default_expected")]
     expected: ExpectedVersion,
     search_op: Option<SearchLogOp>,
+    #[serde(default)]
+    lease_guard: Option<LeaseGuard>,
 }
 
 impl RequestFields for HttpKvDeleteReq {}
@@ -222,6 +277,7 @@ impl Default for HttpKvDeleteReq {
             ack: default_ack(),
             expected: default_expected(),
             search_op: None,
+            lease_guard: None,
         }
     }
 }
@@ -247,9 +303,18 @@ pub(super) async fn handle_kv_delete(
     if let Some(op) = &req.search_op {
         state.ctx.auth.authorize_search_op(principal.as_ref(), op)?;
     }
+    if let Some(lg) = &req.lease_guard {
+        state.ctx.auth.authorize(
+            principal.as_ref(),
+            &lg.namespace,
+            lg.resource.as_bytes(),
+            Permission::Write,
+        )?;
+    }
     let role_epoch = parse_role_epoch_header(&headers)?;
     state.ctx.check_client_write_allowed(role_epoch)?;
     let idem_key = parse_idempotency_key_header(&headers)?;
+    let include_receipt = wants_idempotency_receipt(&headers);
     let principal_id = if state.ctx.auth.mode() == AuthMode::Enforced {
         principal.as_ref().map(|p| p.id.clone())
     } else {
@@ -266,10 +331,17 @@ pub(super) async fn handle_kv_delete(
                 key.as_bytes(),
                 req.expected,
                 req.search_op.as_ref(),
+                req.lease_guard.as_ref(),
             )?,
         }),
         None => None,
     };
+    let receipt_idem = if include_receipt {
+        idempotency.clone()
+    } else {
+        None
+    };
+    let lease_guard = req.lease_guard;
     let ctx = state.ctx.clone();
     let storage = Arc::clone(&state.ctx.storage);
     let search = state.ctx.search.clone();
@@ -289,6 +361,7 @@ pub(super) async fn handle_kv_delete(
                     expected: req.expected,
                     search_op: req.search_op,
                     idempotency: idempotency.as_ref(),
+                    lease_guard: lease_guard.as_ref(),
                 },
             )?;
             let ts_ms = lookup_commit_ts_ms(storage.as_ref(), coord.commit.seq);
@@ -296,7 +369,12 @@ pub(super) async fn handle_kv_delete(
         },
     )
     .await?;
-    Ok(coordinated_commit_response_with_ts(coord, commit_ts_ms))
+    let commit_copy = coord.commit.clone();
+    let mut resp = coordinated_commit_response_with_ts(coord, commit_ts_ms);
+    if include_receipt {
+        attach_idempotency_receipt_header(&mut resp, receipt_idem.as_ref(), &commit_copy, None);
+    }
+    Ok(resp)
 }
 
 #[derive(Deserialize)]

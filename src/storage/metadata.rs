@@ -26,6 +26,10 @@ pub(crate) struct StoredIdempotencyRecord {
     pub(crate) committed_epoch: u64,
     pub(crate) committed_version: u64,
     pub(crate) committed_versions: Vec<u64>,
+    /// Local sequence key stored in `idem:ord:<seq>` when installed via replication so bounded
+    /// pruning matches the local ordering entry while replay preserves original `committed_seq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retention_ord_seq: Option<u64>,
 }
 
 pub(crate) fn validate_idempotency_context(ctx: &IdempotencyContext) -> Result<(), MembusError> {
@@ -66,6 +70,58 @@ pub(crate) fn encode_idempotency_key(ctx: &IdempotencyContext) -> Vec<u8> {
     out.extend_from_slice(&scope_sha);
     out.extend_from_slice(&key_sha);
     out
+}
+
+/// Validate a raw encoded `CF_META` idempotency lookup key produced by [`encode_idempotency_key`].
+pub(crate) fn validate_encoded_idempotency_key(raw: &[u8]) -> Result<(), MembusError> {
+    let min_len = META_PREFIX_IDEM_KEY.len() + 1 + 1 + 4 + 32 + 32;
+    if raw.len() < min_len || !raw.starts_with(META_PREFIX_IDEM_KEY) {
+        return Err(MembusError::InvalidArgument(
+            "invalid replicated idempotency lookup_key prefix or length".to_owned(),
+        ));
+    }
+    let rest = &raw[META_PREFIX_IDEM_KEY.len()..];
+    let domain_tag = rest[0];
+    if domain_tag != 0x01 && domain_tag != 0x02 {
+        return Err(MembusError::InvalidArgument(format!(
+            "invalid replicated idempotency domain tag: 0x{domain_tag:02x}"
+        )));
+    }
+    let has_principal = rest[1];
+    if has_principal > 1 {
+        return Err(MembusError::InvalidArgument(format!(
+            "invalid replicated idempotency principal flag: {has_principal}"
+        )));
+    }
+    let principal_len = u32::from_be_bytes([rest[2], rest[3], rest[4], rest[5]]) as usize;
+    if has_principal == 0 && principal_len != 0 {
+        return Err(MembusError::InvalidArgument(
+            "replicated idempotency key has non-zero principal_len with has_principal=0".to_owned(),
+        ));
+    }
+    if principal_len > MAX_IDEMPOTENCY_KEY_BYTES {
+        return Err(MembusError::InvalidArgument(
+            "replicated idempotency principal_id exceeds max length".to_owned(),
+        ));
+    }
+    let expected_rest_len = 6usize
+        .checked_add(principal_len)
+        .and_then(|n| n.checked_add(64))
+        .ok_or_else(|| MembusError::InvalidArgument("idempotency lookup_key length overflow".to_owned()))?;
+    if rest.len() != expected_rest_len {
+        return Err(MembusError::InvalidArgument(
+            "replicated idempotency lookup_key length does not match encoded layout".to_owned(),
+        ));
+    }
+    let principal_bytes = &rest[6..6 + principal_len];
+    if principal_bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+        || std::str::from_utf8(principal_bytes).is_err()
+    {
+        return Err(MembusError::InvalidArgument(
+            "replicated idempotency principal_id contains invalid bytes".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn decode_idempotent_commit(

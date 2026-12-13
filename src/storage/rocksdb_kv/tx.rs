@@ -9,7 +9,7 @@ use rocksdb::{
 };
 
 use crate::storage::codec::{
-    decode_record_parts, encode_kv_key, encode_log_entry_v4, encode_log_seq, encode_record,
+    decode_record_parts, encode_kv_key, encode_log_entry_v5, encode_log_seq, encode_record,
 };
 use crate::storage::constants::{
     encode_prefixed_key, CF_IDX_EDGE, CF_IDX_ORD, CF_IDX_REV, CF_KV, CF_LEASE, CF_LOG, CF_META,
@@ -31,8 +31,8 @@ use crate::storage::rocksdb_kv::state::RocksDbStorage;
 use crate::types::{
     sanitize_search_log_op, validate_key, validate_namespace, validate_value, Ack, AtomicKvOp,
     AtomicKvResult, CommitResult, ExpectedVersion, IdempotencyContext, IndexMutations,
-    IndexedMutation, LeaseGuard, LogMutationDelta, MembusError, MutationOp, SearchLogOp,
-    SignalEvent, SignalKind, VersionGuard,
+    IndexedMutation, LeaseGuard, LogMutationDelta, MembusError, MutationOp,
+    ReplicatedIdempotencyReceipt, SearchLogOp, SignalEvent, SignalKind, VersionGuard,
 };
 
 /// Parameters for a single-key transactional mutation.
@@ -47,6 +47,7 @@ pub(crate) struct SingleMutationReq<'a> {
     pub(crate) indexes: Option<&'a IndexMutations>,
     pub(crate) search_op: Option<&'a SearchLogOp>,
     pub(crate) idempotency: Option<&'a IdempotencyContext>,
+    pub(crate) lease_guard: Option<&'a LeaseGuard>,
 }
 
 struct ValidatedSingleMutation {
@@ -83,9 +84,13 @@ impl RocksDbStorage {
         let _permit = self.admission.try_acquire(validated.estimated_bytes)?;
 
         let kv_cf = self.cf(CF_KV)?;
+        let lease_cf = self.cf(CF_LEASE)?;
         let meta_cf = self.cf(CF_META)?;
         let enc_key = encode_kv_key(req.namespace, req.key);
         let idem_lookup_key = req.idempotency.map(encode_idempotency_key);
+        let encoded_lease_key = req
+            .lease_guard
+            .map(|lg| encode_kv_key(&lg.namespace, lg.resource.as_bytes()));
 
         let mut write_opts = WriteOptions::default();
         write_opts.set_sync(req.ack == Ack::Flush);
@@ -101,6 +106,9 @@ impl RocksDbStorage {
 
         let key_guard = self.lock_kv(&enc_key);
         for _ in 0..max_attempts {
+            let _lease_stripe_guard = encoded_lease_key
+                .as_deref()
+                .map(|k| self.lock_lease_stripe(k));
             let tx = self.db.transaction_opt(&write_opts, &tx_opts);
             {
                 let tx_snap = tx.snapshot();
@@ -117,6 +125,14 @@ impl RocksDbStorage {
                 )? {
                     _permit.record_replay();
                     return Ok((replayed.into_commit(), true));
+                }
+
+                if let (Some(lg), Some(enc_lk)) = (req.lease_guard, encoded_lease_key.as_deref()) {
+                    let lease_now_ms = self.monotonic_now_ms_impl();
+                    let current_lease = tx
+                        .get_pinned_for_update_cf_opt(&lease_cf, enc_lk, true, &read_opts)
+                        .map_err(map_tx_err)?;
+                    verify_lease_guard_bytes(current_lease.as_deref(), lg, lease_now_ms)?;
                 }
 
                 if needs_check {
@@ -143,11 +159,19 @@ impl RocksDbStorage {
                 seq,
                 ts_ms,
             };
+            let receipt = build_replicated_receipt(
+                req.idempotency.zip(idem_lookup_key.as_deref()),
+                self.epoch,
+                seq,
+                vec![seq],
+                None,
+            );
             let events = self.stage_single_write(
                 &write_ctx,
                 &enc_key,
                 &req,
                 validated.sanitized_search_op.clone(),
+                receipt.as_ref(),
             )?;
             self.stage_idempotency_record(
                 &tx,
@@ -192,6 +216,7 @@ impl RocksDbStorage {
         enc_key: &[u8],
         req: &SingleMutationReq<'_>,
         search_op: Option<SearchLogOp>,
+        receipt: Option<&ReplicatedIdempotencyReceipt>,
     ) -> Result<Vec<SignalEvent>, MembusError> {
         let seq = ctx.seq;
         let ts_ms = ctx.ts_ms;
@@ -248,8 +273,17 @@ impl RocksDbStorage {
             search_op,
             origin_stamp: None,
         };
-        let encoded_log =
-            encode_log_entry_v4(self.epoch, seq, ts_ms, false, &events, &[], &[delta], None);
+        let encoded_log = encode_log_entry_v5(
+            self.epoch,
+            seq,
+            ts_ms,
+            false,
+            &events,
+            &[],
+            &[delta],
+            None,
+            receipt,
+        );
         ctx.tx
             .put_cf(&self.cf(CF_LOG)?, encode_log_seq(seq), &encoded_log)
             .map_err(map_tx_err)?;
@@ -331,12 +365,18 @@ impl RocksDbStorage {
             let ticket = self.sequencer.reserve();
             let seq = ticket.seq();
             let ts_ms = self.hlc.tick();
+            let result = AtomicKvResult {
+                swapped: true,
+                actual,
+                actual_version,
+                value: Some(value.clone()),
+                version: Some(seq),
+                commit_ts_ms: Some(ts_ms),
+            };
             let req = SingleMutationReq {
                 namespace,
                 key,
-                op: MutationOp::Put {
-                    value: value.clone(),
-                },
+                op: MutationOp::Put { value },
                 ack,
                 expected: ExpectedVersion::Any,
                 flags: 0,
@@ -344,6 +384,7 @@ impl RocksDbStorage {
                 indexes: None,
                 search_op: None,
                 idempotency,
+                lease_guard: None,
             };
             let ctx = KvStageCtx {
                 tx: &tx,
@@ -353,15 +394,14 @@ impl RocksDbStorage {
                 seq,
                 ts_ms,
             };
-            let events = self.stage_single_write(&ctx, &enc_key, &req, None)?;
-            let result = AtomicKvResult {
-                swapped: true,
-                actual,
-                actual_version,
-                value: Some(value),
-                version: Some(seq),
-                commit_ts_ms: Some(ts_ms),
-            };
+            let receipt = build_replicated_receipt(
+                idempotency.zip(idem_key.as_deref()),
+                self.epoch,
+                seq,
+                vec![seq],
+                Some(&result),
+            );
+            let events = self.stage_single_write(&ctx, &enc_key, &req, None, receipt.as_ref())?;
             self.stage_idempotency_record(
                 &tx,
                 &meta_cf,
@@ -495,7 +535,14 @@ impl RocksDbStorage {
             let staged =
                 self.stage_tx_mutations(&write_ctx, mutations, &validated.sanitized_per_mutation)?;
 
-            let encoded_log = encode_log_entry_v4(
+            let receipt = build_replicated_receipt(
+                idempotency.zip(idem_lookup_key.as_deref()),
+                self.epoch,
+                seq,
+                staged.versions.clone(),
+                None,
+            );
+            let encoded_log = encode_log_entry_v5(
                 self.epoch,
                 seq,
                 ts_ms,
@@ -504,6 +551,7 @@ impl RocksDbStorage {
                 &[],
                 &staged.delta_mutations,
                 None,
+                receipt.as_ref(),
             );
             tx.put_cf(&log_cf, encode_log_seq(seq), &encoded_log)
                 .map_err(map_tx_err)?;
@@ -553,6 +601,21 @@ impl RocksDbStorage {
         validate_key(req.key)?;
         if let Some(idem) = req.idempotency {
             validate_idempotency_context(idem)?;
+        }
+        if let Some(lg) = req.lease_guard {
+            validate_namespace(&lg.namespace)?;
+            validate_key(lg.resource.as_bytes())?;
+            validate_key(lg.holder.as_bytes())?;
+            if lg.generation == 0 {
+                return Err(MembusError::InvalidArgument(
+                    "lease_guard generation must be >= 1".to_owned(),
+                ));
+            }
+            if lg.token.is_empty() {
+                return Err(MembusError::InvalidArgument(
+                    "lease_guard token must not be empty".to_owned(),
+                ));
+            }
         }
         let index_bytes = match req.indexes {
             Some(idx_muts) => validate_and_estimate_indexes(idx_muts, self.config.max_value_bytes)?,
@@ -711,6 +774,7 @@ impl RocksDbStorage {
             committed_epoch: self.epoch,
             committed_version: seq,
             committed_versions: versions,
+            retention_ord_seq: None,
         };
         let rec_bytes = serde_json::to_vec(&rec)
             .map_err(|err| MembusError::Storage(format!("encode idempotency record failed: {err}")))?;
@@ -720,7 +784,7 @@ impl RocksDbStorage {
         Ok(())
     }
 
-    fn record_idempotency_commit(&self, had_idempotency: bool) {
+    pub(crate) fn record_idempotency_commit(&self, had_idempotency: bool) {
         if !had_idempotency {
             return;
         }
@@ -785,9 +849,11 @@ impl RocksDbStorage {
                 #[derive(serde::Deserialize)]
                 struct RetainedCommit {
                     committed_seq: u64,
+                    #[serde(default)]
+                    retention_ord_seq: Option<u64>,
                 }
                 if let Ok(rec) = serde_json::from_slice::<RetainedCommit>(&raw_rec) {
-                    if rec.committed_seq == seq {
+                    if rec.retention_ord_seq.unwrap_or(rec.committed_seq) == seq {
                         batch.delete_cf(&meta_cf, &lookup_k);
                     }
                 } else {
@@ -935,4 +1001,23 @@ fn verify_tx_guards_and_indexes(
         )?;
     }
     Ok(())
+}
+
+fn build_replicated_receipt(
+    idempotency: Option<(&IdempotencyContext, &[u8])>,
+    epoch: u64,
+    seq: u64,
+    versions: Vec<u64>,
+    atomic_result: Option<&AtomicKvResult>,
+) -> Option<ReplicatedIdempotencyReceipt> {
+    let (idem, ik) = idempotency?;
+    Some(ReplicatedIdempotencyReceipt {
+        lookup_key: ik.to_vec(),
+        request_fingerprint_sha256: idem.request_fingerprint_sha256,
+        committed_seq: seq,
+        committed_epoch: epoch,
+        committed_version: seq,
+        committed_versions: versions,
+        atomic_result: atomic_result.cloned(),
+    })
 }

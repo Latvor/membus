@@ -8,6 +8,10 @@ use crate::protocol::DEFAULT_MAX_FRAME_BODY;
 use crate::types::MembusError;
 
 pub use super::endpoint::{load_secret_file, SlotEndpointConfig};
+pub use super::cutover_hold::{
+    CutoverHoldConfig, DEFAULT_CUTOVER_HOLD_MAX_BYTES, DEFAULT_CUTOVER_HOLD_MAX_OPS,
+    DEFAULT_CUTOVER_HOLD_TIMEOUT_MS,
+};
 pub use super::slot::SlotId;
 
 impl SlotId {
@@ -86,6 +90,7 @@ pub struct RouterConfig {
     pub admin_token_file: Option<PathBuf>,
     pub admin_inline_token: Option<String>,
     pub shadow: ShadowQueueConfig,
+    pub cutover_hold: CutoverHoldConfig,
     pub primary_timeout_ms: u64,
     pub max_body_bytes: usize,
     pub max_in_flight: usize,
@@ -111,6 +116,7 @@ impl Default for RouterConfig {
             admin_token_file: None,
             admin_inline_token: None,
             shadow: ShadowQueueConfig::default(),
+            cutover_hold: CutoverHoldConfig::default(),
             primary_timeout_ms: DEFAULT_PRIMARY_TIMEOUT_MS,
             max_body_bytes: DEFAULT_MAX_FRAME_BODY,
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
@@ -169,6 +175,9 @@ OPTIONS:
     --shadow-timeout-ms <MS>            Per-request shadow apply timeout in ms (default: 2000)
     --shadow-catchup-interval-ms <MS>   Background catch-up retry interval in ms (default: 5000)
     --shadow-max-backoff-ms <MS>        Maximum shadow retry backoff in ms (default: 5000)
+    --cutover-hold-max-ops <N>          Max writes held during planned cutover (default: 256)
+    --cutover-hold-max-bytes <N>        Max retained bytes held during cutover (default: 16777216)
+    --cutover-hold-timeout-ms <MS>      Max cutover hold wait per write in ms (default: 5000)
     --primary-timeout-ms <MS>           Synchronous primary slot timeout in ms (default: 15000)
     --max-body-bytes <BYTES>            Maximum HTTP request body size in bytes (default: 33554432)
     --shutdown-drain-timeout-ms <MS>    Graceful shutdown drain timeout in ms (default: 25000)
@@ -319,6 +328,33 @@ where
                 cfg.shadow.max_backoff_ms = parse_positive_u64(
                     require_val(&raw, idx, "--shadow-max-backoff-ms")?,
                     "--shadow-max-backoff-ms",
+                )?;
+            }
+            "--cutover-hold-max-ops" => {
+                idx += 1;
+                let max_ops = require_val(&raw, idx, "--cutover-hold-max-ops")?
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| {
+                        MembusError::InvalidArgument(
+                            "--cutover-hold-max-ops must be a non-negative integer".to_owned(),
+                        )
+                    })?;
+                cfg.cutover_hold.max_ops = max_ops;
+                cfg.cutover_hold.enabled = max_ops > 0;
+            }
+            "--cutover-hold-max-bytes" => {
+                idx += 1;
+                cfg.cutover_hold.max_bytes = parse_positive_usize(
+                    require_val(&raw, idx, "--cutover-hold-max-bytes")?,
+                    "--cutover-hold-max-bytes",
+                )?;
+            }
+            "--cutover-hold-timeout-ms" => {
+                idx += 1;
+                cfg.cutover_hold.timeout_ms = parse_positive_u64(
+                    require_val(&raw, idx, "--cutover-hold-timeout-ms")?,
+                    "--cutover-hold-timeout-ms",
                 )?;
             }
             "--primary-timeout-ms" => {

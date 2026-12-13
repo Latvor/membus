@@ -137,6 +137,7 @@ async fn dispatch_kv_write(conn: &Arc<ConnectionState>, req: Request) -> Respons
                         indexes: indexes.as_ref(),
                         search_op,
                         idempotency: None,
+                        lease_guard: None,
                     },
                 )
             })
@@ -186,6 +187,7 @@ async fn dispatch_kv_write(conn: &Arc<ConnectionState>, req: Request) -> Respons
                         expected,
                         search_op,
                         idempotency: None,
+                        lease_guard: None,
                     },
                 )
             })

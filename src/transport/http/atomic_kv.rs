@@ -11,8 +11,9 @@ use sha2::{Digest, Sha256};
 
 use super::pressure::Meter;
 use super::state::{
-    authenticate_http, decode_opt_bytes_field, default_ack, parse_idempotency_key_header,
-    parse_role_epoch_header, HttpError, HttpState, HEADER_COMMIT_TS_MS, HEADER_IDEMPOTENT_REPLAY,
+    attach_idempotency_receipt_header, authenticate_http, decode_opt_bytes_field, default_ack,
+    parse_idempotency_key_header, parse_role_epoch_header, wants_idempotency_receipt, HttpError,
+    HttpState, HEADER_COMMIT_TS_MS, HEADER_IDEMPOTENT_REPLAY,
 };
 use super::write_dispatch::dispatch_write;
 use crate::types::{
@@ -150,6 +151,9 @@ pub(super) async fn handle_atomic_kv(
             })
         }
     };
+    let include_receipt = wants_idempotency_receipt(&headers);
+    let receipt_idem = if include_receipt { idem.clone() } else { None };
+    let storage_epoch = state.ctx.storage.epoch();
     let ctx = state.ctx.clone();
     let (result, replayed) = dispatch_write(
         &state.ctx.http_write_sem,
@@ -163,6 +167,11 @@ pub(super) async fn handle_atomic_kv(
     )
     .await?;
     let ts = result.commit_ts_ms;
+    let result_for_receipt = if include_receipt && result.swapped {
+        Some(result.clone())
+    } else {
+        None
+    };
     let mut response = Json(result).into_response();
     if let Some(ts) = ts {
         response
@@ -173,6 +182,16 @@ pub(super) async fn handle_atomic_kv(
         response
             .headers_mut()
             .insert(HEADER_IDEMPOTENT_REPLAY, HeaderValue::from_static("true"));
+    }
+    if let Some(ar) = result_for_receipt {
+        if let Some(seq) = ar.version {
+            let commit = crate::types::CommitResult {
+                seq,
+                epoch: storage_epoch,
+                versions: vec![seq],
+            };
+            attach_idempotency_receipt_header(&mut response, receipt_idem.as_ref(), &commit, Some(ar));
+        }
     }
     Ok(response)
 }

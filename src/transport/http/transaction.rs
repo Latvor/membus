@@ -10,8 +10,9 @@ use sha2::{Digest, Sha256};
 use super::graph_write::{normalize_mutations, HttpIndexedMutation, GRAPH_OWNERS_ROUTE};
 use super::pressure::{Meter, Mode};
 use super::state::{
-    authenticate_http, coordinated_commit_response_with_ts, default_ack,
-    parse_idempotency_key_header, parse_role_epoch_header, HttpError, HttpState,
+    attach_idempotency_receipt_header, authenticate_http, coordinated_commit_response_with_ts,
+    default_ack, parse_idempotency_key_header, parse_role_epoch_header, wants_idempotency_receipt,
+    HttpError, HttpState,
 };
 use crate::transport::write_coord::{
     coordinated_commit_indexed_tx_idempotent_with_leases, lookup_commit_ts_ms,
@@ -145,6 +146,7 @@ pub(super) async fn handle_tx(
     let role_epoch = parse_role_epoch_header(&headers)?;
     state.ctx.check_client_write_allowed(role_epoch)?;
     let idem_key = parse_idempotency_key_header(&headers)?;
+    let include_receipt = wants_idempotency_receipt(&headers);
     let principal_id = if state.ctx.auth.mode() == AuthMode::Enforced {
         principal.as_ref().map(|p| p.id.clone())
     } else {
@@ -159,6 +161,11 @@ pub(super) async fn handle_tx(
             request_fingerprint_sha256: fingerprint_tx(&req.guards, &req.lease_guards, &mutations)?,
         }),
         None => None,
+    };
+    let receipt_idem = if include_receipt {
+        idempotency.clone()
+    } else {
+        None
     };
     let ctx = state.ctx.clone();
     let storage = Arc::clone(&state.ctx.storage);
@@ -180,5 +187,10 @@ pub(super) async fn handle_tx(
         Ok::<_, MembusError>((coord, ts_ms))
     })
     .await?;
-    Ok(coordinated_commit_response_with_ts(coord, commit_ts_ms))
+    let commit_copy = coord.commit.clone();
+    let mut resp = coordinated_commit_response_with_ts(coord, commit_ts_ms);
+    if include_receipt {
+        attach_idempotency_receipt_header(&mut resp, receipt_idem.as_ref(), &commit_copy, None);
+    }
+    Ok(resp)
 }

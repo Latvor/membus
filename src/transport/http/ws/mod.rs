@@ -296,6 +296,7 @@ async fn handle_ws_kv(
                         indexes: indexes.as_ref(),
                         search_op,
                         idempotency: None,
+                        lease_guard: None,
                     },
                 )
             })
@@ -335,6 +336,7 @@ async fn handle_ws_kv(
                         expected,
                         search_op,
                         idempotency: None,
+                        lease_guard: None,
                     },
                 )
             })

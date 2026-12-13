@@ -2612,6 +2612,7 @@ fn hardening_bounds_reject_unbounded_replication_cas_list_and_batch_options() {
         preserve_indexes: false,
         indexes: None,
         search_op: None,
+        idempotency_receipt: None,
     };
     assert!(matches!(
         storage.apply_replicated_delta("local-node", &bad_ts_delta, Ack::Fast),

@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{watch, Notify, Semaphore};
 
 use crate::router::config::{RouterConfig, ShadowQueueConfig};
+use crate::router::cutover_hold::{CutoverHoldGate, CutoverHoldGuard, CutoverHoldMetrics};
 use crate::router::slot::SlotId;
 use crate::router::upstream::{CasBlobPage, UpstreamClient};
 use crate::types::{
@@ -189,6 +190,7 @@ pub struct RouterMetricsSnapshot {
     pub shadow_errors_total: u64,
     pub last_shadowed_seq: u64,
     pub last_verified_parity: Option<VerifiedParityRecord>,
+    pub cutover_hold: CutoverHoldMetrics,
 }
 
 #[derive(Clone, Debug)]
@@ -267,6 +269,7 @@ pub struct RouterRuntime {
     shadow_errors_total: AtomicU64,
     request_counter: AtomicU64,
     cutover_lock: tokio::sync::Mutex<()>,
+    cutover_hold: Arc<CutoverHoldGate>,
 }
 
 impl RouterRuntime {
@@ -312,6 +315,7 @@ impl RouterRuntime {
             shadow_errors_total: AtomicU64::new(0),
             request_counter: AtomicU64::new(1),
             cutover_lock: tokio::sync::Mutex::new(()),
+            cutover_hold: Arc::new(CutoverHoldGate::new(cfg.cutover_hold)),
         })
     }
 
@@ -369,6 +373,14 @@ impl RouterRuntime {
 
     pub(crate) fn cutover_lock(&self) -> &tokio::sync::Mutex<()> {
         &self.cutover_lock
+    }
+
+    pub fn cutover_hold(&self) -> &Arc<CutoverHoldGate> {
+        &self.cutover_hold
+    }
+
+    pub(crate) fn begin_cutover_hold(&self) -> CutoverHoldGuard {
+        self.cutover_hold.begin()
     }
 
     pub(crate) fn topology_snapshot(&self) -> RouteTopologyState {
@@ -586,6 +598,7 @@ impl RouterRuntime {
             shadow_errors_total: self.shadow_errors_total.load(Ordering::Acquire),
             last_shadowed_seq: topo.last_shadowed_seq,
             last_verified_parity: topo.last_verified_parity,
+            cutover_hold: self.cutover_hold.metrics(),
         }
     }
 
@@ -968,6 +981,10 @@ impl RouterRuntime {
             .discover_namespaces(requested_namespaces, &touched_namespaces)
             .await?;
 
+        // Replicate monotonic `CF_LEASE` grants/generations so active leases survive cutover.
+        self.sync_leases(primary_slot, shadow_health.role_epoch, timeout)
+            .await?;
+
         // `CF_LOG` carries no CAS blobs: copy what the Shadow lacks from the Primary inventory.
         let cas_sync = self.sync_cas_blobs(&verify_list, timeout).await?;
 
@@ -1022,6 +1039,56 @@ impl RouterRuntime {
         })
     }
 
+    /// Replicate monotonic `CF_LEASE` state from `primary_slot` to its Shadow peer so active
+    /// leases and monotonic generation counters survive planned A/B cutover without resetting to 1.
+    pub(crate) async fn sync_leases(
+        &self,
+        primary_slot: SlotId,
+        shadow_role_epoch: u64,
+        timeout: Duration,
+    ) -> Result<u64, MembusError> {
+        let primary = self.client_for(primary_slot);
+        let shadow = self.client_for(primary_slot.other());
+        let route_origin = primary_slot.route_origin();
+        let epoch_opt = (shadow_role_epoch > 0).then_some(shadow_role_epoch);
+        let mut after: Option<String> = None;
+        let mut total_synced = 0u64;
+        for _ in 0..MAX_CAS_INVENTORY_PAGES {
+            let Some(page) = primary
+                .list_replicated_leases(after.as_deref(), CATCHUP_PAGE_LIMIT, timeout)
+                .await?
+            else {
+                return Ok(total_synced);
+            };
+            if !page.entries.is_empty() {
+                let Some(resp) = shadow
+                    .apply_replicated_leases(&page.entries, &route_origin, epoch_opt, timeout)
+                    .await?
+                else {
+                    return Ok(total_synced);
+                };
+                if !resp.status.is_success() {
+                    return Err(MembusError::Io(format!(
+                        "shadow {} rejected replicated leases with HTTP {}: {}",
+                        shadow.slot(),
+                        resp.status.as_u16(),
+                        String::from_utf8_lossy(&resp.body).trim()
+                    )));
+                }
+                total_synced = total_synced.saturating_add(page.entries.len() as u64);
+            }
+            match page.next_after_b64 {
+                Some(next) if after.as_deref() != Some(next.as_str()) => {
+                    after = Some(next);
+                }
+                _ => return Ok(total_synced),
+            }
+        }
+        Err(MembusError::Io(
+            "replicated lease sync exceeded max page limit".to_owned(),
+        ))
+    }
+
     /// Replay `CF_LOG` updates from `primary` to `shadow` starting after `start_seq`.
     /// Skips local tier-swap entries (`is_tier_swap == true`) and flags standalone `search_ops`.
     pub(crate) async fn replay_updates_until_caught_up(
@@ -1051,7 +1118,14 @@ impl RouterRuntime {
                 if !entry.search_ops.is_empty() {
                     saw_standalone_search = true;
                 }
-                for m in &entry.mutations {
+                let last_non_swap_idx = entry
+                    .mutations
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, m)| !m.is_tier_swap)
+                    .map(|(i, _)| i);
+                for (idx, m) in entry.mutations.iter().enumerate() {
                     if m.is_tier_swap {
                         continue;
                     }
@@ -1065,6 +1139,11 @@ impl RouterRuntime {
                             value_sha256: mutation_value_sha256(&m.op),
                         },
                     };
+                    let idempotency_receipt = if Some(idx) == last_non_swap_idx {
+                        entry.idempotency_receipt.clone().map(Box::new)
+                    } else {
+                        None
+                    };
                     let delta = ReplicatedDelta {
                         stamp,
                         namespace: m.namespace.clone(),
@@ -1073,6 +1152,7 @@ impl RouterRuntime {
                         preserve_indexes: m.preserve_indexes,
                         indexes: m.indexes.clone(),
                         search_op: m.search_op.clone(),
+                        idempotency_receipt,
                     };
                     let resp = shadow
                         .apply_replicated_delta(&delta, &route_origin, epoch_opt, timeout)

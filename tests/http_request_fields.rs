@@ -544,7 +544,7 @@ async fn every_observed_json_route_reports_and_rejects_unknown_fields() {
     .await;
     assert_eq!(
         put["detail"]["accepted_fields"],
-        json!(["ack", "expected", "indexes", "search_op", "value_b64", "value_utf8"])
+        json!(["ack", "expected", "indexes", "lease_guard", "search_op", "value_b64", "value_utf8"])
     );
     let (_, _, checkpoint) = send_with_strict_header(
         addr,
@@ -785,7 +785,7 @@ async fn kv_put_and_graph_owner_put_require_value_and_allow_explicit_empty() {
         );
         assert_eq!(
             body["detail"]["accepted_fields"],
-            json!(["ack", "expected", "indexes", "search_op", "value_b64", "value_utf8"])
+            json!(["ack", "expected", "indexes", "lease_guard", "search_op", "value_b64", "value_utf8"])
         );
         let msg = body["message"].as_str().unwrap_or_default();
         assert!(msg.contains("value_utf8") && msg.contains("value_b64"), "{body}");

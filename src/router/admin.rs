@@ -332,6 +332,11 @@ async fn execute_fenced_slot_swap(
     let (primary_health, candidate_health) =
         verify_swap_preconditions(runtime, old_primary, candidate, timeout).await?;
 
+    // Hold incoming data-plane writes in the bounded CutoverHoldGate across fence -> drain ->
+    // promote -> topology swap so planned cutover completes with zero client-side retries.
+    // The RAII guard guarantees release on success, compensation, or any early error.
+    let _hold_guard = runtime.begin_cutover_hold();
+
     let fenced_old = fence_outgoing_primary(
         runtime,
         old_primary,
@@ -568,6 +573,17 @@ async fn drain_and_verify_post_fence_parity(
             return Err(compensate_restore_primary(ctx, map_membus_error(err)).await);
         }
     };
+
+    // Replicate `CF_LEASE` state after fencing so active leases and monotonic generations
+    // transfer cleanly to the candidate before promotion.
+    if let Err(err) = ctx
+        .runtime
+        .sync_leases(ctx.old_primary, ctx.candidate_epoch, ctx.timeout)
+        .await
+    {
+        ctx.runtime.mark_parity_dirty();
+        return Err(compensate_restore_primary(ctx, map_membus_error(err)).await);
+    }
 
     // `CF_LOG` replay carries records only. Copy CAS blobs (artifact chunks) the candidate
     // lacks before verifying, so promotion never strands records that name missing chunks.

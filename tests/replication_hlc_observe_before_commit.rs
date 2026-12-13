@@ -71,6 +71,7 @@ fn local_write_after_visible_replicated_value_ticks_above_its_stamp() {
                     preserve_indexes: false,
                     indexes: None,
                     search_op: None,
+                    idempotency_receipt: None,
                 },
                 Ack::Fast,
             )

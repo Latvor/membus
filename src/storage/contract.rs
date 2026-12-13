@@ -230,6 +230,38 @@ pub trait StorageEngine: Send + Sync {
         ))
     }
 
+    /// Atomically commit an indexed `PUT` with optional idempotency and atomic [`LeaseGuard`] fence.
+    #[allow(clippy::too_many_arguments)]
+    fn put_indexed_idempotent_with_lease(
+        &self,
+        namespace: &str,
+        key: &[u8],
+        value: &[u8],
+        ack: Ack,
+        expected: ExpectedVersion,
+        indexes: Option<&IndexMutations>,
+        search_op: Option<&SearchLogOp>,
+        idempotency: Option<&IdempotencyContext>,
+        lease_guard: Option<&LeaseGuard>,
+    ) -> Result<(CommitResult, bool), MembusError> {
+        if lease_guard.is_some() {
+            return Err(MembusError::InvalidArgument(
+                "lease-guarded single-key writes are not supported by this storage backend"
+                    .to_owned(),
+            ));
+        }
+        self.put_indexed_idempotent(
+            namespace,
+            key,
+            value,
+            ack,
+            expected,
+            indexes,
+            search_op,
+            idempotency,
+        )
+    }
+
     /// Atomically commit an indexed `REMOVE` with optional transactional idempotency enforcement.
     // Public trait signature preserved for API compatibility.
     #[allow(clippy::too_many_arguments)]
@@ -251,6 +283,27 @@ pub trait StorageEngine: Send + Sync {
             self.remove_indexed(namespace, key, ack, expected, search_op)?,
             false,
         ))
+    }
+
+    /// Atomically commit an indexed `REMOVE` with optional idempotency and atomic [`LeaseGuard`] fence.
+    #[allow(clippy::too_many_arguments)]
+    fn remove_indexed_idempotent_with_lease(
+        &self,
+        namespace: &str,
+        key: &[u8],
+        ack: Ack,
+        expected: ExpectedVersion,
+        search_op: Option<&SearchLogOp>,
+        idempotency: Option<&IdempotencyContext>,
+        lease_guard: Option<&LeaseGuard>,
+    ) -> Result<(CommitResult, bool), MembusError> {
+        if lease_guard.is_some() {
+            return Err(MembusError::InvalidArgument(
+                "lease-guarded single-key removes are not supported by this storage backend"
+                    .to_owned(),
+            ));
+        }
+        self.remove_indexed_idempotent(namespace, key, ack, expected, search_op, idempotency)
     }
 
     /// Atomically commit a multi-key indexed transaction with optional transactional idempotency enforcement.
@@ -491,6 +544,25 @@ pub trait StorageEngine: Send + Sync {
         expected: Option<&[u8]>,
         new_value: &[u8],
     ) -> Result<(), MembusError>;
+    /// Scan raw `CF_LEASE` records in ascending key order strictly after `after_key`.
+    fn lease_scan_after(
+        &self,
+        _after_key: Option<&[u8]>,
+        _limit: usize,
+    ) -> Result<Vec<RawKeyValue>, MembusError> {
+        Ok(Vec::new())
+    }
+    /// Monotonically merge a replicated `CF_LEASE` record (never regressing `generation` or
+    /// resurrecting a released lease at the same generation). Returns `true` if updated.
+    fn merge_replicated_lease(
+        &self,
+        _key: &[u8],
+        _raw_record: &[u8],
+    ) -> Result<bool, MembusError> {
+        Err(MembusError::InvalidArgument(
+            "replicated lease merge is not supported by this storage backend".to_owned(),
+        ))
+    }
 
     fn create_checkpoint(&self, dest_dir: &Path) -> Result<u64, MembusError>;
     fn read_wal_since(&self, rocksdb_seq: u64, limit: usize) -> Result<Vec<WalBatch>, MembusError>;

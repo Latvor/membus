@@ -7,8 +7,8 @@ use rocksdb::{
 use sha2::{Digest, Sha256};
 
 use crate::storage::codec::{
-    decode_record_parts, encode_kv_key, encode_log_entry_v4, encode_log_seq, encode_record,
-    RECORD_FLAG_COLD_REF,
+    decode_record_parts, encode_kv_key, encode_log_entry_v4, encode_log_entry_v5, encode_log_seq,
+    encode_record, RECORD_FLAG_COLD_REF,
 };
 use crate::storage::constants::{
     encode_prefixed_key, CF_IDX_EDGE, CF_IDX_ORD, CF_IDX_REV, CF_KV, CF_LOG, CF_META,
@@ -17,9 +17,10 @@ use crate::storage::mesh_replication::{
     validate_replication_node_id, META_PREFIX_MESH_LOCAL_LWW, META_PREFIX_MESH_LWW,
     META_PREFIX_MESH_SEARCH_SEEN, META_PREFIX_MESH_TOMB,
 };
+use crate::storage::metadata::{validate_encoded_idempotency_key, StoredIdempotencyRecord};
 use crate::storage::rocksdb_kv::helpers::{
-    estimate_search_op_bytes, map_tx_err, stage_key_directory_delete, stage_key_directory_put,
-    verify_expected_version,
+    encode_idempotency_ord_key, estimate_search_op_bytes, map_tx_err, stage_key_directory_delete,
+    stage_key_directory_put, verify_expected_version,
 };
 use crate::storage::rocksdb_kv::index_apply::{
     apply_index_mutations_in_tx, validate_and_estimate_indexes, IndexCfHandles, IndexTarget,
@@ -28,7 +29,8 @@ use crate::storage::rocksdb_kv::state::RocksDbStorage;
 use crate::types::{
     sanitize_search_log_op, validate_key, validate_namespace, validate_value, Ack, CommitResult,
     ExpectedVersion, LogMutationDelta, MembusError, MutationOp, ReplicatedApplyResult,
-    ReplicatedDelta, ReplicationStamp, SearchLogOp, SignalEvent, SignalKind,
+    ReplicatedDelta, ReplicatedIdempotencyReceipt, ReplicationStamp, SearchLogOp, SignalEvent,
+    SignalKind,
 };
 
 /// Upper ceiling for replicated timestamps so local `HlcClock::tick()` always retains headroom
@@ -224,7 +226,7 @@ impl RocksDbStorage {
 
         for _ in 0..32 {
             let tx = self.db.transaction_opt(&write_opts, &tx_opts);
-            {
+            let (lww_won, install_receipt) = {
                 let tx_snap = tx.snapshot();
                 let mut read_opts = ReadOptions::default();
                 read_opts.set_snapshot(&tx_snap);
@@ -237,16 +239,16 @@ impl RocksDbStorage {
                     &keys,
                     local_node_id,
                 )?;
-                if let Some(cur) = &current_stamp {
-                    if delta.stamp.cmp_lww(cur) != std::cmp::Ordering::Greater {
-                        return Ok(ReplicatedApplyResult {
-                            applied: false,
-                            local_seq: None,
-                        });
-                    }
-                }
-
-                if !(delta.preserve_indexes && matches!(&delta.op, MutationOp::Put { .. })) {
+                let receipt_needed = check_replicated_receipt_in_tx(
+                    &tx,
+                    &meta_cf,
+                    &read_opts,
+                    delta.idempotency_receipt.as_deref(),
+                )?;
+                let won = current_stamp
+                    .as_ref()
+                    .is_none_or(|cur| delta.stamp.cmp_lww(cur) == std::cmp::Ordering::Greater);
+                if won && !(delta.preserve_indexes && matches!(&delta.op, MutationOp::Put { .. })) {
                     let applied_indexes = match &delta.op {
                         MutationOp::Put { .. } => delta.indexes.as_ref(),
                         MutationOp::Remove => None,
@@ -270,6 +272,28 @@ impl RocksDbStorage {
                         self.config.graph_owner_factoring,
                     )?;
                 }
+                (won, receipt_needed)
+            };
+            if !lww_won {
+                if install_receipt {
+                    if let Some(receipt) = delta.idempotency_receipt.as_deref() {
+                        let ord_ticket = self.sequencer.reserve();
+                        let ord_seq = ord_ticket.seq();
+                        stage_replicated_idempotency_receipt(&tx, &meta_cf, receipt, ord_seq)?;
+                        match tx.commit().map_err(map_tx_err) {
+                            Ok(()) => {
+                                ord_ticket.commit(Vec::new());
+                                self.record_idempotency_commit(true);
+                            }
+                            Err(MembusError::TxConflict(_)) => continue,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+                return Ok(ReplicatedApplyResult {
+                    applied: false,
+                    local_seq: None,
+                });
             }
 
             let ticket = self.sequencer.reserve();
@@ -286,6 +310,7 @@ impl RocksDbStorage {
                 delta,
                 &validated.sanitized_search_op,
                 seq,
+                install_receipt,
             )?;
 
             // Observe the winning stamp before the commit makes it visible: a local write whose
@@ -295,6 +320,7 @@ impl RocksDbStorage {
             match tx.commit().map_err(map_tx_err) {
                 Ok(()) => {
                     ticket.commit(events);
+                    self.record_idempotency_commit(install_receipt);
                     return Ok(ReplicatedApplyResult {
                         applied: true,
                         local_seq: Some(seq),
@@ -456,6 +482,13 @@ impl RocksDbStorage {
                 0
             }
         };
+        let receipt_bytes = match &delta.idempotency_receipt {
+            Some(receipt) => validate_replicated_idempotency_receipt(
+                receipt,
+                self.config.max_value_bytes,
+            )?,
+            None => 0,
+        };
         let estimated_bytes = delta
             .namespace
             .len()
@@ -467,6 +500,7 @@ impl RocksDbStorage {
                     .as_ref()
                     .map_or(0, estimate_search_op_bytes),
             )
+            .saturating_add(receipt_bytes)
             .saturating_add(128);
         Ok(ValidatedReplicatedDelta {
             sanitized_search_op,
@@ -474,6 +508,7 @@ impl RocksDbStorage {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stage_replicated_delta_writes(
         &self,
         tx: &Transaction<'_, OptimisticTransactionDB>,
@@ -482,6 +517,7 @@ impl RocksDbStorage {
         delta: &ReplicatedDelta,
         sanitized_search_op: &Option<SearchLogOp>,
         seq: u64,
+        install_receipt: bool,
     ) -> Result<Vec<SignalEvent>, MembusError> {
         let ts_ms = delta.stamp.timestamp_ms;
         let (kind, value_hint) = match &delta.op {
@@ -535,7 +571,7 @@ impl RocksDbStorage {
             search_op: sanitized_search_op.clone(),
             origin_stamp: Some(delta.stamp.clone()),
         };
-        let encoded_log = encode_log_entry_v4(
+        let encoded_log = encode_log_entry_v5(
             self.epoch,
             seq,
             ts_ms,
@@ -544,9 +580,15 @@ impl RocksDbStorage {
             &[],
             &[log_delta],
             None,
+            delta.idempotency_receipt.as_deref(),
         );
         tx.put_cf(cfs.log, encode_log_seq(seq), &encoded_log)
             .map_err(map_tx_err)?;
+        if install_receipt {
+            if let Some(receipt) = delta.idempotency_receipt.as_deref() {
+                stage_replicated_idempotency_receipt(tx, cfs.meta, receipt, seq)?;
+            }
+        }
         Ok(events)
     }
 }
@@ -732,4 +774,91 @@ fn resolve_current_lww_stamp(
     }
 
     Ok(current_stamp)
+}
+
+fn validate_replicated_idempotency_receipt(
+    receipt: &ReplicatedIdempotencyReceipt,
+    max_value_bytes: usize,
+) -> Result<usize, MembusError> {
+    validate_encoded_idempotency_key(&receipt.lookup_key)?;
+    if receipt.committed_seq == 0 || receipt.committed_version == 0 {
+        return Err(MembusError::InvalidArgument(
+            "replicated idempotency receipt committed_seq and committed_version must be >= 1"
+                .to_owned(),
+        ));
+    }
+    if receipt.committed_versions.is_empty() || receipt.committed_versions.len() > 1024 {
+        return Err(MembusError::InvalidArgument(
+            "replicated idempotency receipt committed_versions count must be 1..=1024".to_owned(),
+        ));
+    }
+    let mut bytes = receipt
+        .lookup_key
+        .len()
+        .saturating_add(receipt.committed_versions.len().saturating_mul(8))
+        .saturating_add(128);
+    if let Some(ar) = &receipt.atomic_result {
+        let actual_len = ar.actual.as_ref().map_or(0, Vec::len);
+        let value_len = ar.value.as_ref().map_or(0, Vec::len);
+        if actual_len > max_value_bytes || value_len > max_value_bytes {
+            return Err(MembusError::InvalidArgument(
+                "replicated idempotency atomic_result exceeds max_value_bytes".to_owned(),
+            ));
+        }
+        bytes = bytes.saturating_add(actual_len).saturating_add(value_len);
+    }
+    Ok(bytes)
+}
+
+fn check_replicated_receipt_in_tx(
+    tx: &Transaction<'_, OptimisticTransactionDB>,
+    meta_cf: &Arc<BoundColumnFamily<'_>>,
+    read_opts: &ReadOptions,
+    receipt: Option<&ReplicatedIdempotencyReceipt>,
+) -> Result<bool, MembusError> {
+    let Some(receipt) = receipt else {
+        return Ok(false);
+    };
+    let Some(existing_raw) = tx
+        .get_pinned_for_update_cf_opt(meta_cf, &receipt.lookup_key, true, read_opts)
+        .map_err(map_tx_err)?
+    else {
+        return Ok(true);
+    };
+    let existing: StoredIdempotencyRecord =
+        serde_json::from_slice(existing_raw.as_ref()).map_err(|err| {
+            MembusError::Corruption(format!("corrupt stored idempotency record: {err}"))
+        })?;
+    if existing.request_fingerprint_sha256 != receipt.request_fingerprint_sha256 {
+        return Err(MembusError::IdempotencyConflict(format!(
+            "replicated idempotency key conflicts with existing committed payload (seq {})",
+            existing.committed_seq
+        )));
+    }
+    Ok(false)
+}
+
+fn stage_replicated_idempotency_receipt(
+    tx: &Transaction<'_, OptimisticTransactionDB>,
+    meta_cf: &Arc<BoundColumnFamily<'_>>,
+    receipt: &ReplicatedIdempotencyReceipt,
+    local_ord_seq: u64,
+) -> Result<(), MembusError> {
+    let rec = StoredIdempotencyRecord {
+        request_fingerprint_sha256: receipt.request_fingerprint_sha256,
+        atomic_result: receipt.atomic_result.clone(),
+        committed_seq: receipt.committed_seq,
+        committed_epoch: receipt.committed_epoch,
+        committed_version: receipt.committed_version,
+        committed_versions: receipt.committed_versions.clone(),
+        retention_ord_seq: Some(local_ord_seq),
+    };
+    let rec_bytes = serde_json::to_vec(&rec).map_err(|err| {
+        MembusError::Storage(format!("encode replicated idempotency record failed: {err}"))
+    })?;
+    tx.put_cf(meta_cf, &receipt.lookup_key, &rec_bytes)
+        .map_err(map_tx_err)?;
+    tx.put_cf(meta_cf, encode_idempotency_ord_key(local_ord_seq), &receipt.lookup_key)
+        .map_err(map_tx_err)?;
+    Ok(())
 }

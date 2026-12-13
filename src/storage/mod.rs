@@ -7,7 +7,7 @@ pub mod constants;
 pub mod contract;
 pub mod hlc;
 pub mod mesh_replication;
-mod metadata;
+pub(crate) mod metadata;
 mod os_cache;
 pub mod parity;
 pub mod publisher;

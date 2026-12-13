@@ -13,7 +13,7 @@ mod kv;
 mod leases;
 mod pressure;
 mod record_patch;
-mod replication;
+pub(crate) mod replication;
 mod request_fields;
 mod routes;
 mod scan_pin;

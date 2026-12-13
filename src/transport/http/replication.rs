@@ -289,3 +289,130 @@ pub(super) async fn handle_updates_scan(
     .await?;
     Ok(Json(page).into_response())
 }
+
+#[derive(Deserialize)]
+pub(super) struct LeaseSnapshotQuery {
+    after_b64: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ReplicatedLeaseItem {
+    pub(crate) key_b64: String,
+    pub(crate) record_b64: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct LeaseSnapshotPage {
+    pub(crate) entries: Vec<ReplicatedLeaseItem>,
+    pub(crate) next_after_b64: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct HttpReplicatedLeasesReq {
+    entries: Vec<ReplicatedLeaseItem>,
+}
+
+impl RequestFields for HttpReplicatedLeasesReq {}
+
+#[derive(Serialize)]
+struct HttpReplicatedLeasesResp {
+    applied: usize,
+    total: usize,
+}
+
+pub(super) async fn handle_replication_leases_snapshot(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(q): Query<LeaseSnapshotQuery>,
+) -> Result<AxumResponse, HttpError> {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+
+    let principal = authenticate_http(&state, &headers)?;
+    state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
+    let limit = q.limit.unwrap_or(256).clamp(1, 1024);
+    let after_key = match q.after_b64.as_deref() {
+        Some(raw) if !raw.is_empty() => Some(B64.decode(raw).map_err(|err| {
+            MembusError::InvalidArgument(format!("invalid after_b64 cursor: {err}"))
+        })?),
+        _ => None,
+    };
+    let storage = Arc::clone(&state.ctx.storage);
+    let page = run_blocking_query(
+        state.ctx.config.query_timeout,
+        "replication_leases_snapshot",
+        move || {
+            let rows = storage.lease_scan_after(after_key.as_deref(), limit + 1)?;
+            let has_more = rows.len() > limit;
+            let entries: Vec<ReplicatedLeaseItem> = rows
+                .into_iter()
+                .take(limit)
+                .map(|(k, v)| ReplicatedLeaseItem {
+                    key_b64: B64.encode(k),
+                    record_b64: B64.encode(v),
+                })
+                .collect();
+            let next_after_b64 = if has_more {
+                entries.last().map(|e| e.key_b64.clone())
+            } else {
+                None
+            };
+            Ok(LeaseSnapshotPage {
+                entries,
+                next_after_b64,
+            })
+        },
+    )
+    .await?;
+    Ok(Json(page).into_response())
+}
+
+pub(super) async fn handle_replication_leases_apply(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<HttpReplicatedLeasesReq>,
+) -> Result<AxumResponse, HttpError> {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+
+    let principal = authenticate_http(&state, &headers)?;
+    state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
+    if req.entries.len() > 1024 {
+        return Err(HttpError(MembusError::InvalidArgument(
+            "replicated lease batch exceeds 1024 entries".to_owned(),
+        )));
+    }
+    let role_epoch = parse_role_epoch_header(&headers)?;
+    state.ctx.check_replicated_apply_allowed(role_epoch)?;
+    let mut decoded = Vec::with_capacity(req.entries.len());
+    for item in req.entries {
+        let key = B64.decode(&item.key_b64).map_err(|err| {
+            MembusError::InvalidArgument(format!("invalid lease key_b64: {err}"))
+        })?;
+        let record = B64.decode(&item.record_b64).map_err(|err| {
+            MembusError::InvalidArgument(format!("invalid lease record_b64: {err}"))
+        })?;
+        decoded.push((key, record));
+    }
+    let total = decoded.len();
+    let ctx = state.ctx.clone();
+    let storage = Arc::clone(&state.ctx.storage);
+    let applied = tokio::task::spawn_blocking(move || {
+        let _fence = ctx.acquire_replicated_apply_fence(role_epoch)?;
+        let mut count = 0usize;
+        for (key, record) in &decoded {
+            if storage.merge_replicated_lease(key, record)? {
+                count += 1;
+            }
+        }
+        Ok::<usize, MembusError>(count)
+    })
+    .await
+    .map_err(|e| MembusError::Storage(format!("replication_leases_apply failed: {e}")))??;
+    Ok((
+        StatusCode::OK,
+        Json(HttpReplicatedLeasesResp { applied, total }),
+    )
+        .into_response())
+}

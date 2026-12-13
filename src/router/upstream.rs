@@ -821,6 +821,70 @@ impl UpstreamClient {
         decode_json_response(self.slot, &path, resp).map(Some)
     }
 
+    /// Read one page of `CF_LEASE` records via `GET /v2/replication/leases`.
+    /// Returns `Ok(None)` when talking to an older resident binary without this route.
+    pub(crate) async fn list_replicated_leases(
+        &self,
+        after_b64: Option<&str>,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<Option<crate::transport::http::replication::LeaseSnapshotPage>, MembusError> {
+        let path = match after_b64 {
+            Some(a) => format!(
+                "/v2/replication/leases?limit={limit}&after_b64={}",
+                percent_encode_segment(a)
+            ),
+            None => format!("/v2/replication/leases?limit={limit}"),
+        };
+        let resp = self
+            .send_json::<serde_json::Value>(Method::GET, &path, &[], None, timeout)
+            .await?;
+        if matches!(
+            resp.status,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            return Ok(None);
+        }
+        decode_json_response(self.slot, &path, resp).map(Some)
+    }
+
+    /// Monotonically merge a batch of replicated `CF_LEASE` records via `POST /v2/replication/leases`.
+    /// Returns `Ok(None)` if talking to an older resident binary without this route.
+    pub(crate) async fn apply_replicated_leases(
+        &self,
+        entries: &[crate::transport::http::replication::ReplicatedLeaseItem],
+        route_origin: &str,
+        role_epoch: Option<u64>,
+        timeout: Duration,
+    ) -> Result<Option<UpstreamResponse>, MembusError> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            entries: &'a [crate::transport::http::replication::ReplicatedLeaseItem],
+        }
+        let mut extra: Vec<(&str, String)> =
+            vec![("X-Membus-Route-Origin", route_origin.to_owned())];
+        if let Some(ep) = role_epoch {
+            extra.push(("X-Membus-Role-Epoch", ep.to_string()));
+        }
+        let header_refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let resp = self
+            .send_json(
+                Method::POST,
+                "/v2/replication/leases",
+                &header_refs,
+                Some(&Req { entries }),
+                timeout,
+            )
+            .await?;
+        if matches!(
+            resp.status,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            return Ok(None);
+        }
+        Ok(Some(resp))
+    }
+
     /// Fetch one CAS blob's bytes via `GET /v2/blobs/{ns}/{sha256}`. `Ok(None)` when absent.
     pub async fn get_cas_blob(
         &self,

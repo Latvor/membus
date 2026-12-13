@@ -174,6 +174,7 @@ fn rejected_or_ceiling_replicated_delta_never_advances_hlc() {
                 preserve_indexes: false,
                 indexes: None,
                 search_op: None,
+                idempotency_receipt: None,
             },
             Ack::Fast,
         )
@@ -199,6 +200,7 @@ fn rejected_or_ceiling_replicated_delta_never_advances_hlc() {
                 preserve_indexes: false,
                 indexes: None,
                 search_op: None,
+                idempotency_receipt: None,
             },
             Ack::Fast,
         )

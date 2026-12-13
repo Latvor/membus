@@ -99,6 +99,7 @@ fn atomic_kv_preserves_graph_and_ordered_indexes_locally_and_on_replica() {
         preserve_indexes: init_m.preserve_indexes,
         indexes: init_m.indexes.clone(),
         search_op: init_m.search_op.clone(),
+        idempotency_receipt: None,
     };
     assert!(replica
         .apply_replicated_delta("replica", &init_delta, Ack::Flush)
@@ -162,6 +163,7 @@ fn atomic_kv_preserves_graph_and_ordered_indexes_locally_and_on_replica() {
         preserve_indexes: swap_m.preserve_indexes,
         indexes: swap_m.indexes.clone(),
         search_op: swap_m.search_op.clone(),
+        idempotency_receipt: None,
     };
     assert!(replica
         .apply_replicated_delta("replica", &swap_delta, Ack::Flush)

@@ -1,7 +1,7 @@
 use crate::types::{
     validate_namespace, IndexMutations, LogMutationDelta, MembusError, MutationOp, RecordMeta,
-    ReplicationStamp, SearchDocument, SearchLogOp, SearchVisibility, SignalEvent, SignalKind,
-    StoredRecord,
+    ReplicatedIdempotencyReceipt, ReplicationStamp, SearchDocument, SearchLogOp, SearchVisibility,
+    SignalEvent, SignalKind, StoredRecord,
 };
 
 const RECORD_MAGIC: u8 = 0x4D;
@@ -16,6 +16,7 @@ const LOG_MAGIC: u8 = 0x4C;
 const LOG_FORMAT_V2: u8 = 2;
 const LOG_FORMAT_V3: u8 = 3;
 const LOG_FORMAT_V4: u8 = 4;
+const LOG_FORMAT_V5: u8 = 5;
 const LOG_HEADER_LEN: usize = 26;
 
 /// Domain prefix separating legacy unscoped raw blobs from namespace-scoped CAS blobs in `CF_BLOB`.
@@ -265,6 +266,53 @@ pub fn encode_log_entry_v4(
     }
     encode_opt_replication_stamp(standalone_origin, &mut body);
     finalize_log_entry(LOG_FORMAT_V4, &body)
+}
+
+/// Encode a commit log entry optionally carrying a durable [`ReplicatedIdempotencyReceipt`]
+/// (`LOG_FORMAT_V5` when a receipt is present; compact `LOG_FORMAT_V4` otherwise).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_log_entry_v5(
+    epoch: u64,
+    seq: u64,
+    ts_ms: u64,
+    replicated: bool,
+    events: &[SignalEvent],
+    standalone_search_ops: &[SearchLogOp],
+    mutations: &[LogMutationDelta],
+    standalone_origin: Option<&ReplicationStamp>,
+    idempotency_receipt: Option<&ReplicatedIdempotencyReceipt>,
+) -> Vec<u8> {
+    let Some(receipt) = idempotency_receipt else {
+        return encode_log_entry_v4(
+            epoch,
+            seq,
+            ts_ms,
+            replicated,
+            events,
+            standalone_search_ops,
+            mutations,
+            standalone_origin,
+        );
+    };
+    let mut body = Vec::with_capacity(128 + events.len() * 64 + mutations.len() * 64);
+    encode_log_body_events(epoch, seq, events, &mut body);
+    body.extend_from_slice(&(standalone_search_ops.len() as u32).to_be_bytes());
+    for op in standalone_search_ops {
+        encode_search_log_op(op, &mut body);
+    }
+    body.push(u8::from(replicated));
+    body.extend_from_slice(&ts_ms.to_be_bytes());
+    body.extend_from_slice(&(mutations.len() as u32).to_be_bytes());
+    for m in mutations {
+        encode_log_mutation_delta(m, &mut body);
+    }
+    encode_opt_replication_stamp(standalone_origin, &mut body);
+    let receipt_bytes = serde_json::to_vec(receipt)
+        .expect("ReplicatedIdempotencyReceipt JSON serialization must not fail");
+    body.push(1u8);
+    body.extend_from_slice(&(receipt_bytes.len() as u32).to_be_bytes());
+    body.extend_from_slice(&receipt_bytes);
+    finalize_log_entry(LOG_FORMAT_V5, &body)
 }
 
 /// Encode a commit log entry storing both signal events and optional search mutations.
@@ -525,6 +573,7 @@ pub fn decode_log_entry_delta(raw: &[u8]) -> Result<crate::types::LogDeltaEntry,
         mutations: decoded.mutations,
         search_ops: decoded.search_ops,
         standalone_origin: decoded.standalone_origin,
+        idempotency_receipt: decoded.idempotency_receipt,
     })
 }
 
@@ -537,6 +586,7 @@ struct DecodedLogEntry {
     search_ops: Vec<SearchLogOp>,
     mutations: Vec<LogMutationDelta>,
     standalone_origin: Option<ReplicationStamp>,
+    idempotency_receipt: Option<ReplicatedIdempotencyReceipt>,
 }
 
 fn decode_log_entry_all(raw: &[u8]) -> Result<DecodedLogEntry, MembusError> {
@@ -551,7 +601,7 @@ fn decode_log_entry_all(raw: &[u8]) -> Result<DecodedLogEntry, MembusError> {
     }
 
     let mut search_ops = Vec::new();
-    if format_ver == LOG_FORMAT_V3 || format_ver == LOG_FORMAT_V4 {
+    if format_ver == LOG_FORMAT_V3 || format_ver == LOG_FORMAT_V4 || format_ver == LOG_FORMAT_V5 {
         let op_count = read_u32(&mut cur)? as usize;
         search_ops.reserve(op_count.min(cur.len()).min(256));
         for _ in 0..op_count {
@@ -563,7 +613,8 @@ fn decode_log_entry_all(raw: &[u8]) -> Result<DecodedLogEntry, MembusError> {
     let mut replicated = false;
     let mut mutations = Vec::new();
     let mut standalone_origin = None;
-    if format_ver == LOG_FORMAT_V4 {
+    let mut idempotency_receipt = None;
+    if format_ver == LOG_FORMAT_V4 || format_ver == LOG_FORMAT_V5 {
         let rep_flag = read_u8(&mut cur)?;
         if rep_flag > 1 {
             return Err(MembusError::Corruption(format!(
@@ -578,6 +629,28 @@ fn decode_log_entry_all(raw: &[u8]) -> Result<DecodedLogEntry, MembusError> {
             mutations.push(decode_log_mutation_delta(&mut cur)?);
         }
         standalone_origin = decode_opt_replication_stamp(&mut cur)?;
+    }
+    if format_ver == LOG_FORMAT_V5 {
+        let has_receipt = read_u8(&mut cur)?;
+        match has_receipt {
+            0 => {}
+            1 => {
+                let len = read_u32(&mut cur)? as usize;
+                let raw_receipt = read_slice(&mut cur, len)?;
+                let parsed: ReplicatedIdempotencyReceipt =
+                    serde_json::from_slice(raw_receipt).map_err(|err| {
+                        MembusError::Corruption(format!(
+                            "corrupt log entry idempotency_receipt: {err}"
+                        ))
+                    })?;
+                idempotency_receipt = Some(parsed);
+            }
+            other => {
+                return Err(MembusError::Corruption(format!(
+                    "invalid log entry idempotency_receipt flag: {other}"
+                )));
+            }
+        }
     }
 
     if !cur.is_empty() {
@@ -595,6 +668,7 @@ fn decode_log_entry_all(raw: &[u8]) -> Result<DecodedLogEntry, MembusError> {
         search_ops,
         mutations,
         standalone_origin,
+        idempotency_receipt,
     })
 }
 
@@ -609,7 +683,8 @@ fn verified_log_body(raw: &[u8]) -> Result<(u8, &[u8]), MembusError> {
     if raw[0] != LOG_MAGIC
         || (format_ver != LOG_FORMAT_V2
             && format_ver != LOG_FORMAT_V3
-            && format_ver != LOG_FORMAT_V4)
+            && format_ver != LOG_FORMAT_V4
+            && format_ver != LOG_FORMAT_V5)
     {
         return Err(MembusError::Corruption(format!(
             "unexpected log entry magic/version: 0x{:02x}/{format_ver}",

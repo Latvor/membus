@@ -12,7 +12,8 @@ pub use control_mesh::{
     AclGrant, AuthMode, CollectionDescriptor, CompatibilityMode, DeltaLogPage, HealthStatus,
     IndexKind, IndexSpec, LeaseGrant, LeaseInfo, LogDeltaEntry, LogMutationDelta, LogScanPage,
     LogWatermark, MigrationState, NamespaceParityDigest, ParityDigestMode, Permission, Principal,
-    ReplicatedApplyResult, ReplicatedDelta, ReplicationStamp, RetentionPolicy, SignalEvent,
+    ReplicatedApplyResult, ReplicatedDelta, ReplicatedIdempotencyReceipt, ReplicationStamp,
+    RetentionPolicy, SignalEvent,
     SignalKind, StoreProfile,
 };
 pub use core::{

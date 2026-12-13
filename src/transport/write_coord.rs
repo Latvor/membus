@@ -32,6 +32,7 @@ pub(crate) struct CoordinatedPutArgs<'a> {
     pub indexes: Option<&'a IndexMutations>,
     pub search_op: Option<SearchLogOp>,
     pub idempotency: Option<&'a IdempotencyContext>,
+    pub lease_guard: Option<&'a LeaseGuard>,
 }
 
 /// Parameters for a coordinated KV removal with optional secondary search and idempotency metadata.
@@ -42,6 +43,7 @@ pub(crate) struct CoordinatedRemoveArgs<'a> {
     pub expected: ExpectedVersion,
     pub search_op: Option<SearchLogOp>,
     pub idempotency: Option<&'a IdempotencyContext>,
+    pub lease_guard: Option<&'a LeaseGuard>,
 }
 
 pub(crate) fn coordinated_put_indexed(
@@ -49,7 +51,7 @@ pub(crate) fn coordinated_put_indexed(
     search: Option<&Arc<SearchEngine>>,
     args: CoordinatedPutArgs<'_>,
 ) -> Result<CoordinatedCommit, MembusError> {
-    let (commit, replayed) = storage.put_indexed_idempotent(
+    let (commit, replayed) = storage.put_indexed_idempotent_with_lease(
         args.namespace,
         args.key,
         args.value,
@@ -58,6 +60,7 @@ pub(crate) fn coordinated_put_indexed(
         args.indexes,
         args.search_op.as_ref(),
         args.idempotency,
+        args.lease_guard,
     )?;
     Ok(project_search(
         search,
@@ -73,13 +76,14 @@ pub(crate) fn coordinated_remove_indexed(
     search: Option<&Arc<SearchEngine>>,
     args: CoordinatedRemoveArgs<'_>,
 ) -> Result<CoordinatedCommit, MembusError> {
-    let (commit, replayed) = storage.remove_indexed_idempotent(
+    let (commit, replayed) = storage.remove_indexed_idempotent_with_lease(
         args.namespace,
         args.key,
         args.ack,
         args.expected,
         args.search_op.as_ref(),
         args.idempotency,
+        args.lease_guard,
     )?;
     Ok(project_search(
         search,

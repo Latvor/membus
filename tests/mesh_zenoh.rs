@@ -673,6 +673,7 @@ async fn negative_clock_skew_hlc_and_forced_trim_recovery_and_epoch_reset() {
         preserve_indexes: false,
         indexes: None,
         search_op: None,
+        idempotency_receipt: None,
     };
     let applied = st_hlc
         .apply_replicated_delta("local-slow-clock", &delta, Ack::Flush)
@@ -916,6 +917,7 @@ async fn cold_tier_swap_and_rehydrate_never_poison_lww_signals_or_mesh() {
         preserve_indexes: false,
         indexes: None,
         search_op: None,
+        idempotency_receipt: None,
     };
     let apply_res = storage
         .apply_replicated_delta("node-a", &peer_delta, Ack::Flush)

@@ -560,6 +560,7 @@ mod tests {
                     preserve_indexes: false,
                     indexes: Some(indexes.clone()),
                     search_op: None,
+                    idempotency_receipt: None,
                 },
                 Ack::Fast,
             )

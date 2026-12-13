@@ -1,6 +1,7 @@
 use membus::storage::codec::{
     decode_log_entry, decode_log_entry_delta, decode_log_entry_full, decode_record_parts,
-    encode_log_entry, encode_log_entry_v4, encode_log_entry_with_search, encode_record,
+    encode_log_entry, encode_log_entry_v4, encode_log_entry_v5, encode_log_entry_with_search,
+    encode_record,
 };
 use membus::types::{
     GraphEdgeEntry, IndexMutations, LogMutationDelta, MembusError, MutationOp, OrderedIndexEntry,
@@ -242,8 +243,28 @@ fn log_boundaries_reject_incomplete_and_extra_input() {
         extra.push(0);
         refresh_log_crc(&mut extra);
         assert_corrupt_log(&extra);
-        extra[1] = 5;
+        extra[1] = 6;
         refresh_log_crc(&mut extra);
         assert_corrupt_log(&extra);
     }
+
+    // LOG_FORMAT_V5 round-trip with ReplicatedIdempotencyReceipt + truncation/bad-flag rejection.
+    let receipt = membus::ReplicatedIdempotencyReceipt {
+        lookup_key: b"idem:k:\x01\x00\x00\x00\x00\x00".to_vec(),
+        request_fingerprint_sha256: [0xAB; 32],
+        committed_seq: 9,
+        committed_epoch: 3,
+        committed_version: 9,
+        committed_versions: vec![9],
+        atomic_result: None,
+    };
+    let v5 = encode_log_entry_v5(3, 9, 99, false, &[], &[], &[], None, Some(&receipt));
+    assert_eq!(v5[1], 5);
+    let dec = decode_log_entry_delta(&v5).expect("decode v5");
+    assert_eq!(dec.idempotency_receipt.as_ref(), Some(&receipt));
+    let mut bad_flag = v5.clone();
+    let idx = bad_flag.len() - 1;
+    bad_flag[idx] ^= 0xFF;
+    refresh_log_crc(&mut bad_flag);
+    assert_corrupt_log(&bad_flag);
 }

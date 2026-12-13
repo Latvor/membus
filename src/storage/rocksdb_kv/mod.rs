@@ -269,6 +269,7 @@ impl StorageEngine for RocksDbStorage {
             indexes: None,
             search_op: None,
             idempotency: None,
+            lease_guard: None,
         })
         .map(|(res, _)| res)
     }
@@ -352,6 +353,36 @@ impl StorageEngine for RocksDbStorage {
             indexes,
             search_op,
             idempotency,
+            lease_guard: None,
+        })
+    }
+
+    fn put_indexed_idempotent_with_lease(
+        &self,
+        namespace: &str,
+        key: &[u8],
+        value: &[u8],
+        ack: Ack,
+        expected: ExpectedVersion,
+        indexes: Option<&IndexMutations>,
+        search_op: Option<&SearchLogOp>,
+        idempotency: Option<&IdempotencyContext>,
+        lease_guard: Option<&LeaseGuard>,
+    ) -> Result<(CommitResult, bool), MembusError> {
+        self.execute_single_mutation(SingleMutationReq {
+            namespace,
+            key,
+            op: MutationOp::Put {
+                value: value.to_vec(),
+            },
+            flags: 0,
+            preserve_indexes: false,
+            ack,
+            expected,
+            indexes,
+            search_op,
+            idempotency,
+            lease_guard,
         })
     }
 
@@ -397,6 +428,32 @@ impl StorageEngine for RocksDbStorage {
             indexes: None,
             search_op,
             idempotency,
+            lease_guard: None,
+        })
+    }
+
+    fn remove_indexed_idempotent_with_lease(
+        &self,
+        namespace: &str,
+        key: &[u8],
+        ack: Ack,
+        expected: ExpectedVersion,
+        search_op: Option<&SearchLogOp>,
+        idempotency: Option<&IdempotencyContext>,
+        lease_guard: Option<&LeaseGuard>,
+    ) -> Result<(CommitResult, bool), MembusError> {
+        self.execute_single_mutation(SingleMutationReq {
+            namespace,
+            key,
+            op: MutationOp::Remove,
+            flags: 0,
+            preserve_indexes: false,
+            ack,
+            expected,
+            indexes: None,
+            search_op,
+            idempotency,
+            lease_guard,
         })
     }
 
@@ -687,6 +744,22 @@ impl StorageEngine for RocksDbStorage {
         new_value: &[u8],
     ) -> Result<(), MembusError> {
         self.lease_cas_impl(key, expected, new_value)
+    }
+
+    fn lease_scan_after(
+        &self,
+        after_key: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<RawKeyValue>, MembusError> {
+        self.lease_scan_after_impl(after_key, limit)
+    }
+
+    fn merge_replicated_lease(
+        &self,
+        key: &[u8],
+        raw_record: &[u8],
+    ) -> Result<bool, MembusError> {
+        self.merge_replicated_lease_impl(key, raw_record)
     }
 
     fn create_checkpoint(&self, dest_dir: &Path) -> Result<u64, MembusError> {
