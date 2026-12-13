@@ -27,6 +27,11 @@ const POST_FENCE_REWIND_WINDOW: u64 = 256;
 /// Maximum time to wait for already-admitted in-flight commits on the newly fenced primary to
 /// finish before reading the final `CF_LOG` tail.
 const POST_FENCE_IN_FLIGHT_DRAIN_MS: u64 = 100;
+/// Lower bound for bounded pre-fence drain of router-admitted writes before fencing the outgoing primary.
+const PRE_FENCE_DISPATCH_DRAIN_MIN_MS: u64 = 25;
+/// Upper bound for bounded pre-fence drain of router-admitted writes so a stalled upstream or relay
+/// cannot deadlock a planned cutover (any write overtaken by the fence re-holds and re-routes).
+const PRE_FENCE_DISPATCH_DRAIN_MAX_MS: u64 = 250;
 
 #[derive(Clone)]
 struct AdminState {
@@ -332,10 +337,22 @@ async fn execute_fenced_slot_swap(
     let (primary_health, candidate_health) =
         verify_swap_preconditions(runtime, old_primary, candidate, timeout).await?;
 
-    // Hold incoming data-plane writes in the bounded CutoverHoldGate across fence -> drain ->
-    // promote -> topology swap so planned cutover completes with zero client-side retries.
-    // The RAII guard guarantees release on success, compensation, or any early error.
+    // Hold incoming data-plane writes in the bounded CutoverHoldGate across pre-fence drain ->
+    // fence -> tail drain -> promote -> topology swap so planned cutover completes with zero
+    // client-side retries. The RAII guard guarantees release on success, compensation, or error.
     let _hold_guard = runtime.begin_cutover_hold();
+
+    // Drain router-admitted writes that already passed the hold check before fencing the outgoing
+    // primary. Bounded so a stalled relay cannot deadlock cutover; any write still overtaken by
+    // the fence receives `role_fenced` and re-enters the hold gate to re-route onto the new primary.
+    let hold_cfg = runtime.cutover_hold().config();
+    if hold_cfg.enabled {
+        let pre_fence_budget = Duration::from_millis(
+            (hold_cfg.timeout_ms / 10)
+                .clamp(PRE_FENCE_DISPATCH_DRAIN_MIN_MS, PRE_FENCE_DISPATCH_DRAIN_MAX_MS),
+        );
+        let _ = runtime.wait_in_flight_dispatches_drain(pre_fence_budget).await;
+    }
 
     let fenced_old = fence_outgoing_primary(
         runtime,
@@ -356,19 +373,28 @@ async fn execute_fenced_slot_swap(
 
     drain_and_verify_post_fence_parity(&post_fence_ctx, namespaces, mode).await?;
 
+    // Capture the candidate's quiescent sequence right after verified parity and BEFORE promotion
+    // so the subsequent reverse swap knows the exact floor already matched on both slots.
+    let pre_promote_candidate_seq = runtime
+        .slot_health(candidate, timeout)
+        .await
+        .map(|h| h.latest_seq)
+        .unwrap_or(candidate_health.latest_seq);
+
     let promoted = promote_candidate_slot(&post_fence_ctx, candidate).await?;
 
     let new_primary_seq = runtime
         .slot_health(candidate, timeout)
         .await
         .map(|h| h.latest_seq)
-        .unwrap_or(candidate_health.latest_seq);
+        .unwrap_or(pre_promote_candidate_seq);
 
     runtime.commit_topology_swap(
         candidate,
         promoted.role_epoch,
         fenced_old.role_epoch,
         new_primary_seq,
+        pre_promote_candidate_seq,
         true,
     );
 
@@ -511,11 +537,15 @@ async fn drain_and_verify_post_fence_parity(
         return Err(compensate_restore_primary(ctx, err).await);
     }
 
-    let start_seq = ctx
-        .runtime
-        .topology_snapshot()
+    let topo = ctx.runtime.topology_snapshot();
+    let rewound = topo
         .catchup_start_seq()
         .saturating_sub(POST_FENCE_REWIND_WINDOW);
+    let start_seq = if topo.min_failed_seq.is_none() {
+        rewound.max(topo.swap_parity_floor_seq)
+    } else {
+        rewound
+    };
     let (_, _, cursor, touched_tail, saw_standalone_search) = match ctx
         .runtime
         .replay_updates_until_caught_up(

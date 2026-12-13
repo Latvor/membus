@@ -32,6 +32,7 @@ pub(super) const HEADER_INCLUDE_RECEIPT: HeaderName =
 pub(super) const HEADER_IDEMPOTENCY_RECEIPT: HeaderName =
     HeaderName::from_static("x-membus-idempotency-receipt");
 pub(super) const HEADER_COMMIT_TS_MS: HeaderName = HeaderName::from_static("x-membus-commit-ts-ms");
+pub(super) const HEADER_NODE_ID: HeaderName = HeaderName::from_static("x-membus-node-id");
 pub(super) const HEADER_ROUTE_ORIGIN: HeaderName = HeaderName::from_static("x-membus-route-origin");
 pub(super) const HEADER_ECHO_LOOP: HeaderName = HeaderName::from_static("x-membus-echo-loop");
 const HEADER_RETRY_AFTER_MS: HeaderName = HeaderName::from_static("x-membus-retry-after-ms");
@@ -112,6 +113,12 @@ pub(super) fn wants_idempotency_receipt(headers: &HeaderMap) -> bool {
         .get(&HEADER_INCLUDE_RECEIPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("true") || s.trim() == "1")
+}
+
+pub(super) fn attach_node_id_header(resp: &mut AxumResponse, node_id: &str) {
+    if let Ok(val) = HeaderValue::from_str(node_id) {
+        resp.headers_mut().insert(HEADER_NODE_ID, val);
+    }
 }
 
 pub(super) fn attach_idempotency_receipt_header(

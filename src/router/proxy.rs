@@ -3,6 +3,7 @@
 //! blocking, and strict echo-loop rejection.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
@@ -44,6 +45,9 @@ const HEADER_INCLUDE_RECEIPT: HeaderName = HeaderName::from_static("x-membus-inc
 const HEADER_IDEMPOTENCY_RECEIPT: HeaderName =
     HeaderName::from_static("x-membus-idempotency-receipt");
 const HEADER_DEADLINE_MS: HeaderName = HeaderName::from_static("x-membus-deadline-ms");
+const HEADER_NODE_ID: HeaderName = HeaderName::from_static("x-membus-node-id");
+/// Maximum transparent re-routes when a router-admitted write is overtaken by a planned fence.
+const MAX_ROLE_FENCED_REROUTES: usize = 2;
 
 #[derive(Clone)]
 struct ProxyState {
@@ -151,140 +155,174 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
 
     // Hold writes cleanly across a planned fenced slot swap, charging each waiter under a unique
     // monotonic entry ID so duplicate concurrent IDs never collide in retained byte accounting.
+    // Acquire an `ActiveDispatchGuard` via the SeqCst barrier so pre-fence drain observes already
+    // admitted writes, and transparently re-hold + re-route if an in-flight write is still
+    // overtaken by the fence (`409/503 role_fenced`) during a planned swap.
+    let request_start = Instant::now();
     let caller_deadline_ms = parse_deadline_ms_header(&headers);
+    let caller_supplied_role_epoch = headers.contains_key(&HEADER_ROLE_EPOCH);
     let charged_bytes = body.len().saturating_add(path_and_query.len()).max(1);
-    if let Err(err) = state
-        .runtime
-        .cutover_hold()
-        .wait_if_holding(charged_bytes, caller_deadline_ms)
-        .await
-    {
-        return match err {
-            CutoverHoldError::Saturated {
-                waiting_ops,
-                waiting_bytes,
-                max_ops,
-                max_bytes,
-            } => proxy_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "cutover_hold_saturated",
-                format!(
-                    "cutover hold queue saturated (ops={waiting_ops}/{max_ops}, bytes={waiting_bytes}/{max_bytes})"
-                ),
-            ),
-            CutoverHoldError::Expired => proxy_error(
-                StatusCode::GATEWAY_TIMEOUT,
-                "cutover_hold_expired",
-                "request deadline expired during cutover hold; dispatch refused".to_owned(),
-            ),
-        };
-    }
-
-    // Read fresh topology AFTER cutover hold release so held writes route directly to the new Primary.
-    let topo = state.runtime.topology_snapshot();
-    let primary_slot = topo.primary_slot;
-
-    // Mirroring reads the raw path the Primary routed, not the normalized one.
     let raw_route = route_effect::lookup(&path);
+    let hold_cfg = state.runtime.cutover_hold().config();
+    let mut synthesized_idem: Option<HeaderValue> = None;
+    let mut reroutes = 0usize;
 
-    // Attach deterministic per-boot idempotency key if caller omitted one.
-    if !headers.contains_key(&HEADER_IDEMPOTENCY_KEY) && class.synthesizes_idempotency_key() {
-        let req_id = state.runtime.next_request_id();
-        let idem_key = synthesize_idempotency_key(
-            state.runtime.boot_nonce(),
-            primary_slot,
-            topo.primary_role_epoch,
-            req_id,
-            &method,
-            &path_and_query,
-            &body,
-        );
-        if let Ok(val) = HeaderValue::from_str(&idem_key) {
-            headers.insert(HEADER_IDEMPOTENCY_KEY, val);
+    loop {
+        let elapsed_ms = u64::try_from(request_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let remaining_deadline_ms = match caller_deadline_ms {
+            Some(limit) => Some(limit.saturating_sub(elapsed_ms)),
+            None if reroutes > 0 => Some(hold_cfg.timeout_ms.saturating_sub(elapsed_ms)),
+            None => None,
+        };
+        if reroutes > 0 && remaining_deadline_ms == Some(0) {
+            return cutover_hold_error_response(CutoverHoldError::Expired);
         }
-    }
 
-    // Attach current Primary role epoch if caller omitted one and epoch is known.
-    if !headers.contains_key(&HEADER_ROLE_EPOCH) && topo.primary_role_epoch > 0 {
-        if let Ok(val) = HeaderValue::from_str(&topo.primary_role_epoch.to_string()) {
-            headers.insert(HEADER_ROLE_EPOCH, val);
+        let dispatch_guard = match state
+            .runtime
+            .cutover_hold()
+            .acquire_dispatch_or_wait(charged_bytes, remaining_deadline_ms)
+            .await
+        {
+            Ok(g) => g,
+            Err(err) => return cutover_hold_error_response(err),
+        };
+
+        // Read fresh topology AFTER cutover hold release so held or re-routed writes route
+        // directly to the active Primary with its current role epoch.
+        let topo = state.runtime.topology_snapshot();
+        let primary_slot = topo.primary_slot;
+
+        // Synthesize a deterministic per-boot idempotency key once if caller omitted one,
+        // keeping the same key across any `role_fenced` re-route.
+        if !headers.contains_key(&HEADER_IDEMPOTENCY_KEY)
+            && synthesized_idem.is_none()
+            && class.synthesizes_idempotency_key()
+        {
+            let req_id = state.runtime.next_request_id();
+            let idem_key = synthesize_idempotency_key(
+                state.runtime.boot_nonce(),
+                primary_slot,
+                topo.primary_role_epoch,
+                req_id,
+                &method,
+                &path_and_query,
+                &body,
+            );
+            synthesized_idem = HeaderValue::from_str(&idem_key).ok();
         }
-    }
-    // Ask the Primary to return the authoritative ReplicatedIdempotencyReceipt header so live
-    // shadow write-tee transfers receipt custody alongside the mutation.
-    if topo.shadow_enabled && headers.contains_key(&HEADER_IDEMPOTENCY_KEY) {
-        headers.insert(HEADER_INCLUDE_RECEIPT, HeaderValue::from_static("true"));
-    } else {
-        headers.remove(&HEADER_INCLUDE_RECEIPT);
-    }
 
-    let pre_commit_ts_ms = now_unix_ms();
-    let first_possible_seq = topo.last_shadowed_seq.saturating_add(1);
-
-    let primary_client = state.runtime.client_for(primary_slot);
-    let upstream_resp = primary_client
-        .forward_client_raw(
-            method,
-            &path_and_query,
-            headers,
-            body.clone(),
-            state.runtime.primary_timeout(),
-        )
-        .await;
-
-    // A missing response or server error can follow a commit. Use the watermark from
-    // before forwarding, since faster writes could already have advanced it.
-    if topo.shadow_enabled && !matches!(&upstream_resp, Ok(resp) if !resp.status.is_server_error())
-    {
-        let stored = extract_blobs(class, raw_route, &body);
-        if let Some(ns) = &stored.namespace {
-            state.runtime.record_touched_namespace(ns);
+        let mut attempt_headers = headers.clone();
+        if let Some(val) = &synthesized_idem {
+            attempt_headers.insert(HEADER_IDEMPOTENCY_KEY, val.clone());
         }
-        state.runtime.mark_primary_write_unmirrored(
-            primary_slot,
-            first_possible_seq,
-            stored.complete || stored.uncertain || !stored.blobs.is_empty(),
-        );
-    }
+        // Attach current Primary role epoch if caller omitted one and epoch is known.
+        if !caller_supplied_role_epoch && topo.primary_role_epoch > 0 {
+            if let Ok(val) = HeaderValue::from_str(&topo.primary_role_epoch.to_string()) {
+                attempt_headers.insert(HEADER_ROLE_EPOCH, val);
+            }
+        }
+        // Ask the Primary to return the authoritative ReplicatedIdempotencyReceipt header so live
+        // shadow write-tee transfers receipt custody alongside the mutation.
+        if topo.shadow_enabled && attempt_headers.contains_key(&HEADER_IDEMPOTENCY_KEY) {
+            attempt_headers.insert(HEADER_INCLUDE_RECEIPT, HeaderValue::from_static("true"));
+        } else {
+            attempt_headers.remove(&HEADER_INCLUDE_RECEIPT);
+        }
 
-    let upstream_resp = match upstream_resp {
-        Ok(resp) => resp,
-        Err(err) => {
-            return proxy_error(
-                StatusCode::BAD_GATEWAY,
-                "primary_upstream_error",
-                format!("primary {primary_slot} request failed: {err}"),
+        let pre_commit_ts_ms = now_unix_ms();
+        let first_possible_seq = topo.last_shadowed_seq.saturating_add(1);
+
+        let primary_client = state.runtime.client_for(primary_slot);
+        let upstream_resp = primary_client
+            .forward_client_raw(
+                method.clone(),
+                &path_and_query,
+                attempt_headers,
+                body.clone(),
+                state.runtime.primary_timeout(),
+            )
+            .await;
+
+        // A missing response or server error can follow a commit. Use the watermark from
+        // before forwarding, since faster writes could already have advanced it.
+        if topo.shadow_enabled
+            && !matches!(&upstream_resp, Ok(resp) if !resp.status.is_server_error())
+        {
+            let stored = extract_blobs(class, raw_route, &body);
+            if let Some(ns) = &stored.namespace {
+                state.runtime.record_touched_namespace(ns);
+            }
+            state.runtime.mark_primary_write_unmirrored(
+                primary_slot,
+                first_possible_seq,
+                stored.complete || stored.uncertain || !stored.blobs.is_empty(),
             );
         }
-    };
 
-    // Only tee authoritative Primary commits. Idempotent replays use log catch-up.
-    let shadow_sync = if upstream_resp.status.is_success() {
-        handle_primary_write_shadow(
-            &state.runtime,
-            &PrimaryWriteContext {
-                primary_slot,
-                class,
-                raw_route,
-                path: &path,
-                req_body: &body,
-                resp_headers: &upstream_resp.headers,
-                resp_body: &upstream_resp.body,
-                fallback_ts_ms: pre_commit_ts_ms,
-                first_possible_seq,
-            },
-        )
-    } else {
-        None
-    };
+        let upstream_resp = match upstream_resp {
+            Ok(resp) => resp,
+            Err(err) => {
+                drop(dispatch_guard);
+                return proxy_error(
+                    StatusCode::BAD_GATEWAY,
+                    "primary_upstream_error",
+                    format!("primary {primary_slot} request failed: {err}"),
+                );
+            }
+        };
 
-    build_client_response(
-        upstream_resp.status,
-        upstream_resp.headers,
-        upstream_resp.body,
-        primary_slot,
-        shadow_sync,
-    )
+        // If a router-admitted write was overtaken by a planned cutover fence before reaching
+        // the outgoing primary, the resident rejected it pre-mutation with `role_fenced`.
+        // Drop the dispatch guard immediately, re-enter the bounded cutover hold if a swap is
+        // in progress, and dispatch once onto the promoted/compensated primary.
+        if hold_cfg.enabled
+            && !caller_supplied_role_epoch
+            && reroutes < MAX_ROLE_FENCED_REROUTES
+            && is_role_fenced_response(upstream_resp.status, &upstream_resp.body)
+        {
+            let latest_topo = state.runtime.topology_snapshot();
+            let swap_active_or_advanced = state.runtime.cutover_hold().is_holding()
+                || latest_topo.primary_slot != primary_slot
+                || latest_topo.primary_role_epoch != topo.primary_role_epoch;
+            if swap_active_or_advanced {
+                drop(dispatch_guard);
+                state.runtime.cutover_hold().record_reroute();
+                reroutes += 1;
+                continue;
+            }
+        }
+
+        // Only tee authoritative Primary commits. Idempotent replays use log catch-up.
+        let shadow_sync = if upstream_resp.status.is_success() {
+            handle_primary_write_shadow(
+                &state.runtime,
+                &PrimaryWriteContext {
+                    primary_slot,
+                    class,
+                    raw_route,
+                    path: &path,
+                    req_body: &body,
+                    resp_headers: &upstream_resp.headers,
+                    resp_body: &upstream_resp.body,
+                    fallback_ts_ms: pre_commit_ts_ms,
+                    first_possible_seq,
+                },
+            )
+        } else {
+            None
+        };
+
+        drop(dispatch_guard);
+
+        return build_client_response(
+            upstream_resp.status,
+            upstream_resp.headers,
+            upstream_resp.body,
+            primary_slot,
+            shadow_sync,
+        );
+    }
 }
 
 async fn forward_read(
@@ -420,8 +458,16 @@ fn handle_primary_write_shadow(
         runtime.mark_cas_dirty();
     }
 
+    let origin_node_id = match parse_node_id_header(ctx.resp_headers) {
+        Some(node_id) => {
+            runtime.record_slot_node_id(ctx.primary_slot, Some(&node_id));
+            node_id
+        }
+        None => runtime.slot_node_id(ctx.primary_slot),
+    };
+
     let mut deltas = match extract_deltas(
-        ctx.primary_slot,
+        &origin_node_id,
         delta_class,
         ctx.raw_route,
         ctx.path,
@@ -442,7 +488,7 @@ fn handle_primary_write_shadow(
             };
             runtime.mark_primary_write_unmirrored(ctx.primary_slot, rewind_seq, false);
             if !stored.blobs.is_empty() {
-                let _ = runtime.enqueue_shadow(blob_item(ctx, stored.blobs));
+                let _ = runtime.enqueue_shadow(blob_item(ctx, origin_node_id.clone(), stored.blobs));
             }
             return Some(ShadowEnqueueStatus::Deferred);
         }
@@ -464,6 +510,7 @@ fn handle_primary_write_shadow(
     );
     let item = ShadowItem {
         origin_slot: ctx.primary_slot,
+        origin_node_id,
         origin_seq,
         approx_bytes,
         deltas,
@@ -472,9 +519,14 @@ fn handle_primary_write_shadow(
     Some(runtime.enqueue_shadow(item))
 }
 
-fn blob_item(ctx: &PrimaryWriteContext<'_>, blobs: Vec<ShadowBlob>) -> ShadowItem {
+fn blob_item(
+    ctx: &PrimaryWriteContext<'_>,
+    origin_node_id: String,
+    blobs: Vec<ShadowBlob>,
+) -> ShadowItem {
     ShadowItem {
         origin_slot: ctx.primary_slot,
+        origin_node_id,
         // Blobs carry no commit sequence: a failed copy marks `cas_dirty` instead of
         // rewinding `CF_LOG` catch-up.
         origin_seq: 0,
@@ -728,7 +780,7 @@ struct TxShadowBody {
 }
 
 fn extract_deltas(
-    primary_slot: SlotId,
+    origin_node_id: &str,
     class: EffectClass,
     raw_route: Option<RouteMatch<'_>>,
     path: &str,
@@ -736,7 +788,7 @@ fn extract_deltas(
     origin_seq: u64,
     ts_ms: u64,
 ) -> Result<Vec<ReplicatedDelta>, ()> {
-    let origin_node_id = primary_slot.as_str().to_owned();
+    let origin_node_id = origin_node_id.to_owned();
     let route = raw_route.map(|found| found.route);
     match class {
         EffectClass::KvPut => {
@@ -888,7 +940,7 @@ fn build_client_response(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
 
     for (name, value) in &upstream_headers {
-        if !is_hop_by_hop(name) && name != HEADER_IDEMPOTENCY_RECEIPT {
+        if !is_hop_by_hop(name) && name != HEADER_IDEMPOTENCY_RECEIPT && name != HEADER_NODE_ID {
             resp.headers_mut().append(name.clone(), value.clone());
         }
     }
@@ -928,4 +980,49 @@ fn parse_idempotency_receipt_header(headers: &HeaderMap) -> Option<ReplicatedIde
     let bytes = B64.decode(raw.trim()).ok()?;
     let wire: WireReplicatedIdempotencyReceipt = serde_json::from_slice(&bytes).ok()?;
     Some(ReplicatedIdempotencyReceipt::from(wire))
+}
+
+fn parse_node_id_header(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(&HEADER_NODE_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn is_role_fenced_response(status: StatusCode, body: &[u8]) -> bool {
+    if status != StatusCode::CONFLICT && status != StatusCode::SERVICE_UNAVAILABLE {
+        return false;
+    }
+    #[derive(Deserialize)]
+    struct ErrCode<'a> {
+        error: Option<&'a str>,
+    }
+    serde_json::from_slice::<ErrCode<'_>>(body)
+        .ok()
+        .and_then(|e| e.error)
+        == Some("role_fenced")
+}
+
+fn cutover_hold_error_response(err: CutoverHoldError) -> Response {
+    match err {
+        CutoverHoldError::Saturated {
+            waiting_ops,
+            waiting_bytes,
+            max_ops,
+            max_bytes,
+        } => proxy_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "cutover_hold_saturated",
+            format!(
+                "cutover hold queue saturated (ops={waiting_ops}/{max_ops}, bytes={waiting_bytes}/{max_bytes})"
+            ),
+        ),
+        CutoverHoldError::Expired => proxy_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "cutover_hold_expired",
+            "request deadline expired during cutover hold; dispatch refused".to_owned(),
+        ),
+    }
 }

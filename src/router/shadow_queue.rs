@@ -69,6 +69,8 @@ pub struct ShadowBlob {
 #[derive(Clone, Debug)]
 pub struct ShadowItem {
     pub origin_slot: SlotId,
+    /// Resident replication node identifier (`--node-id`) that originated this batch.
+    pub origin_node_id: String,
     pub origin_seq: u64,
     pub approx_bytes: usize,
     pub deltas: Vec<ReplicatedDelta>,
@@ -177,6 +179,10 @@ pub struct CatchupReport {
 pub struct RouterMetricsSnapshot {
     pub primary_slot: SlotId,
     pub shadow_slot: SlotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_node_id: Option<String>,
     pub primary_role_epoch: u64,
     pub shadow_role_epoch: u64,
     pub shadow_enabled: bool,
@@ -199,13 +205,40 @@ pub(crate) struct RouteTopologyState {
     pub shadow_enabled: bool,
     pub primary_role_epoch: u64,
     pub shadow_role_epoch: u64,
+    pub slot_a_node_id: Option<String>,
+    pub slot_b_node_id: Option<String>,
     pub last_shadowed_seq: u64,
+    /// Sequence verified quiescently across both slots at the last successful swap so
+    /// post-fence rewind never needlessly replays pre-swap/pre-checkpoint entries.
+    pub swap_parity_floor_seq: u64,
     /// Conservative lowest sequence that was dropped or failed shadow delivery;
     /// catch-up always starts at or before `min_failed_seq - 1`.
     pub min_failed_seq: Option<u64>,
     dirty_generation: u64,
     pub touched_namespaces: BTreeSet<String>,
     pub last_verified_parity: Option<VerifiedParityRecord>,
+}
+
+impl RouteTopologyState {
+    pub(crate) fn node_id_for(&self, slot: SlotId) -> Option<&str> {
+        match slot {
+            SlotId::SlotA => self.slot_a_node_id.as_deref(),
+            SlotId::SlotB => self.slot_b_node_id.as_deref(),
+        }
+    }
+
+    pub(crate) fn set_node_id(&mut self, slot: SlotId, node_id: Option<&str>) {
+        let cleaned = node_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(id) = cleaned {
+            let target = match slot {
+                SlotId::SlotA => &mut self.slot_a_node_id,
+                SlotId::SlotB => &mut self.slot_b_node_id,
+            };
+            if target.as_deref() != Some(id) {
+                *target = Some(id.to_owned());
+            }
+        }
+    }
 }
 
 impl RouteTopologyState {
@@ -298,7 +331,10 @@ impl RouterRuntime {
                 shadow_enabled: cfg.shadow_enabled,
                 primary_role_epoch: 0,
                 shadow_role_epoch: 0,
+                slot_a_node_id: None,
+                slot_b_node_id: None,
                 last_shadowed_seq: 0,
+                swap_parity_floor_seq: 0,
                 min_failed_seq: None,
                 dirty_generation: 0,
                 touched_namespaces: BTreeSet::new(),
@@ -324,7 +360,33 @@ impl RouterRuntime {
         slot: SlotId,
         timeout: Duration,
     ) -> Result<crate::types::HealthStatus, MembusError> {
-        self.client_for(slot).health(timeout).await
+        let health = self.client_for(slot).health(timeout).await?;
+        self.record_slot_node_id(slot, health.node_id.as_deref());
+        Ok(health)
+    }
+
+    pub(crate) fn record_slot_node_id(&self, slot: SlotId, node_id: Option<&str>) {
+        let Some(cleaned) = node_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if self.topology.read().node_id_for(slot) == Some(cleaned) {
+            return;
+        }
+        self.topology.write().set_node_id(slot, Some(cleaned));
+    }
+
+    /// Return the discovered resident `--node-id` for `slot`, falling back to the slot label
+    /// only when communicating with a legacy resident that does not advertise `node_id`.
+    pub fn slot_node_id(&self, slot: SlotId) -> String {
+        self.topology
+            .read()
+            .node_id_for(slot)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| slot.as_str().to_owned())
+    }
+
+    pub(crate) fn slot_route_origin(&self, slot: SlotId) -> String {
+        format!("router:{}", self.slot_node_id(slot))
     }
 
     pub(crate) async fn transition_slot_role(
@@ -381,6 +443,12 @@ impl RouterRuntime {
 
     pub(crate) fn begin_cutover_hold(&self) -> CutoverHoldGuard {
         self.cutover_hold.begin()
+    }
+
+    pub(crate) async fn wait_in_flight_dispatches_drain(&self, timeout: Duration) -> bool {
+        self.cutover_hold
+            .wait_in_flight_dispatches_drain(timeout)
+            .await
     }
 
     pub(crate) fn topology_snapshot(&self) -> RouteTopologyState {
@@ -499,6 +567,8 @@ impl RouterRuntime {
                     topo.primary_slot = discovered_primary;
                     topo.primary_role_epoch = p_health.role_epoch;
                     topo.shadow_role_epoch = s_health.role_epoch;
+                    topo.set_node_id(discovered_primary, p_health.node_id.as_deref());
+                    topo.set_node_id(discovered_primary.other(), s_health.node_id.as_deref());
                 }
                 if p_health.latest_seq != s_health.latest_seq {
                     self.mark_parity_dirty();
@@ -513,6 +583,7 @@ impl RouterRuntime {
                 }
                 let configured = self.primary_slot();
                 let mut topo = self.topology.write();
+                topo.set_node_id(SlotId::SlotA, ha.node_id.as_deref());
                 if configured == SlotId::SlotA {
                     topo.primary_role_epoch = ha.role_epoch;
                 } else {
@@ -528,6 +599,7 @@ impl RouterRuntime {
                 }
                 let configured = self.primary_slot();
                 let mut topo = self.topology.write();
+                topo.set_node_id(SlotId::SlotB, hb.node_id.as_deref());
                 if configured == SlotId::SlotB {
                     topo.primary_role_epoch = hb.role_epoch;
                 } else {
@@ -560,6 +632,7 @@ impl RouterRuntime {
         new_primary_epoch: u64,
         new_shadow_epoch: u64,
         new_last_shadowed_seq: u64,
+        swap_parity_floor_seq: u64,
         shadow_enabled: bool,
     ) {
         let mut topo = self.topology.write();
@@ -568,6 +641,7 @@ impl RouterRuntime {
         topo.primary_role_epoch = new_primary_epoch;
         topo.shadow_role_epoch = new_shadow_epoch;
         topo.last_shadowed_seq = new_last_shadowed_seq;
+        topo.swap_parity_floor_seq = swap_parity_floor_seq;
         topo.min_failed_seq = None;
         self.shadow_lag_ops.store(0, Ordering::Release);
         // A swap commits only after post-fence parity matched, and that match includes CAS.
@@ -582,9 +656,12 @@ impl RouterRuntime {
             let q = self.queue.lock();
             (q.depth(), q.queued_bytes)
         };
+        let shadow_slot = topo.primary_slot.other();
         RouterMetricsSnapshot {
             primary_slot: topo.primary_slot,
-            shadow_slot: topo.primary_slot.other(),
+            shadow_slot,
+            primary_node_id: topo.node_id_for(topo.primary_slot).map(ToOwned::to_owned),
+            shadow_node_id: topo.node_id_for(shadow_slot).map(ToOwned::to_owned),
             primary_role_epoch: topo.primary_role_epoch,
             shadow_role_epoch: topo.shadow_role_epoch,
             shadow_enabled: topo.shadow_enabled,
@@ -756,6 +833,8 @@ impl RouterRuntime {
             );
             let dig_a = dig_a_res?;
             let dig_b = dig_b_res?;
+            self.record_slot_node_id(SlotId::SlotA, Some(dig_a.node_id.as_str()));
+            self.record_slot_node_id(SlotId::SlotB, Some(dig_b.node_id.as_str()));
             let catalog_matched = match (&dig_a.catalog_state_sha256, &dig_b.catalog_state_sha256) {
                 (Some(a), Some(b)) => a == b,
                 _ => dig_a.catalog_schema_version == dig_b.catalog_schema_version,
@@ -862,7 +941,7 @@ impl RouterRuntime {
         let topo = self.topology_snapshot();
         let primary = self.client_for(topo.primary_slot);
         let shadow = self.client_for(topo.primary_slot.other());
-        let route_origin = topo.primary_slot.route_origin();
+        let route_origin = self.slot_route_origin(topo.primary_slot);
         let epoch_opt = (topo.shadow_role_epoch > 0).then_some(topo.shadow_role_epoch);
         let mut report = CasSyncReport::default();
         for ns in namespaces {
@@ -1049,7 +1128,7 @@ impl RouterRuntime {
     ) -> Result<u64, MembusError> {
         let primary = self.client_for(primary_slot);
         let shadow = self.client_for(primary_slot.other());
-        let route_origin = primary_slot.route_origin();
+        let route_origin = self.slot_route_origin(primary_slot);
         let epoch_opt = (shadow_role_epoch > 0).then_some(shadow_role_epoch);
         let mut after: Option<String> = None;
         let mut total_synced = 0u64;
@@ -1105,11 +1184,17 @@ impl RouterRuntime {
         let mut total_mutations = 0u64;
         let mut touched_namespaces = BTreeSet::new();
         let mut saw_standalone_search = false;
-        let route_origin = primary_slot.route_origin();
         let epoch_opt = (shadow_role_epoch > 0).then_some(shadow_role_epoch);
 
         for _ in 0..MAX_CATCHUP_PASSES {
             let primary_health = primary.health(timeout).await?;
+            self.record_slot_node_id(primary_slot, primary_health.node_id.as_deref());
+            let primary_node_id = primary_health
+                .node_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| self.slot_node_id(primary_slot));
+            let route_origin = format!("router:{primary_node_id}");
             let page = primary
                 .fetch_updates(cursor, CATCHUP_PAGE_LIMIT, timeout)
                 .await?;
@@ -1134,7 +1219,7 @@ impl RouterRuntime {
                         Some(existing) => existing.clone(),
                         None => ReplicationStamp {
                             timestamp_ms: entry.ts_ms,
-                            origin_node_id: primary_slot.as_str().to_owned(),
+                            origin_node_id: primary_node_id.clone(),
                             origin_seq: entry.seq,
                             value_sha256: mutation_value_sha256(&m.op),
                         },
@@ -1219,7 +1304,7 @@ impl RouterRuntime {
         }
         let shadow_slot = current_primary.other();
         let shadow = self.client_for(shadow_slot);
-        let route_origin = item.origin_slot.route_origin();
+        let route_origin = format!("router:{}", item.origin_node_id);
         let timeout = self.shadow_timeout();
         let epoch_opt = (shadow_epoch > 0).then_some(shadow_epoch);
 

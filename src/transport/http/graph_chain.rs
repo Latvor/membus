@@ -22,9 +22,9 @@ use super::graph_proof::{
 };
 use super::pressure::{Meter, Mode};
 use super::state::{
-    authenticate_http, default_ack, parse_idempotency_key_header, parse_role_epoch_header,
-    HttpCommitResp, HttpError, HttpState, HEADER_COMMIT_TS_MS, HEADER_IDEMPOTENT_REPLAY,
-    HEADER_SEARCH_SYNC,
+    attach_node_id_header, authenticate_http, default_ack, parse_idempotency_key_header,
+    parse_role_epoch_header, HttpCommitResp, HttpError, HttpState, HEADER_COMMIT_TS_MS,
+    HEADER_IDEMPOTENT_REPLAY, HEADER_SEARCH_SYNC,
 };
 
 #[derive(Deserialize, Serialize)]
@@ -228,7 +228,7 @@ impl Plan {
                 budget.cost.proof_bytes = readback_budget.cost.proof_bytes;
             }
             let ts = lookup_commit_ts_ms(storage.as_ref(), commit.commit.seq);
-            Ok(self.response(commit, ts, readback))
+            Ok(self.response(commit, ts, readback, ctx.node_id()))
         })();
         meter.cost(&budget.cost);
         result
@@ -307,7 +307,13 @@ impl Plan {
         Ok(Readback::Verified { cut, records })
     }
 
-    fn response(self, commit: CoordinatedCommit, ts: Option<u64>, readback: Readback) -> Response {
+    fn response(
+        self,
+        commit: CoordinatedCommit,
+        ts: Option<u64>,
+        readback: Readback,
+        node_id: &str,
+    ) -> Response {
         let search_sync = commit.search_sync.as_str();
         let replay = commit.idempotent_replay;
         let mut response = Json(Receipt {
@@ -332,6 +338,7 @@ impl Plan {
                 axum::http::HeaderValue::from_static("true"),
             );
         }
+        attach_node_id_header(&mut response, node_id);
         response
     }
 }

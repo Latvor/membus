@@ -375,6 +375,9 @@ impl OsCacheSamplerStatus {
 /// Point-in-time server and storage health report.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthStatus {
+    /// Resident replication node identifier (`--node-id` or default `node-<epoch>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
     pub epoch: u64,
     pub latest_seq: u64,
     pub log_horizon_seq: u64,

@@ -272,6 +272,7 @@ impl ServerContext {
             unknown_request_fields_admitted,
         ) = self.unknown_request_fields.snapshot();
         HealthStatus {
+            node_id: Some(self.node_id().to_owned()),
             epoch: self.storage.epoch(),
             latest_seq: self.storage.latest_seq(),
             log_horizon_seq: self.storage.log_horizon_seq(),

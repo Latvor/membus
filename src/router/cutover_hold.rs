@@ -11,7 +11,7 @@
 //! client disconnect, or task cancellation.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -65,10 +65,12 @@ pub struct CutoverHoldMetrics {
     pub active: bool,
     pub waiting_ops: usize,
     pub waiting_bytes: usize,
+    pub in_flight_dispatches: usize,
     pub admitted_total: u64,
     pub released_total: u64,
     pub rejected_total: u64,
     pub expired_total: u64,
+    pub rerouted_total: u64,
 }
 
 /// Reason a held request was refused before dispatch.
@@ -104,8 +106,28 @@ struct HoldState {
 pub struct CutoverHoldGate {
     cfg: CutoverHoldConfig,
     holding_flag: AtomicBool,
+    active_dispatches: AtomicUsize,
+    rerouted_total: AtomicU64,
     state: Mutex<HoldState>,
     release_notify: Notify,
+    dispatch_drain_notify: Notify,
+}
+
+/// RAII guard tracking one router-admitted data-plane write currently dispatched to a primary.
+///
+/// Acquired via a `SeqCst` Dekker barrier with `holding_flag` so `begin()` followed by
+/// `wait_in_flight_dispatches_drain()` can never miss a write that bypassed `wait_if_holding`.
+pub struct ActiveDispatchGuard<'a> {
+    gate: &'a CutoverHoldGate,
+}
+
+impl Drop for ActiveDispatchGuard<'_> {
+    fn drop(&mut self) {
+        let prev = self.gate.active_dispatches.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 {
+            self.gate.dispatch_drain_notify.notify_waiters();
+        }
+    }
 }
 
 /// RAII guard holding the gate closed for the duration of a fenced slot swap.
@@ -143,6 +165,8 @@ impl CutoverHoldGate {
         Self {
             cfg,
             holding_flag: AtomicBool::new(false),
+            active_dispatches: AtomicUsize::new(0),
+            rerouted_total: AtomicU64::new(0),
             state: Mutex::new(HoldState {
                 holding: false,
                 next_entry_id: 1,
@@ -154,6 +178,7 @@ impl CutoverHoldGate {
                 expired_total: 0,
             }),
             release_notify: Notify::new(),
+            dispatch_drain_notify: Notify::new(),
         }
     }
 
@@ -162,7 +187,15 @@ impl CutoverHoldGate {
     }
 
     pub fn is_holding(&self) -> bool {
-        self.holding_flag.load(Ordering::Acquire)
+        self.holding_flag.load(Ordering::SeqCst)
+    }
+
+    pub fn in_flight_dispatches(&self) -> usize {
+        self.active_dispatches.load(Ordering::SeqCst)
+    }
+
+    pub fn record_reroute(&self) {
+        self.rerouted_total.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Enter holding mode (when `cfg.enabled` is true) and return an RAII guard that releases
@@ -172,7 +205,7 @@ impl CutoverHoldGate {
         if self.cfg.enabled {
             let mut st = self.state.lock();
             st.holding = true;
-            self.holding_flag.store(true, Ordering::Release);
+            self.holding_flag.store(true, Ordering::SeqCst);
         }
         CutoverHoldGuard {
             gate: Arc::clone(self),
@@ -183,9 +216,56 @@ impl CutoverHoldGate {
         {
             let mut st = self.state.lock();
             st.holding = false;
-            self.holding_flag.store(false, Ordering::Release);
+            self.holding_flag.store(false, Ordering::SeqCst);
         }
         self.release_notify.notify_waiters();
+    }
+
+    /// Wait up to `timeout` for router-admitted writes that entered dispatch before `begin()`
+    /// to finish before fencing the outgoing primary.
+    pub async fn wait_in_flight_dispatches_drain(&self, timeout: Duration) -> bool {
+        if !self.cfg.enabled {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let notified = self.dispatch_drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active_dispatches.load(Ordering::SeqCst) == 0 {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return self.active_dispatches.load(Ordering::SeqCst) == 0;
+            }
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
+    }
+
+    /// Acquire an [`ActiveDispatchGuard`] atomically with the non-holding check, waiting in the
+    /// bounded hold gate whenever a planned cutover is active.
+    pub async fn acquire_dispatch_or_wait(
+        &self,
+        charged_bytes: usize,
+        caller_deadline_ms: Option<u64>,
+    ) -> Result<ActiveDispatchGuard<'_>, CutoverHoldError> {
+        let start = Instant::now();
+        loop {
+            self.active_dispatches.fetch_add(1, Ordering::SeqCst);
+            let guard = ActiveDispatchGuard { gate: self };
+            if !self.holding_flag.load(Ordering::SeqCst) {
+                return Ok(guard);
+            }
+            drop(guard);
+
+            let remaining_caller_ms = caller_deadline_ms.map(|limit| {
+                let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                limit.saturating_sub(elapsed)
+            });
+            self.wait_if_holding(charged_bytes, remaining_caller_ms)
+                .await?;
+        }
     }
 
     pub fn metrics(&self) -> CutoverHoldMetrics {
@@ -194,10 +274,12 @@ impl CutoverHoldGate {
             active: st.holding,
             waiting_ops: st.waiting.len(),
             waiting_bytes: st.waiting_bytes,
+            in_flight_dispatches: self.active_dispatches.load(Ordering::SeqCst),
             admitted_total: st.admitted_total,
             released_total: st.released_total,
             rejected_total: st.rejected_total,
             expired_total: st.expired_total,
+            rerouted_total: self.rerouted_total.load(Ordering::Acquire),
         }
     }
 
@@ -395,5 +477,36 @@ mod tests {
         let _ = handle.await;
         assert_eq!(gate.metrics().waiting_ops, 0);
         assert_eq!(gate.metrics().waiting_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn pre_fence_dispatch_barrier_tracks_and_drains_in_flight_writes() {
+        let gate = Arc::new(CutoverHoldGate::new(CutoverHoldConfig {
+            enabled: true,
+            max_ops: 4,
+            max_bytes: 512,
+            timeout_ms: 2_000,
+        }));
+
+        // Write enters dispatch BEFORE cutover hold begins.
+        let dispatch_guard = gate
+            .acquire_dispatch_or_wait(64, None)
+            .await
+            .expect("admitted before hold");
+        assert_eq!(gate.in_flight_dispatches(), 1);
+
+        let hold_guard = gate.begin();
+        // While dispatch_guard is held, pre-fence drain does not complete early.
+        assert!(!gate.wait_in_flight_dispatches_drain(Duration::from_millis(20)).await);
+
+        // Dropping dispatch_guard wakes drain immediately.
+        let g = Arc::clone(&gate);
+        let drain_task =
+            tokio::spawn(async move { g.wait_in_flight_dispatches_drain(Duration::from_secs(1)).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(dispatch_guard);
+        assert!(drain_task.await.unwrap());
+        assert_eq!(gate.in_flight_dispatches(), 0);
+        drop(hold_guard);
     }
 }

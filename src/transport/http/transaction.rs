@@ -10,7 +10,8 @@ use sha2::{Digest, Sha256};
 use super::graph_write::{normalize_mutations, HttpIndexedMutation, GRAPH_OWNERS_ROUTE};
 use super::pressure::{Meter, Mode};
 use super::state::{
-    attach_idempotency_receipt_header, authenticate_http, coordinated_commit_response_with_ts,
+    attach_idempotency_receipt_header, attach_node_id_header, authenticate_http,
+    coordinated_commit_response_with_ts,
     default_ack, parse_idempotency_key_header, parse_role_epoch_header, wants_idempotency_receipt,
     HttpError, HttpState,
 };
@@ -189,6 +190,7 @@ pub(super) async fn handle_tx(
     .await?;
     let commit_copy = coord.commit.clone();
     let mut resp = coordinated_commit_response_with_ts(coord, commit_ts_ms);
+    attach_node_id_header(&mut resp, state.ctx.node_id());
     if include_receipt {
         attach_idempotency_receipt_header(&mut resp, receipt_idem.as_ref(), &commit_copy, None);
     }

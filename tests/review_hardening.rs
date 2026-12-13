@@ -706,6 +706,7 @@ fn binary_resp_health_preserves_legacy_7_u64_wire_format_and_health_v2_roundtrip
     use membus::HealthStatus;
 
     let full = HealthStatus {
+        node_id: Some("node-health-v2".to_owned()),
         epoch: 42,
         latest_seq: 100,
         log_horizon_seq: 10,
@@ -744,6 +745,7 @@ fn binary_resp_health_preserves_legacy_7_u64_wire_format_and_health_v2_roundtrip
     assert_eq!(
         decoded_legacy,
         Response::Health(HealthStatus {
+            node_id: None,
             epoch: 42,
             latest_seq: 100,
             log_horizon_seq: 10,

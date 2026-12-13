@@ -11,7 +11,8 @@ use sha2::{Digest, Sha256};
 
 use super::pressure::Meter;
 use super::state::{
-    attach_idempotency_receipt_header, authenticate_http, decode_opt_bytes_field, default_ack,
+    attach_idempotency_receipt_header, attach_node_id_header, authenticate_http,
+    decode_opt_bytes_field, default_ack,
     parse_idempotency_key_header, parse_role_epoch_header, wants_idempotency_receipt, HttpError,
     HttpState, HEADER_COMMIT_TS_MS, HEADER_IDEMPOTENT_REPLAY,
 };
@@ -173,6 +174,7 @@ pub(super) async fn handle_atomic_kv(
         None
     };
     let mut response = Json(result).into_response();
+    attach_node_id_header(&mut response, state.ctx.node_id());
     if let Some(ts) = ts {
         response
             .headers_mut()
