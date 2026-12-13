@@ -5,11 +5,15 @@ use std::path::{Path, PathBuf};
 use rocksdb::{IteratorMode, ReadOptions, DB, DEFAULT_COLUMN_FAMILY_NAME};
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::{cf, inspect_db, open_offline_db, DiagInspectReport};
-use crate::storage::codec::{decode_kv_key, decode_record_parts, BLOB_DOMAIN_CAS};
+use crate::storage::codec::{
+    decode_kv_key, decode_record_parts, BLOB_DOMAIN_CAS, RECORD_FLAG_COLD_REF,
+};
 use crate::storage::{ALL_COLUMN_FAMILIES, CF_BLOB, CF_KV};
-use crate::types::MembusError;
+use crate::tiering::ColdStore;
+use crate::types::{ColdRef, MembusError};
 
 #[derive(Debug, Default, Serialize)]
 pub struct FileBytes {
@@ -31,7 +35,15 @@ pub struct FileAccounting {
 #[derive(Debug, Default, Serialize)]
 pub struct NamespaceBytes {
     pub kv_items: u64,
+    /// Stored KV payload bytes, including serialized cold pointers.
     pub kv_payload_bytes: u64,
+    pub cold_pointer_bytes: u64,
+    /// Cold payload bytes verified against both digest and original length.
+    pub cold_logical_bytes: u64,
+    pub cold_rows_without_store: u64,
+    pub missing_cold_objects: u64,
+    pub corrupt_cold_objects: u64,
+    pub invalid_cold_refs: u64,
     pub head_items: u64,
     pub head_payload_bytes: u64,
     pub edition_manifest_items: u64,
@@ -100,29 +112,41 @@ pub fn account_storage_with_profile(
     data_dir: &Path,
     profile: &AccountingProfile,
 ) -> Result<StorageAccounting, MembusError> {
-    let reader = open_offline_db(data_dir)?;
-    let db = &reader;
-    let rocksdb_seq = db.latest_sequence_number();
-    let store = inspect_db(db)?;
-    let namespaces = namespace_bytes(db, profile)?;
-    let column_family_estimates = column_estimates(db)?;
-    let files = account_files(&[data_dir.to_path_buf()])?;
-    let tables: u64 = ["sst", "blobdb"]
-        .iter()
-        .map(|name| files.by_class[*name].file_bytes)
-        .sum();
-    let live = column_family_estimates.iter().try_fold(0u64, |sum, row| {
-        Some(sum + row.live_sst_bytes? + row.live_blob_file_bytes?)
-    });
-    Ok(StorageAccounting {
-        rocksdb_seq,
-        files,
-        store,
-        column_family_estimates,
-        namespaces,
-        sst_and_blob_file_bytes_minus_live_estimates: live
-            .map(|n| i128::from(tables) - i128::from(n)),
-    })
+    profile.account_storage_with_cold_store(data_dir, None)
+}
+
+impl AccountingProfile {
+    /// Inventory a quiescent database. With a store, verify cold bodies before
+    /// extracting references. Without one, only their stored pointers are counted.
+    pub fn account_storage_with_cold_store(
+        &self,
+        data_dir: &Path,
+        cold_store: Option<&dyn ColdStore>,
+    ) -> Result<StorageAccounting, MembusError> {
+        let reader = open_offline_db(data_dir)?;
+        let db = &reader;
+        let rocksdb_seq = db.latest_sequence_number();
+        let store = inspect_db(db)?;
+        let namespaces = namespace_bytes(db, self, cold_store)?;
+        let column_family_estimates = column_estimates(db)?;
+        let files = account_files(&[data_dir.to_path_buf()])?;
+        let tables: u64 = ["sst", "blobdb"]
+            .iter()
+            .map(|name| files.by_class[*name].file_bytes)
+            .sum();
+        let live = column_family_estimates.iter().try_fold(0u64, |sum, row| {
+            Some(sum + row.live_sst_bytes? + row.live_blob_file_bytes?)
+        });
+        Ok(StorageAccounting {
+            rocksdb_seq,
+            files,
+            store,
+            column_family_estimates,
+            namespaces,
+            sst_and_blob_file_bytes_minus_live_estimates: live
+                .map(|n| i128::from(tables) - i128::from(n)),
+        })
+    }
 }
 
 fn column_estimates(db: &DB) -> Result<Vec<ColumnFamilyEstimate>, MembusError> {
@@ -156,9 +180,40 @@ fn column_estimates(db: &DB) -> Result<Vec<ColumnFamilyEstimate>, MembusError> {
         .collect()
 }
 
+fn read_cold_body(
+    pointer: &[u8],
+    store: Option<&dyn ColdStore>,
+    row: &mut NamespaceBytes,
+) -> Result<Option<Vec<u8>>, MembusError> {
+    row.cold_pointer_bytes += pointer.len() as u64;
+    let Ok(reference) = serde_json::from_slice::<ColdRef>(pointer) else {
+        row.invalid_cold_refs += 1;
+        return Ok(None);
+    };
+    let Some(store) = store else {
+        row.cold_rows_without_store += 1;
+        return Ok(None);
+    };
+    match store.get_object(&reference.cold_sha256) {
+        Ok(Some(bytes)) => {
+            let actual: [u8; 32] = Sha256::digest(&bytes).into();
+            if actual == reference.cold_sha256 && bytes.len() as u64 == reference.original_bytes {
+                row.cold_logical_bytes += bytes.len() as u64;
+                return Ok(Some(bytes));
+            }
+            row.corrupt_cold_objects += 1;
+        }
+        Ok(None) => row.missing_cold_objects += 1,
+        Err(MembusError::Corruption(_)) => row.corrupt_cold_objects += 1,
+        Err(err) => return Err(err),
+    }
+    Ok(None)
+}
+
 fn namespace_bytes(
     db: &DB,
     profile: &AccountingProfile,
+    cold_store: Option<&dyn ColdStore>,
 ) -> Result<BTreeMap<String, NamespaceBytes>, MembusError> {
     let kv = cf(db, CF_KV)?;
     let mut totals = BTreeMap::<String, NamespaceBytes>::new();
@@ -167,7 +222,7 @@ fn namespace_bytes(
     for item in db.iterator_cf_opt(&kv, uncached(), IteratorMode::Start) {
         let (key, data) = item.map_err(rocks)?;
         let (namespace, key) = decode_kv_key(&key)?;
-        let (_, payload) = decode_record_parts(&data)?;
+        let (meta, payload) = decode_record_parts(&data)?;
         let row = totals.entry(namespace.to_owned()).or_default();
         row.kv_items += 1;
         row.kv_payload_bytes += payload.len() as u64;
@@ -185,10 +240,21 @@ fn namespace_bytes(
         } else if is_edition {
             row.edition_manifest_items += 1;
             row.edition_manifest_bytes += payload.len() as u64;
+        }
+        let hydrated;
+        let body_bytes = if meta.flags & RECORD_FLAG_COLD_REF != 0 {
+            let Some(bytes) = read_cold_body(payload, cold_store, row)? else {
+                continue;
+            };
+            hydrated = bytes;
+            hydrated.as_slice()
         } else {
+            payload
+        };
+        if !is_head && !is_edition {
             continue;
         }
-        let body = serde_json::from_slice::<Value>(payload);
+        let body = serde_json::from_slice::<Value>(body_bytes);
         match (is_edition, body) {
             (true, Ok(body))
                 if profile

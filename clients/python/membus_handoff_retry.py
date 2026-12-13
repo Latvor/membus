@@ -4,7 +4,7 @@ Wrap a ``MembusClient`` with :func:`with_handoff_retry` to ride out the brief
 503 pauses, connection resets and lost replies that can occur while a stable
 ingress moves traffic from one backend generation to the next.
 
-Every logical write gets one stable ``X-Membus-Idempotency-Key`` before its
+Every keyed write gets one stable ``X-Membus-Idempotency-Key`` before its
 first transmission, either from the caller (a durable outbox or operation ID
 that survives process restarts) or generated here. A retry resends the exact
 same request with the same key, so the resident replays the original receipt
@@ -17,7 +17,7 @@ Rules:
   No sleep runs past the deadline; each attempt's client timeout is clamped to
   the time that remains.
 * Retry replay-safe reads, keyed writes and content-addressed blob writes.
-  A write without a key is sent exactly once.
+  Lease acquisition uses a private recovery secret. Other unkeyed writes are sent once.
 * Retry transport failures, lost replies (status 0, 502, 504), resident
   refusals (503 ``busy``) and ``role_fenced`` replies. A ``role_fenced`` reply
   is terminal when the caller passed its own ``role_epoch``: that is an
@@ -46,7 +46,9 @@ import importlib.util
 import math
 import pathlib
 import random
+import secrets
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -153,7 +155,8 @@ class HandoffRetryExhaustedError(_HandoffError):
 class HandoffOutcomeUnknownError(_HandoffError):
     """A write attempt may have committed, and its receipt was not recovered.
 
-    Resubmit later with ``idempotency_key``; a new key could apply it twice.
+    For keyed writes, resubmit with the same ``idempotency_key``. For lease
+    acquisition, even the original secret can create a new grant after expiry.
     """
 
 
@@ -292,6 +295,52 @@ class HandoffRetryClient:
     def client(self) -> Any:
         """The wrapped client. Calls made on it directly are never retried."""
         return self._client
+
+    def acquire_lease(
+        self,
+        namespace: str,
+        resource: str,
+        holder: str,
+        ttl_ms: int,
+        *,
+        recovery_secret: str | None = None,
+        deadline_s: float | None = None,
+    ) -> _client_mod.LeaseGrant:
+        """Retry a lost reply only within the possible lifetime of the first grant.
+
+        After expiry even the same recovery secret can acquire a new generation.
+        A late replay response is therefore reported as an unknown outcome.
+        """
+        secret = secrets.token_hex(32) if recovery_secret is None else recovery_secret
+
+        def send(client: Any) -> _client_mod.LeaseGrant:
+            # A bounded copy must neither borrow a longer-lived socket nor leave
+            # its shorter timeout in the caller's pool. Keep the same HTTP transport.
+            isolated = (
+                client is not self._client
+                and getattr(client, "keep_alive", False) is True
+                and isinstance(getattr(client, "_pool_local", None), threading.local)
+            )
+            if isolated:
+                client._pool_local = threading.local()
+                client._pool_conns = []
+            try:
+                return client.acquire_lease(namespace, resource, holder, ttl_ms, recovery_secret=secret)
+            finally:
+                if isolated:
+                    client.close()
+
+        # Keep the secret out of receipt lookups, retry events and exception messages.
+        return self._run(
+            "acquire_lease",
+            send,
+            write=True,
+            key=None,
+            replay_safe=True,
+            explicit_epoch=False,
+            deadline_s=deadline_s,
+            lease_ttl_ms=ttl_ms,
+        )
 
     # --- Keyed writes ---
 
@@ -493,11 +542,12 @@ class HandoffRetryClient:
             return _REFUSED
         return _AMBIGUOUS
 
-    def _attempt_client(self, deadline: float) -> Any:
+    def _attempt_client(self, deadline: float, *, lease_replay: bool = False) -> Any:
         timeout = getattr(self._client, "timeout", None)
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
             return self._client
-        remaining = max(deadline - self._clock(), self.policy.min_attempt_timeout_s)
+        floor = 0.0 if lease_replay else self.policy.min_attempt_timeout_s
+        remaining = max(deadline - self._clock(), floor)
         if remaining >= timeout:
             return self._client
         bounded = copy.copy(self._client)
@@ -514,6 +564,7 @@ class HandoffRetryClient:
         replay_safe: bool,
         explicit_epoch: bool,
         deadline_s: float | None,
+        lease_ttl_ms: int | None = None,
     ) -> T:
         policy = self.policy
         if deadline_s is None:
@@ -545,9 +596,15 @@ class HandoffRetryClient:
                 elif found is not None:
                     return found
             if not pending:
+                lease_replay = ambiguous and lease_ttl_ms is not None
+                started = self._clock() if lease_ttl_ms is not None else 0.0
                 sends += 1
                 try:
-                    return send(self._attempt_client(deadline))
+                    client = self._attempt_client(deadline, lease_replay=lease_replay)
+                    if lease_replay and self._clock() >= deadline:
+                        assert last_error is not None
+                        raise self._failure(name, key, sends - 1, True, last_error) from last_error
+                    result = send(client)
                 except Exception as err:  # noqa: BLE001 - classified below
                     kind = self._classify(err, explicit_epoch)
                     if kind == _FATAL:
@@ -561,8 +618,17 @@ class HandoffRetryClient:
                         raise
                     if not replay_safe:
                         raise
+                    if not ambiguous and kind == _AMBIGUOUS and lease_ttl_ms is not None:
+                        # The grant may date from the start of this send. Reserve one
+                        # millisecond for the resident's integer clock granularity.
+                        deadline = min(deadline, started + (lease_ttl_ms - 1) / 1000)
                     ambiguous = ambiguous or (write and kind == _AMBIGUOUS)
                     last_error = err
+                else:
+                    if lease_replay and self._clock() >= deadline:
+                        late = TimeoutError("lease replay returned outside the recovery window")
+                        raise self._failure(name, key, sends, True, late) from late
+                    return result
             assert last_error is not None
             retries += 1
             delay = policy.backoff_s(retries, self._unit_random())
@@ -584,7 +650,9 @@ class HandoffRetryClient:
         if ambiguous:
             return HandoffOutcomeUnknownError(
                 "outcome_unknown",
-                f"{name} may have committed; resubmit with idempotency key {key!r}",
+                ("acquire_lease may have committed; replay after expiry can create a new grant"
+                 if name == "acquire_lease"
+                 else f"{name} may have committed; resubmit with idempotency key {key!r}"),
                 operation=name, attempts=sends, idempotency_key=key, last_error=last_error,
             )
         return HandoffRetryExhaustedError(

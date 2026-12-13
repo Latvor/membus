@@ -7,6 +7,7 @@ import http.client
 import importlib.util
 import pathlib
 import random
+import re
 import sys
 import time
 import urllib.parse
@@ -323,18 +324,22 @@ class MembusControlPlaneMixin:
         resource: str,
         holder: str,
         ttl_ms: int,
+        *,
+        recovery_secret: str | None = None,
     ) -> LeaseGrant:
+        """Retain a fresh secrets.token_hex(32) per acquire to recover a lost grant."""
         self._check_namespace(namespace)
-        res = self._request_json(
-            "POST",
-            "/v2/leases/acquire",
-            {
-                "namespace": namespace,
-                "resource": resource,
-                "holder": holder,
-                "ttl_ms": ttl_ms,
-            },
-        )
+        payload = {
+            "namespace": namespace,
+            "resource": resource,
+            "holder": holder,
+            "ttl_ms": ttl_ms,
+        }
+        if recovery_secret is not None:
+            if not isinstance(recovery_secret, str) or not re.fullmatch("[0-9a-f]{64}", recovery_secret):
+                raise ValueError("recovery_secret must contain 64 lowercase hex digits")
+            payload["recovery_secret"] = recovery_secret
+        res = self._request_json("POST", "/v2/leases/acquire", payload)
         return LeaseGrant(
             namespace=res["namespace"],
             resource=res["resource"],

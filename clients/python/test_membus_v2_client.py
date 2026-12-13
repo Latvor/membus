@@ -1447,6 +1447,40 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
             type(self)._stop_resident()
             type(self)._start_resident()
 
+    def test_acquire_recovery_is_bound_to_secret_and_principal(self) -> None:
+        namespace = "py_recovery"
+        auth = self.temp_dir / "lease-auth.json"
+        auth.write_text(json.dumps({"mode": "Enforced", "tokens": [
+            {"token": token, "principal": {"id": token, "grants": [
+                {"namespace_pattern": namespace, "key_prefix": [], "permissions": ["Read", "Write"]},
+            ]}} for token in ("first-writer", "other-writer")
+        ]}), encoding="utf-8")
+        type(self)._stop_resident()
+        try:
+            type(self)._start_resident(auth)
+            first = MembusClient(self.client.base_url, token="first-writer")
+            other = MembusClient(self.client.base_url, token="other-writer")
+            args = (namespace, "leader", "worker", 30_000)
+            secret = "ab" * 32
+            for invalid in ("", "a" * 63, "a" * 65, "A" * 64, "g" * 64):
+                with self.assertRaises(ValueError):
+                    first.acquire_lease(*args, recovery_secret=invalid)
+            # Only the request survives a lost response. Compare every grant field on replay.
+            original = first.acquire_lease(*args, recovery_secret=secret)
+            try:
+                with self.assertRaises(MembusConflictError):
+                    first.acquire_lease(*args, recovery_secret="cd" * 32)
+                with self.assertRaises(MembusConflictError):
+                    other.acquire_lease(*args, recovery_secret=secret)
+                recovered = first.acquire_lease(*args, recovery_secret=secret)
+                self.assertEqual(recovered, original)
+                self.assertEqual(recovered.token, original.token)
+            finally:
+                first.release_lease(original)
+        finally:
+            type(self)._stop_resident()
+            type(self)._start_resident()
+
     def test_each_change_resume_and_gap(self) -> None:
         namespace = "py_resume"
         first = self.client.put(namespace, "events/1", b"first", ack="Flush")

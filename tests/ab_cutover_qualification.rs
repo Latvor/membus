@@ -397,14 +397,14 @@ fn code_case(artifact: String, i: usize) -> Case {
         spec(
             &artifact,
             name,
-            Modality::Code,
+            Modality::new("code").expect("modality"),
             ManifestSettings::default(),
             vec![ChunkSpec::inline("src/lib.rs", src.as_bytes().to_vec())],
             vec![UnitSpec::text("src/lib.rs::alpha", "fn", 0, start, end)],
         )
     };
-    let select = SelectRequest::CodeAstSpan {
-        node: "src/lib.rs::alpha".into(),
+    let select = SelectRequest::TextSpan {
+        unit: "src/lib.rs::alpha".into(),
         bytes: Some(ByteRange {
             start: v1.find("    let base").expect("base") as u64,
             end: v1.find("    base + bump").expect("sum") as u64,
@@ -444,15 +444,15 @@ fn manuscript_case(artifact: String, i: usize) -> Case {
         spec(
             &artifact,
             name,
-            Modality::Manuscript,
+            Modality::new("manuscript").expect("modality"),
             ManifestSettings::default(),
             vec![ChunkSpec::inline("chapter-01", text.as_bytes().to_vec())],
             units,
         )
     };
     let start = v1.find(quote).expect("quote") as u64;
-    let select = SelectRequest::ManuscriptPassageAnchor {
-        passage: "chapter-01/p2".into(),
+    let select = SelectRequest::TextSpan {
+        unit: "chapter-01/p2".into(),
         bytes: Some(ByteRange {
             start,
             end: start + quote.len() as u64,
@@ -494,7 +494,7 @@ fn scene_case(artifact: String, _i: usize) -> Case {
         spec(
             &artifact,
             name,
-            Modality::Scene,
+            Modality::new("scene").expect("modality"),
             ManifestSettings {
                 frame_rate: Some(Rational { num: 24, den: 1 }),
                 frames_per_part: None,
@@ -526,8 +526,8 @@ fn scene_case(artifact: String, _i: usize) -> Case {
         modality: "scene",
         r1,
         r2,
-        select: SelectRequest::SceneTimecodeRoi {
-            shot: "harbor".into(),
+        select: SelectRequest::TimelineRoi {
+            unit: "harbor".into(),
             frames: Some(FrameRange { start: 60, end: 72 }),
             roi: Some(Roi {
                 x_ppm: 0,
@@ -574,7 +574,7 @@ fn mesh_case(artifact: String, _i: usize) -> Case {
         spec(
             &artifact,
             name,
-            Modality::Mesh,
+            Modality::new("mesh").expect("modality"),
             ManifestSettings::default(),
             vec![ChunkSpec::inline(
                 "model.bin",
@@ -606,10 +606,10 @@ fn mesh_case(artifact: String, _i: usize) -> Case {
         modality: "mesh",
         r1,
         r2,
-        select: SelectRequest::MeshNodeCamera {
-            node: "root/hull".into(),
-            primitives: Some(PartSpan { start: 2, end: 4 }),
-            camera: Some("cam/bow".into()),
+        select: SelectRequest::GraphNode {
+            unit: "root/hull".into(),
+            parts: Some(PartSpan { start: 2, end: 4 }),
+            reference: Some("cam/bow".into()),
         },
         artifact,
     }
@@ -647,7 +647,7 @@ fn image_case(artifact: String, _i: usize) -> Case {
         spec(
             &artifact,
             name,
-            Modality::Image,
+            Modality::new("image").expect("modality"),
             ManifestSettings {
                 frame_rate: None,
                 frames_per_part: None,
@@ -672,8 +672,8 @@ fn image_case(artifact: String, _i: usize) -> Case {
         modality: "image",
         r1,
         r2,
-        select: SelectRequest::ImageMaskLayer {
-            layer: "paint".into(),
+        select: SelectRequest::LayerRegion {
+            unit: "paint".into(),
             region: Some(PixelRect {
                 x: 40,
                 y: 36,
@@ -1520,11 +1520,31 @@ async fn older_slot_without_cas_routes_cuts_over_only_when_asserted_and_blocks_l
     assert_eq!(st, StatusCode::CONFLICT, "{refused}");
     router.shutdown().await;
 
-    // With `accept_unverified_cas` the operator asserts that every blob since B's seed went
-    // through this router; the router then vouches for its own copies (here: the live tee
-    // copied every chunk to B).
+    // A restarted router cannot vouch for writes from the previous router. The
+    // independent slots already have history and A cannot prove its CAS inventory.
     let router = start_router_with(legacy_a, slot_b.addr, quiet, true).await;
+    let (st, report) = admin(&router, Method::POST, "/admin/catchup", ns_body()).await;
+    assert_eq!(st, StatusCode::OK, "{report}");
+    assert_eq!(report["parity_verified"], false, "{report}");
+    assert_eq!(report["parity_dirty"], true, "{report}");
+    let (st, refused) = admin(&router, Method::POST, "/admin/cutover", ns_body()).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+    assert_outcomes(slot_a.addr, &stored, "original A after refused cutover").await;
+    router.shutdown().await;
+    legacy_task.abort();
+    slot_a.shutdown().await;
+    slot_b.shutdown().await;
+
+    // Starting with empty slots lets this router witness every write through
+    // the live tee, so accept_unverified_cas can cover the legacy inventory.
+    let slot_a2 = Slot::start("slot-a", SlotRole::Active).await;
+    let slot_b2 = Slot::start("slot-b", SlotRole::Shadow).await;
+    let (legacy_a2, legacy_task2) = legacy_front(slot_a2.addr).await;
+    let router = start_router_with(legacy_a2, slot_b2.addr, quiet, true).await;
     let mut client = Client::new(router.data_addr(), CLIENT);
+    commit_cases(&mut client, &seed).await;
+    let (ids, _, _) = store_selectors(&mut client, &seed).await;
+    let stored = baseline(&mut client, &ids).await;
     let (st, report) = admin(&router, Method::POST, "/admin/catchup", ns_body()).await;
     assert_eq!(st, StatusCode::OK, "{report}");
     assert_eq!(report["parity_verified"], true, "{report}");
@@ -1534,7 +1554,7 @@ async fn older_slot_without_cas_routes_cuts_over_only_when_asserted_and_blocks_l
     let (st, cut) = admin(&router, Method::POST, "/admin/cutover", ns_body()).await;
     assert_eq!(st, StatusCode::OK, "{cut}");
     assert_outcomes(
-        slot_b.addr,
+        slot_b2.addr,
         &stored,
         "new slot B after cutover from an older A",
     )
@@ -1563,7 +1583,7 @@ async fn older_slot_without_cas_routes_cuts_over_only_when_asserted_and_blocks_l
     assert_eq!(status(&router).await["primary_slot"], "slot-b");
 
     router.shutdown().await;
-    legacy_task.abort();
-    slot_a.shutdown().await;
-    slot_b.shutdown().await;
+    legacy_task2.abort();
+    slot_a2.shutdown().await;
+    slot_b2.shutdown().await;
 }

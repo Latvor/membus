@@ -177,17 +177,22 @@ fn resolve_initial_checkpoint(
         if saved_epoch == current_epoch {
             match (stored_id, stamp) {
                 (Some(expected_id), Some(st)) if st.index_id == expected_id => {
-                    // Case (a): same-epoch checkpoint bound to this exact Tantivy directory.
-                    let horizon = storage.log_horizon_seq();
-                    if saved_seq < horizon {
-                        return Err(MembusError::Gap {
-                            earliest_available_seq: horizon.saturating_add(1),
-                            current_epoch,
-                        });
+                    // The stamp describes the actual segments. A restored directory can
+                    // lag the checkpoint, or a crash can leave publication one commit
+                    // behind. Replay also republishes the checkpoint on an empty tail.
+                    if let Some(seq) = st.seq.filter(|&seq| seq <= storage.latest_seq()) {
+                        let horizon = storage.log_horizon_seq();
+                        if seq < horizon {
+                            return Err(MembusError::Gap {
+                                earliest_available_seq: horizon.saturating_add(1),
+                                current_epoch,
+                            });
+                        }
+                        return Ok((seq, expected_id));
                     }
-                    return Ok((saved_seq, expected_id));
+                    // A missing sequence or a future commit requires a clean rebuild.
                 }
-                (None, None) => {
+                (None, None) if metas.payload.is_none() => {
                     // Case (b): pre-patch legacy index with a same-epoch checkpoint.
                     let horizon = storage.log_horizon_seq();
                     if saved_seq < horizon {

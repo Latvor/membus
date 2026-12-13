@@ -41,6 +41,7 @@ try:
     )
     from membus_v2_client import (
         CommitResult,
+        LeaseGrant,
         MembusClient,
         MembusConflictError,
         MembusError,
@@ -610,11 +611,83 @@ class ReadTests(unittest.TestCase):
 
         self.assertEqual(_wrap(ScriptedClient(), self.clock).read(op, 1), 6)
 
+    def test_acquire_reuses_secret_after_lost_grant(self) -> None:
+        args = ("ns", "r", "me", 1000)
+        grant = LeaseGrant("ns", "r", "me", 1, "token", 1000)
+        client = ScriptedClient(ConnectionResetError(), _busy(), grant, grant)
+        wrapped = _wrap(client, self.clock)
+        self.assertIs(wrapped.acquire_lease(*args), grant)
+        self.assertEqual(len(client.calls), 3)
+        secret = client.calls[0][2]["recovery_secret"]
+        self.assertRegex(secret, r"^[a-f0-9]{64}$")
+        for name, sent, kwargs, _ in client.calls:
+            self.assertEqual((name, sent, kwargs), ("acquire_lease", args, {"recovery_secret": secret}))
+        wrapped.acquire_lease(*args)
+        self.assertNotEqual(client.calls[-1][2]["recovery_secret"], secret)
+
+    def test_ambiguous_acquire_stops_before_expiry(self) -> None:
+        for ttl_ms in (1, 100, 101):
+            with self.subTest(ttl_ms=ttl_ms):
+                clock = FakeClock()
+                client = ScriptedClient(TimeoutError(), LeaseGrant("ns", "r", "me", 2, "new", 200))
+                with self.assertRaises(HandoffOutcomeUnknownError) as caught:
+                    _wrap(client, clock).acquire_lease("ns", "r", "me", ttl_ms)
+                self.assertEqual(caught.exception.attempts, 1)
+                self.assertEqual(len(client.calls), 1)
+                self.assertEqual(clock.sleeps, [])
+
+    def test_acquire_counts_time_in_first_send_and_never_resets_window(self) -> None:
+        def lost(*args: Any, **kwargs: Any) -> None:
+            self.clock.now += 0.15
+            raise TimeoutError()
+
+        client = ScriptedClient(lost, _busy(), TimeoutError())
+        with self.assertRaises(HandoffOutcomeUnknownError):
+            _wrap(client, self.clock).acquire_lease("ns", "r", "me", 400)
+        self.assertEqual(len(client.calls), 2)
+        self.assertEqual(self.clock.sleeps, [0.1])
+
+    def test_acquire_checks_window_after_oversleep(self) -> None:
+        client = ScriptedClient(TimeoutError())
+        wrapped = with_handoff_retry(
+            client, clock=self.clock, sleep=lambda delay: self.clock.sleep(delay + 1),
+        )
+        with self.assertRaises(HandoffOutcomeUnknownError):
+            wrapped.acquire_lease("ns", "r", "me", 500)
+        self.assertEqual(len(client.calls), 1)
+
+    def test_acquire_never_returns_late_replay_as_original_grant(self) -> None:
+        def late(*args: Any, **kwargs: Any) -> LeaseGrant:
+            self.clock.now += 0.1
+            return LeaseGrant("ns", "r", "me", 2, "new", 300)
+
+        client = ScriptedClient(TimeoutError(), late, timeout=10.0)
+        with self.assertRaises(HandoffOutcomeUnknownError) as caught:
+            _wrap(client, self.clock).acquire_lease("ns", "r", "me", 120)
+        self.assertEqual(caught.exception.attempts, 2)
+        self.assertLess(client.calls[1][3], 0.02)
+
+    def test_acquire_refusal_does_not_start_recovery_window(self) -> None:
+        grant = LeaseGrant("ns", "r", "me", 1, "token", 1)
+        client = ScriptedClient(_busy(), grant)
+        self.assertIs(_wrap(client, self.clock).acquire_lease("ns", "r", "me", 1), grant)
+        self.assertEqual(len(client.calls), 2)
+
+    def test_acquire_retains_caller_secret_without_exposing_it_as_a_key(self) -> None:
+        secret = "ab" * 32
+        client = ScriptedClient(TimeoutError(), TimeoutError())
+        wrapped = _wrap(client, self.clock, max_attempts=2)
+        with self.assertRaises(HandoffOutcomeUnknownError) as caught:
+            wrapped.acquire_lease("ns", "r", "me", 1000, recovery_secret=secret)
+        self.assertEqual([call[2]["recovery_secret"] for call in client.calls], [secret, secret])
+        self.assertIsNone(caught.exception.idempotency_key)
+        self.assertNotIn(secret, str(caught.exception))
+
     def test_unwrapped_methods_pass_through_without_retry(self) -> None:
         client = ScriptedClient(_busy())
         wrapped = _wrap(client, self.clock)
         with self.assertRaises(MembusUnavailableError):
-            wrapped.acquire_lease("ns", "r", "me", 1000)
+            wrapped.renew_lease(LeaseGrant("ns", "r", "me", 1, "token", 1000), 1000)
         self.assertEqual(len(client.calls), 1)
         self.assertIs(wrapped.client, client)
         with self.assertRaises(AttributeError):
@@ -866,6 +939,46 @@ class BusyHintResidentHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+
+
+class LeaseReplayTransportTests(unittest.TestCase):
+    def test_bounded_acquire_isolates_keep_alive_timeout(self) -> None:
+        class Handler(FakeResidentHandler):
+            def do_POST(self) -> None:
+                self.server.secrets.append(json.loads(self._body())["recovery_secret"])
+                if len(self.server.secrets) == 1:
+                    self.close_connection = True  # lost grant reply
+                    return
+                self._reply(200, {"namespace": "ns", "resource": "r", "holder": "me",
+                                  "generation": 1, "token": "token", "expires_at_ms": 500})
+
+            def do_GET(self) -> None:
+                if self.server.secrets:
+                    time.sleep(0.2)  # longer than the replay budget, well within the client timeout
+                self._reply(200, {"key": [107], "value": [118],
+                                  "meta": {"version": 1, "flags": 0, "ts_ms": 1, "crc32": 0}})
+
+        for warm in (False, True):
+            with self.subTest(warm=warm):
+                server = _start(Handler, secrets=[])
+                self.addCleanup(server.server_close)
+                self.addCleanup(server.shutdown)
+                host, port = server.server_address[:2]
+                with MembusClient(f"http://{host}:{port}", timeout=10.0, keep_alive=True) as client:
+                    if warm:
+                        client.get("ns", "k")
+                        original = client._pooled_connection()
+                    wrapped = _wrap(client, FakeClock())
+                    grant = wrapped.acquire_lease("ns", "r", "me", 220)
+                    self.assertEqual(grant.generation, 1)
+                    self.assertEqual(len(server.secrets), 2)
+                    self.assertEqual(server.secrets[0], server.secrets[1])
+                    self.assertEqual(client.get("ns", "k").value, b"v")
+                    self.assertEqual(client._pooled_connection().sock.gettimeout(), 10.0)
+                    if warm:
+                        self.assertIs(client._pooled_connection(), original)
+                    self.assertEqual(len(client._pool_conns), 1)
+                    self.assertEqual(client.transport_stats()["reused_requests"], int(warm))
 
 
 class ServerRetryHintEndToEndTests(unittest.TestCase):

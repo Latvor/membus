@@ -370,3 +370,94 @@ fn diag_accounting_stays_consumer_neutral_by_default_and_honors_explicit_profile
     assert_eq!(ns_scoped.edition_body_references, 1);
     assert_eq!(ns_scoped.present_referenced_cas_items, 1);
 }
+
+#[test]
+fn diag_accounting_verifies_cold_heads_before_extracting_references() {
+    use membus::{ColdRef, ColdStore, FileColdStore};
+
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("db");
+    let cold = FileColdStore::open(&dir.path().join("cold")).unwrap();
+    let storage = RocksDbStorage::open(
+        &db,
+        StorageConfig {
+            bg_sync_interval: None,
+            ..Default::default()
+        },
+        Arc::new(NoopPublisher),
+    )
+    .unwrap();
+    let digest = storage.put_cas_blob("ns", b"blob", Ack::Flush).unwrap();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "content": { "cas_sha256": membus::storage::encode_sha256_hex(&digest) }
+    }))
+    .unwrap();
+    let sha: [u8; 32] = Sha256::digest(&body).into();
+    let key = b"heads/a";
+    let put = storage
+        .put("ns", key, &body, Ack::Flush, ExpectedVersion::Any)
+        .unwrap();
+    let pointer = serde_json::to_vec(&ColdRef {
+        cold_sha256: sha,
+        tier_uri: cold.put_object(&sha, &body).unwrap(),
+        original_bytes: body.len() as u64,
+        archived_at_ms: 1_700_000_000_000,
+        lineage_seq: put.seq,
+    })
+    .unwrap();
+    storage
+        .tier_swap_record(
+            "ns",
+            key,
+            &pointer,
+            true,
+            sha,
+            Ack::Flush,
+            ExpectedVersion::Version(put.seq),
+        )
+        .unwrap();
+    drop(storage);
+
+    let profile = AccountingProfile {
+        head_prefix: Some(b"heads/".to_vec()),
+        ..Default::default()
+    };
+    let offline = account_storage_with_profile(&db, &profile).unwrap();
+    let row = &offline.namespaces["ns"];
+    assert_eq!(row.head_items, 1);
+    assert_eq!(row.cold_rows_without_store, 1);
+    assert_eq!(row.cold_pointer_bytes, pointer.len() as u64);
+    assert_eq!(row.cold_logical_bytes, 0);
+    assert_eq!(row.unparsed_head_values, 0);
+    assert_eq!(row.cas_reference_occurrences, 0);
+
+    let inspect = || {
+        profile
+            .account_storage_with_cold_store(&db, Some(&cold))
+            .unwrap()
+    };
+    let verified = inspect();
+    let row = &verified.namespaces["ns"];
+    assert_eq!(row.kv_payload_bytes, pointer.len() as u64);
+    assert_eq!(row.cold_pointer_bytes, pointer.len() as u64);
+    assert_eq!(row.cold_logical_bytes, body.len() as u64);
+    assert_eq!(row.cas_reference_occurrences, 1);
+    assert_eq!(row.present_referenced_cas_items, 1);
+    assert_eq!(row.present_referenced_cas_bytes, 4);
+    assert_eq!(row.unresolved_reference_digests, 0);
+
+    let mut damaged = body.clone();
+    damaged[0] = b'!';
+    std::fs::write(cold.object_path(&sha), damaged).unwrap();
+    let corrupt = inspect();
+    cold.delete_object(&sha).unwrap();
+    let missing = inspect();
+    assert_eq!(corrupt.namespaces["ns"].corrupt_cold_objects, 1);
+    assert_eq!(missing.namespaces["ns"].missing_cold_objects, 1);
+    for report in [corrupt, missing] {
+        let row = &report.namespaces["ns"];
+        assert_eq!(row.cold_logical_bytes, 0);
+        assert_eq!(row.cas_reference_occurrences, 0);
+        assert_eq!(row.unparsed_head_values, 0);
+    }
+}

@@ -724,6 +724,7 @@ fn binary_resp_health_preserves_legacy_7_u64_wire_format_and_health_v2_roundtrip
         tier_read_stats: None,
         lease_renewal_refusals: 4,
         slot_role: membus::SlotRole::Shadow,
+        slot_role_flag_ignored: None,
         role_epoch: 7,
         unknown_request_fields_total: 3,
         unknown_request_fields: [("PUT /v2/kv/{ns}/{*key} expected_version".to_owned(), 3)]
@@ -763,6 +764,7 @@ fn binary_resp_health_preserves_legacy_7_u64_wire_format_and_health_v2_roundtrip
             tier_read_stats: None,
             lease_renewal_refusals: 0,
             slot_role: membus::SlotRole::Active,
+            slot_role_flag_ignored: None,
             role_epoch: 0,
             unknown_request_fields_total: 0,
             unknown_request_fields: Default::default(),

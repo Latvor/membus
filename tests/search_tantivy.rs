@@ -1529,3 +1529,178 @@ fn fresh_open_after_log_trim_fails_closed_without_writing_zero_checkpoint() {
         .expect("safe_trim_log_before must not conflict on unwritten search:checkpoint");
     assert!(c1.seq < c2.seq);
 }
+
+fn checkpoint_doc() -> SearchDocument {
+    make_doc(
+        "kb",
+        "bound",
+        "note",
+        "Quasar",
+        &[],
+        "distant",
+        SearchVisibility::Public,
+    )
+}
+
+fn checkpoint_hits(engine: &SearchEngine) -> usize {
+    engine
+        .search(&SearchQuery {
+            namespace: Some("kb".to_owned()),
+            kind: None,
+            query: "quasar".to_owned(),
+            mode: SearchMode::Bm25,
+            limit: 10,
+        })
+        .unwrap()
+        .hits
+        .len()
+}
+
+fn save_checkpoint(storage: &RocksDbStorage, seq: u64) {
+    let bytes = [storage.epoch().to_be_bytes(), seq.to_be_bytes()].concat();
+    storage
+        .meta_put(b"search:checkpoint", &bytes, true)
+        .unwrap();
+}
+
+fn assert_published(dir: &TempDir, storage: &RocksDbStorage, seq: u64) {
+    let id = storage.meta_get(b"search:index_id").unwrap().unwrap();
+    let id = u64::from_be_bytes(id.try_into().unwrap());
+    let index = tantivy::Index::open_in_dir(dir.path().join("search")).unwrap();
+    assert_eq!(
+        index.load_metas().unwrap().payload,
+        Some(format!("membus-search-index/1 {id:016x} {seq}"))
+    );
+    assert_eq!(
+        storage.meta_get(b"search:checkpoint").unwrap().unwrap(),
+        [storage.epoch().to_be_bytes(), seq.to_be_bytes()].concat()
+    );
+}
+
+#[test]
+fn same_id_behind_checkpoint_replays_missing_document() {
+    let dir = TempDir::new().unwrap();
+    let (storage, engine) = open_engine_with(&dir, SearchConfig::default());
+    drop(engine);
+    let seq = storage
+        .append_search_log_op(SearchLogOp::Index(checkpoint_doc()), Ack::Flush)
+        .unwrap()
+        .seq;
+    save_checkpoint(&storage, seq);
+    let engine = SearchEngine::open(dir.path(), storage.clone(), SearchConfig::default()).unwrap();
+    assert_eq!(checkpoint_hits(&engine), 1);
+    assert_published(&dir, &storage, seq);
+}
+
+#[test]
+fn same_id_behind_trim_horizon_refuses_even_with_current_checkpoint() {
+    let dir = TempDir::new().unwrap();
+    let (storage, engine) = open_engine_with(&dir, SearchConfig::default());
+    drop(engine);
+    let seq = storage
+        .append_search_log_op(SearchLogOp::Index(checkpoint_doc()), Ack::Flush)
+        .unwrap()
+        .seq;
+    save_checkpoint(&storage, seq);
+    storage.trim_log_before(seq + 1).unwrap();
+    assert!(
+        matches!(SearchEngine::open(dir.path(), storage.clone(), SearchConfig::default()),
+        Err(MembusError::Gap { earliest_available_seq, current_epoch })
+        if earliest_available_seq == seq + 1 && current_epoch == storage.epoch())
+    );
+}
+
+#[test]
+fn interrupted_checkpoint_publication_recovers_from_durable_stamp() {
+    let dir = TempDir::new().unwrap();
+    let (storage, engine) = open_engine_with(&dir, SearchConfig::default());
+    engine.index_document(checkpoint_doc(), Ack::Flush).unwrap();
+    engine.flush_sync().unwrap();
+    let seq = engine.committed_seq();
+    drop(engine);
+    save_checkpoint(&storage, 0);
+    storage.trim_log_before(seq + 1).unwrap();
+    let engine = SearchEngine::open(dir.path(), storage.clone(), SearchConfig::default()).unwrap();
+    assert_eq!(checkpoint_hits(&engine), 1);
+    assert_published(&dir, &storage, seq);
+}
+
+// Pair real committed segments with a separate store to model a rollback or
+// a pre-stamp database without deleting private RocksDB metadata.
+fn committed_directory(dir: &TempDir) -> Vec<u8> {
+    let (storage, engine) = open_engine_with(dir, SearchConfig::default());
+    engine.index_document(checkpoint_doc(), Ack::Flush).unwrap();
+    engine.flush_sync().unwrap();
+    assert_eq!(checkpoint_hits(&engine), 1);
+    storage.meta_get(b"search:index_id").unwrap().unwrap()
+}
+
+fn independent_store(dir: &TempDir) -> Arc<RocksDbStorage> {
+    Arc::new(
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .unwrap(),
+    )
+}
+
+#[test]
+fn same_id_future_stamp_rebuilds_without_phantom_document() {
+    let dir = TempDir::new().unwrap();
+    let id = committed_directory(&dir);
+    let db = TempDir::new().unwrap();
+    let storage = independent_store(&db);
+    storage.meta_put(b"search:index_id", &id, true).unwrap();
+    save_checkpoint(&storage, 0);
+    let engine = SearchEngine::open(dir.path(), storage.clone(), SearchConfig::default()).unwrap();
+    assert_eq!(checkpoint_hits(&engine), 0);
+    assert_published(&dir, &storage, 0);
+}
+
+fn legacy_directory(dir: &TempDir, db: &TempDir, payload: Option<&str>) -> Arc<RocksDbStorage> {
+    committed_directory(dir);
+    {
+        let index = tantivy::Index::open_in_dir(dir.path().join("search")).unwrap();
+        let mut writer = index
+            .writer::<tantivy::TantivyDocument>(20_000_000)
+            .unwrap();
+        let mut commit = writer.prepare_commit().unwrap();
+        if let Some(raw) = payload {
+            commit.set_payload(raw);
+        }
+        commit.commit().unwrap();
+        assert_eq!(index.load_metas().unwrap().payload.as_deref(), payload);
+    }
+    let storage = independent_store(db);
+    let seq = storage
+        .append_search_log_op(SearchLogOp::Index(checkpoint_doc()), Ack::Flush)
+        .unwrap()
+        .seq;
+    save_checkpoint(&storage, seq);
+    storage.trim_log_before(seq + 1).unwrap();
+    storage
+}
+
+#[test]
+fn malformed_payload_without_stored_id_cannot_bypass_trim_gap() {
+    let dir = TempDir::new().unwrap();
+    let db = TempDir::new().unwrap();
+    let storage = legacy_directory(&dir, &db, Some("membus-search-index/1 bad invalid"));
+    assert!(matches!(
+        SearchEngine::open(dir.path(), storage.clone(), SearchConfig::default()),
+        Err(MembusError::Gap { .. })
+    ));
+    assert_eq!(storage.meta_get(b"search:index_id").unwrap(), None);
+}
+
+#[test]
+fn unstamped_legacy_directory_is_adopted_after_trim() {
+    let dir = TempDir::new().unwrap();
+    let db = TempDir::new().unwrap();
+    let storage = legacy_directory(&dir, &db, None);
+    let engine = SearchEngine::open(dir.path(), storage.clone(), SearchConfig::default()).unwrap();
+    assert_eq!(checkpoint_hits(&engine), 1);
+    assert_published(&dir, &storage, storage.latest_seq());
+}
