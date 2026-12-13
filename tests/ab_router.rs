@@ -3386,4 +3386,136 @@ mod swap_scope {
         a.shutdown().await;
         b.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn pre_execution_503_busy_refusal_does_not_dirty_parity_while_500_still_dirties() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        let auth = test_slot_auth();
+        let a = EphemeralSlot::start("busy-a", SlotRole::Active, auth.clone()).await;
+        let b = EphemeralSlot::start("busy-b", SlotRole::Shadow, auth).await;
+
+        // Fault mode: 0 = pass through, 1 = pre-execution 503 busy (write_dispatch), 2 = 500 internal error.
+        let mode = Arc::new(AtomicU8::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let upstream = a.http_addr;
+        let mode_clone = Arc::clone(&mode);
+        let app = AxumRouter::new().fallback(move |req: AxumRequest| {
+            let mode = Arc::clone(&mode_clone);
+            async move {
+                if req.method() == Method::PUT && req.uri().path().starts_with("/v2/kv/") {
+                    match mode.load(Ordering::SeqCst) {
+                        1 => {
+                            let body = json!({
+                                "error": "busy",
+                                "message": "HTTP write dispatch limit reached",
+                                "detail": { "retry_after_ms": 10, "gate": "write_dispatch" }
+                            });
+                            return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body))
+                                .into_response();
+                        }
+                        2 => {
+                            let body = json!({
+                                "error": "storage",
+                                "message": "injected post-write failure"
+                            });
+                            return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(body))
+                                .into_response();
+                        }
+                        _ => {}
+                    }
+                }
+                forward_slot_request(upstream, req).await
+            }
+        });
+        let proxy_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let router = start_router(proxy_addr, b.http_addr, "adm-busy").await;
+
+        // Seed 1 clean write so shadow baseline is established and clean.
+        let (st, _, _) = http_json(
+            router.data_addr(),
+            Method::PUT,
+            "/v2/kv/busy_ns/k0",
+            Some("tok-client"),
+            &[],
+            Some(json!({"value_utf8": "v0", "ack": "Flush"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_status(router.admin_addr(), "adm-busy", |s| {
+            s["shadow_applied_total"].as_u64().unwrap_or(0) >= 1 && s["shadow_queue_depth"] == 0
+        })
+        .await;
+
+        // 1. Pre-execution 503 busy (gate=write_dispatch) MUST NOT dirty parity or set min_failed_seq!
+        mode.store(1, Ordering::SeqCst);
+        let (st, _, body) = http_json(
+            router.data_addr(),
+            Method::PUT,
+            "/v2/kv/busy_ns/k1",
+            Some("tok-client"),
+            &[],
+            Some(json!({"value_utf8": "v1", "ack": "Flush"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["detail"]["gate"], "write_dispatch");
+
+        let (st, _, status_after_503) = http_json(
+            router.admin_addr(),
+            Method::GET,
+            "/admin/status",
+            Some("adm-busy"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            status_after_503["parity_dirty"], false,
+            "pre-execution 503 busy refusal must not dirty parity: {status_after_503}"
+        );
+        assert!(
+            status_after_503["min_failed_seq"].is_null(),
+            "pre-execution 503 busy refusal must not set min_failed_seq: {status_after_503}"
+        );
+
+        // 2. Control: a 500 server error STILL dirties parity!
+        mode.store(2, Ordering::SeqCst);
+        let (st, _, _) = http_json(
+            router.data_addr(),
+            Method::PUT,
+            "/v2/kv/busy_ns/k2",
+            Some("tok-client"),
+            &[],
+            Some(json!({"value_utf8": "v2", "ack": "Flush"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+
+        let (st, _, status_after_500) = http_json(
+            router.admin_addr(),
+            Method::GET,
+            "/admin/status",
+            Some("adm-busy"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            status_after_500["parity_dirty"], true,
+            "500 server error must still dirty parity: {status_after_500}"
+        );
+
+        router.shutdown().await;
+        proxy_task.abort();
+        a.shutdown().await;
+        b.shutdown().await;
+    }
 }

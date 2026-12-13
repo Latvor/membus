@@ -12,7 +12,7 @@ use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit};
 
-use crate::protocol::message::{OP_AUTHENTICATE, OP_RENEW_LEASE, OP_SUBSCRIBE_EACH, OP_SUBSCRIBE_LIVE};
+use crate::protocol::message::{OP_AUTHENTICATE, OP_CLOSE_SNAPSHOT, OP_RENEW_LEASE, OP_SUBSCRIBE_EACH, OP_SUBSCRIBE_LIVE};
 use crate::protocol::{
     decode_request, read_frame, run_batched_frame_writer, Frame, FrameKind, Request, Response,
     WriteOptions,
@@ -147,6 +147,22 @@ async fn handle_inbound_frame(
                     Ok(Request::Authenticate { token }) => apply_authenticate_inline(conn, &token),
                     Ok(_) => Response::Error(MembusError::Protocol(
                         "malformed authenticate frame".to_owned(),
+                    )),
+                    Err(err) => Response::Error(err),
+                };
+                let reply = build_response_frame(frame.stream_id, &response, max_frame_body);
+                return send_or_shutdown(&conn.outbound_tx, reply, shutdown_rx).await;
+            }
+
+            // Snapshot release runs inline ahead of the credit window and auth. It only frees
+            // what this connection holds, and ClientSnapshot::drop discards the reply, so
+            // admission must never refuse it. Requests that already resolved the snapshot keep
+            // their Arc<OwnedSnapshot> and finish on the pinned cut.
+            if frame.payload.first() == Some(&OP_CLOSE_SNAPSHOT) {
+                let response = match decode_request(&frame.payload) {
+                    Ok(Request::CloseSnapshot { snapshot_id }) => conn.close_snapshot(snapshot_id),
+                    Ok(_) => Response::Error(MembusError::Protocol(
+                        "malformed close_snapshot frame".to_owned(),
                     )),
                     Err(err) => Response::Error(err),
                 };
@@ -535,5 +551,61 @@ mod writer_lifetime_tests {
         .await
         .expect("serve_connection must retire promptly once writer completes");
         assert_eq!(ctx.active_connections.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn close_snapshot_bypasses_exhausted_credit_window() {
+        use crate::protocol::{decode_response, encode_request};
+
+        let dir = tempfile::tempdir().unwrap();
+        let signal_cfg = SignalConfig::default();
+        let ring = Arc::new(SignalRing::new(signal_cfg));
+        let storage = Arc::new(
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig::default(),
+                Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+            )
+            .unwrap(),
+        );
+        let broker = Arc::new(SignalBroker::new(
+            Arc::clone(&storage) as Arc<dyn StorageEngine>,
+            ring,
+            signal_cfg,
+        ));
+        let cfg = ServerConfig {
+            max_in_flight_per_conn: 1,
+            ..ServerConfig::default()
+        };
+        let server = MembusServer::new(
+            Arc::clone(&storage) as Arc<dyn StorageEngine>,
+            broker,
+            cfg,
+        );
+        let ctx = server.context().clone();
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<Frame>(8);
+        let conn = Arc::new(ConnectionState::new(ctx, outbound_tx));
+
+        // Insert a pinned snapshot and exhaust the per-connection credit window completely.
+        let snap = Arc::new(storage.open_snapshot().unwrap());
+        conn.snapshots.lock().entries.insert(
+            77,
+            state::SnapshotEntry {
+                snapshot: snap,
+                last_used: std::time::Instant::now(),
+            },
+        );
+        let _exhausted = Arc::clone(&conn.credit_window).try_acquire_owned().unwrap();
+        assert!(conn.credit_window.try_acquire().is_err());
+
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let payload = encode_request(&Request::CloseSnapshot { snapshot_id: 77 }).unwrap();
+        let frame = Frame::new(FrameKind::Request, 9, payload);
+        assert!(handle_inbound_frame(&conn, frame, 64 * 1024, &mut shutdown_rx).await);
+
+        let reply = outbound_rx.recv().await.expect("inline reply frame");
+        assert_eq!(reply.stream_id, 9);
+        assert!(matches!(decode_response(&reply.payload).unwrap(), Response::Unit));
+        assert!(!conn.snapshots.lock().entries.contains_key(&77));
     }
 }

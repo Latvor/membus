@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ use crate::types::{MembusError, SearchLogOp};
 use super::error::map_tantivy_err;
 use super::revoke::RevokePrefixCollector;
 use super::schema::SearchSchemaFields;
-use super::worker_state::{maybe_clear_dirty, SearchConfig, WorkerState};
+use super::worker_state::{consume_fault, maybe_clear_dirty, SearchConfig, WorkerState};
 
 const SEARCH_CHECKPOINT_META_KEY: &[u8] = b"search:checkpoint";
 pub(crate) const SEARCH_INDEX_ID_META_KEY: &[u8] = b"search:index_id";
@@ -126,22 +126,26 @@ pub(super) struct CommitWorkerContext {
     pub(super) accepted_log_epochs: Arc<[u64]>,
     pub(super) index_id: u64,
     pub(super) config: SearchConfig,
+    pub(super) fail_commit_remaining: Arc<AtomicUsize>,
 }
 
 pub(super) fn spawn_commit_worker(
     mut ctx: CommitWorkerContext,
 ) -> Result<JoinHandle<()>, MembusError> {
-    let commit_interval = Duration::from_millis(ctx.config.commit_interval_ms.max(10));
+    let commit_interval = ctx.config.commit_interval();
     let max_buffered = ctx.config.max_buffered_docs.max(1);
 
     thread::Builder::new()
         .name("membus-tantivy-commit".to_owned())
         .spawn(move || {
-            struct FatalOnPanic(Arc<(Mutex<WorkerState>, Condvar)>);
+            struct FatalOnPanic {
+                worker_state: Arc<(Mutex<WorkerState>, Condvar)>,
+                search_dirty: Arc<AtomicBool>,
+            }
             impl Drop for FatalOnPanic {
                 fn drop(&mut self) {
                     if thread::panicking() {
-                        let (lock, cv) = &*self.0;
+                        let (lock, cv) = &*self.worker_state;
                         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                         if state.fatal.is_none() {
                             eprintln!("search: tantivy commit worker panicked; marking search fatal");
@@ -149,12 +153,16 @@ pub(super) fn spawn_commit_worker(
                                 "search commit worker exited".to_owned(),
                             ));
                         }
+                        self.search_dirty.store(true, Ordering::Release);
                         state.worker_paused = false;
                         cv.notify_all();
                     }
                 }
             }
-            let _fatal_guard = FatalOnPanic(Arc::clone(&ctx.worker_state));
+            let _fatal_guard = FatalOnPanic {
+                worker_state: Arc::clone(&ctx.worker_state),
+                search_dirty: Arc::clone(&ctx.search_dirty),
+            };
             let mut last_commit = Instant::now();
             loop {
                 handle_pause_if_requested(&mut ctx);
@@ -218,6 +226,17 @@ fn wait_for_commit_trigger(
     let (lock, cv) = worker_state;
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
     while !state.shutdown && !state.pause_requested && state.fatal.is_none() {
+        if let Some(not_before) = state.retry_not_before {
+            let now = Instant::now();
+            if now < not_before {
+                // After a failed commit no trigger fires until the retry delay has elapsed.
+                let (guard, _) = cv
+                    .wait_timeout(state, not_before - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = guard;
+                continue;
+            }
+        }
         let dirty = search_dirty.load(Ordering::Acquire);
         let has_pending = state.pending_hint_seq > state.committed_seq || dirty;
         let explicit_flush = state.flush_requested_seq > state.committed_seq;
@@ -260,14 +279,10 @@ fn run_commit_step(ctx: &mut CommitWorkerContext, shutting_down: bool, last_comm
                 ctx.search_dirty.store(true, Ordering::Release);
                 {
                     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    state.last_error = Some(mapped.to_string());
-                    state.flush_requested_seq = state.committed_seq;
+                    state.note_commit_failure(mapped.to_string(), ctx.config.commit_interval());
                     cv.notify_all();
                 }
                 *last_commit = Instant::now();
-                if !shutting_down {
-                    thread::sleep(Duration::from_millis(25));
-                }
                 return;
             }
         }
@@ -278,7 +293,7 @@ fn run_commit_step(ctx: &mut CommitWorkerContext, shutting_down: bool, last_comm
     if settled_seq <= current_committed {
         if !shutting_down {
             let state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            maybe_clear_dirty(&state, &ctx.search_dirty, settled_seq);
+            maybe_clear_dirty(&state, &ctx.search_dirty);
             drop(state);
             // Yield cleanly while an in-flight lower-seq writer finishes committing.
             thread::sleep(Duration::from_millis(1));
@@ -287,17 +302,23 @@ fn run_commit_step(ctx: &mut CommitWorkerContext, shutting_down: bool, last_comm
     }
 
     // Drain contiguous settled `CF_LOG` records strictly in `(seq, op_idx)` order.
-    let batch_res = commit_settled_log_batch(
-        &mut ctx.writer,
-        &ctx.reader,
-        ctx.fields,
-        ctx.storage.as_ref(),
-        ctx.epoch,
-        &ctx.accepted_log_epochs,
-        ctx.index_id,
-        current_committed,
-        settled_seq,
-    );
+    let batch_res = if consume_fault(&ctx.fail_commit_remaining) {
+        Err(MembusError::Storage(
+            "injected search commit failure".to_owned(),
+        ))
+    } else {
+        commit_settled_log_batch(
+            &mut ctx.writer,
+            &ctx.reader,
+            ctx.fields,
+            ctx.storage.as_ref(),
+            ctx.epoch,
+            &ctx.accepted_log_epochs,
+            ctx.index_id,
+            current_committed,
+            settled_seq,
+        )
+    };
     *last_commit = Instant::now();
 
     match batch_res {
@@ -315,8 +336,8 @@ fn run_commit_step(ctx: &mut CommitWorkerContext, shutting_down: bool, last_comm
             if new_committed >= state.pending_hint_seq {
                 state.pending_count = 0;
             }
-            state.last_error = None;
-            maybe_clear_dirty(&state, &ctx.search_dirty, ctx.storage.latest_seq());
+            state.note_commit_success();
+            maybe_clear_dirty(&state, &ctx.search_dirty);
             cv.notify_all();
         }
         Err(err) => {
@@ -330,8 +351,7 @@ fn run_commit_step(ctx: &mut CommitWorkerContext, shutting_down: bool, last_comm
             }
             ctx.search_dirty.store(true, Ordering::Release);
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            state.last_error = Some(err.to_string());
-            state.flush_requested_seq = state.committed_seq;
+            state.note_commit_failure(err.to_string(), ctx.config.commit_interval());
             cv.notify_all();
         }
     }
@@ -645,6 +665,9 @@ mod liveness_tests {
                 committed_seq: 0,
                 projected_idempotent_seqs: Default::default(),
                 last_error: None,
+                failed_attempts: 0,
+                consecutive_failures: 0,
+                retry_not_before: None,
                 fatal: None,
                 pause_requested: false,
                 worker_paused: false,
@@ -668,6 +691,7 @@ mod liveness_tests {
             accepted_log_epochs: Arc::from([epoch]),
             index_id: 42,
             config: SearchConfig::default(),
+            fail_commit_remaining: Arc::new(AtomicUsize::new(0)),
         };
 
         // Append doc 1, arm BOTH commit write fault AND rollback meta.json read fault so

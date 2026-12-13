@@ -2,10 +2,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use membus::{
-    Ack, Client, ExpectedVersion, MembusServer, NoopPublisher, RocksDbStorage, SearchConfig,
-    SearchDocument, SearchEngine, SearchLogOp, SearchMode, SearchQuery, SearchVisibility,
-    ServerConfig, SignalBroker, SignalConfig, SignalPublisher, SignalRing, StorageConfig,
-    StorageEngine,
+    Ack, Client, ExpectedVersion, MembusError, MembusServer, NoopPublisher, RocksDbStorage,
+    SearchConfig, SearchDocument, SearchEngine, SearchLogOp, SearchMode, SearchQuery,
+    SearchSyncStatus, SearchVisibility, ServerConfig, SignalBroker, SignalConfig, SignalPublisher,
+    SignalRing, StorageConfig, StorageEngine,
 };
 use tempfile::TempDir;
 
@@ -1266,4 +1266,266 @@ fn tier0_and_keyword_parity() {
     engine.flush_sync().unwrap();
     let after = engine.search(&q).unwrap();
     assert_eq!(after.hits.len(), 0);
+}
+
+
+fn open_engine_with(dir: &TempDir, config: SearchConfig) -> (Arc<RocksDbStorage>, SearchEngine) {
+    let storage = Arc::new(
+        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
+            .expect("open"),
+    );
+    let engine =
+        SearchEngine::open(dir.path(), Arc::clone(&storage) as Arc<dyn StorageEngine>, config)
+            .expect("open search");
+    (storage, engine)
+}
+
+fn wait_until(limit: std::time::Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < limit {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    cond()
+}
+
+#[test]
+fn over_budget_ingest_defers_without_waiting_and_paces_retries_under_persistent_commit_failure() {
+    use std::time::{Duration, Instant};
+
+    let dir = TempDir::new().expect("tempdir");
+    // Tier0Overlay floors its budget at 64 entries; smaller max_overlay_docs values are inert.
+    let (_storage, engine) = open_engine_with(
+        &dir,
+        SearchConfig {
+            commit_interval_ms: 50,
+            max_buffered_docs: 1_000_000,
+            max_overlay_docs: 64,
+            ..SearchConfig::default()
+        },
+    );
+    engine.inject_commit_failure(usize::MAX);
+    let doc = |i: usize| {
+        make_doc(
+            "kb",
+            &format!("d{i}"),
+            "note",
+            "Persistent Fault",
+            &[],
+            "body",
+            SearchVisibility::Public,
+        )
+    };
+    for i in 0..64 {
+        engine
+            .index_document_coordinated(doc(i), Ack::Fast)
+            .expect("storage commit is authoritative");
+    }
+    assert!(wait_until(Duration::from_secs(2), || {
+        engine.failed_commit_attempts() >= 1
+    }));
+
+    let attempts_before = engine.failed_commit_attempts();
+    let start = Instant::now();
+    let mut deferred = 0;
+    for i in 64..84 {
+        let (_, sync) = engine
+            .index_document_coordinated(doc(i), Ack::Fast)
+            .expect("storage commit is authoritative");
+        if sync == SearchSyncStatus::Deferred {
+            deferred += 1;
+        }
+    }
+    let elapsed = start.elapsed();
+    let attempts = engine.failed_commit_attempts() - attempts_before;
+    assert_eq!(
+        deferred, 20,
+        "over-budget ingest reports Deferred while commits fail"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the barrier must not sit out the retry delay per op: {elapsed:?}"
+    );
+    let cap = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX) / 50 + 2;
+    assert!(
+        attempts <= cap,
+        "{attempts} commit attempts in {elapsed:?}; paced cap {cap}"
+    );
+
+    let page = engine
+        .search(&SearchQuery {
+            namespace: Some("kb".to_owned()),
+            kind: None,
+            query: "persistent".to_owned(),
+            mode: SearchMode::Bm25,
+            limit: 100,
+        })
+        .expect("search");
+    assert_eq!(
+        page.hits.len(),
+        84,
+        "every op stays visible through the overlay"
+    );
+
+    engine.inject_commit_failure(0);
+    assert!(wait_until(Duration::from_secs(15), || {
+        engine.flush_sync().is_ok()
+    }));
+    assert!(!engine.is_dirty());
+    assert_eq!(engine.overlay_len(), 0);
+}
+
+#[test]
+fn search_dirty_clears_after_deferred_seq_commits_under_continuous_kv_writes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let dir = TempDir::new().expect("tempdir");
+    let (storage, engine) = open_engine_with(
+        &dir,
+        SearchConfig {
+            commit_interval_ms: 20,
+            ..SearchConfig::default()
+        },
+    );
+    engine.inject_ingest_failure(1);
+    let (_, sync) = engine
+        .index_document_coordinated(
+            make_doc(
+                "kb",
+                "late",
+                "note",
+                "Deferred",
+                &[],
+                "body",
+                SearchVisibility::Public,
+            ),
+            Ack::Fast,
+        )
+        .expect("storage commit is authoritative");
+    assert_eq!(sync, SearchSyncStatus::Deferred);
+    assert!(engine.is_dirty());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let storage = Arc::clone(&storage);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                storage
+                    .put(
+                        "kv-only",
+                        format!("k{i}").as_bytes(),
+                        b"v",
+                        Ack::Fast,
+                        ExpectedVersion::Any,
+                    )
+                    .expect("kv put");
+                i += 1;
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        })
+    };
+    let cleared = wait_until(Duration::from_secs(2), || !engine.is_dirty());
+    stop.store(true, Ordering::Relaxed);
+    writer.join().expect("writer thread");
+    assert!(
+        cleared,
+        "search_dirty must clear once the deferred seq commits, without waiting for a quiet gap"
+    );
+}
+
+#[test]
+fn concurrent_flush_sync_waiters_all_observe_same_commit_failure() {
+    use std::sync::Barrier;
+
+    let dir = TempDir::new().expect("tempdir");
+    let (_storage, engine) = open_engine_with(
+        &dir,
+        SearchConfig {
+            commit_interval_ms: 60_000,
+            ..SearchConfig::default()
+        },
+    );
+    let engine = Arc::new(engine);
+    engine.inject_commit_failure(1);
+    engine
+        .index_document_coordinated(
+            make_doc(
+                "kb",
+                "mw1",
+                "note",
+                "Broadcast",
+                &[],
+                "multi waiter",
+                SearchVisibility::Public,
+            ),
+            Ack::Fast,
+        )
+        .expect("authoritative storage commit");
+
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let eng = Arc::clone(&engine);
+        let bar = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            bar.wait();
+            eng.flush_sync()
+        }));
+    }
+    let mut errs = 0;
+    for h in handles {
+        if h.join().expect("waiter thread").is_err() {
+            errs += 1;
+        }
+    }
+    assert_eq!(
+        errs, 4,
+        "every concurrent flush_sync waiter must observe the failed attempt"
+    );
+    assert_eq!(engine.failed_commit_attempts(), 1);
+}
+
+#[test]
+fn fresh_open_after_log_trim_fails_closed_without_writing_zero_checkpoint() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage = Arc::new(
+        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
+            .expect("open storage"),
+    );
+    let c1 = storage
+        .put("kv", b"k1", b"v1", Ack::Flush, ExpectedVersion::Any)
+        .expect("put k1");
+    let c2 = storage
+        .put("kv", b"k2", b"v2", Ack::Flush, ExpectedVersion::Any)
+        .expect("put k2");
+    storage
+        .trim_log_before(c2.seq)
+        .expect("trim log before SearchEngine ever opened");
+
+    for attempt in 1..=2 {
+        let err = match SearchEngine::open(
+            dir.path(),
+            Arc::clone(&storage) as Arc<dyn StorageEngine>,
+            SearchConfig::default(),
+        ) {
+            Ok(_) => panic!("attempt {attempt} must fail closed with Gap"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, MembusError::Gap { .. }),
+            "attempt {attempt} expected Gap, got {err:?}"
+        );
+    }
+
+    // Because failed open did NOT persist search:checkpoint=0, safe_trim_log_before
+    // must not be blocked by a stale zero checkpoint.
+    storage
+        .safe_trim_log_before(c2.seq.saturating_add(1), false)
+        .expect("safe_trim_log_before must not conflict on unwritten search:checkpoint");
+    assert!(c1.seq < c2.seq);
 }

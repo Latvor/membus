@@ -92,6 +92,7 @@ impl SearchEngine {
         let search_dirty = Arc::new(AtomicBool::new(false));
         let fail_ingest_remaining = Arc::new(AtomicUsize::new(0));
         let fail_flush_remaining = Arc::new(AtomicUsize::new(0));
+        let fail_commit_remaining = Arc::new(AtomicUsize::new(0));
         let worker_state = Arc::new((
             Mutex::new(WorkerState {
                 pending_hint_seq: last_indexed_seq,
@@ -101,6 +102,9 @@ impl SearchEngine {
                 committed_seq: last_indexed_seq,
                 projected_idempotent_seqs: Default::default(),
                 last_error: None,
+                failed_attempts: 0,
+                consecutive_failures: 0,
+                retry_not_before: None,
                 fatal: None,
                 pause_requested: false,
                 worker_paused: false,
@@ -124,6 +128,7 @@ impl SearchEngine {
             accepted_log_epochs,
             index_id,
             config,
+            fail_commit_remaining: Arc::clone(&fail_commit_remaining),
         })?;
 
         Ok(Self {
@@ -138,6 +143,7 @@ impl SearchEngine {
             search_dirty,
             fail_ingest_remaining,
             fail_flush_remaining,
+            fail_commit_remaining,
             worker_state,
             pause_lock: Mutex::new(()),
             worker_handle: Mutex::new(Some(handle)),

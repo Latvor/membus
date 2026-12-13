@@ -25,6 +25,7 @@ pub struct SearchEngine {
     pub(super) search_dirty: Arc<AtomicBool>,
     pub(super) fail_ingest_remaining: Arc<AtomicUsize>,
     pub(super) fail_flush_remaining: Arc<AtomicUsize>,
+    pub(super) fail_commit_remaining: Arc<AtomicUsize>,
     pub(super) worker_state: Arc<(Mutex<WorkerState>, Condvar)>,
     pub(super) pause_lock: Mutex<()>,
     pub(super) worker_handle: Mutex<Option<JoinHandle<()>>>,
@@ -142,6 +143,21 @@ impl SearchEngine {
     #[doc(hidden)]
     pub fn inject_flush_failure(&self, count: usize) {
         self.fail_flush_remaining.store(count, Ordering::Release);
+    }
+
+    /// Inject deterministic background commit-worker failures for testing retry pacing.
+    #[doc(hidden)]
+    pub fn inject_commit_failure(&self, count: usize) {
+        self.fail_commit_remaining.store(count, Ordering::Release);
+    }
+
+    /// Number of failed background commit attempts since open, for testing retry pacing.
+    #[doc(hidden)]
+    pub fn failed_commit_attempts(&self) -> u64 {
+        let (lock, _) = &*self.worker_state;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .failed_attempts
     }
 }
 

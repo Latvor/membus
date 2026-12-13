@@ -201,6 +201,18 @@ impl ConnectionState {
             }
         }
     }
+
+    /// Release a snapshot this connection opened. Release only shrinks what the
+    /// connection holds, so neither admission nor authentication gates it.
+    pub(super) fn close_snapshot(&self, snapshot_id: u64) -> Response {
+        if self.snapshots.lock().entries.remove(&snapshot_id).is_some() {
+            Response::Unit
+        } else {
+            Response::Error(MembusError::NotFound(format!(
+                "unknown snapshot_id {snapshot_id}"
+            )))
+        }
+    }
 }
 
 pub(super) fn apply_authenticate_inline(conn: &ConnectionState, token: &str) -> Response {

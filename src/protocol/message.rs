@@ -6,7 +6,7 @@ pub use reply::{
     decode_response, decode_signal_event, decode_stream_end, encode_response, encode_signal_event,
     encode_stream_end,
 };
-pub(crate) use request::{OP_AUTHENTICATE, OP_RENEW_LEASE, OP_SUBSCRIBE_EACH, OP_SUBSCRIBE_LIVE};
+pub(crate) use request::{OP_AUTHENTICATE, OP_CLOSE_SNAPSHOT, OP_RENEW_LEASE, OP_SUBSCRIBE_EACH, OP_SUBSCRIBE_LIVE};
 pub use request::{decode_request, encode_request};
 
 use crate::index::{

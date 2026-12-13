@@ -888,3 +888,178 @@ async fn binary_write_with_stale_role_epoch_is_fenced() {
 
     handle.shutdown().await;
 }
+
+
+#[tokio::test]
+async fn close_snapshot_bypasses_auth_after_principal_drop() {
+    use membus::{AclGrant, AuthConfig, CallOutcome, Permission, Principal, TokenBinding};
+
+    let dir = TempDir::new().unwrap();
+    let auth = AuthConfig::enforced(vec![TokenBinding {
+        token: "tok-snap-alpha".to_owned(),
+        principal: Principal {
+            id: "snap-user".to_owned(),
+            grants: vec![AclGrant {
+                namespace_pattern: "snap_ns".to_owned(),
+                key_prefix: Vec::new(),
+                permissions: vec![Permission::Read, Permission::Write],
+            }],
+        },
+    }]);
+
+    let (_storage, server) = build_server(&dir, StorageConfig::default(), ServerConfig::default());
+    let handle = server
+        .with_auth(auth)
+        .bind_tcp("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+
+    // Unauthenticated client sending CloseSnapshot receives NotFound (not Unauthorized).
+    let unauthed = Client::connect(handle.endpoint()).await.unwrap();
+    let outcome = unauthed
+        .call_outcome(Request::CloseSnapshot { snapshot_id: 999 })
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, CallOutcome::Reply(Response::Error(MembusError::NotFound(_)))),
+        "expected NotFound on unauthed CloseSnapshot, got {outcome:?}"
+    );
+    drop(unauthed);
+
+    // Authenticated client opens a snapshot, loses auth on the connection, and STILL closes it cleanly!
+    let client = Client::connect(handle.endpoint()).await.unwrap();
+    client.authenticate("tok-snap-alpha").await.unwrap();
+    let snap = client.open_snapshot().await.unwrap();
+    let bad = client.authenticate("tok-invalid-drop").await;
+    assert!(bad.is_err());
+    snap.close()
+        .await
+        .expect("CloseSnapshot must succeed even after auth drop");
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_subscription_drains_buffered_events_before_latched_terminal_error_and_releases_counters() {
+    use membus::{AclGrant, AuthConfig, Permission, Principal, TokenBinding};
+
+    let dir = TempDir::new().unwrap();
+    let signal_cfg = SignalConfig::default();
+    let ring = Arc::new(SignalRing::new(signal_cfg));
+    let storage = Arc::new(
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+        )
+        .unwrap(),
+    );
+    let broker = Arc::new(SignalBroker::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        ring,
+        signal_cfg,
+    ));
+    let auth = AuthConfig::enforced(vec![
+        TokenBinding {
+            token: "tok-sub-alpha".to_owned(),
+            principal: Principal {
+                id: "sub-user".to_owned(),
+                grants: vec![AclGrant {
+                    namespace_pattern: "sub_ns".to_owned(),
+                    key_prefix: Vec::new(),
+                    permissions: vec![Permission::Read, Permission::Write],
+                }],
+            },
+        },
+        TokenBinding {
+            token: "tok-sub-beta".to_owned(),
+            principal: Principal {
+                id: "other-user".to_owned(),
+                grants: vec![AclGrant {
+                    namespace_pattern: "other_ns".to_owned(),
+                    key_prefix: Vec::new(),
+                    permissions: vec![Permission::Read],
+                }],
+            },
+        },
+    ]);
+
+    let server = MembusServer::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        Arc::clone(&broker),
+        ServerConfig::default(),
+    )
+    .with_auth(auth);
+    let handle = server.bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap();
+
+    let client = Client::connect(handle.endpoint()).await.unwrap();
+    client.authenticate("tok-sub-alpha").await.unwrap();
+    let h0 = client.health_v2().await.unwrap();
+    assert_eq!(h0.active_streams, 0);
+    assert_eq!(broker.active_subscriptions(), 0);
+
+    let mut sub = client
+        .subscribe_each_change("sub_ns", b"", storage.epoch(), 0)
+        .await
+        .unwrap();
+    let h1 = client.health_v2().await.unwrap();
+    assert_eq!(h1.active_streams, 1);
+    assert_eq!(broker.active_subscriptions(), 1);
+
+    // Emit 2 events and let them buffer inside ClientSubscription's rx channel before reauth termination.
+    client
+        .put("sub_ns", b"k1", b"v1", Ack::Flush)
+        .await
+        .unwrap();
+    client
+        .put("sub_ns", b"k2", b"v2", Ack::Flush)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Re-authenticate as a different principal -> server sends typed Unauthorized StreamEnd.
+    client.authenticate("tok-sub-beta").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Client MUST drain both buffered events BEFORE surfacing the terminal Unauthorized error!
+    let ev1 = sub
+        .next_event()
+        .await
+        .expect("buffered event 1 must not be preempted by terminal error")
+        .expect("event 1 present");
+    let ev2 = sub
+        .next_event()
+        .await
+        .expect("buffered event 2 must not be preempted by terminal error")
+        .expect("event 2 present");
+    assert_eq!(ev1.key, b"k1");
+    assert_eq!(ev2.key, b"k2");
+
+    let term1 = sub
+        .next_event()
+        .await
+        .expect_err("reauth must produce typed Unauthorized terminal error");
+    assert!(matches!(term1, MembusError::Unauthorized(_)), "{term1:?}");
+
+    // Subsequent calls MUST repeat the latched terminal error (never return Ok(None)).
+    let term2 = sub
+        .next_event()
+        .await
+        .expect_err("latched terminal error must repeat instead of returning Ok(None)");
+    assert!(matches!(term2, MembusError::Unauthorized(_)), "{term2:?}");
+
+    // Both health_v2 active_streams and broker active_subscriptions must return to 0.
+    let drained = timeout(Duration::from_secs(2), async {
+        loop {
+            let h = client.health_v2().await.unwrap();
+            if h.active_streams == 0 && broker.active_subscriptions() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await;
+    assert!(drained.is_ok(), "stream counters must return to baseline 0");
+
+    handle.shutdown().await;
+}

@@ -399,13 +399,17 @@ impl CollectionCatalog {
             )));
         }
 
-        // Pre-validate against immutable version history so digest collisions fail immediately
-        // at begin_migration rather than deferring to commit_migration / enter_reverse_shadow.
+        // Pre-validate against immutable version history so any registered-unit divergence
+        // fails immediately at begin_migration rather than deferring to promotion.
         let target_ver_key = version_key(namespace, target_version);
         let existing_target_ver = self.storage.meta_get(&target_ver_key)?;
         if let Some(raw) = &existing_target_ver {
             let hist = decode_descriptor(raw)?;
-            if hist.schema_sha256 != target_sha256 {
+            let mut prospective = current.clone();
+            prospective.schema_version = target_version;
+            prospective.schema_sha256 = target_sha256;
+            prospective.schema_bytes = target_schema_bytes.clone();
+            if !same_registered_unit(&hist, &prospective) {
                 return Err(MembusError::Conflict {
                     namespace: namespace.to_owned(),
                     key: target_ver_key,
@@ -618,7 +622,7 @@ impl CollectionCatalog {
                     }
                     Some(raw) => {
                         let hist = decode_descriptor(&raw)?;
-                        if hist.schema_sha256 != target_sha256 {
+                        if !same_registered_unit(&hist, &archived_target) {
                             return Err(MembusError::Conflict {
                                 namespace: namespace.to_owned(),
                                 key: ver_key,
@@ -841,7 +845,7 @@ impl CollectionCatalog {
                     }
                     Some(raw) => {
                         let hist = decode_descriptor(&raw)?;
-                        if hist.schema_sha256 != target_sha256 {
+                        if !same_registered_unit(&hist, &current) {
                             return Err(MembusError::Conflict {
                                 namespace: namespace.to_owned(),
                                 key: ver_key,

@@ -114,6 +114,7 @@ impl Client {
                     start_seq,
                     rx: ev_rx,
                     terminal_error,
+                    ended: None,
                     outbound_tx: self.inner.outbound_tx.clone(),
                     state: Arc::clone(&self.inner.state),
                     cancelled: false,
@@ -278,6 +279,8 @@ pub struct ClientSubscription {
     start_seq: u64,
     rx: mpsc::Receiver<Result<SignalEvent, MembusError>>,
     terminal_error: Arc<Mutex<Option<MembusError>>>,
+    /// First error `next_event` returned; latched and repeated on every later call.
+    ended: Option<MembusError>,
     outbound_tx: mpsc::Sender<Frame>,
     state: Arc<Mutex<ClientState>>,
     cancelled: bool,
@@ -296,21 +299,26 @@ impl ClientSubscription {
         self.start_seq
     }
 
+    /// Next event in arrival order. Events already received come before any terminal
+    /// error. Once an error is returned, every later call returns it again, so a failed
+    /// stream never reports a clean end.
     pub async fn next_event(&mut self) -> Result<Option<SignalEvent>, MembusError> {
-        if let Some(err) = self.terminal_error.lock().take() {
-            return Err(err);
+        if let Some(err) = &self.ended {
+            return Err(err.clone());
         }
-        match self.rx.recv().await {
-            Some(Ok(ev)) => Ok(Some(ev)),
-            Some(Err(err)) => Err(err),
-            None => {
-                if let Some(err) = self.terminal_error.lock().take() {
-                    Err(err)
-                } else {
-                    Ok(None)
-                }
-            }
-        }
+        // Every path that parks an error in `terminal_error` (fail_all, local overflow,
+        // StreamEnd into a full buffer) also drops the dispatch sender, so `recv()`
+        // returns `None` once the buffered events are drained.
+        let err = match self.rx.recv().await {
+            Some(Ok(ev)) => return Ok(Some(ev)),
+            Some(Err(err)) => err,
+            None => match self.terminal_error.lock().take() {
+                Some(err) => err,
+                None => return Ok(None),
+            },
+        };
+        self.ended = Some(err.clone());
+        Err(err)
     }
 
     pub async fn cancel(mut self) -> Result<(), MembusError> {

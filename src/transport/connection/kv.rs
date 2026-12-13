@@ -714,15 +714,7 @@ pub(super) async fn dispatch_snapshot_scan(conn: &Arc<ConnectionState>, req: Req
                 Err(e) => Response::Error(e),
             }
         }
-        Request::CloseSnapshot { snapshot_id } => {
-            if conn.snapshots.lock().entries.remove(&snapshot_id).is_some() {
-                Response::Unit
-            } else {
-                Response::Error(MembusError::NotFound(format!(
-                    "unknown snapshot_id {snapshot_id}"
-                )))
-            }
-        }
+        Request::CloseSnapshot { snapshot_id } => conn.close_snapshot(snapshot_id),
         Request::ScanPrefix {
             namespace,
             prefix,

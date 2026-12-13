@@ -147,23 +147,36 @@ impl SearchEngine {
         self.overlay.apply(seq, op_idx, epoch, &sanitized);
 
         let should_wait_flush = self.overlay.is_over_budget();
-        {
-            let (lock, cv) = &*self.worker_state;
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            state.pending_hint_seq = state.pending_hint_seq.max(seq);
-            state.pending_count = state.pending_count.saturating_add(1);
-            if should_wait_flush {
-                state.flush_requested_seq = state.flush_requested_seq.max(seq);
+        let (lock, cv) = &*self.worker_state;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending_hint_seq = state.pending_hint_seq.max(seq);
+        state.pending_count = state.pending_count.saturating_add(1);
+        if seq > state.committed_seq {
+            if let Some(err) = state.terminal_failure() {
+                return Err(err);
             }
+        }
+        if !should_wait_flush {
             cv.notify_all();
+            return Ok(());
         }
-        if should_wait_flush {
-            self.flush_sync()?;
+        if state.commit_failing() {
+            // Waiting would sit out the retry backoff while the caller holds its write fence.
+            let err = state.commit_failure();
+            cv.notify_all();
+            return Err(err);
         }
+        state.flush_requested_seq = state.flush_requested_seq.max(seq);
+        cv.notify_all();
+        drop(state);
+        self.flush_sync()?;
         Ok(())
     }
 
     /// Synchronously flush all settled `CF_LOG` search mutations into Tantivy and persist checkpoint.
+    ///
+    /// Returns the error of any commit attempt that fails while this call waits, so every
+    /// concurrent caller observes the failure rather than only the first to wake.
     pub fn flush_sync(&self) -> Result<u64, MembusError> {
         if consume_fault(&self.fail_flush_remaining) {
             return Err(MembusError::Storage(
@@ -172,36 +185,38 @@ impl SearchEngine {
         }
         let (lock, cv) = &*self.worker_state;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(fatal) = &state.fatal {
-            return Err(fatal.clone());
-        }
         let target = state
             .pending_hint_seq
             .max(state.dirty_through_seq)
             .max(self.storage.latest_seq());
         if target <= state.committed_seq {
-            if let Some(err) = state.last_error.take() {
-                return Err(MembusError::Storage(err));
+            if state.last_error.is_some() {
+                return Err(state.commit_failure());
             }
-            maybe_clear_dirty(&state, &self.search_dirty, self.storage.latest_seq());
+            maybe_clear_dirty(&state, &self.search_dirty);
             return Ok(state.committed_seq);
         }
-        state.last_error = None;
+        if let Some(err) = state.terminal_failure() {
+            return Err(err);
+        }
+        let failures_at_entry = state.failed_attempts;
         state.flush_requested_seq = state.flush_requested_seq.max(target);
         cv.notify_all();
         while state.committed_seq < target && !state.shutdown && state.fatal.is_none() {
-            if let Some(err) = state.last_error.take() {
-                return Err(MembusError::Storage(err));
+            if state.failed_attempts != failures_at_entry {
+                return Err(state.commit_failure());
             }
             state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
         }
-        if let Some(fatal) = &state.fatal {
-            return Err(fatal.clone());
+        if state.committed_seq < target {
+            if let Some(err) = state.terminal_failure() {
+                return Err(err);
+            }
+            return Err(MembusError::Storage(
+                "search commit worker stopped before the flush target was committed".to_owned(),
+            ));
         }
-        if let Some(err) = state.last_error.take() {
-            return Err(MembusError::Storage(err));
-        }
-        maybe_clear_dirty(&state, &self.search_dirty, self.storage.latest_seq());
+        maybe_clear_dirty(&state, &self.search_dirty);
         Ok(state.committed_seq)
     }
 }

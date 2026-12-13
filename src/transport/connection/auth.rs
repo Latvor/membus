@@ -11,7 +11,9 @@ pub(super) fn authorize_request(
         return Ok(());
     }
     match req {
-        Request::Authenticate { .. } => Ok(()),
+        // Releasing a snapshot this connection opened only shrinks what it holds; the
+        // reader loop serves it inline (connection/mod.rs) ahead of admission and auth.
+        Request::Authenticate { .. } | Request::CloseSnapshot { .. } => Ok(()),
         Request::WithWriteOptions { inner, .. } => authorize_request(auth, principal, inner),
         Request::AtomicKv { namespace, key, .. } => {
             auth.authorize(principal, namespace, key, Permission::Read)?;
@@ -30,7 +32,6 @@ pub(super) fn authorize_request(
             authorize_kv_tx_request(auth, principal, req)
         }
         Request::OpenSnapshot
-        | Request::CloseSnapshot { .. }
         | Request::Health
         | Request::HealthV2
         | Request::ListCollections => auth.require_authenticated(principal),

@@ -130,3 +130,75 @@ fn rollback_restores_the_registered_unit() {
     assert_eq!(restored.retention_policy, hist_v2.retention_policy);
     assert_eq!(restored.store_profile, v2_same.store_profile);
 }
+
+
+#[test]
+fn promotion_paths_refuse_divergent_metadata_against_archived_target() {
+    for use_reverse_shadow in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let storage = Arc::new(
+            RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
+                .unwrap(),
+        );
+        let catalog = CollectionCatalog::new(storage as Arc<dyn StorageEngine>);
+
+        // v1/A -> reverse-shadow v3/A -> rollback to v1/A (leaves archived cat:ver:3 with metadata A).
+        let v1_a = make_desc("orders", 1, b"schema-v1", StoreProfile::Kv, "idx_a", Some(1000));
+        catalog.register_collection(None, v1_a).unwrap();
+
+        let v3_schema = b"schema-v3".to_vec();
+        let v3_sha: [u8; 32] = Sha256::digest(&v3_schema).into();
+        catalog
+            .begin_migration("orders", 1, 3, v3_sha, v3_schema.clone())
+            .unwrap();
+        catalog.enter_reverse_shadow("orders", 3, 10).unwrap();
+        catalog.rollback_migration("orders", 1).unwrap();
+
+        // Register fresh v2/B (divergent store_profile / indexes / retention) and attempt to migrate to v3!
+        let v2_b = make_desc("orders", 2, b"schema-v2", StoreProfile::Blob, "idx_b", Some(9999));
+        catalog.register_collection(Some(1), v2_b.clone()).unwrap();
+
+        let err = catalog
+            .begin_migration("orders", 2, 3, v3_sha, v3_schema.clone())
+            .expect_err("begin_migration must reject divergent unit against archived v3");
+        assert!(matches!(err, MembusError::Conflict { .. }), "{err:?}");
+
+        // Current descriptor remains untouched at v2/B with Active/Strict state.
+        let cur = catalog.get_collection("orders").unwrap().unwrap();
+        assert_eq!(cur.schema_version, 2);
+        assert_eq!(cur.store_profile, StoreProfile::Blob);
+        assert_eq!(cur.migration_state, MigrationState::Active);
+
+        // Positive control: fresh namespace where v2/A matches archived v3/A metadata succeeds
+        // via BOTH commit_migration and enter_reverse_shadow!
+        let ns2 = if use_reverse_shadow {
+            "orders_ok_rs"
+        } else {
+            "orders_ok_cm"
+        };
+        let v1_ok = make_desc(ns2, 1, b"schema-v1", StoreProfile::Kv, "idx_a", Some(1000));
+        catalog.register_collection(None, v1_ok).unwrap();
+        catalog
+            .begin_migration(ns2, 1, 3, v3_sha, v3_schema.clone())
+            .unwrap();
+        catalog.enter_reverse_shadow(ns2, 3, 10).unwrap();
+        catalog.rollback_migration(ns2, 1).unwrap();
+
+        let v2_ok = make_desc(ns2, 2, b"schema-v2", StoreProfile::Kv, "idx_a", Some(1000));
+        catalog.register_collection(Some(1), v2_ok).unwrap();
+        catalog
+            .begin_migration(ns2, 2, 3, v3_sha, v3_schema.clone())
+            .unwrap();
+        if use_reverse_shadow {
+            let promoted = catalog.enter_reverse_shadow(ns2, 3, 20).unwrap();
+            assert_eq!(promoted.schema_version, 3);
+            let restored = catalog.rollback_migration(ns2, 2).unwrap();
+            assert_eq!(restored.schema_version, 2);
+            assert_eq!(restored.store_profile, StoreProfile::Kv);
+        } else {
+            let promoted = catalog.commit_migration(ns2, 3, 20).unwrap();
+            assert_eq!(promoted.schema_version, 3);
+            assert_eq!(promoted.store_profile, StoreProfile::Kv);
+        }
+    }
+}

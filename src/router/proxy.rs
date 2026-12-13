@@ -251,11 +251,14 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
             )
             .await;
 
-        // A missing response or server error can follow a commit. Use the watermark from
+        // A missing response or server error can follow a commit, except typed pre-execution
+        // busy refusals raised before any storage mutation runs. Use the watermark from
         // before forwarding, since faster writes could already have advanced it.
-        if topo.shadow_enabled
-            && !matches!(&upstream_resp, Ok(resp) if !resp.status.is_server_error())
-        {
+        let possibly_committed = match &upstream_resp {
+            Err(_) => true,
+            Ok(resp) => resp.status.is_server_error() && !is_pre_execution_refusal(resp),
+        };
+        if topo.shadow_enabled && possibly_committed {
             let stored = extract_blobs(class, raw_route, &body);
             if let Some(ns) = &stored.namespace {
                 state.runtime.record_touched_namespace(ns);
@@ -1026,6 +1029,23 @@ fn parse_node_id_header(headers: &HeaderMap) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+/// Busy gates the Primary raises before a handler executes any storage effect.
+const PRE_EXECUTION_BUSY_GATES: [&str; 3] = [
+    "http_requests",
+    "write_dispatch",
+    "write_start_timeout",
+];
+
+fn is_pre_execution_refusal(resp: &crate::router::UpstreamResponse) -> bool {
+    resp.status == StatusCode::SERVICE_UNAVAILABLE
+        && serde_json::from_slice::<serde_json::Value>(&resp.body).is_ok_and(|b| {
+            b["error"] == "busy"
+                && b["detail"]["gate"]
+                    .as_str()
+                    .is_some_and(|g| PRE_EXECUTION_BUSY_GATES.contains(&g))
+        })
 }
 
 fn is_role_fenced_response(status: StatusCode, body: &[u8]) -> bool {
