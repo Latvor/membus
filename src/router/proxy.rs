@@ -46,8 +46,8 @@ const HEADER_IDEMPOTENCY_RECEIPT: HeaderName =
     HeaderName::from_static("x-membus-idempotency-receipt");
 const HEADER_DEADLINE_MS: HeaderName = HeaderName::from_static("x-membus-deadline-ms");
 const HEADER_NODE_ID: HeaderName = HeaderName::from_static("x-membus-node-id");
-/// Maximum transparent re-routes when a router-admitted write is overtaken by a planned fence.
-const MAX_ROLE_FENCED_REROUTES: usize = 2;
+/// Pre-fence `role_fenced` reroutes are governed by the caller/hold deadline budget rather
+/// than a small hardcoded retry count so multi-swap sequences complete transparently within budget.
 
 #[derive(Clone)]
 struct ProxyState {
@@ -164,17 +164,25 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
     let charged_bytes = body.len().saturating_add(path_and_query.len()).max(1);
     let raw_route = route_effect::lookup(&path);
     let hold_cfg = state.runtime.cutover_hold().config();
+    let effective_reroute_budget_ms = match caller_deadline_ms {
+        Some(limit) => limit.min(hold_cfg.timeout_ms),
+        None => hold_cfg.timeout_ms,
+    };
     let mut synthesized_idem: Option<HeaderValue> = None;
     let mut reroutes = 0usize;
 
     loop {
         let elapsed_ms = u64::try_from(request_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let remaining_deadline_ms = match caller_deadline_ms {
+            Some(_) if reroutes > 0 => Some(effective_reroute_budget_ms.saturating_sub(elapsed_ms)),
             Some(limit) => Some(limit.saturating_sub(elapsed_ms)),
-            None if reroutes > 0 => Some(hold_cfg.timeout_ms.saturating_sub(elapsed_ms)),
+            None if reroutes > 0 => Some(effective_reroute_budget_ms.saturating_sub(elapsed_ms)),
             None => None,
         };
-        if reroutes > 0 && remaining_deadline_ms == Some(0) {
+        if (reroutes > 0 || (hold_cfg.enabled && caller_deadline_ms == Some(0)))
+            && remaining_deadline_ms == Some(0)
+        {
+            state.runtime.cutover_hold().record_expired();
             return cutover_hold_error_response(CutoverHoldError::Expired);
         }
 
@@ -278,7 +286,6 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
         // in progress, and dispatch once onto the promoted/compensated primary.
         if hold_cfg.enabled
             && !caller_supplied_role_epoch
-            && reroutes < MAX_ROLE_FENCED_REROUTES
             && is_role_fenced_response(upstream_resp.status, &upstream_resp.body)
         {
             let latest_topo = state.runtime.topology_snapshot();
@@ -287,6 +294,12 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
                 || latest_topo.primary_role_epoch != topo.primary_role_epoch;
             if swap_active_or_advanced {
                 drop(dispatch_guard);
+                let elapsed_ms =
+                    u64::try_from(request_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if elapsed_ms >= effective_reroute_budget_ms {
+                    state.runtime.cutover_hold().record_expired();
+                    return cutover_hold_error_response(CutoverHoldError::Expired);
+                }
                 state.runtime.cutover_hold().record_reroute();
                 reroutes += 1;
                 continue;

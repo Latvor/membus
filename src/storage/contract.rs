@@ -164,6 +164,29 @@ pub trait StorageEngine: Send + Sync {
         ack: Ack,
     ) -> Result<ReplicatedApplyResult, MembusError>;
 
+    /// Persist and track this resident's local replication `node_id` across restarts so
+    /// pre-rename local `CF_LOG` sequences retain their originating identity for echo
+    /// suppression and LWW stamp resolution (while post-checkpoint peer sequences still apply).
+    fn register_local_node_id(&self, _node_id: &str) -> Result<(), MembusError> {
+        Ok(())
+    }
+
+    /// Return `true` when `stamp` originated from this store under `local_node_id` or under a
+    /// persisted historical local `node_id` sequence span covering `stamp.origin_seq`.
+    fn is_local_origin_stamp(&self, local_node_id: &str, stamp: &ReplicationStamp) -> bool {
+        stamp.origin_node_id == local_node_id
+    }
+
+    /// Return the persisted historical `node_id` that authored local `seq` when `seq` predates
+    /// a resident `--node-id` rename (or `None` when `seq` belongs to `current_local_node_id`).
+    fn historical_origin_node_id_for_local_seq(
+        &self,
+        _seq: u64,
+        _current_local_node_id: &str,
+    ) -> Option<String> {
+        None
+    }
+
     // Public trait signature preserved for API compatibility.
     #[allow(clippy::too_many_arguments)]
     fn put_indexed(

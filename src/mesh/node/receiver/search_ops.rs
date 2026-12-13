@@ -25,7 +25,7 @@ pub(super) fn apply_standalone_search_ops(
             envelope.origin_node_id, origin_stamp.origin_node_id
         )));
     }
-    if origin_stamp.origin_node_id == local_node_id {
+    if storage.is_local_origin_stamp(local_node_id, &origin_stamp) {
         return Ok((0, envelope.standalone_search_ops.len()));
     }
 

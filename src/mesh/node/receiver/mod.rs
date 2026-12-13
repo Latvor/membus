@@ -40,7 +40,7 @@ pub(super) fn apply_envelope_blocking(
             )));
         }
         // Never re-apply our own authored mutation bounced back via a transitive relay.
-        if clean_delta.stamp.origin_node_id == local_node_id {
+        if storage.is_local_origin_stamp(local_node_id, &clean_delta.stamp) {
             skipped = skipped.saturating_add(1);
             continue;
         }

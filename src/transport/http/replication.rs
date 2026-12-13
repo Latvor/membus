@@ -5,8 +5,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::Json;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::mesh::{WireDeltaLogPage, WireLogDeltaEntry, WireReplicatedDelta};
+use crate::storage::StorageEngine;
 use crate::transport::helpers::run_blocking_query;
 use crate::transport::http::state::{
     authenticate_http, default_ack, extract_single_header, parse_role_epoch_header, HttpError,
@@ -16,7 +18,8 @@ use crate::transport::write_coord::{
     coordinated_apply_replicated_delta, CoordinatedReplicatedApply,
 };
 use crate::types::{
-    Ack, DeltaLogPage, MembusError, ReplicatedApplyResult, ReplicatedDelta, SearchSyncStatus,
+    Ack, DeltaLogPage, LogDeltaEntry, MembusError, MutationOp, ReplicatedApplyResult,
+    ReplicatedDelta, ReplicationStamp, SearchSyncStatus,
 };
 
 use super::request_fields::RequestFields;
@@ -153,6 +156,33 @@ pub(super) struct UpdatesQuery {
 
 const UPDATES_ENVELOPE_OVERHEAD: usize = 64;
 
+fn annotate_historical_origin_stamps(
+    storage: &dyn StorageEngine,
+    local_node_id: &str,
+    entry: &mut LogDeltaEntry,
+) {
+    let Some(hist_node_id) =
+        storage.historical_origin_node_id_for_local_seq(entry.seq, local_node_id)
+    else {
+        return;
+    };
+    for m in &mut entry.mutations {
+        if m.is_tier_swap || m.origin_stamp.is_some() {
+            continue;
+        }
+        let value_sha256 = match &m.op {
+            MutationOp::Put { value } => Sha256::digest(value).into(),
+            MutationOp::Remove => [0u8; 32],
+        };
+        m.origin_stamp = Some(ReplicationStamp {
+            timestamp_ms: entry.ts_ms,
+            origin_node_id: hist_node_id.clone(),
+            origin_seq: entry.seq,
+            value_sha256,
+        });
+    }
+}
+
 pub(super) async fn handle_updates_scan(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -190,6 +220,7 @@ pub(super) async fn handle_updates_scan(
     };
     let entry_budget = byte_budget.saturating_sub(UPDATES_ENVELOPE_OVERHEAD);
     let storage = Arc::clone(&state.ctx.storage);
+    let local_node_id = state.ctx.node_id().to_owned();
     if use_wire {
         let page = run_blocking_query(state.ctx.config.query_timeout, "updates_scan", move || {
             let raw = storage.scan_deltas_after(since_seq, limit)?;
@@ -202,7 +233,8 @@ pub(super) async fn handle_updates_scan(
             let mut kept = Vec::with_capacity(raw.entries.len());
             let mut used_bytes = 0usize;
             let mut truncated = false;
-            for entry in raw.entries {
+            for mut entry in raw.entries {
+                annotate_historical_origin_stamps(storage.as_ref(), &local_node_id, &mut entry);
                 let seq = entry.seq;
                 let wire_entry = WireLogDeltaEntry::from(entry);
                 let entry_bytes = serde_json::to_vec(&wire_entry)
@@ -250,7 +282,8 @@ pub(super) async fn handle_updates_scan(
         let mut kept = Vec::with_capacity(raw.entries.len());
         let mut used_bytes = 0usize;
         let mut truncated = false;
-        for entry in raw.entries {
+        for mut entry in raw.entries {
+            annotate_historical_origin_stamps(storage.as_ref(), &local_node_id, &mut entry);
             let seq = entry.seq;
             let entry_bytes = serde_json::to_vec(&entry).map(|v| v.len()).unwrap_or(0);
             let next_used = used_bytes

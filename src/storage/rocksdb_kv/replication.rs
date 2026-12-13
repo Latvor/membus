@@ -25,7 +25,7 @@ use crate::storage::rocksdb_kv::helpers::{
 use crate::storage::rocksdb_kv::index_apply::{
     apply_index_mutations_in_tx, validate_and_estimate_indexes, IndexCfHandles, IndexTarget,
 };
-use crate::storage::rocksdb_kv::state::RocksDbStorage;
+use crate::storage::rocksdb_kv::state::{LocalNodeIdentityHistory, RocksDbStorage};
 use crate::types::{
     sanitize_search_log_op, validate_key, validate_namespace, validate_value, Ack, CommitResult,
     ExpectedVersion, LogMutationDelta, MembusError, MutationOp, ReplicatedApplyResult,
@@ -202,7 +202,7 @@ impl RocksDbStorage {
     ) -> Result<ReplicatedApplyResult, MembusError> {
         validate_replication_node_id(local_node_id, "local_node_id")?;
         validate_replication_node_id(&delta.stamp.origin_node_id, "origin_node_id")?;
-        if delta.stamp.origin_node_id == local_node_id {
+        if self.is_local_origin_stamp_impl(local_node_id, &delta.stamp) {
             return Ok(ReplicatedApplyResult {
                 applied: false,
                 local_seq: None,
@@ -231,6 +231,7 @@ impl RocksDbStorage {
                 let mut read_opts = ReadOptions::default();
                 read_opts.set_snapshot(&tx_snap);
 
+                let node_history = self.local_node_history.read().clone();
                 let current_stamp = resolve_current_lww_stamp(
                     &tx,
                     &read_opts,
@@ -238,6 +239,7 @@ impl RocksDbStorage {
                     &meta_cf,
                     &keys,
                     local_node_id,
+                    &node_history,
                 )?;
                 let receipt_needed = check_replicated_receipt_in_tx(
                     &tx,
@@ -698,6 +700,7 @@ fn resolve_current_lww_stamp(
     meta_cf: &Arc<BoundColumnFamily<'_>>,
     keys: &ReplicatedKeySet,
     local_node_id: &str,
+    node_history: &LocalNodeIdentityHistory,
 ) -> Result<Option<ReplicationStamp>, MembusError> {
     let kv_raw = tx
         .get_pinned_for_update_cf_opt(kv_cf, &keys.enc_key, true, read_opts)
@@ -739,14 +742,16 @@ fn resolve_current_lww_stamp(
             if let Some(local_lww) = local_lww_parsed.filter(|r| r.applied_seq == meta.version) {
                 current_stamp = Some(ReplicationStamp {
                     timestamp_ms: local_lww.ts_ms,
-                    origin_node_id: local_node_id.to_owned(),
+                    origin_node_id: node_history
+                        .origin_node_id_for_local_seq(local_lww.logical_seq, local_node_id),
                     origin_seq: local_lww.logical_seq,
                     value_sha256: local_lww.value_sha256,
                 });
             } else {
                 current_stamp = Some(ReplicationStamp {
                     timestamp_ms: meta.ts_ms,
-                    origin_node_id: local_node_id.to_owned(),
+                    origin_node_id: node_history
+                        .origin_node_id_for_local_seq(meta.version, local_node_id),
                     origin_seq: meta.version,
                     value_sha256: Sha256::digest(val).into(),
                 });
@@ -766,7 +771,7 @@ fn resolve_current_lww_stamp(
         if tomb_seq > current_local_seq {
             current_stamp = Some(ReplicationStamp {
                 timestamp_ms: tomb_ts,
-                origin_node_id: local_node_id.to_owned(),
+                origin_node_id: node_history.origin_node_id_for_local_seq(tomb_seq, local_node_id),
                 origin_seq: tomb_seq,
                 value_sha256: [0u8; 32],
             });

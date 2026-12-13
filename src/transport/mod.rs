@@ -159,6 +159,7 @@ impl ServerContext {
             .clone()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("node-{:016x}", storage.epoch()));
+        let _ = storage.register_local_node_id(&node_id);
         let role_policy = Arc::new(RolePolicy::new(storage.as_ref(), config.initial_slot_role));
         Self {
             storage,
@@ -218,6 +219,7 @@ impl ServerContext {
     pub fn with_node_id(mut self, node_id: impl Into<String>) -> Self {
         let id = node_id.into();
         if !id.is_empty() {
+            let _ = self.storage.register_local_node_id(&id);
             self.node_id = Arc::new(id);
         }
         self

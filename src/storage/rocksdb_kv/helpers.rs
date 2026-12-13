@@ -15,6 +15,7 @@ pub(crate) const META_KEY_LOG_HORIZON: &[u8] = b"log_horizon_seq";
 pub(crate) const META_KEY_SEARCH_CHECKPOINT: &[u8] = b"search:checkpoint";
 pub(crate) const META_KEY_BACKUP_LAST_SEQ: &[u8] = b"backup:last_seq";
 pub(crate) const META_KEY_MESH_PUB_SEQ: &[u8] = b"mesh:pub_seq";
+pub(crate) const META_KEY_LOCAL_NODE_HISTORY: &[u8] = b"resident:local_node_history";
 pub(crate) const META_PREFIX_IDEM_ORD: &[u8] = b"idem:ord:";
 /// `CF_META` prefix of directory entries: `kdir:` followed by the `CF_KV` key.
 pub(crate) const KEY_DIRECTORY_PREFIX: &[u8] = b"kdir:";

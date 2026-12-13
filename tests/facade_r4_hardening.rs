@@ -254,6 +254,13 @@ impl FaultRelay {
                                     rb = rb.header(k, v);
                                 }
                             }
+                            let role_target = if method == Method::POST && path == "/v2/admin/role" {
+                                serde_json::from_slice::<Value>(&body_bytes)
+                                    .ok()
+                                    .and_then(|v| v["new_role"].as_str().map(ToOwned::to_owned))
+                            } else {
+                                None
+                            };
                             let up_resp = sender
                                 .send_request(rb.body(Full::new(body_bytes)).expect("up req"))
                                 .await
@@ -267,9 +274,17 @@ impl FaultRelay {
                                 .expect("up body")
                                 .to_bytes();
 
-                            if method == Method::POST && path == "/v2/admin/role" && st.is_success() {
-                                fs.store(true, Ordering::SeqCst);
-                                fn_.notify_waiters();
+                            if st.is_success() {
+                                match role_target.as_deref() {
+                                    Some("shadow") => {
+                                        fs.store(true, Ordering::SeqCst);
+                                        fn_.notify_waiters();
+                                    }
+                                    Some("active") => {
+                                        fs.store(false, Ordering::SeqCst);
+                                    }
+                                    _ => {}
+                                }
                             }
 
                             let mut out = Response::builder().status(st);
@@ -926,4 +941,544 @@ async fn ce2_reverse_replication_preserves_version_across_arbitrary_resident_nod
     router_w.shutdown().await;
     slot_wa.handle.shutdown().await;
     slot_wb.handle.shutdown().await;
+}
+
+
+#[tokio::test]
+async fn ce_r5_1_three_and_four_consecutive_role_fenced_overtakes_succeed_within_deadline_budget() {
+    let dir_a = tempfile::tempdir().expect("dir_a");
+    let dir_b = tempfile::tempdir().expect("dir_b");
+    let slot_a = start_http_server(dir_a, SlotRole::Active, "node-r5-a").await;
+    let slot_b = start_http_server(dir_b, SlotRole::Shadow, "node-r5-b").await;
+
+    let relay_a = FaultRelay::start(slot_a.addr).await;
+    let relay_b = FaultRelay::start(slot_b.addr).await;
+
+    let router = AbRouterServer::start(router_config(
+        relay_a.addr,
+        relay_b.addr,
+        CutoverHoldConfig::enabled_defaults(),
+    ))
+    .await
+    .expect("start router");
+    let data_addr = router.data_addr();
+    let admin_addr = router.admin_addr();
+    let admin_hdr = format!("Bearer {ADMIN_TOKEN}");
+
+    // Seed namespace so every cutover verifies parity over "r5ce1".
+    let (seed_st, _, seed_body) = http_req(
+        data_addr,
+        Method::PUT,
+        "/v2/kv/r5ce1/seed",
+        &[("x-membus-idempotency-key", "r5ce1-seed")],
+        Some(json!({"value_utf8": "seed-v1", "expected": "Absent", "ack": "Flush"})),
+    )
+    .await;
+    assert_eq!(seed_st, StatusCode::OK, "seed failed: {seed_body}");
+
+    // --- Sub-case A: 4 consecutive planned fences (A -> B -> A -> B -> A) overtake ONE write ---
+    // Arm both relays so every dispatched attempt on A and B pauses until `/v2/admin/role` fences
+    // that slot, deterministically forcing 4 consecutive `409 role_fenced` overtakes (> old cap 2).
+    relay_a.arm_fence_barrier("/v2/kv/r5ce1/multi-").await;
+    relay_b.arm_fence_barrier("/v2/kv/r5ce1/multi-").await;
+
+    let write_task = tokio::spawn(async move {
+        http_req(
+            data_addr,
+            Method::PUT,
+            "/v2/kv/r5ce1/multi-4x",
+            &[("x-membus-idempotency-key", "r5ce1-multi-4x")],
+            Some(json!({"value_utf8": "survived-4-fences", "expected": "Absent", "ack": "Flush"})),
+        )
+        .await
+    });
+
+    for swap_idx in 0..4usize {
+        let active_relay = if swap_idx % 2 == 0 { &relay_a } else { &relay_b };
+        let expected_hits = (swap_idx / 2) + 1;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while active_relay.delayed_count.load(Ordering::SeqCst) < expected_hits {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("write did not reach active relay on swap {swap_idx}"));
+
+        // Before the 4th swap releases onto Slot A (5th attempt), disarm Slot A so attempt #5 commits!
+        if swap_idx == 3 {
+            relay_a.disarm().await;
+        }
+
+        let (cut_st, _, cut_body) = http_req(
+            admin_addr,
+            Method::POST,
+            "/admin/cutover",
+            &[(AUTHORIZATION.as_str(), admin_hdr.as_str())],
+            Some(json!({"namespaces": ["r5ce1"]})),
+        )
+        .await;
+        assert_eq!(cut_st, StatusCode::OK, "swap {swap_idx} failed: {cut_body}");
+    }
+
+    let (w_st, w_hdrs, w_body) = write_task.await.expect("join 4-fence write");
+    assert_eq!(
+        w_st,
+        StatusCode::OK,
+        "write overtaken by 4 consecutive fences must succeed cleanly within budget: {w_body}"
+    );
+    assert_eq!(w_body["idempotent_replay"], false);
+    assert_eq!(
+        w_hdrs.get("x-route-primary").and_then(|v| v.to_str().ok()),
+        Some("slot-a"),
+        "4th swap (B->A) must land final commit on slot-a"
+    );
+
+    let (st_status, _, status_body) = http_req(
+        admin_addr,
+        Method::GET,
+        "/admin/status",
+        &[(AUTHORIZATION.as_str(), admin_hdr.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(st_status, StatusCode::OK);
+    assert!(
+        status_body["cutover_hold"]["rerouted_total"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 4,
+        "expected >= 4 transparent role_fenced reroutes: {status_body}"
+    );
+    assert_eq!(status_body["cutover_hold"]["in_flight_dispatches"], 0);
+
+    // Verify exact single committed value on Slot A.
+    let (get_st, _, get_body) = http_req(
+        slot_a.addr,
+        Method::GET,
+        "/v2/kv/r5ce1/multi-4x",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(get_st, StatusCode::OK);
+    assert_eq!(json_value_utf8(&get_body), "survived-4-fences");
+
+    // --- Sub-case B: Zero caller deadline fails closed with 504 before upstream dispatch ---
+    relay_a.disarm().await;
+    relay_b.disarm().await;
+    let (z_st, _, z_body) = http_req(
+        data_addr,
+        Method::PUT,
+        "/v2/kv/r5ce1/zero-deadline",
+        &[
+            ("x-membus-idempotency-key", "r5ce1-zero-dl"),
+            ("x-membus-deadline-ms", "0"),
+        ],
+        Some(json!({"value_utf8": "must-not-write", "expected": "Absent", "ack": "Flush"})),
+    )
+    .await;
+    assert_eq!(z_st, StatusCode::GATEWAY_TIMEOUT, "0ms deadline must return 504: {z_body}");
+    assert_eq!(z_body["error"], "cutover_hold_expired");
+    let (z_get_st, _, _) = http_req(
+        slot_a.addr,
+        Method::GET,
+        "/v2/kv/r5ce1/zero-deadline",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(z_get_st, StatusCode::NOT_FOUND);
+
+    // --- Sub-case C: Non-fenced CAS 409 conflict still fails fast with zero reroutes ---
+    let reroutes_before_cas = http_req(
+        admin_addr,
+        Method::GET,
+        "/admin/status",
+        &[(AUTHORIZATION.as_str(), admin_hdr.as_str())],
+        None,
+    )
+    .await
+    .2["cutover_hold"]["rerouted_total"]
+        .as_u64()
+        .unwrap_or(0);
+    let (cas_st, _, cas_body) = http_req(
+        data_addr,
+        Method::PUT,
+        "/v2/kv/r5ce1/multi-4x",
+        &[("x-membus-idempotency-key", "r5ce1-cas-conflict")],
+        Some(json!({"value_utf8": "conflict", "expected": "Absent", "ack": "Flush"})),
+    )
+    .await;
+    assert_eq!(cas_st, StatusCode::CONFLICT, "CAS conflict must return 409: {cas_body}");
+    assert_eq!(cas_body["error"], "conflict");
+    let reroutes_after_cas = http_req(
+        admin_addr,
+        Method::GET,
+        "/admin/status",
+        &[(AUTHORIZATION.as_str(), admin_hdr.as_str())],
+        None,
+    )
+    .await
+    .2["cutover_hold"]["rerouted_total"]
+        .as_u64()
+        .unwrap_or(0);
+    assert_eq!(reroutes_after_cas, reroutes_before_cas);
+
+    relay_a.task.abort();
+    relay_b.task.abort();
+    router.shutdown().await;
+    slot_a.handle.shutdown().await;
+    slot_b.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn ce_r5_2_resident_rename_across_restart_preserves_echo_suppression_and_version() {
+    let admin_hdr = format!("Bearer {ADMIN_TOKEN}");
+
+    // --- Sub-case A: Lower rename (`node-alpha` -> `0-reopened`) + full reverse catch-up ---
+    let dir_a_root = tempfile::tempdir().expect("dir_a_root");
+    let path_a = dir_a_root.path().join("store-a");
+    std::fs::create_dir_all(&path_a).expect("mkdir store-a");
+    let dir_b = tempfile::tempdir().expect("dir_b");
+
+    let start_at_path = |path: std::path::PathBuf, initial_role: SlotRole, node_id: String| async move {
+        let signal_cfg = SignalConfig::default();
+        let ring = Arc::new(SignalRing::new(signal_cfg));
+        let storage = Arc::new(
+            RocksDbStorage::open(
+                &path,
+                StorageConfig::default(),
+                Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+            )
+            .expect("open storage"),
+        );
+        let broker = Arc::new(SignalBroker::new(
+            Arc::clone(&storage) as Arc<dyn StorageEngine>,
+            ring,
+            signal_cfg,
+        ));
+        let scfg = ServerConfig {
+            initial_slot_role: initial_role,
+            node_id: Some(node_id),
+            ..ServerConfig::default()
+        };
+        let server = MembusServer::new(Arc::clone(&storage) as Arc<dyn StorageEngine>, broker, scfg);
+        let handle = server
+            .bind_http("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind http");
+        let Endpoint::Http(addr) = *handle.endpoint() else {
+            panic!("expected http endpoint");
+        };
+        (storage, addr, handle)
+    };
+
+    let (st_a1, addr_a1, handle_a1) =
+        start_at_path(path_a.clone(), SlotRole::Active, "node-alpha".to_owned()).await;
+    let slot_b = start_http_server(dir_b, SlotRole::Shadow, "node-beta").await;
+
+    let router1 = AbRouterServer::start(router_config(
+        addr_a1,
+        slot_b.addr,
+        CutoverHoldConfig::enabled_defaults(),
+    ))
+    .await
+    .expect("start router1");
+
+    // 1. Write routed key `k1` and 3 direct updates to `k_direct` on Slot A (`node-alpha`).
+    let (p1_st, _, p1_body) = http_req(
+        router1.data_addr(),
+        Method::PUT,
+        "/v2/kv/r5ce2/k1",
+        &[("x-membus-idempotency-key", "r5ce2-k1")],
+        Some(json!({"value_utf8": "v1-alpha", "expected": "Absent", "ack": "Flush"})),
+    )
+    .await;
+    assert_eq!(p1_st, StatusCode::OK, "put k1 failed: {p1_body}");
+    let k1_orig_ver = p1_body["seq"].as_u64().expect("k1 seq");
+
+    let mut k_direct_orig_ver = 0u64;
+    for i in 1..=3 {
+        let (pd_st, _, pd_body) = http_req(
+            addr_a1,
+            Method::PUT,
+            "/v2/kv/r5ce2/k_direct",
+            &[],
+            Some(json!({"value_utf8": format!("direct-{i}"), "ack": "Flush"})),
+        )
+        .await;
+        assert_eq!(pd_st, StatusCode::OK, "direct put {i} failed: {pd_body}");
+        k_direct_orig_ver = pd_body["seq"].as_u64().expect("direct seq");
+    }
+
+    // Catch up A -> B and cutover A -> B so B is Primary and A is Shadow.
+    let (cu1_st, _, cu1_body) = http_req(
+        router1.admin_addr(),
+        Method::POST,
+        "/admin/catchup",
+        &[(AUTHORIZATION.as_str(), admin_hdr.as_str())],
+        Some(json!({"namespaces": ["r5ce2"], "from_seq": 0})),
+    )
+    .await;
+    assert_eq!(cu1_st, StatusCode::OK, "catchup A->B failed: {cu1_body}");
+
+    let (cut_st, _, cut_body) = http_req(
+        router1.admin_addr(),
+        Method::POST,
+        "/admin/cutover",
+        &[(AUTHORIZATION.as_str(), admin_hdr.as_str())],
+        Some(json!({"namespaces": ["r5ce2"]})),
+    )
+    .await;
+    assert_eq!(cut_st, StatusCode::OK, "cutover A->B failed: {cut_body}");
+
+    // 2. Shut down Slot A and reopen the EXACT same RocksDB directory with LOWER `--node-id 0-reopened`!
+    router1.shutdown().await;
+    handle_a1.shutdown().await;
+    drop(st_a1);
+
+    let (st_a2, addr_a2, handle_a2) =
+        start_at_path(path_a.clone(), SlotRole::Shadow, "0-reopened".to_owned()).await;
+
+    let mut cfg2 = router_config(addr_a2, slot_b.addr, CutoverHoldConfig::enabled_defaults());
+    cfg2.initial_primary = SlotId::SlotB;
+    let router2 = AbRouterServer::start(cfg2).await.expect("start router2");
+
+    // Write a new key `kb` on Primary B (`node-beta`) to verify foreign writes still replicate cleanly.
+    let (pb_st, _, pb_body) = http_req(
+        router2.data_addr(),
+        Method::PUT,
+        "/v2/kv/r5ce2/kb",
+        &[("x-membus-idempotency-key", "r5ce2-kb")],
+        Some(json!({"value_utf8": "from-beta", "expected": "Absent", "ack": "Flush"})),
+    )
+    .await;
+    assert_eq!(pb_st, StatusCode::OK, "put kb failed: {pb_body}");
+
+    // 3. Full reverse catch-up B -> A from seq 0!
+    let (rev_st, _, rev_body) = http_req(
+        router2.admin_addr(),
+        Method::POST,
+        "/admin/catchup",
+        &[(AUTHORIZATION.as_str(), admin_hdr.as_str())],
+        Some(json!({"namespaces": ["r5ce2"], "from_seq": 0})),
+    )
+    .await;
+    assert_eq!(rev_st, StatusCode::OK, "reverse catchup B->A failed: {rev_body}");
+
+    let (_, _, k1_after) = http_req(addr_a2, Method::GET, "/v2/kv/r5ce2/k1", &[], None).await;
+    let (_, _, kd_after) = http_req(addr_a2, Method::GET, "/v2/kv/r5ce2/k_direct", &[], None).await;
+    let (kb_st, _, kb_after) = http_req(addr_a2, Method::GET, "/v2/kv/r5ce2/kb", &[], None).await;
+    assert_eq!(
+        k1_after["meta"]["version"].as_u64(),
+        Some(k1_orig_ver),
+        "lower-renamed resident MUST preserve k1 version across full reverse catch-up: {k1_after}"
+    );
+    assert_eq!(
+        kd_after["meta"]["version"].as_u64(),
+        Some(k_direct_orig_ver),
+        "lower-renamed resident MUST preserve direct key version across full reverse catch-up: {kd_after}"
+    );
+    assert_eq!(kb_st, StatusCode::OK);
+    assert_eq!(json_value_utf8(&kb_after), "from-beta");
+
+    // Extract k1's wire delta from Slot B (`origin_node_id == "node-alpha"`).
+    let (_, _, upd_b) = http_req(
+        slot_b.addr,
+        Method::GET,
+        "/v2/updates?since_seq=0&limit=64&encoding=wire",
+        &[],
+        None,
+    )
+    .await;
+    let k1_mutation = upd_b["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .flat_map(|e| e["mutations"].as_array().into_iter().flatten())
+        .find(|m| {
+            m["origin_stamp"]["origin_node_id"].as_str() == Some("node-alpha")
+                && m["origin_stamp"]["origin_seq"].as_u64() == Some(k1_orig_ver)
+        })
+        .cloned()
+        .expect("expected k1 mutation stamped with node-alpha");
+
+    // Direct replication apply of k1 onto lower-renamed `0-reopened` MUST explicitly echo-reject!
+    let (_, _, ah2) = http_req(addr_a2, Method::GET, "/v2/health", &[], None).await;
+    let a2_epoch = ah2["role_epoch"].as_u64().expect("a2 epoch").to_string();
+    let (echo_lo_st, _, echo_lo_body) = http_req(
+        addr_a2,
+        Method::POST,
+        "/v2/replication/apply",
+        &[
+            ("x-membus-role-epoch", a2_epoch.as_str()),
+            ("x-membus-route-origin", "router:node-beta"),
+        ],
+        Some(json!({
+            "wire_delta": {
+                "stamp": k1_mutation["origin_stamp"],
+                "namespace": k1_mutation["namespace"],
+                "key": k1_mutation["key"],
+                "op": k1_mutation["op"],
+                "preserve_indexes": false
+            },
+            "ack": "Flush"
+        })),
+    )
+    .await;
+    assert_eq!(echo_lo_st, StatusCode::OK);
+    assert_eq!(echo_lo_body["echo_rejected"], true, "0-reopened must echo-reject node-alpha: {echo_lo_body}");
+    assert_eq!(echo_lo_body["applied"], false);
+
+    // --- Sub-case B: Higher rename (`z-reopened`) MUST ALSO explicitly echo-reject (no LWW masking) ---
+    // AND when renamed while serving `/v2/updates`, must emit historical `origin_node_id == "node-alpha"`!
+    router2.shutdown().await;
+    handle_a2.shutdown().await;
+    drop(st_a2);
+
+    let (st_a3, addr_a3, handle_a3) =
+        start_at_path(path_a.clone(), SlotRole::Shadow, "z-reopened".to_owned()).await;
+    let (_, _, ah3) = http_req(addr_a3, Method::GET, "/v2/health", &[], None).await;
+    let a3_epoch = ah3["role_epoch"].as_u64().expect("a3 epoch").to_string();
+    let (echo_hi_st, _, echo_hi_body) = http_req(
+        addr_a3,
+        Method::POST,
+        "/v2/replication/apply",
+        &[
+            ("x-membus-role-epoch", a3_epoch.as_str()),
+            ("x-membus-route-origin", "router:node-beta"),
+        ],
+        Some(json!({
+            "wire_delta": {
+                "stamp": k1_mutation["origin_stamp"],
+                "namespace": k1_mutation["namespace"],
+                "key": k1_mutation["key"],
+                "op": k1_mutation["op"],
+                "preserve_indexes": false
+            },
+            "ack": "Flush"
+        })),
+    )
+    .await;
+    assert_eq!(echo_hi_st, StatusCode::OK);
+    assert_eq!(
+        echo_hi_body["echo_rejected"], true,
+        "z-reopened MUST echo-reject node-alpha explicitly instead of silently masking via LWW loss: {echo_hi_body}"
+    );
+    assert_eq!(echo_hi_body["applied"], false);
+
+    // Verify `/v2/updates?encoding=wire` on `z-reopened` preserves historical `origin_node_id == "node-alpha"`
+    // for pre-rename local seq `k1_orig_ver` so forward catch-up never bumps peer versions either!
+    let (upd_a3_st, _, upd_a3_body) = http_req(
+        addr_a3,
+        Method::GET,
+        "/v2/updates?since_seq=0&limit=64&encoding=wire",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(upd_a3_st, StatusCode::OK);
+    let saw_hist_origin = upd_a3_body["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|e| e["seq"].as_u64() == Some(k1_orig_ver))
+        .and_then(|e| e["mutations"].as_array())
+        .is_some_and(|muts| {
+            muts.iter()
+                .any(|m| m["origin_stamp"]["origin_node_id"].as_str() == Some("node-alpha"))
+        });
+    assert!(
+        saw_hist_origin,
+        "z-reopened /v2/updates must stamp pre-rename local seq with historical origin 'node-alpha': {upd_a3_body}"
+    );
+
+    handle_a3.shutdown().await;
+    drop(st_a3);
+    slot_b.handle.shutdown().await;
+
+    // --- Sub-case C: Warm checkpoint to LOWER Shadow `--node-id 0-shadow` preserves pre-ckpt version
+    // AND still replicates post-checkpoint writes from Primary (`origin_seq > checkpoint_seq`) ---
+    let dir_ca = tempfile::tempdir().expect("dir_ca");
+    let slot_ca = start_http_server(dir_ca, SlotRole::Active, "node-ckpt-a").await;
+    let (pre_st, _, pre_body) = http_req(
+        slot_ca.addr,
+        Method::PUT,
+        "/v2/kv/r5ckpt/pre",
+        &[("x-membus-idempotency-key", "r5ckpt-pre")],
+        Some(json!({"value_utf8": "before-ckpt", "expected": "Absent", "ack": "Flush"})),
+    )
+    .await;
+    assert_eq!(pre_st, StatusCode::OK);
+    let pre_ver = pre_body["seq"].as_u64().expect("pre ver");
+
+    let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
+    let ckpt_path = ckpt_dir.path().join("ckpt");
+    slot_ca.storage.create_checkpoint(&ckpt_path).expect("ckpt");
+
+    let dir_cb = tempfile::tempdir().expect("dir_cb");
+    copy_dir_all(&ckpt_path, dir_cb.path());
+    let slot_cb = start_http_server(dir_cb, SlotRole::Shadow, "0-shadow").await;
+    let (_, _, cbh) = http_req(slot_cb.addr, Method::GET, "/v2/health", &[], None).await;
+    if cbh["slot_role"] == "active" {
+        let ep = cbh["role_epoch"].as_u64().expect("cb epoch");
+        let (tr_st, _, _) = http_req(
+            slot_cb.addr,
+            Method::POST,
+            "/v2/admin/role",
+            &[],
+            Some(json!({
+                "expected_role": "active",
+                "expected_role_epoch": ep,
+                "new_role": "shadow"
+            })),
+        )
+        .await;
+        assert_eq!(tr_st, StatusCode::OK);
+    }
+
+    let router_c = AbRouterServer::start(router_config(
+        slot_ca.addr,
+        slot_cb.addr,
+        CutoverHoldConfig::enabled_defaults(),
+    ))
+    .await
+    .expect("start router_c");
+
+    // Post-checkpoint write on Primary (`node-ckpt-a`) MUST replicate to `0-shadow`!
+    let (post_st, _, post_body) = http_req(
+        router_c.data_addr(),
+        Method::PUT,
+        "/v2/kv/r5ckpt/post",
+        &[("x-membus-idempotency-key", "r5ckpt-post")],
+        Some(json!({"value_utf8": "after-ckpt", "expected": "Absent", "ack": "Flush"})),
+    )
+    .await;
+    assert_eq!(post_st, StatusCode::OK, "post-ckpt put failed: {post_body}");
+
+    // Full catch-up from seq 0 MUST preserve `pre` version on `0-shadow` AND deliver `post`!
+    let (cu_c_st, _, cu_c_body) = http_req(
+        router_c.admin_addr(),
+        Method::POST,
+        "/admin/catchup",
+        &[(AUTHORIZATION.as_str(), admin_hdr.as_str())],
+        Some(json!({"namespaces": ["r5ckpt"], "from_seq": 0})),
+    )
+    .await;
+    assert_eq!(cu_c_st, StatusCode::OK, "ckpt catchup failed: {cu_c_body}");
+
+    let (_, _, pre_cb) = http_req(slot_cb.addr, Method::GET, "/v2/kv/r5ckpt/pre", &[], None).await;
+    let (post_cb_st, _, post_cb) =
+        http_req(slot_cb.addr, Method::GET, "/v2/kv/r5ckpt/post", &[], None).await;
+    assert_eq!(
+        pre_cb["meta"]["version"].as_u64(),
+        Some(pre_ver),
+        "0-shadow must echo-reject pre-checkpoint seq without bumping version: {pre_cb}"
+    );
+    assert_eq!(post_cb_st, StatusCode::OK, "post-ckpt write must replicate to 0-shadow: {post_cb}");
+    assert_eq!(json_value_utf8(&post_cb), "after-ckpt");
+
+    router_c.shutdown().await;
+    slot_ca.handle.shutdown().await;
+    slot_cb.handle.shutdown().await;
 }

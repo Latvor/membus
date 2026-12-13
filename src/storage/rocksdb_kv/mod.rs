@@ -135,12 +135,59 @@ impl RocksDbStorage {
             bg_sync,
             key_directory,
             tiered_blobs,
+            local_node_history: RwLock::new(metadata.local_node_history),
         })
     }
 
     /// How the keys-only directory was made current when this store opened.
     pub fn key_directory_open(&self) -> key_directory::KeyDirectoryOpen {
         self.key_directory
+    }
+
+    pub(crate) fn register_local_node_id_impl(&self, node_id: &str) -> Result<(), MembusError> {
+        crate::storage::mesh_replication::validate_replication_node_id(node_id, "local_node_id")?;
+        let latest_seq = self.latest_seq();
+        let mut hist = self.local_node_history.write();
+        let mut next = hist.clone();
+        if !next.register(node_id, latest_seq) {
+            return Ok(());
+        }
+        let encoded = serde_json::to_vec(&next).map_err(|err| {
+            MembusError::Storage(format!("encode local_node_history failed: {err}"))
+        })?;
+        let meta_cf = self.cf(crate::storage::constants::CF_META)?;
+        let mut wo = rocksdb::WriteOptions::default();
+        wo.set_sync(true);
+        self.db
+            .put_cf_opt(
+                &meta_cf,
+                helpers::META_KEY_LOCAL_NODE_HISTORY,
+                &encoded,
+                &wo,
+            )
+            .map_err(helpers::map_rocksdb_err)?;
+        *hist = next;
+        Ok(())
+    }
+
+    pub(crate) fn is_local_origin_stamp_impl(
+        &self,
+        local_node_id: &str,
+        stamp: &ReplicationStamp,
+    ) -> bool {
+        self.local_node_history
+            .read()
+            .is_local_origin_stamp(local_node_id, stamp)
+    }
+
+    pub(crate) fn historical_origin_node_id_for_local_seq_impl(
+        &self,
+        seq: u64,
+        current_local_node_id: &str,
+    ) -> Option<String> {
+        self.local_node_history
+            .read()
+            .historical_origin_node_id_for_local_seq(seq, current_local_node_id)
     }
 }
 
@@ -319,6 +366,22 @@ impl StorageEngine for RocksDbStorage {
         ack: Ack,
     ) -> Result<ReplicatedApplyResult, MembusError> {
         self.append_replicated_search_ops_impl(origin_stamp, ops, ack)
+    }
+
+    fn register_local_node_id(&self, node_id: &str) -> Result<(), MembusError> {
+        self.register_local_node_id_impl(node_id)
+    }
+
+    fn is_local_origin_stamp(&self, local_node_id: &str, stamp: &ReplicationStamp) -> bool {
+        self.is_local_origin_stamp_impl(local_node_id, stamp)
+    }
+
+    fn historical_origin_node_id_for_local_seq(
+        &self,
+        seq: u64,
+        current_local_node_id: &str,
+    ) -> Option<String> {
+        self.historical_origin_node_id_for_local_seq_impl(seq, current_local_node_id)
     }
 
     fn put_indexed(

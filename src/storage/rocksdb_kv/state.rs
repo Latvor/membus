@@ -18,7 +18,7 @@ use crate::storage::rocksdb_kv::key_directory::{self, KeyDirectoryOpen};
 use crate::storage::sequencer::PublishSequencer;
 use crate::storage::snapshot_admission::SnapshotAdmissionGate;
 use crate::storage::wal_sync::BackgroundWalSync;
-use crate::types::MembusError;
+use crate::types::{MembusError, ReplicationStamp};
 
 /// Number of lock stripes serializing per-resource `CF_LEASE` mutations against
 /// lease-guarded transactions (`T_L`) in canonical ascending stripe order.
@@ -55,6 +55,115 @@ impl RecentLeaseWrites {
     }
 }
 
+/// Inclusive local `CF_LOG` sequence span authored by a prior resident `--node-id`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LocalNodeIdentitySpan {
+    pub(crate) node_id: String,
+    pub(crate) first_seq: u64,
+    pub(crate) last_seq: u64,
+}
+
+/// Durable lineage of local replication `--node-id`s that have owned this store.
+///
+/// Bounding each historical `node_id` to the inclusive local sequence range `[first_seq, last_seq]`
+/// committed before a rename/checkpoint guarantees two invariants simultaneously:
+/// 1. Renaming a returning resident's `--node-id` across restart preserves echo suppression and
+///    original LWW tie-break identity for all pre-rename sequences on full reverse catch-up.
+/// 2. Bootstrapping a warm Shadow slot from a Primary checkpoint under a new `--node-id` still
+///    accepts all post-checkpoint writes from the Primary (`origin_seq > checkpoint_seq`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LocalNodeIdentityHistory {
+    pub(crate) current_node_id: Option<String>,
+    pub(crate) current_start_seq: u64,
+    #[serde(default)]
+    pub(crate) historical_spans: Vec<LocalNodeIdentitySpan>,
+}
+
+impl LocalNodeIdentityHistory {
+    pub(crate) fn register(&mut self, node_id: &str, latest_seq: u64) -> bool {
+        if self.current_node_id.as_deref() == Some(node_id) {
+            return false;
+        }
+        match self.current_node_id.replace(node_id.to_owned()) {
+            None => {
+                self.current_start_seq = 1;
+            }
+            Some(prev_node_id) => {
+                if self.current_start_seq > 0 && latest_seq >= self.current_start_seq {
+                    if let Some(last) = self.historical_spans.last_mut() {
+                        if last.node_id == prev_node_id
+                            && last.last_seq.saturating_add(1) == self.current_start_seq
+                        {
+                            last.last_seq = latest_seq;
+                        } else {
+                            self.historical_spans.push(LocalNodeIdentitySpan {
+                                node_id: prev_node_id,
+                                first_seq: self.current_start_seq,
+                                last_seq: latest_seq,
+                            });
+                        }
+                    } else {
+                        self.historical_spans.push(LocalNodeIdentitySpan {
+                            node_id: prev_node_id,
+                            first_seq: self.current_start_seq,
+                            last_seq: latest_seq,
+                        });
+                    }
+                }
+                self.current_start_seq = latest_seq.saturating_add(1);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn is_local_origin_stamp(
+        &self,
+        local_node_id: &str,
+        stamp: &ReplicationStamp,
+    ) -> bool {
+        if stamp.origin_node_id == local_node_id {
+            return true;
+        }
+        self.historical_spans.iter().any(|span| {
+            span.node_id == stamp.origin_node_id
+                && stamp.origin_seq >= span.first_seq
+                && stamp.origin_seq <= span.last_seq
+        })
+    }
+
+    pub(crate) fn origin_node_id_for_local_seq(
+        &self,
+        seq: u64,
+        fallback_local_node_id: &str,
+    ) -> String {
+        if let Some(span) = self
+            .historical_spans
+            .iter()
+            .rev()
+            .find(|span| seq >= span.first_seq && seq <= span.last_seq)
+        {
+            return span.node_id.clone();
+        }
+        fallback_local_node_id.to_owned()
+    }
+
+    pub(crate) fn historical_origin_node_id_for_local_seq(
+        &self,
+        seq: u64,
+        current_local_node_id: &str,
+    ) -> Option<String> {
+        self.historical_spans
+            .iter()
+            .rev()
+            .find(|span| {
+                seq >= span.first_seq
+                    && seq <= span.last_seq
+                    && span.node_id != current_local_node_id
+            })
+            .map(|span| span.node_id.clone())
+    }
+}
+
 /// Multi-threaded RocksDB storage engine backed by `OptimisticTransactionDB`.
 pub struct RocksDbStorage {
     pub(crate) data_dir: PathBuf,
@@ -79,6 +188,7 @@ pub struct RocksDbStorage {
     pub(crate) bg_sync: Option<BackgroundWalSync>,
     pub(crate) key_directory: KeyDirectoryOpen,
     pub(crate) tiered_blobs: Option<crate::storage::tiered_blob::TieredBlobs>,
+    pub(crate) local_node_history: RwLock<LocalNodeIdentityHistory>,
 }
 
 impl Drop for RocksDbStorage {

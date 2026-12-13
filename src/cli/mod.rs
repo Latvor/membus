@@ -447,6 +447,12 @@ async fn run_serve(args: ServeArgs) -> Result<(), MembusError> {
         Some(tiers) => RocksDbStorage::open_tiered(tiers, storage_cfg, publisher)?,
         None => RocksDbStorage::open(&args.data_dir, storage_cfg, publisher)?,
     });
+    let resolved_node_id = server_cfg
+        .node_id
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("node-{:016x}", storage.epoch()));
+    storage.register_local_node_id(&resolved_node_id)?;
     let os_pressure = os_pressure::start(&storage).map_err(|err| {
         eprintln!("os_cache_sampler=unavailable reason={}", err.reason);
         MembusError::from(err)

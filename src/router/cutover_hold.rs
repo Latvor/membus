@@ -198,6 +198,11 @@ impl CutoverHoldGate {
         self.rerouted_total.fetch_add(1, Ordering::AcqRel);
     }
 
+    pub fn record_expired(&self) {
+        let mut st = self.state.lock();
+        st.expired_total = st.expired_total.saturating_add(1);
+    }
+
     /// Enter holding mode (when `cfg.enabled` is true) and return an RAII guard that releases
     /// all waiters on drop. When `cfg.enabled` is false, returns a no-op guard preserving
     /// fail-fast `409 role_fenced` semantics during swaps.

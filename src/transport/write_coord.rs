@@ -195,7 +195,7 @@ pub(crate) fn coordinated_apply_replicated_delta(
         &delta.stamp.origin_node_id,
         "origin_node_id",
     )?;
-    if delta.stamp.origin_node_id == local_node_id
+    if storage.is_local_origin_stamp(local_node_id, &delta.stamp)
         || route_origin.is_some_and(|origin| is_local_route_origin(origin, local_node_id))
     {
         return Ok(CoordinatedReplicatedApply {

@@ -207,6 +207,8 @@ pub(crate) struct RouteTopologyState {
     pub shadow_role_epoch: u64,
     pub slot_a_node_id: Option<String>,
     pub slot_b_node_id: Option<String>,
+    pub slot_a_prior_node_ids: BTreeSet<String>,
+    pub slot_b_prior_node_ids: BTreeSet<String>,
     pub last_shadowed_seq: u64,
     /// Sequence verified quiescently across both slots at the last successful swap so
     /// post-fence rewind never needlessly replays pre-swap/pre-checkpoint entries.
@@ -230,12 +232,14 @@ impl RouteTopologyState {
     pub(crate) fn set_node_id(&mut self, slot: SlotId, node_id: Option<&str>) {
         let cleaned = node_id.map(str::trim).filter(|s| !s.is_empty());
         if let Some(id) = cleaned {
-            let target = match slot {
-                SlotId::SlotA => &mut self.slot_a_node_id,
-                SlotId::SlotB => &mut self.slot_b_node_id,
+            let (target, prior) = match slot {
+                SlotId::SlotA => (&mut self.slot_a_node_id, &mut self.slot_a_prior_node_ids),
+                SlotId::SlotB => (&mut self.slot_b_node_id, &mut self.slot_b_prior_node_ids),
             };
             if target.as_deref() != Some(id) {
-                *target = Some(id.to_owned());
+                if let Some(prev) = target.replace(id.to_owned()) {
+                    prior.insert(prev);
+                }
             }
         }
     }
@@ -333,6 +337,8 @@ impl RouterRuntime {
                 shadow_role_epoch: 0,
                 slot_a_node_id: None,
                 slot_b_node_id: None,
+                slot_a_prior_node_ids: BTreeSet::new(),
+                slot_b_prior_node_ids: BTreeSet::new(),
                 last_shadowed_seq: 0,
                 swap_parity_floor_seq: 0,
                 min_failed_seq: None,

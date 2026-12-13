@@ -22,7 +22,11 @@ use crate::storage::constants::{
 use crate::storage::contract::StorageConfig;
 use crate::types::MembusError;
 
-use super::helpers::{map_rocksdb_err, META_KEY_EPOCH, META_KEY_LOG_HORIZON, META_PREFIX_IDEM_ORD};
+use super::helpers::{
+    map_rocksdb_err, META_KEY_EPOCH, META_KEY_LOCAL_NODE_HISTORY, META_KEY_LOG_HORIZON,
+    META_PREFIX_IDEM_ORD,
+};
+use super::state::LocalNodeIdentityHistory;
 
 static EPOCH_ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -32,6 +36,7 @@ pub(super) struct BootstrapMetadata {
     pub(super) initial_seq: u64,
     pub(super) last_log_ts: u64,
     pub(super) idem_count: usize,
+    pub(super) local_node_history: LocalNodeIdentityHistory,
 }
 
 pub(super) fn open(
@@ -235,6 +240,16 @@ fn bootstrap_metadata(db: &OptimisticTransactionDB) -> Result<BootstrapMetadata,
         idem_count = idem_count.saturating_add(1);
     }
 
+    let local_node_history = match db
+        .get_cf(&meta_cf, META_KEY_LOCAL_NODE_HISTORY)
+        .map_err(map_rocksdb_err)?
+    {
+        Some(bytes) => serde_json::from_slice(&bytes).map_err(|err| {
+            MembusError::Corruption(format!("corrupt local_node_history metadata: {err}"))
+        })?,
+        None => LocalNodeIdentityHistory::default(),
+    };
+
     let log_cf = db
         .cf_handle(CF_LOG)
         .ok_or_else(|| MembusError::Storage("missing log column family".to_owned()))?;
@@ -245,6 +260,7 @@ fn bootstrap_metadata(db: &OptimisticTransactionDB) -> Result<BootstrapMetadata,
         initial_seq: last_log_seq.max(log_horizon_seq),
         last_log_ts,
         idem_count,
+        local_node_history,
     })
 }
 
