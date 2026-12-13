@@ -25,7 +25,8 @@ pub(super) fn authorize_request(
         | Request::RemoveIndexed { .. }
         | Request::CommitTx { .. }
         | Request::CommitIndexedTx { .. }
-        | Request::CommitIndexedTxWithLeases { .. } => {
+        | Request::CommitIndexedTxWithLeases { .. }
+        | Request::CommitIndexedTxWithGuards { .. } => {
             authorize_kv_tx_request(auth, principal, req)
         }
         Request::OpenSnapshot
@@ -215,6 +216,44 @@ fn authorize_kv_tx_request(
                     lg.resource.as_bytes(),
                     Permission::Write,
                 )?;
+            }
+            for m in mutations {
+                auth.authorize(
+                    principal,
+                    &m.mutation.namespace,
+                    &m.mutation.key,
+                    Permission::Write,
+                )?;
+                if let Some(idx) = &m.indexes {
+                    auth.authorize_index_mutations(principal, &m.mutation.namespace, idx)?;
+                }
+                if let Some(op) = &m.search_op {
+                    auth.authorize_search_op(principal, op)?;
+                }
+            }
+            Ok(())
+        }
+        Request::CommitIndexedTxWithGuards {
+            guards,
+            lease_guards,
+            ordered_index_guards,
+            mutations,
+            ..
+        } => {
+            auth.require_authenticated(principal)?;
+            for g in guards {
+                auth.authorize(principal, &g.namespace, &g.key, Permission::Read)?;
+            }
+            for lg in lease_guards {
+                auth.authorize(
+                    principal,
+                    &lg.namespace,
+                    lg.resource.as_bytes(),
+                    Permission::Write,
+                )?;
+            }
+            for og in ordered_index_guards {
+                auth.authorize(principal, &og.namespace, b"", Permission::Read)?;
             }
             for m in mutations {
                 auth.authorize(

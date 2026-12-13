@@ -13,7 +13,8 @@ use crate::index::{
 use crate::storage::codec::{decode_kv_key, decode_record, encode_kv_key, next_key_after};
 use crate::storage::constants::{CF_IDX_EDGE, CF_IDX_ORD, CF_KV, CF_META};
 use crate::storage::rocksdb_kv::helpers::{
-    directory_key, map_rocksdb_err, prefix_successor, validate_scan_options, KEY_DIRECTORY_PREFIX,
+    decode_ordered_index_version, directory_key, map_rocksdb_err, ordered_index_version_key,
+    prefix_successor, validate_scan_options, KEY_DIRECTORY_PREFIX,
 };
 use crate::storage::rocksdb_kv::state::RocksDbStorage;
 use crate::storage::snapshot::OwnedSnapshot;
@@ -327,6 +328,15 @@ impl RocksDbStorage {
         }
 
         let deadline = self.query_deadline();
+        let meta_cf = self.cf(CF_META)?;
+        let ver_key = ordered_index_version_key(namespace, index_id);
+        let index_version = decode_ordered_index_version(
+            snapshot
+                .inner()
+                .get_cf(&meta_cf, &ver_key)
+                .map_err(map_rocksdb_err)?
+                .as_deref(),
+        )?;
         let ns_idx_prefix = encode_index_prefix(namespace, index_id);
         let base_suffix: Vec<u8> = match &options.filter {
             OrderedKeyFilter::All => Vec::new(),
@@ -342,6 +352,7 @@ impl RocksDbStorage {
                         next_cursor: None,
                         truncated: false,
                         snapshot_seq: snapshot.snapshot_seq(),
+                        index_version,
                     });
                 }
                 let mut out = Vec::with_capacity(start.len() + 2);
@@ -424,6 +435,7 @@ impl RocksDbStorage {
             next_cursor: if truncated { last_suffix } else { None },
             truncated,
             snapshot_seq: snapshot.snapshot_seq(),
+            index_version,
         })
     }
 

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::index::encode_index_prefix;
 use crate::storage::constants::encode_prefixed_key;
 use crate::types::{
     ExpectedVersion, LeaseGuard, MembusError, ScanOptions, SearchLogOp,
@@ -22,6 +23,8 @@ pub const META_KEY_RESTORE_LINEAGE: &[u8] = b"restore:lineage";
 pub(crate) const META_PREFIX_IDEM_ORD: &[u8] = b"idem:ord:";
 /// `CF_META` prefix of directory entries: `kdir:` followed by the `CF_KV` key.
 pub(crate) const KEY_DIRECTORY_PREFIX: &[u8] = b"kdir:";
+/// `CF_META` prefix of per-`(namespace, index_id)` monotonic ordered-index version counters.
+pub(crate) const ORDERED_INDEX_VERSION_PREFIX: &[u8] = b"ordver:";
 
 pub(crate) fn estimate_search_op_bytes(op: &SearchLogOp) -> usize {
     match op {
@@ -207,6 +210,55 @@ pub(crate) fn verify_lease_guard_bytes(
         });
     }
     Ok(())
+}
+
+/// `CF_META` key storing the big-endian `u64` version counter for `(namespace, index_id)`.
+pub(crate) fn ordered_index_version_key(namespace: &str, index_id: &str) -> Vec<u8> {
+    encode_prefixed_key(
+        ORDERED_INDEX_VERSION_PREFIX,
+        &encode_index_prefix(namespace, index_id),
+    )
+}
+
+/// Decode a per-`(namespace, index_id)` ordered-index version counter (`0` when absent).
+pub(crate) fn decode_ordered_index_version(raw: Option<&[u8]>) -> Result<u64, MembusError> {
+    match raw {
+        None => Ok(0),
+        Some(bytes) if bytes.len() == 8 => {
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(bytes);
+            Ok(u64::from_be_bytes(arr))
+        }
+        Some(bytes) => Err(MembusError::Corruption(format!(
+            "corrupt ordered index version counter length {}",
+            bytes.len()
+        ))),
+    }
+}
+
+/// Extract `index_id` from an encoded `CF_IDX_ORD` key (`[ns_len][ns][idx_len][index_id]...`).
+pub(crate) fn extract_ordered_index_id<'a>(
+    namespace: &str,
+    enc_ord_key: &'a [u8],
+) -> Result<&'a str, MembusError> {
+    let ns_bytes = namespace.as_bytes();
+    let rest = enc_ord_key
+        .strip_prefix(&(ns_bytes.len() as u32).to_be_bytes())
+        .and_then(|tail| tail.strip_prefix(ns_bytes))
+        .ok_or_else(|| {
+            MembusError::Corruption("ordered index key namespace prefix mismatch".to_owned())
+        })?;
+    if rest.len() < 4 {
+        return Err(MembusError::Corruption(
+            "truncated index_id length in ordered index key".to_owned(),
+        ));
+    }
+    let idx_len = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+    let idx_bytes = rest.get(4..4 + idx_len).ok_or_else(|| {
+        MembusError::Corruption("truncated index_id bytes in ordered index key".to_owned())
+    })?;
+    std::str::from_utf8(idx_bytes)
+        .map_err(|err| MembusError::Corruption(format!("non-utf8 ordered index_id: {err}")))
 }
 
 /// Directory key for one encoded `CF_KV` key.

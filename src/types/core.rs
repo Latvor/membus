@@ -123,6 +123,20 @@ impl LeaseGuard {
     }
 }
 
+/// An optimistic precondition on a server-maintained per-`(namespace, index_id)`
+/// monotonic ordered-index version counter checked inside a scoped transaction.
+///
+/// Every mutation that adds, removes, or updates entries in `(namespace, index_id)`
+/// atomically increments the counter in `CF_META` under RocksDB optimistic conflict
+/// detection, invalidating stale discovery-cut transactions even when independent
+/// native Membus publishers mutate the index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderedIndexVersionGuard {
+    pub namespace: String,
+    pub index_id: String,
+    pub expected_version: u64,
+}
+
 /// Single key mutation payload inside a transaction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MutationOp {

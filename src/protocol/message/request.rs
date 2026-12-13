@@ -1,5 +1,6 @@
 use crate::types::{
     Ack, CollectionDescriptor, IndexMutations, IndexedMutation, LeaseGuard, MembusError,
+    OrderedIndexVersionGuard,
     MutationOp, ReplicatedDelta, ScanOptions, SearchDocument, SearchLogOp, SlotRole, VersionGuard,
     WriteMutation,
 };
@@ -72,6 +73,7 @@ const OP_ATOMIC_KV: u8 = 51;
 const OP_BATCH_NEIGHBORS: u8 = 52;
 const OP_WITH_WRITE_OPTIONS: u8 = 53;
 const OP_ACQUIRE_LEASE_RECOVERABLE: u8 = 54;
+const OP_COMMIT_INDEXED_TX_GUARDED: u8 = 55;
 
 pub fn encode_request(req: &Request) -> Result<Bytes, MembusError> {
     let mut buf = BytesMut::with_capacity(128);
@@ -136,6 +138,7 @@ pub fn encode_request(req: &Request) -> Result<Bytes, MembusError> {
         | Request::RemoveIndexed { .. }
         | Request::CommitIndexedTx { .. }
         | Request::CommitIndexedTxWithLeases { .. }
+        | Request::CommitIndexedTxWithGuards { .. }
         | Request::QueryOrderedIndex { .. }
         | Request::QueryNeighbors { .. }
         | Request::BfsTraverse { .. }
@@ -384,6 +387,26 @@ fn encode_indexed_request(req: &Request, buf: &mut BytesMut) -> Result<(), Membu
             buf.put_u8(OP_COMMIT_INDEXED_TX_LEASED);
             buf.put_u8(*ack as u8);
             put_json(buf, &(guards, lease_guards, mutations))?;
+        }
+        Request::CommitIndexedTxWithGuards {
+            ack,
+            guards,
+            lease_guards,
+            ordered_index_guards,
+            mutations,
+        } => {
+            if guards.len() > MAX_BATCH_ITEMS
+                || lease_guards.len() > MAX_BATCH_ITEMS
+                || ordered_index_guards.len() > MAX_BATCH_ITEMS
+                || mutations.len() > MAX_BATCH_ITEMS
+            {
+                return Err(MembusError::InvalidArgument(format!(
+                    "commit_indexed_tx_with_guards batch size exceeds maximum {MAX_BATCH_ITEMS}"
+                )));
+            }
+            buf.put_u8(OP_COMMIT_INDEXED_TX_GUARDED);
+            buf.put_u8(*ack as u8);
+            put_json(buf, &(guards, lease_guards, ordered_index_guards, mutations))?;
         }
         Request::QueryOrderedIndex {
             namespace,
@@ -742,6 +765,7 @@ pub fn decode_request(raw: &[u8]) -> Result<Request, MembusError> {
         OP_GET..=OP_AUTHENTICATE => decode_kv_request(op, &mut cur)?,
         OP_PUT_INDEXED..=OP_VALIDATE_LEASE
         | OP_COMMIT_INDEXED_TX_LEASED
+        | OP_COMMIT_INDEXED_TX_GUARDED
         | OP_BATCH_NEIGHBORS => decode_indexed_request(op, &mut cur)?,
         OP_REGISTER_COLLECTION..=OP_APPLY_REPLICATED_DELTA => decode_control_request(op, &mut cur)?,
         other => {
@@ -992,6 +1016,31 @@ fn decode_indexed_request(op: u8, cur: &mut &[u8]) -> Result<Request, MembusErro
                 ack,
                 guards,
                 lease_guards,
+                mutations,
+            }
+        }
+        OP_COMMIT_INDEXED_TX_GUARDED => {
+            let ack = Ack::from_u8(take_u8(cur)?)?;
+            let (guards, lease_guards, ordered_index_guards, mutations): (
+                Vec<VersionGuard>,
+                Vec<LeaseGuard>,
+                Vec<OrderedIndexVersionGuard>,
+                Vec<IndexedMutation>,
+            ) = take_json(cur)?;
+            if guards.len() > MAX_BATCH_ITEMS
+                || lease_guards.len() > MAX_BATCH_ITEMS
+                || ordered_index_guards.len() > MAX_BATCH_ITEMS
+                || mutations.len() > MAX_BATCH_ITEMS
+            {
+                return Err(MembusError::Protocol(format!(
+                    "commit_indexed_tx_with_guards batch size exceeds maximum {MAX_BATCH_ITEMS}"
+                )));
+            }
+            Request::CommitIndexedTxWithGuards {
+                ack,
+                guards,
+                lease_guards,
+                ordered_index_guards,
                 mutations,
             }
         }
@@ -1478,6 +1527,7 @@ fn validate_write_options(options: &WriteOptions, inner: &Request) -> Result<(),
         | Request::CommitTx { .. }
         | Request::CommitIndexedTx { .. }
         | Request::CommitIndexedTxWithLeases { .. }
+        | Request::CommitIndexedTxWithGuards { .. }
         | Request::AtomicKv { .. }
         | Request::AcquireLease { .. }
         | Request::AcquireLeaseRecoverable { .. }

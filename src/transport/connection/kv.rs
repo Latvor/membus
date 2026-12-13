@@ -7,12 +7,14 @@ use crate::protocol::{Request, Response, WriteOptions};
 use crate::transport::connection::state::{ConnectionState, SnapshotReservationGuard};
 use crate::transport::helpers::run_blocking_query;
 use crate::transport::write_coord::{
-    coordinated_commit_indexed_tx, coordinated_commit_indexed_tx_idempotent_with_leases,
-    coordinated_put_indexed, coordinated_remove_indexed, CoordinatedPutArgs, CoordinatedRemoveArgs,
+    coordinated_commit_indexed_tx, coordinated_commit_indexed_tx_idempotent_with_guards,
+    coordinated_commit_indexed_tx_idempotent_with_leases, coordinated_put_indexed,
+    coordinated_remove_indexed, CoordinatedPutArgs, CoordinatedRemoveArgs,
 };
 use crate::types::{
     encode_sha256_hex, AuthMode, ExpectedVersion, IdempotencyContext, IndexMutations,
-    IndexedMutation, LeaseGuard, MembusError, Principal, SearchLogOp, VersionGuard,
+    IndexedMutation, LeaseGuard, MembusError, OrderedIndexVersionGuard, Principal, SearchLogOp,
+    VersionGuard,
 };
 
 fn idem_principal_id(conn: &ConnectionState, principal: Option<&Principal>) -> Option<String> {
@@ -68,15 +70,20 @@ fn fp_kv_delete(
 fn fp_tx(
     guards: &[VersionGuard],
     lease_guards: &[LeaseGuard],
+    ordered_index_guards: &[OrderedIndexVersionGuard],
     mutations: &[IndexedMutation],
 ) -> Result<(String, [u8; 32]), MembusError> {
-    let mut namespaces: Vec<&str> =
-        Vec::with_capacity(guards.len() + lease_guards.len() + mutations.len());
+    let mut namespaces: Vec<&str> = Vec::with_capacity(
+        guards.len() + lease_guards.len() + ordered_index_guards.len() + mutations.len(),
+    );
     for g in guards {
         namespaces.push(g.namespace.as_str());
     }
     for lg in lease_guards {
         namespaces.push(lg.namespace.as_str());
+    }
+    for og in ordered_index_guards {
+        namespaces.push(og.namespace.as_str());
     }
     for m in mutations {
         namespaces.push(m.mutation.namespace.as_str());
@@ -116,6 +123,14 @@ fn fp_tx(
         })?;
         h.update((lease_bytes.len() as u32).to_be_bytes());
         h.update(&lease_bytes);
+    }
+    if !ordered_index_guards.is_empty() {
+        h.update(b"membus:idem:tx_ordered_index_guards:v1\0");
+        let ord_bytes = serde_json::to_vec(ordered_index_guards).map_err(|err| {
+            MembusError::Storage(format!("ordered_index_guards fingerprint encode failed: {err}"))
+        })?;
+        h.update((ord_bytes.len() as u32).to_be_bytes());
+        h.update(&ord_bytes);
     }
     Ok((encode_sha256_hex(&scope_dig), h.finalize().into()))
 }
@@ -472,7 +487,7 @@ pub(super) async fn dispatch_tx(
                         search_op: None,
                     })
                     .collect();
-                match fp_tx(&guards, &[], &idx_muts) {
+                match fp_tx(&guards, &[], &[], &idx_muts) {
                     Ok((scope_namespace, fp)) => Some((
                         idx_muts,
                         IdempotencyContext {
@@ -519,7 +534,7 @@ pub(super) async fn dispatch_tx(
         } => {
             let idem = match opts.idempotency_key {
                 None => None,
-                Some(idem_key) => match fp_tx(&guards, &[], &mutations) {
+                Some(idem_key) => match fp_tx(&guards, &[], &[], &mutations) {
                     Ok((scope_namespace, fp)) => Some(IdempotencyContext {
                         scope_namespace,
                         principal_id,
@@ -567,7 +582,7 @@ pub(super) async fn dispatch_tx(
         } => {
             let idem = match opts.idempotency_key {
                 None => None,
-                Some(idem_key) => match fp_tx(&guards, &lease_guards, &mutations) {
+                Some(idem_key) => match fp_tx(&guards, &lease_guards, &[], &mutations) {
                     Ok((scope_namespace, fp)) => Some(IdempotencyContext {
                         scope_namespace,
                         principal_id,
@@ -596,6 +611,54 @@ pub(super) async fn dispatch_tx(
             .unwrap_or_else(|e| {
                 Err(MembusError::Storage(format!(
                     "commit_indexed_tx_with_leases failed: {e}"
+                )))
+            });
+            match result {
+                Ok(coord) => Response::Commit(coord.commit),
+                Err(e) => Response::Error(e),
+            }
+        }
+        Request::CommitIndexedTxWithGuards {
+            ack,
+            guards,
+            lease_guards,
+            ordered_index_guards,
+            mutations,
+        } => {
+            let idem = match opts.idempotency_key {
+                None => None,
+                Some(idem_key) => {
+                    match fp_tx(&guards, &lease_guards, &ordered_index_guards, &mutations) {
+                        Ok((scope_namespace, fp)) => Some(IdempotencyContext {
+                            scope_namespace,
+                            principal_id,
+                            is_tx: true,
+                            key: idem_key,
+                            request_fingerprint_sha256: fp,
+                        }),
+                        Err(err) => return Response::Error(err),
+                    }
+                }
+            };
+            let ctx = conn.ctx.clone();
+            let search = conn.ctx.search.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let _fence = ctx.acquire_client_write_fence(role_epoch)?;
+                coordinated_commit_indexed_tx_idempotent_with_guards(
+                    &storage,
+                    search.as_ref(),
+                    &guards,
+                    &lease_guards,
+                    &ordered_index_guards,
+                    mutations,
+                    ack,
+                    idem.as_ref(),
+                )
+            })
+            .await
+            .unwrap_or_else(|e| {
+                Err(MembusError::Storage(format!(
+                    "commit_indexed_tx_with_guards failed: {e}"
                 )))
             });
             match result {

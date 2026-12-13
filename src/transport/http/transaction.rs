@@ -16,11 +16,11 @@ use super::state::{
     HttpError, HttpState,
 };
 use crate::transport::write_coord::{
-    coordinated_commit_indexed_tx_idempotent_with_leases, lookup_commit_ts_ms,
+    coordinated_commit_indexed_tx_idempotent_with_guards, lookup_commit_ts_ms,
 };
 use crate::types::{
     encode_sha256_hex, Ack, AuthMode, IdempotencyContext, IndexedMutation, LeaseGuard, MembusError,
-    Permission, VersionGuard,
+    OrderedIndexVersionGuard, Permission, VersionGuard,
 };
 
 use super::request_fields::RequestFields;
@@ -29,15 +29,20 @@ use super::write_dispatch::dispatch_write;
 fn tx_namespace_scope(
     guards: &[VersionGuard],
     lease_guards: &[LeaseGuard],
+    ordered_index_guards: &[OrderedIndexVersionGuard],
     mutations: &[IndexedMutation],
 ) -> String {
-    let mut namespaces: Vec<&str> =
-        Vec::with_capacity(guards.len() + lease_guards.len() + mutations.len());
+    let mut namespaces: Vec<&str> = Vec::with_capacity(
+        guards.len() + lease_guards.len() + ordered_index_guards.len() + mutations.len(),
+    );
     for g in guards {
         namespaces.push(g.namespace.as_str());
     }
     for lg in lease_guards {
         namespaces.push(lg.namespace.as_str());
+    }
+    for og in ordered_index_guards {
+        namespaces.push(og.namespace.as_str());
     }
     for m in mutations {
         namespaces.push(m.mutation.namespace.as_str());
@@ -58,6 +63,7 @@ fn tx_namespace_scope(
 fn fingerprint_tx(
     guards: &[VersionGuard],
     lease_guards: &[LeaseGuard],
+    ordered_index_guards: &[OrderedIndexVersionGuard],
     mutations: &[IndexedMutation],
 ) -> Result<[u8; 32], MembusError> {
     let mut h = Sha256::new();
@@ -86,6 +92,14 @@ fn fingerprint_tx(
         h.update((lease_bytes.len() as u32).to_be_bytes());
         h.update(&lease_bytes);
     }
+    if !ordered_index_guards.is_empty() {
+        h.update(b"membus:idem:tx_ordered_index_guards:v1\0");
+        let ord_bytes = serde_json::to_vec(ordered_index_guards).map_err(|err| {
+            MembusError::Storage(format!("ordered_index_guards fingerprint encode failed: {err}"))
+        })?;
+        h.update((ord_bytes.len() as u32).to_be_bytes());
+        h.update(&ord_bytes);
+    }
     Ok(h.finalize().into())
 }
 
@@ -97,6 +111,8 @@ pub(super) struct HttpTxReq {
     guards: Vec<VersionGuard>,
     #[serde(default)]
     lease_guards: Vec<LeaseGuard>,
+    #[serde(default)]
+    ordered_index_guards: Vec<OrderedIndexVersionGuard>,
     mutations: Vec<HttpIndexedMutation>,
 }
 
@@ -124,6 +140,12 @@ pub(super) async fn handle_tx(
             lg.resource.as_bytes(),
             Permission::Write,
         )?;
+    }
+    for og in &req.ordered_index_guards {
+        state
+            .ctx
+            .auth
+            .authorize(principal.as_ref(), &og.namespace, b"", Permission::Read)?;
     }
     let mutations = normalize_mutations(req.mutations, path.as_str() == GRAPH_OWNERS_ROUTE)?;
     for m in &mutations {
@@ -155,11 +177,21 @@ pub(super) async fn handle_tx(
     };
     let idempotency = match idem_key {
         Some(k) => Some(IdempotencyContext {
-            scope_namespace: tx_namespace_scope(&req.guards, &req.lease_guards, &mutations),
+            scope_namespace: tx_namespace_scope(
+                &req.guards,
+                &req.lease_guards,
+                &req.ordered_index_guards,
+                &mutations,
+            ),
             principal_id,
             is_tx: true,
             key: k,
-            request_fingerprint_sha256: fingerprint_tx(&req.guards, &req.lease_guards, &mutations)?,
+            request_fingerprint_sha256: fingerprint_tx(
+                &req.guards,
+                &req.lease_guards,
+                &req.ordered_index_guards,
+                &mutations,
+            )?,
         }),
         None => None,
     };
@@ -175,11 +207,12 @@ pub(super) async fn handle_tx(
     meter.mode(Mode::Full);
     let (coord, commit_ts_ms) = dispatch_write(&state.ctx.http_write_sem, "tx", meter, move || {
         let _fence = ctx.acquire_client_write_fence(role_epoch)?;
-        let coord = coordinated_commit_indexed_tx_idempotent_with_leases(
+        let coord = coordinated_commit_indexed_tx_idempotent_with_guards(
             &storage,
             search.as_ref(),
             &req.guards,
             &req.lease_guards,
+            &req.ordered_index_guards,
             mutations,
             req.ack,
             idempotency.as_ref(),

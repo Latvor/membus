@@ -19,6 +19,7 @@ pub use control_mesh::{
 pub use core::{
     encode_sha256_hex, now_unix_ms, validate_key, validate_namespace, validate_value, Ack, ColdRef,
     CommitResult, ExpectedVersion, IdempotencyContext, LeaseGuard, MembusError, MutationOp,
+    OrderedIndexVersionGuard,
     ReadMode, RecordBudgetReport, RecordMeta, ScanOptions, ScanPage, ShardRefusal, SlotRole, SlotRoleState,
     StoredRecord, VersionGuard, WalBatch, WriteMutation, DEFAULT_MAX_IDEMPOTENCY_ENTRIES,
     DEFAULT_MAX_VALUE_BYTES, MAX_IDEMPOTENCY_KEY_BYTES, MAX_KEY_BYTES, MAX_NAMESPACE_BYTES,

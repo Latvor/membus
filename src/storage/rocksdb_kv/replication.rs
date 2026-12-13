@@ -267,6 +267,7 @@ impl RocksDbStorage {
                         ord: &idx_ord_cf,
                         edge: &idx_edge_cf,
                         rev: &idx_rev_cf,
+                        meta: &meta_cf,
                     };
                     let target = IndexTarget {
                         namespace: &delta.namespace,

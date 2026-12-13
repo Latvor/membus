@@ -2035,5 +2035,56 @@ class MembusPythonColdTierEndToEndTest(unittest.TestCase):
             self.client._request_json = orig
 
 
+    def test_ordered_index_version_guard_end_to_end(self) -> None:
+        ns = "py_ordver_guard"
+        idx = "by_member"
+        empty = self.client.query_ordered_index(ns, idx)
+        self.assertEqual(empty["entries"], [])
+        self.assertEqual(empty["index_version"], 0)
+
+        # Guarded tx against untouched index_version=0 succeeds and bumps to 1.
+        self.client.commit_tx(
+            ordered_index_guards=[{"namespace": ns, "index_id": idx, "expected_version": 0}],
+            mutations=[{
+                "namespace": ns,
+                "key": "m1",
+                "value": b"one",
+                "ordered_indexes": [{"index_id": idx, "sort_key": "001", "summary": "m1"}],
+            }],
+            ack="Flush",
+        )
+        after_first = self.client.query_ordered_index(ns, idx)
+        self.assertEqual(after_first["index_version"], 1)
+        self.assertEqual(len(after_first["entries"]), 1)
+
+        # Independent native PUT mutating the ordered index advances index_version to 2.
+        self.client.put(
+            ns,
+            "m2",
+            b"two",
+            ack="Flush",
+            ordered_indexes=[{"index_id": idx, "sort_key": "002", "summary": "m2"}],
+        )
+        after_native = self.client.query_ordered_index(ns, idx)
+        self.assertEqual(after_native["index_version"], 2)
+
+        # Stale transaction carrying expected_version=1 MUST be rejected with Conflict!
+        with self.assertRaises(MembusConflictError):
+            self.client.commit_tx(
+                ordered_index_guards=[{"namespace": ns, "index_id": idx, "expected_version": 1}],
+                mutations=[{"namespace": ns, "key": "stale_tx_out", "value": b"nope"}],
+                ack="Flush",
+            )
+        self.assertIsNone(self.client.get(ns, "stale_tx_out"))
+
+        # Fresh transaction carrying expected_version=2 commits cleanly.
+        self.client.commit_tx(
+            ordered_index_guards=[{"namespace": ns, "index_id": idx, "expected_version": 2}],
+            mutations=[{"namespace": ns, "key": "fresh_tx_out", "value": b"ok"}],
+            ack="Flush",
+        )
+        self.assertEqual(self.client.get(ns, "fresh_tx_out").value, b"ok")
+
+
 if __name__ == "__main__":
     unittest.main()

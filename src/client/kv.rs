@@ -1,6 +1,7 @@
 use crate::protocol::{Request, Response, WriteOptions};
 use crate::types::{
     Ack, CommitResult, ExpectedVersion, IndexMutations, IndexedMutation, LeaseGuard, MembusError,
+    OrderedIndexVersionGuard,
     ScanOptions, ScanPage, SearchLogOp, StoredRecord, VersionGuard, WriteMutation,
 };
 
@@ -317,6 +318,62 @@ impl Client {
             Response::Error(e) => Err(e),
             other => Err(MembusError::Protocol(format!(
                 "unexpected response for commit_indexed_tx_with_leases: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn commit_indexed_tx_with_guards(
+        &self,
+        guards: Vec<VersionGuard>,
+        lease_guards: Vec<LeaseGuard>,
+        ordered_index_guards: Vec<OrderedIndexVersionGuard>,
+        mutations: Vec<IndexedMutation>,
+        ack: Ack,
+    ) -> Result<CommitResult, MembusError> {
+        let resp = self
+            .call(Request::CommitIndexedTxWithGuards {
+                ack,
+                guards,
+                lease_guards,
+                ordered_index_guards,
+                mutations,
+            })
+            .await?;
+        match resp {
+            Response::Commit(c) => Ok(c),
+            Response::Error(e) => Err(e),
+            other => Err(MembusError::Protocol(format!(
+                "unexpected response for commit_indexed_tx_with_guards: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn commit_indexed_tx_with_guards_options(
+        &self,
+        guards: Vec<VersionGuard>,
+        lease_guards: Vec<LeaseGuard>,
+        ordered_index_guards: Vec<OrderedIndexVersionGuard>,
+        mutations: Vec<IndexedMutation>,
+        ack: Ack,
+        options: crate::protocol::WriteOptions,
+    ) -> Result<CommitResult, MembusError> {
+        let resp = self
+            .call(Request::WithWriteOptions {
+                options,
+                inner: Box::new(Request::CommitIndexedTxWithGuards {
+                    ack,
+                    guards,
+                    lease_guards,
+                    ordered_index_guards,
+                    mutations,
+                }),
+            })
+            .await?;
+        match resp {
+            Response::Commit(c) => Ok(c),
+            Response::Error(e) => Err(e),
+            other => Err(MembusError::Protocol(format!(
+                "unexpected response for commit_indexed_tx_with_guards_options: {other:?}"
             ))),
         }
     }

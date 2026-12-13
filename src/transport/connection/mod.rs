@@ -361,7 +361,8 @@ async fn dispatch_unary(
         | Request::RemoveIndexed { .. } => kv::dispatch_kv_rw(conn, principal, inner_req, opts).await,
         Request::CommitTx { .. }
         | Request::CommitIndexedTx { .. }
-        | Request::CommitIndexedTxWithLeases { .. } => kv::dispatch_tx(conn, principal, inner_req, opts).await,
+        | Request::CommitIndexedTxWithLeases { .. }
+        | Request::CommitIndexedTxWithGuards { .. } => kv::dispatch_tx(conn, principal, inner_req, opts).await,
         Request::OpenSnapshot
         | Request::CloseSnapshot { .. }
         | Request::ScanPrefix { .. }

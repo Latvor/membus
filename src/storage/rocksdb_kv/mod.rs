@@ -34,7 +34,8 @@ use crate::storage::wal_sync::BackgroundWalSync;
 use crate::types::{
     Ack, BatchNeighborPage, BfsResult, CommitResult, DeltaLogPage, ExpectedVersion, GraphPostingPage,
     IdempotencyContext, IndexMutations, IndexedMutation, LeaseGuard, LogScanPage, LogWatermark,
-    MembusError, MutationOp, NeighborPage, OrderedIndexPage, ReplicatedApplyResult,
+    MembusError, MutationOp, NeighborPage, OrderedIndexPage, OrderedIndexVersionGuard,
+    ReplicatedApplyResult,
     ReplicatedDelta, ReplicationStamp, ScanOptions, ScanPage, SearchLogOp, SearchLogPage,
     StoredRecord, VersionGuard, WalBatch, WriteMutation,
 };
@@ -580,6 +581,25 @@ impl StorageEngine for RocksDbStorage {
         self.commit_indexed_tx_idempotent_with_leases_impl(
             guards,
             lease_guards,
+            mutations,
+            ack,
+            idempotency,
+        )
+    }
+
+    fn commit_indexed_tx_idempotent_with_guards(
+        &self,
+        guards: &[VersionGuard],
+        lease_guards: &[LeaseGuard],
+        ordered_index_guards: &[OrderedIndexVersionGuard],
+        mutations: &[IndexedMutation],
+        ack: Ack,
+        idempotency: Option<&IdempotencyContext>,
+    ) -> Result<(CommitResult, bool), MembusError> {
+        self.commit_indexed_tx_idempotent_with_guards_impl(
+            guards,
+            lease_guards,
+            ordered_index_guards,
             mutations,
             ack,
             idempotency,

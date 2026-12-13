@@ -11,7 +11,8 @@ use crate::storage::snapshot::OwnedSnapshot;
 use crate::types::{
     Ack, BatchNeighborPage, BfsResult, CommitResult, DeltaLogPage, ExpectedVersion, GraphPostingPage,
     IdempotencyContext, IndexMutations, IndexedMutation, LeaseGuard, LogScanPage, LogWatermark,
-    MembusError, NeighborPage, OrderedIndexPage, ReplicatedApplyResult, ReplicatedDelta,
+    MembusError, NeighborPage, OrderedIndexPage, OrderedIndexVersionGuard, ReplicatedApplyResult,
+    ReplicatedDelta,
     ReplicationStamp, ScanOptions, ScanPage, SearchLogOp, SearchLogPage, StoredRecord,
     VersionGuard, WalBatch, WriteMutation,
 };
@@ -383,6 +384,34 @@ pub trait StorageEngine: Send + Sync {
             ));
         }
         self.commit_indexed_tx_idempotent(guards, mutations, ack, idempotency)
+    }
+
+    /// Atomically commit a multi-key indexed transaction with KV [`VersionGuard`]s,
+    /// [`LeaseGuard`]s (`T_L`), and server-maintained [`OrderedIndexVersionGuard`]s verified
+    /// under RocksDB optimistic conflict detection in the same WAL-flushed transaction.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_indexed_tx_idempotent_with_guards(
+        &self,
+        guards: &[VersionGuard],
+        lease_guards: &[LeaseGuard],
+        ordered_index_guards: &[OrderedIndexVersionGuard],
+        mutations: &[IndexedMutation],
+        ack: Ack,
+        idempotency: Option<&IdempotencyContext>,
+    ) -> Result<(CommitResult, bool), MembusError> {
+        if !ordered_index_guards.is_empty() {
+            return Err(MembusError::InvalidArgument(
+                "ordered-index version guards are not supported by this storage backend"
+                    .to_owned(),
+            ));
+        }
+        self.commit_indexed_tx_idempotent_with_leases(
+            guards,
+            lease_guards,
+            mutations,
+            ack,
+            idempotency,
+        )
     }
 
     fn open_snapshot(&self) -> Result<OwnedSnapshot, MembusError>;

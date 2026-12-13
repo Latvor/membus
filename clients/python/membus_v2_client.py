@@ -832,6 +832,7 @@ class MembusClient(MembusControlPlaneMixin):
         guards: Sequence[Mapping[str, Any]] = (),
         mutations: Sequence[Mapping[str, Any]],
         lease_guards: Sequence[LeaseGrant] = (),
+        ordered_index_guards: Sequence[Mapping[str, Any]] = (),
         ack: str = "Fast",
         idempotency_key: str | None = None,
         role_epoch: int | None = None,
@@ -841,6 +842,8 @@ class MembusClient(MembusControlPlaneMixin):
             self._check_namespace(guard["namespace"])
         for grant in lease_guards:
             self._check_namespace(grant.namespace)
+        for og in ordered_index_guards:
+            self._check_namespace(og["namespace"])
         enc_guards = [
             {
                 "namespace": g["namespace"],
@@ -887,6 +890,15 @@ class MembusClient(MembusControlPlaneMixin):
         payload = {"ack": ack, "guards": enc_guards, "mutations": enc_mutations}
         if lease_guards:
             payload["lease_guards"] = [grant.to_payload() for grant in lease_guards]
+        if ordered_index_guards:
+            payload["ordered_index_guards"] = [
+                {
+                    "namespace": str(og["namespace"]),
+                    "index_id": str(og["index_id"]),
+                    "expected_version": int(og["expected_version"]),
+                }
+                for og in ordered_index_guards
+            ]
         res = self._request_json(
             "POST",
             "/v2/index/graph/owners" if enhanced else "/v2/tx",
@@ -948,6 +960,7 @@ class MembusClient(MembusControlPlaneMixin):
             ),
             "truncated": bool(res["truncated"]),
             "snapshot_seq": int(res["snapshot_seq"]),
+            "index_version": int(res.get("index_version", 0)),
         }
 
     def query_neighbors(

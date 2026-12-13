@@ -19,10 +19,12 @@ use crate::storage::metadata::{
     decode_idempotency_record, encode_idempotency_key, validate_idempotency_context,
     StoredIdempotencyRecord,
 };
+use crate::index::validate_index_id;
 use crate::storage::rocksdb_kv::helpers::{
-    encode_idempotency_ord_key, estimate_search_op_bytes, map_rocksdb_err, map_tx_err,
-    stage_key_directory_delete, stage_key_directory_put, verify_expected_version,
-    verify_lease_guard_bytes, META_PREFIX_IDEM_ORD,
+    decode_ordered_index_version, encode_idempotency_ord_key, estimate_search_op_bytes,
+    map_rocksdb_err, map_tx_err, ordered_index_version_key, stage_key_directory_delete,
+    stage_key_directory_put, verify_expected_version, verify_lease_guard_bytes,
+    META_PREFIX_IDEM_ORD,
 };
 use crate::storage::rocksdb_kv::index_apply::{
     apply_index_mutations_in_tx, validate_and_estimate_indexes, IndexCfHandles, IndexTarget,
@@ -32,7 +34,8 @@ use crate::types::{
     sanitize_search_log_op, validate_key, validate_namespace, validate_value, Ack, AtomicKvOp,
     AtomicKvResult, CommitResult, ExpectedVersion, IdempotencyContext, IndexMutations,
     IndexedMutation, LeaseGuard, LogMutationDelta, MembusError, MutationOp,
-    ReplicatedIdempotencyReceipt, SearchLogOp, SignalEvent, SignalKind, VersionGuard,
+    OrderedIndexVersionGuard, ReplicatedIdempotencyReceipt, SearchLogOp, SignalEvent, SignalKind,
+    VersionGuard,
 };
 
 /// Parameters for a single-key transactional mutation.
@@ -98,7 +101,10 @@ impl RocksDbStorage {
         tx_opts.set_snapshot(true);
 
         let needs_check = !matches!(req.expected, ExpectedVersion::Any);
-        let max_attempts = if !needs_check || req.idempotency.is_some() {
+        let touches_ordered = !req.preserve_indexes
+            && (matches!(&req.op, MutationOp::Remove)
+                || req.indexes.is_some_and(|i| !i.ordered.is_empty()));
+        let max_attempts = if !needs_check || req.idempotency.is_some() || touches_ordered {
             32
         } else {
             1
@@ -232,6 +238,7 @@ impl RocksDbStorage {
                 ord: &self.cf(CF_IDX_ORD)?,
                 edge: &self.cf(CF_IDX_EDGE)?,
                 rev: &self.cf(CF_IDX_REV)?,
+                meta: ctx.meta_cf,
             };
             let target = IndexTarget {
                 namespace: req.namespace,
@@ -445,7 +452,33 @@ impl RocksDbStorage {
         ack: Ack,
         idempotency: Option<&IdempotencyContext>,
     ) -> Result<(CommitResult, bool), MembusError> {
-        let validated = self.validate_tx_batch(guards, lease_guards, mutations, idempotency)?;
+        self.commit_indexed_tx_idempotent_with_guards_impl(
+            guards,
+            lease_guards,
+            &[],
+            mutations,
+            ack,
+            idempotency,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_indexed_tx_idempotent_with_guards_impl(
+        &self,
+        guards: &[VersionGuard],
+        lease_guards: &[LeaseGuard],
+        ordered_index_guards: &[OrderedIndexVersionGuard],
+        mutations: &[IndexedMutation],
+        ack: Ack,
+        idempotency: Option<&IdempotencyContext>,
+    ) -> Result<(CommitResult, bool), MembusError> {
+        let validated = self.validate_tx_batch(
+            guards,
+            lease_guards,
+            ordered_index_guards,
+            mutations,
+            idempotency,
+        )?;
         let _permit = self.admission.try_acquire(validated.total_bytes)?;
 
         let kv_cf = self.cf(CF_KV)?;
@@ -466,7 +499,16 @@ impl RocksDbStorage {
         let mut tx_opts = OptimisticTransactionOptions::default();
         tx_opts.set_snapshot(true);
 
-        let max_attempts = if idempotency.is_some() { 16 } else { 1 };
+        let touches_ordered = !ordered_index_guards.is_empty()
+            || mutations.iter().any(|m| {
+                matches!(&m.mutation.op, MutationOp::Remove)
+                    || m.indexes.as_ref().is_some_and(|i| !i.ordered.is_empty())
+            });
+        let max_attempts = if idempotency.is_some() || touches_ordered {
+            16
+        } else {
+            1
+        };
         for _ in 0..max_attempts {
             // Serialize lease-guarded transactions against concurrent acquire/renew/release
             // in canonical ascending stripe order, held through commit or abort.
@@ -508,6 +550,7 @@ impl RocksDbStorage {
                     ord: &idx_ord_cf,
                     edge: &idx_edge_cf,
                     rev: &idx_rev_cf,
+                    meta: &meta_cf,
                 };
                 verify_tx_guards_and_indexes(
                     &tx,
@@ -515,6 +558,7 @@ impl RocksDbStorage {
                     &kv_cf,
                     &idx_cfs,
                     guards,
+                    ordered_index_guards,
                     mutations,
                     self.config.graph_owner_factoring,
                 )?;
@@ -653,6 +697,7 @@ impl RocksDbStorage {
         &self,
         guards: &[VersionGuard],
         lease_guards: &[LeaseGuard],
+        ordered_index_guards: &[OrderedIndexVersionGuard],
         mutations: &[IndexedMutation],
         idempotency: Option<&IdempotencyContext>,
     ) -> Result<ValidatedTxBatch, MembusError> {
@@ -686,6 +731,11 @@ impl RocksDbStorage {
             }
             total_bytes = total_bytes
                 .saturating_add(lg.namespace.len() + lg.resource.len() + lg.holder.len());
+        }
+        for og in ordered_index_guards {
+            validate_namespace(&og.namespace)?;
+            validate_index_id(&og.index_id)?;
+            total_bytes = total_bytes.saturating_add(og.namespace.len() + og.index_id.len() + 8);
         }
         let mut seen_targets: HashSet<(&str, &[u8])> = HashSet::with_capacity(mutations.len());
         let mut sanitized_per_mutation = Vec::with_capacity(mutations.len());
@@ -958,12 +1008,14 @@ impl RocksDbStorage {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_tx_guards_and_indexes(
     tx: &Transaction<'_, OptimisticTransactionDB>,
     read_opts: &ReadOptions,
     kv_cf: &Arc<BoundColumnFamily<'_>>,
     idx_cfs: &IndexCfHandles<'_>,
     guards: &[VersionGuard],
+    ordered_index_guards: &[OrderedIndexVersionGuard],
     mutations: &[IndexedMutation],
     owner_factoring: bool,
 ) -> Result<(), MembusError> {
@@ -977,6 +1029,27 @@ fn verify_tx_guards_and_indexes(
             None => None,
         };
         verify_expected_version(&guard.namespace, &guard.key, guard.expected, actual_version)?;
+    }
+
+    for og in ordered_index_guards {
+        let ver_key = ordered_index_version_key(&og.namespace, &og.index_id);
+        let cur = decode_ordered_index_version(
+            tx.get_pinned_for_update_cf_opt(idx_cfs.meta, &ver_key, true, read_opts)
+                .map_err(map_tx_err)?
+                .as_deref(),
+        )?;
+        if cur != og.expected_version {
+            return Err(MembusError::Conflict {
+                namespace: og.namespace.clone(),
+                key: format!("ordered_index:{}", og.index_id).into_bytes(),
+                expected: if og.expected_version == 0 {
+                    ExpectedVersion::Absent
+                } else {
+                    ExpectedVersion::Version(og.expected_version)
+                },
+                actual: if cur == 0 { None } else { Some(cur) },
+            });
+        }
     }
 
     for item in mutations {

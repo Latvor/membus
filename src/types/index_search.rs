@@ -78,6 +78,10 @@ pub struct OrderedIndexPage {
     pub next_cursor: Option<Vec<u8>>,
     pub truncated: bool,
     pub snapshot_seq: u64,
+    /// Server-maintained monotonic version of `(namespace, index_id)` at `snapshot_seq`
+    /// (`0` if the index has never been mutated).
+    #[serde(default)]
+    pub index_version: u64,
 }
 
 /// A decoded bidirectional adjacency edge returned from graph queries.

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use rocksdb::{BoundColumnFamily, ErrorKind, OptimisticTransactionDB, ReadOptions, Transaction};
@@ -6,6 +6,9 @@ use rocksdb::{BoundColumnFamily, ErrorKind, OptimisticTransactionDB, ReadOptions
 use crate::index::{
     decode_edge_suffix, encode_edge_key, encode_ordered_key, validate_index_mutations,
     ReversePostings, EDGE_DIR_FORWARD, EDGE_DIR_REVERSE,
+};
+use crate::storage::rocksdb_kv::helpers::{
+    decode_ordered_index_version, extract_ordered_index_id, ordered_index_version_key,
 };
 use crate::types::{IndexMutations, MembusError};
 
@@ -23,6 +26,7 @@ pub(crate) struct IndexCfHandles<'a> {
     pub(crate) ord: &'a Arc<BoundColumnFamily<'a>>,
     pub(crate) edge: &'a Arc<BoundColumnFamily<'a>>,
     pub(crate) rev: &'a Arc<BoundColumnFamily<'a>>,
+    pub(crate) meta: &'a Arc<BoundColumnFamily<'a>>,
 }
 
 /// Target record identity for secondary index mutation application.
@@ -246,16 +250,37 @@ pub(crate) fn apply_index_mutations_in_tx(
         },
     )?;
     let mut manifest = ReversePostings::default();
+    let mut touched_ordered_indexes: BTreeSet<String> = BTreeSet::new();
     for old_ord in &prev.ord_keys {
+        touched_ordered_indexes.insert(
+            extract_ordered_index_id(target.namespace, old_ord)?.to_owned(),
+        );
         tx.delete_cf(cfs.ord, old_ord).map_err(map_tx_err)?;
     }
     let mut seen = HashSet::with_capacity(muts.ordered.len());
     for ord in &muts.ordered {
+        touched_ordered_indexes.insert(ord.index_id.clone());
         let key = encode_ordered_key(target.namespace, &ord.index_id, &ord.sort_key, target.pk);
         tx.put_cf(cfs.ord, &key, &ord.summary).map_err(map_tx_err)?;
         if seen.insert(key.clone()) {
             manifest.ord_keys.push(key);
         }
+    }
+    for index_id in &touched_ordered_indexes {
+        let ver_key = ordered_index_version_key(target.namespace, index_id);
+        let cur = decode_ordered_index_version(
+            tx.get_pinned_for_update_cf_opt(cfs.meta, &ver_key, true, read_opts)
+                .map_err(map_tx_err)?
+                .as_deref(),
+        )?;
+        let next = cur.checked_add(1).ok_or_else(|| {
+            MembusError::Storage(format!(
+                "ordered index version overflow for '{}:{}'",
+                target.namespace, index_id
+            ))
+        })?;
+        tx.put_cf(cfs.meta, &ver_key, next.to_be_bytes())
+            .map_err(map_tx_err)?;
     }
     for key in deletes {
         tx.delete_cf(cfs.edge, &key).map_err(map_tx_err)?;
@@ -336,7 +361,7 @@ mod tests {
     use crate::index::NeighborQueryOptions;
     use crate::storage::{
         NoopPublisher, RocksDbStorage, StorageConfig, StorageEngine, CF_IDX_EDGE, CF_IDX_ORD,
-        CF_IDX_REV,
+        CF_IDX_REV, CF_META,
     };
     use crate::types::{
         Ack, ExpectedVersion, GraphEdgeEntry, IndexedMutation, MutationOp, ReplicatedDelta,
@@ -356,6 +381,7 @@ mod tests {
             edge: &storage.cf(CF_IDX_EDGE).unwrap(),
             ord: &storage.cf(CF_IDX_ORD).unwrap(),
             rev: &storage.cf(CF_IDX_REV).unwrap(),
+            meta: &storage.cf(CF_META).unwrap(),
         };
         let key = crate::storage::codec::encode_kv_key("graph", b"owner");
         let target = IndexTarget {
@@ -604,6 +630,7 @@ mod tests {
             edge: &storage.cf(CF_IDX_EDGE).unwrap(),
             ord: &storage.cf(CF_IDX_ORD).unwrap(),
             rev: &storage.cf(CF_IDX_REV).unwrap(),
+            meta: &storage.cf(CF_META).unwrap(),
         };
         let key = crate::storage::codec::encode_kv_key(NS, b"owner");
         let target = IndexTarget {

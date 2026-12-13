@@ -16,7 +16,8 @@ use crate::types::{
     Ack, BatchNeighborPage, BfsResult, CollectionDescriptor, CommitResult, ExpectedVersion,
     HealthStatus,
     IndexMutations, IndexedMutation, LeaseGrant, LeaseGuard, LeaseInfo, MembusError,
-    NamespaceParityDigest, NeighborPage, OrderedIndexPage, ParityDigestMode, ReplicatedApplyResult,
+    NamespaceParityDigest, NeighborPage, OrderedIndexPage, OrderedIndexVersionGuard,
+    ParityDigestMode, ReplicatedApplyResult,
     ReplicatedDelta, ScanOptions, ScanPage, SearchDocument, SearchLogOp, SearchPage, SearchQuery,
     SlotRole, SlotRoleState, StoredRecord, VersionGuard, WriteMutation,
 };
@@ -133,6 +134,13 @@ pub enum Request {
         ack: Ack,
         guards: Vec<VersionGuard>,
         lease_guards: Vec<LeaseGuard>,
+        mutations: Vec<IndexedMutation>,
+    },
+    CommitIndexedTxWithGuards {
+        ack: Ack,
+        guards: Vec<VersionGuard>,
+        lease_guards: Vec<LeaseGuard>,
+        ordered_index_guards: Vec<OrderedIndexVersionGuard>,
         mutations: Vec<IndexedMutation>,
     },
     QueryOrderedIndex {

@@ -4,7 +4,8 @@ use crate::search::SearchEngine;
 use crate::storage::StorageEngine;
 use crate::types::{
     Ack, CommitResult, ExpectedVersion, IdempotencyContext, IndexMutations, IndexedMutation,
-    LeaseGuard, MembusError, ReplicatedApplyResult, ReplicatedDelta, SearchDocument, SearchLogOp,
+    LeaseGuard, MembusError, OrderedIndexVersionGuard, ReplicatedApplyResult, ReplicatedDelta,
+    SearchDocument, SearchLogOp,
     SearchSyncStatus, VersionGuard,
 };
 
@@ -132,9 +133,33 @@ pub(crate) fn coordinated_commit_indexed_tx_idempotent_with_leases(
     ack: Ack,
     idempotency: Option<&IdempotencyContext>,
 ) -> Result<CoordinatedCommit, MembusError> {
-    let (commit, replayed) = storage.commit_indexed_tx_idempotent_with_leases(
+    coordinated_commit_indexed_tx_idempotent_with_guards(
+        storage,
+        search,
         guards,
         lease_guards,
+        &[],
+        mutations,
+        ack,
+        idempotency,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn coordinated_commit_indexed_tx_idempotent_with_guards(
+    storage: &Arc<dyn StorageEngine>,
+    search: Option<&Arc<SearchEngine>>,
+    guards: &[VersionGuard],
+    lease_guards: &[LeaseGuard],
+    ordered_index_guards: &[OrderedIndexVersionGuard],
+    mutations: Vec<IndexedMutation>,
+    ack: Ack,
+    idempotency: Option<&IdempotencyContext>,
+) -> Result<CoordinatedCommit, MembusError> {
+    let (commit, replayed) = storage.commit_indexed_tx_idempotent_with_guards(
+        guards,
+        lease_guards,
+        ordered_index_guards,
         &mutations,
         ack,
         idempotency,
