@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use parking_lot::Mutex;
+use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::storage::{OwnedSnapshot, StorageEngine};
 use crate::types::{GroupId, MembusError, ShardPosition};
@@ -15,6 +16,9 @@ pub const DEFAULT_MAX_CUT_PINS: usize = 64;
 /// Default cap on a single view's retention.
 pub const DEFAULT_MAX_CUT_TTL_MS: u64 = 300_000;
 
+/// Random 53-bit handles: exact as JSON numbers in every client, never 0, not guessable.
+const PIN_HANDLE_MASK: u64 = (1 << 53) - 1;
+
 struct PinnedView {
     group: GroupId,
     generation: u64,
@@ -24,7 +28,6 @@ struct PinnedView {
 }
 
 struct PinTable {
-    next_pin: u64,
     views: HashMap<u64, PinnedView>,
 }
 
@@ -34,6 +37,7 @@ pub struct CutPins {
     origin: Instant,
     max_pins: usize,
     max_ttl_ms: u64,
+    rng: SystemRandom,
     table: Mutex<PinTable>,
 }
 
@@ -59,10 +63,23 @@ impl CutPins {
             origin: Instant::now(),
             max_pins: max_pins.max(1),
             max_ttl_ms: max_ttl_ms.max(1),
+            rng: SystemRandom::new(),
             table: Mutex::new(PinTable {
-                next_pin: 1,
                 views: HashMap::new(),
             }),
+        }
+    }
+
+    fn fresh_handle(&self, table: &PinTable) -> Result<u64, MembusError> {
+        loop {
+            let mut raw = [0u8; 8];
+            self.rng
+                .fill(&mut raw)
+                .map_err(|_| MembusError::Io("failed to draw a cut pin handle".to_owned()))?;
+            let pin = u64::from_le_bytes(raw) & PIN_HANDLE_MASK;
+            if pin != 0 && !table.views.contains_key(&pin) {
+                return Ok(pin);
+            }
         }
     }
 
@@ -97,8 +114,7 @@ impl CutPins {
             });
         }
         let snapshot = Arc::new(storage.open_snapshot()?);
-        let pin = table.next_pin;
-        table.next_pin += 1;
+        let pin = self.fresh_handle(&table)?;
         let position = ShardPosition {
             group,
             generation: storage.epoch(),
@@ -141,10 +157,42 @@ impl CutPins {
 
     pub fn release(&self, position: &ShardPosition) -> bool {
         let mut table = self.table.lock();
-        let matches = table
-            .views
-            .get(&position.pin)
-            .is_some_and(|view| view.group == position.group && view.index == position.index);
+        let matches = table.views.get(&position.pin).is_some_and(|view| {
+            view.group == position.group
+                && view.generation == position.generation
+                && view.index == position.index
+        });
         matches && table.views.remove(&position.pin).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{RocksDbStorage, StorageConfig};
+    use crate::NoopPublisher;
+
+    #[test]
+    fn pin_handles_are_53_bit_non_zero_and_release_checks_generation() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let storage = RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .expect("open");
+        let pins = CutPins::default();
+        let (pos, _) = pins.pin(&storage, GroupId(1), 10_000).expect("pin");
+        assert_ne!(pos.pin, 0);
+        assert!(pos.pin <= PIN_HANDLE_MASK);
+
+        let wrong_gen = ShardPosition {
+            generation: pos.generation.wrapping_add(1),
+            ..pos
+        };
+        assert!(!pins.release(&wrong_gen));
+        assert!(pins.resolve(&pos).is_ok());
+        assert!(pins.release(&pos));
+        assert_eq!(pins.active(), 0);
     }
 }

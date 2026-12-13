@@ -550,13 +550,14 @@ fn prefix_cursor_expires_explicitly() {
         .expect_err("released");
     assert!(matches!(err, MembusError::CutExpired(_)), "{err}");
 
-    // Retired map epoch.
+    // Retired map epoch releases the cursor's pins immediately.
     let mut history = PartitionMapHistory::new(v1.clone(), 1).expect("history");
     let page = scan_prefix_page(&history, &cluster.groups, &request(b"", None, 5)).expect("p1");
     history.install(map_v2()).expect("v2");
     let err = scan_prefix_page(&history, &cluster.groups, &request(b"", page.next_cursor, 5))
         .expect_err("retired");
     assert!(matches!(err, MembusError::CutExpired(_)), "{err}");
+    assert_eq!(cluster.groups.pins().active(), 0);
 
     // Retention deadline.
     let history = PartitionMapHistory::new(v1, 1).expect("history");
@@ -593,4 +594,61 @@ fn prefix_scan_validates_limits() {
         scan_prefix_page(&history, &cluster.groups, &req),
         Err(MembusError::NotFound(_))
     ));
+}
+
+#[test]
+fn a_forged_cursor_cannot_release_a_neighbouring_scan() {
+    let cluster = Cluster::new(&[1, 2]);
+    let v1 = map_v1();
+    seed_keys(&cluster, &v1);
+    let history = PartitionMapHistory::new(v1, 1).expect("history");
+    let victim = scan_prefix_page(&history, &cluster.groups, &request(b"", None, 5)).expect("victim");
+    let probe = scan_prefix_page(&history, &cluster.groups, &request(b"", None, 5)).expect("probe");
+    let mut forged =
+        PrefixCursor::decode(probe.next_cursor.as_deref().expect("more")).expect("decode");
+    for m in &mut forged.cut.members {
+        m.pin = m.pin.wrapping_sub(2);
+    }
+    forged.last_key = Some(vec![0xff; 8]);
+    let _ = scan_prefix_page(
+        &history,
+        &cluster.groups,
+        &request(b"", Some(forged.encode().expect("encode")), 5),
+    );
+    let page = scan_prefix_page(&history, &cluster.groups, &request(b"", victim.next_cursor, 5))
+        .expect("the victim's cut survives a forged neighbour");
+    assert!(!page.entries.is_empty());
+}
+
+#[test]
+fn partition_map_rejects_same_namespace_across_tenants_on_one_group() {
+    let shared_group = PartitionMap::new(
+        1,
+        vec![
+            ordered(RoutingScope::new("tenant-a", NS), slash(1), vec![split(b"", 1)]),
+            ordered(RoutingScope::new("tenant-b", NS), slash(1), vec![split(b"", 1)]),
+        ],
+    );
+    assert!(
+        matches!(shared_group, Err(MembusError::InvalidArgument(_))),
+        "same namespace on one group across tenants must be rejected: {shared_group:?}"
+    );
+
+    // Distinct groups for same namespace, or distinct namespaces on one group, remain allowed.
+    assert!(PartitionMap::new(
+        1,
+        vec![
+            ordered(RoutingScope::new("tenant-a", NS), slash(1), vec![split(b"", 1)]),
+            ordered(RoutingScope::new("tenant-b", NS), slash(1), vec![split(b"", 2)]),
+        ],
+    )
+    .is_ok());
+    assert!(PartitionMap::new(
+        1,
+        vec![
+            ordered(RoutingScope::new("tenant-a", "ns1"), slash(1), vec![split(b"", 1)]),
+            ordered(RoutingScope::new("tenant-b", "ns2"), slash(1), vec![split(b"", 1)]),
+        ],
+    )
+    .is_ok());
 }

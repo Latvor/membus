@@ -410,7 +410,23 @@ impl PartitionMap {
                 )));
             }
         }
-        self.layouts.iter().try_for_each(NamespaceLayout::validate)
+        self.layouts.iter().try_for_each(NamespaceLayout::validate)?;
+        let mut owners: BTreeMap<(&str, GroupId), &str> = BTreeMap::new();
+        for layout in &self.layouts {
+            for group in layout.groups() {
+                let owner = *owners
+                    .entry((layout.scope.namespace.as_str(), group))
+                    .or_insert(layout.scope.tenant.as_str());
+                if owner != layout.scope.tenant {
+                    return Err(MembusError::InvalidArgument(format!(
+                        "tenants '{owner}' and '{}' both place namespace '{}' on {group}; group \
+                         storage is keyed by namespace only",
+                        layout.scope.tenant, layout.scope.namespace
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Decode and validate a JSON map document.

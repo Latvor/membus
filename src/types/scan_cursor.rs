@@ -1,10 +1,11 @@
 //! Stable shard-aware prefix cursor.
 //!
 //! A cursor binds pagination to the routed scope, the prefix, the [`ReadCut`] (which carries the
-//! map epoch that planned the read and one retained position per group) and the last emitted key.
-//! Resuming always reads the remaining range from the groups that owned it at the cut's map epoch,
-//! so a later split or merge can neither skip nor repeat keys. When the map epoch or any member's
-//! retained view is gone the resume fails with [`MembusError::CutExpired`].
+//! map epoch that planned the read and one retained position per group, pinned sequentially with
+//! `cut_ts_ms = None` rather than a closed-timestamp cross-shard snapshot) and the last emitted
+//! key. Resuming always reads the remaining range from the groups that owned it at the cut's map
+//! epoch, so a later split or merge can neither skip nor repeat keys. When the map epoch or any
+//! member's retained view is gone the resume fails with [`MembusError::CutExpired`].
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -33,7 +34,8 @@ pub struct PrefixCursor {
     /// Last key handed to the caller. `None` before the first key.
     #[serde(default, with = "opt_base64_bytes")]
     pub last_key: Option<Vec<u8>>,
-    /// The cut is retained until this monotonic millisecond deadline.
+    /// Advisory deadline in the issuing pin table's monotonic clock; not comparable across
+    /// processes or restarts. The authoritative check is resolving each member's pin.
     pub expires_at_ms: u64,
 }
 
@@ -42,7 +44,9 @@ impl PrefixCursor {
         self.cut.map_epoch
     }
 
-    /// Opaque URL-safe token: `magic | sha256(json)[..8] | json`.
+    /// URL-safe token: `magic | sha256(json)[..8] | json`. The checksum detects corruption, not
+    /// forgery; authority comes from the scope/prefix check, the retained map epoch and
+    /// unguessable pin handles.
     pub fn encode(&self) -> Result<String, MembusError> {
         let json = serde_json::to_vec(self)
             .map_err(|err| MembusError::Protocol(format!("encode prefix cursor: {err}")))?;
@@ -127,7 +131,7 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_and_detects_tampering() {
+    fn round_trips_and_detects_corruption() {
         let token = cursor().encode().expect("encode");
         assert_eq!(PrefixCursor::decode(&token).expect("decode"), cursor());
         let mut raw = URL_SAFE_NO_PAD.decode(&token).expect("b64");

@@ -71,9 +71,18 @@ fn resume_cut(
 ) -> Result<CutState, MembusError> {
     let cursor = PrefixCursor::decode(token)?;
     cursor.check_scope(&req.scope, &req.prefix)?;
-    cursor.check_live(reader.now_ms())?;
+    let map = match cursor
+        .check_live(reader.now_ms())
+        .and_then(|()| maps.at(cursor.map_epoch()))
+    {
+        Ok(map) => map,
+        Err(err) => {
+            cursor.cut.members.iter().for_each(|m| reader.release_cut(m));
+            return Err(err);
+        }
+    };
     Ok(CutState {
-        map: maps.at(cursor.map_epoch())?,
+        map,
         cut: cursor.cut,
         last_key: cursor.last_key,
         expires_at_ms: cursor.expires_at_ms,
@@ -188,7 +197,8 @@ pub fn scan_prefix_page(
         None => open_cut(maps, reader, req)?,
     };
     let result = scan_prefix_page_inner(reader, req, &state);
-    if result.is_err() && fresh {
+    let dead = matches!(&result, Err(MembusError::CutExpired(_)));
+    if result.is_err() && (fresh || dead) {
         state.cut.members.iter().for_each(|m| reader.release_cut(m));
     }
     result
