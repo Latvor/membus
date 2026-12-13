@@ -370,10 +370,14 @@ membus serve --data-dir <STATE_DIR> --tcp 127.0.0.1:7420 --tls-cert <CERT_PEM> -
 membus serve --data-dir <STATE_DIR> --pipe \\.\pipe\membus-resident
 ```
 
-Break-glass read-only / secondary diagnostics (safe against BOTH closed and live-open primary databases; never takes the primary write lock and never exposes secret lease tokens):
+Break-glass diagnostics (never expose secret lease tokens):
 
+- **Live-safe secondary inspection** (`diag inspect` uses a RocksDB secondary instance and is safe against BOTH closed and live-open primary databases without taking the primary write lock):
 ```text
 membus diag inspect --data-dir <STATE_DIR>
+```
+- **Offline-only deep verification and restore** (`diag verify` refuses a directory whose primary `LOCK` is held by a live writer—take a checkpoint first with `membus checkpoint`—and `diag restore` targets a fresh offline directory):
+```text
 membus diag verify --data-dir <STATE_DIR>
 membus diag restore --backup-dir <BACKUP_DIR> --target-dir <TARGET_DIR> [--delta <DELTA_BUNDLE_JSON>...]
 ```

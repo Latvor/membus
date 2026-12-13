@@ -3202,3 +3202,188 @@ mod search_ops {
         h_b.shutdown().await;
     }
 }
+
+
+mod swap_scope {
+    use super::*;
+    use axum::{response::IntoResponse, routing::any, Router};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn swap_refuses_when_primary_catalog_list_fails() {
+        let auth = test_slot_auth();
+        let a = EphemeralSlot::start("scope-a", SlotRole::Active, auth.clone()).await;
+        let b = EphemeralSlot::start("scope-b", SlotRole::Shadow, auth).await;
+
+        let fail_catalog = Arc::new(AtomicBool::new(false));
+        let role_called = Arc::new(AtomicBool::new(false));
+
+        // Lightweight HTTP proxy in front of Slot A that can inject 500 on GET /v2/catalog/collections
+        // and records whether POST /v2/admin/role was ever invoked.
+        let fail_flag = Arc::clone(&fail_catalog);
+        let role_flag = Arc::clone(&role_called);
+        let upstream_a = a.http_addr;
+        let proxy_app = Router::new().fallback(any(
+            move |req: axum::extract::Request| {
+                let fail_flag = Arc::clone(&fail_flag);
+                let role_flag = Arc::clone(&role_flag);
+                async move {
+                    let path = req.uri().path().to_owned();
+                    let path_and_query = req
+                        .uri()
+                        .path_and_query()
+                        .map(|pq| pq.as_str().to_owned())
+                        .unwrap_or_else(|| path.clone());
+                    let method = req.method().clone();
+                    if path == "/v2/admin/role" {
+                        role_flag.store(true, Ordering::SeqCst);
+                    }
+                    if path == "/v2/catalog/collections" && fail_flag.load(Ordering::SeqCst) {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "injected catalog list failure",
+                        )
+                            .into_response();
+                    }
+                    let headers = req.headers().clone();
+                    let body_bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let stream = tokio::net::TcpStream::connect(upstream_a).await.unwrap();
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.unwrap();
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    let mut builder = hyper::Request::builder()
+                        .method(method)
+                        .uri(path_and_query)
+                        .header(hyper::header::HOST, upstream_a.to_string());
+                    for (k, v) in &headers {
+                        if k != hyper::header::HOST && k != hyper::header::CONTENT_LENGTH {
+                            builder = builder.header(k, v);
+                        }
+                    }
+                    let fwd = builder.body(http_body_util::Full::new(body_bytes)).unwrap();
+                    let resp = sender.send_request(fwd).await.unwrap();
+                    let status = resp.status();
+                    let resp_hdrs = resp.headers().clone();
+                    let resp_body = http_body_util::BodyExt::collect(resp.into_body())
+                        .await
+                        .unwrap()
+                        .to_bytes();
+                    let mut out = axum::response::Response::builder().status(status);
+                    for (k, v) in &resp_hdrs {
+                        if k != hyper::header::CONTENT_LENGTH && k != hyper::header::TRANSFER_ENCODING {
+                            out = out.header(k, v);
+                        }
+                    }
+                    out.body(axum::body::Body::from(resp_body)).unwrap()
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, proxy_app).await;
+        });
+
+        let router = start_router(proxy_addr, b.http_addr, "adm-scope").await;
+
+        let (st, _, _) = http_json(
+            router.data_addr(),
+            Method::PUT,
+            "/v2/kv/scope_ns/k1",
+            Some("tok-client"),
+            &[],
+            Some(json!({"value_utf8": "v1", "ack": "Flush"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_status(router.admin_addr(), "adm-scope", |s| {
+            s["shadow_applied_total"].as_u64().unwrap_or(0) >= 1 && s["shadow_queue_depth"] == 0
+        })
+        .await;
+
+        // Inject 500 on primary catalog listing -> cutover MUST return 409 scope_unverifiable BEFORE fencing!
+        fail_catalog.store(true, Ordering::SeqCst);
+        let (st, _, err_body) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/cutover",
+            Some("adm-scope"),
+            &[],
+            Some(json!({"namespaces": ["scope_ns"], "from_primary": "slot-a"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{err_body}");
+        assert_eq!(err_body["error"], "scope_unverifiable", "{err_body}");
+        assert!(
+            !role_called.load(Ordering::SeqCst),
+            "swap must fail closed before fencing outgoing primary"
+        );
+
+        router.shutdown().await;
+        proxy_task.abort();
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cutover_response_reports_mode_and_scope() {
+        let auth = test_slot_auth();
+        let a = EphemeralSlot::start("mode-a", SlotRole::Active, auth.clone()).await;
+        let b = EphemeralSlot::start("mode-b", SlotRole::Shadow, auth).await;
+        let router = start_router(a.http_addr, b.http_addr, "adm-mode").await;
+
+        for ns in ["alpha", "beta"] {
+            let (st, _, _) = http_json(
+                router.data_addr(),
+                Method::PUT,
+                &format!("/v2/kv/{ns}/k1"),
+                Some("tok-client"),
+                &[],
+                Some(json!({"value_utf8": "v1", "ack": "Flush"})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+        }
+        wait_for_status(router.admin_addr(), "adm-mode", |s| {
+            s["shadow_applied_total"].as_u64().unwrap_or(0) >= 2 && s["shadow_queue_depth"] == 0
+        })
+        .await;
+
+        let (st, _, cut) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/cutover",
+            Some("adm-mode"),
+            &[],
+            Some(json!({"namespaces": ["alpha", "beta"], "mode": "full"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{cut}");
+        assert_eq!(cut["parity_verified"], true);
+        assert_eq!(cut["parity_mode"], "full");
+        assert_eq!(cut["verified_namespaces"], 2);
+
+        let (st, _, rb) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/rollback",
+            Some("adm-mode"),
+            &[],
+            Some(json!({"namespaces": ["alpha", "beta"], "mode": "keys_only"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{rb}");
+        assert_eq!(rb["parity_verified"], true);
+        assert_eq!(rb["parity_mode"], "keys_only");
+        assert_eq!(rb["verified_namespaces"], 2);
+
+        router.shutdown().await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+}

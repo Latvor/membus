@@ -33,7 +33,7 @@ pub use config::{
 pub use shadow_queue::{
     CasParityResult, CasParityStatus, CasSyncReport, CatchupReport, DirtyReason, NamespaceParityResult,
     ParityCheckReport, RouterMetricsSnapshot, RouterRuntime, ShadowBlob, ShadowEnqueueStatus,
-    VerifiedParityRecord,
+    VerificationScope, VerifiedParityRecord,
 };
 pub use cutover_hold::{CutoverHoldError, CutoverHoldGate, CutoverHoldGuard, CutoverHoldMetrics};
 pub use upstream::{CasBlobPage, UpstreamClient, UpstreamResponse};
@@ -270,7 +270,29 @@ async fn wait_shutdown_signal() -> Result<&'static str, MembusError> {
             _ = sigterm.recv() => Ok("SIGTERM"),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_shutdown};
+        let mut brk = ctrl_break().map_err(|err| {
+            MembusError::Io(format!("failed to register CTRL_BREAK handler: {err}"))
+        })?;
+        let mut close = ctrl_close().map_err(|err| {
+            MembusError::Io(format!("failed to register CTRL_CLOSE handler: {err}"))
+        })?;
+        let mut shut = ctrl_shutdown().map_err(|err| {
+            MembusError::Io(format!("failed to register CTRL_SHUTDOWN handler: {err}"))
+        })?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res?;
+                Ok("SIGINT")
+            }
+            _ = brk.recv() => Ok("CTRL_BREAK"),
+            _ = close.recv() => Ok("CTRL_CLOSE"),
+            _ = shut.recv() => Ok("CTRL_SHUTDOWN"),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         tokio::signal::ctrl_c().await?;
         Ok("SIGINT")

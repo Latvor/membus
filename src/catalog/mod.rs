@@ -134,8 +134,12 @@ impl CollectionCatalog {
                 puts.push((ver_key, encoded));
             }
             Some(raw) => {
+                // Once archived under `cat:ver`, a schema version is immutable across every
+                // non-lifecycle unit field (schema_bytes, schema_sha256, store_profile,
+                // declared_indexes, retention_policy). Reusing a rolled-back version number with
+                // different metadata is refused with Conflict; register a higher version instead.
                 let hist = decode_descriptor(&raw)?;
-                if hist.schema_sha256 != descriptor.schema_sha256 {
+                if !same_registered_unit(&hist, &descriptor) {
                     return Err(MembusError::Conflict {
                         namespace: descriptor.namespace,
                         key: ver_key,
@@ -684,6 +688,7 @@ impl CollectionCatalog {
                 current.schema_version = rb_desc.schema_version;
                 current.schema_sha256 = rb_desc.schema_sha256;
                 current.schema_bytes = rb_desc.schema_bytes;
+                current.store_profile = rb_desc.store_profile;
                 current.declared_indexes = rb_desc.declared_indexes;
                 current.retention_policy = rb_desc.retention_policy;
                 current.migration_state = MigrationState::Active;
@@ -940,6 +945,16 @@ impl CollectionCatalog {
             ))),
         }
     }
+}
+
+/// Compare all non-lifecycle fields of a registered collection unit so `cat:ver` history stays
+/// authoritative for every field `rollback_migration` restores.
+fn same_registered_unit(a: &CollectionDescriptor, b: &CollectionDescriptor) -> bool {
+    a.schema_sha256 == b.schema_sha256
+        && a.schema_bytes == b.schema_bytes
+        && a.store_profile == b.store_profile
+        && a.declared_indexes == b.declared_indexes
+        && a.retention_policy == b.retention_policy
 }
 
 fn sorted_dedup_versions(mut versions: Vec<u32>) -> Vec<u32> {

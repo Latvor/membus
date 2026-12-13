@@ -332,9 +332,58 @@ fn inspect_db(db: &DB) -> Result<DiagInspectReport, MembusError> {
     })
 }
 
+/// Return `true` when the RocksDB primary `LOCK` file in `data_dir` is currently held by a
+/// live writer process. Used by offline-only diagnostics (`diag verify`) to fail closed instead
+/// of misreporting live WAL/compaction state as database corruption.
+fn primary_lock_held(data_dir: &Path) -> Result<bool, MembusError> {
+    let lock_path = data_dir.join("LOCK");
+    if !lock_path.exists() {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&lock_path)
+        {
+            Ok(_) => Ok(false),
+            Err(err) if matches!(err.raw_os_error(), Some(32) | Some(33)) => Ok(true),
+            Err(err) => Err(err.into()),
+        }
+    }
+    #[cfg(unix)]
+    {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                Ok(false)
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok(false)
+    }
+}
+
 /// Offline read-only deep integrity verification across `CF_KV`, `CF_BLOB` (SHA-256),
 /// `CF_LOG` (CRC32 & sequence monotonicity), and `CF_IDX_REV` <-> `CF_IDX_ORD`/`CF_IDX_EDGE`.
 pub fn verify_data_dir(data_dir: &Path) -> Result<DiagVerifyReport, MembusError> {
+    if primary_lock_held(data_dir)? {
+        return Err(MembusError::InvalidArgument(
+            "diag verify is offline-only: the primary LOCK is held by a live process; use diag inspect, or verify a checkpoint taken with membus checkpoint"
+                .to_owned(),
+        ));
+    }
     let reader = open_offline_db(data_dir)?;
     let db = &reader;
     let meta_cf = cf(db, CF_META)?;

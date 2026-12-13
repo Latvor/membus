@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::router::shadow_queue::RouterRuntime;
+use crate::router::shadow_queue::{RouterRuntime, VerificationScope};
 use crate::router::slot::SlotId;
 use crate::types::{MembusError, ParityDigestMode, SlotRole};
 
@@ -95,6 +95,8 @@ struct CatchupReq {
     from_seq: Option<u64>,
     #[serde(default)]
     full_verify: bool,
+    #[serde(default)]
+    scope: VerificationScope,
 }
 
 #[derive(Default, Deserialize)]
@@ -106,6 +108,8 @@ struct CutoverReq {
     mode: ParityDigestMode,
     #[serde(default)]
     from_primary: Option<SlotId>,
+    #[serde(default)]
+    scope: VerificationScope,
 }
 
 #[derive(Serialize)]
@@ -118,6 +122,8 @@ struct CutoverResp {
     primary_role_epoch: u64,
     shadow_role_epoch: u64,
     parity_verified: bool,
+    parity_mode: ParityDigestMode,
+    verified_namespaces: usize,
 }
 
 #[derive(Default, Deserialize)]
@@ -129,6 +135,8 @@ struct RollbackReq {
     mode: ParityDigestMode,
     #[serde(default)]
     from_primary: Option<SlotId>,
+    #[serde(default)]
+    scope: VerificationScope,
 }
 
 #[derive(Serialize)]
@@ -140,6 +148,9 @@ struct RollbackResp {
     reverse_shadow_enabled: bool,
     primary_role_epoch: u64,
     shadow_role_epoch: u64,
+    parity_verified: bool,
+    parity_mode: ParityDigestMode,
+    verified_namespaces: usize,
 }
 
 /// Build the admin control-plane Axum router bound to `--admin-listen`.
@@ -205,9 +216,16 @@ async fn handle_admin_catchup(
     authorize_admin(&state.runtime, &headers)?;
     let req: CatchupReq = parse_optional_json(&body)?;
     let namespaces = collect_namespaces(req.namespaces, req.namespace);
+    if req.scope == VerificationScope::DeclaredComplete && namespaces.is_empty() {
+        return Err(admin_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_argument",
+            "scope='declared_complete' requires a non-empty 'namespaces' list".to_owned(),
+        ));
+    }
     let report = state
         .runtime
-        .run_catchup_with_options(&namespaces, req.mode, req.from_seq, req.full_verify)
+        .run_catchup_with_scope(&namespaces, req.mode, req.from_seq, req.full_verify, req.scope)
         .await
         .map_err(map_membus_error)?;
     Ok((StatusCode::OK, Json(report)).into_response())
@@ -236,10 +254,17 @@ async fn handle_admin_cutover(
         }
 
         let explicit = collect_namespaces(req.namespaces, req.namespace);
+        check_verification_scope(&rt, req.scope, &explicit)?;
         let namespaces = rt
             .discover_namespaces(&explicit, &BTreeSet::new())
             .await
-            .map_err(map_membus_error)?;
+            .map_err(|err| {
+                admin_error(
+                    StatusCode::CONFLICT,
+                    "scope_unverifiable",
+                    format!("cutover blocked: failed to enumerate primary namespaces ({err})"),
+                )
+            })?;
         if namespaces.is_empty() {
             return Err(admin_error(
                 StatusCode::BAD_REQUEST,
@@ -276,6 +301,8 @@ async fn handle_admin_cutover(
             primary_role_epoch: swap.new_primary_epoch,
             shadow_role_epoch: swap.new_shadow_epoch,
             parity_verified: swap.parity_verified,
+            parity_mode: swap.parity_mode,
+            verified_namespaces: swap.verified_namespaces,
         }),
     )
         .into_response())
@@ -302,10 +329,17 @@ async fn handle_admin_rollback(
         }
 
         let explicit = collect_namespaces(req.namespaces, req.namespace);
+        check_verification_scope(&rt, req.scope, &explicit)?;
         let namespaces = rt
             .discover_namespaces(&explicit, &BTreeSet::new())
             .await
-            .map_err(map_membus_error)?;
+            .map_err(|err| {
+                admin_error(
+                    StatusCode::CONFLICT,
+                    "scope_unverifiable",
+                    format!("rollback blocked: failed to enumerate primary namespaces ({err})"),
+                )
+            })?;
         if namespaces.is_empty() {
             return Err(admin_error(
                 StatusCode::BAD_REQUEST,
@@ -336,6 +370,9 @@ async fn handle_admin_rollback(
             reverse_shadow_enabled: true,
             primary_role_epoch: swap.new_primary_epoch,
             shadow_role_epoch: swap.new_shadow_epoch,
+            parity_verified: swap.parity_verified,
+            parity_mode: swap.parity_mode,
+            verified_namespaces: swap.verified_namespaces,
         }),
     )
         .into_response())
@@ -359,12 +396,37 @@ fn check_from_primary(
     Ok(())
 }
 
+fn check_verification_scope(
+    runtime: &RouterRuntime,
+    scope: VerificationScope,
+    explicit: &[String],
+) -> Result<(), AdminError> {
+    if scope == VerificationScope::DeclaredComplete && explicit.is_empty() {
+        return Err(admin_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_argument",
+            "scope='declared_complete' requires a non-empty 'namespaces' list".to_owned(),
+        ));
+    }
+    if runtime.topology_snapshot().touched_overflow && scope != VerificationScope::DeclaredComplete {
+        return Err(admin_error(
+            StatusCode::CONFLICT,
+            "scope_unverifiable",
+            "swap blocked: touched_namespaces overflowed its tracking cap; pass an explicit complete 'namespaces' list with scope='declared_complete'"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 struct FencedSwapOutcome {
     previous_primary: SlotId,
     new_primary: SlotId,
     new_primary_epoch: u64,
     new_shadow_epoch: u64,
     parity_verified: bool,
+    parity_mode: ParityDigestMode,
+    verified_namespaces: usize,
 }
 
 /// Shared fail-closed fenced role swap used by both cutover and rollback:
@@ -421,7 +483,8 @@ async fn execute_fenced_slot_swap(
         timeout,
     };
 
-    drain_and_verify_post_fence_parity(&post_fence_ctx, namespaces, mode).await?;
+    let verified_namespaces =
+        drain_and_verify_post_fence_parity(&post_fence_ctx, namespaces, mode).await?;
 
     // Capture the candidate's quiescent sequence right after verified parity and BEFORE promotion
     // so the subsequent reverse swap knows the exact floor already matched on both slots.
@@ -453,7 +516,9 @@ async fn execute_fenced_slot_swap(
         new_primary: candidate,
         new_primary_epoch: promoted.role_epoch,
         new_shadow_epoch: fenced_old.role_epoch,
-        parity_verified: true,
+        parity_verified: verified_namespaces > 0,
+        parity_mode: mode,
+        verified_namespaces,
     })
 }
 
@@ -562,7 +627,7 @@ async fn drain_and_verify_post_fence_parity(
     ctx: &PostFenceContext<'_>,
     namespaces: &[String],
     mode: ParityDigestMode,
-) -> Result<(), AdminError> {
+) -> Result<usize, AdminError> {
     // Allow any write that passed the outgoing primary's role check microseconds before fencing
     // to finish committing to `CF_LOG`, and let already-queued shadow deliveries finish draining.
     let in_flight_deadline =
@@ -687,7 +752,7 @@ async fn drain_and_verify_post_fence_parity(
     }
 
     match ctx.runtime.verify_parity(&all_namespaces, mode, None).await {
-        Ok(report) if report.matched => Ok(()),
+        Ok(report) if report.matched => Ok(report.namespaces.len()),
         Ok(report) => {
             ctx.runtime.mark_parity_dirty();
             let failed: Vec<String> = report

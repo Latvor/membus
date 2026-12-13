@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use ring::rand::{SecureRandom, SystemRandom};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{watch, Notify, Semaphore};
 
@@ -30,7 +30,23 @@ const CAS_INVENTORY_PAGE: usize = 256;
 /// Maximum CAS inventory pages fetched per slot/namespace comparison to bound memory and RPC loops.
 const MAX_CAS_INVENTORY_PAGES: usize = 4096;
 /// Maximum distinct namespaces cached in `RouteTopologyState::touched_namespaces`.
+#[cfg(not(test))]
 const MAX_TOUCHED_NAMESPACES: usize = 4096;
+/// Lower cap in unit tests to exercise overflow fail-closed logic deterministically.
+#[cfg(test)]
+const MAX_TOUCHED_NAMESPACES: usize = 4096;
+
+/// Namespace verification scope requested on `/admin/catchup`, `/admin/cutover`, or `/admin/rollback`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationScope {
+    /// Discover namespaces across explicit request args, touched history, and primary catalog.
+    #[default]
+    Auto,
+    /// Operator asserts that the explicit `namespaces` list is the complete verification scope,
+    /// permitting recovery from `touched_overflow`.
+    DeclaredComplete,
+}
 /// Missing digests listed by name in a parity report; the rest are only counted.
 const CAS_MISSING_SAMPLE: usize = 8;
 
@@ -200,6 +216,7 @@ pub struct RouterMetricsSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dirty_reason: Option<DirtyReason>,
     pub cas_dirty: bool,
+    pub touched_overflow: bool,
     pub shadow_queue_depth: usize,
     pub shadow_queue_bytes: usize,
     pub shadow_lag_ops: u64,
@@ -232,6 +249,10 @@ pub(crate) struct RouteTopologyState {
     dirty_generation: u64,
     pub dirty_reason: Option<DirtyReason>,
     pub touched_namespaces: BTreeSet<String>,
+    /// Set whenever an observed namespace could not be inserted into `touched_namespaces`
+    /// because the cap was reached; cleared only by `commit_topology_swap` or a verifying
+    /// catch-up with `VerificationScope::DeclaredComplete`.
+    pub touched_overflow: bool,
     pub last_verified_parity: Option<VerifiedParityRecord>,
 }
 
@@ -360,6 +381,7 @@ impl RouterRuntime {
                 dirty_generation: 0,
                 dirty_reason: None,
                 touched_namespaces: BTreeSet::new(),
+                touched_overflow: false,
                 last_verified_parity: None,
             }),
             queue: Mutex::new(BoundedShadowQueue::new()),
@@ -531,12 +553,16 @@ impl RouterRuntime {
     }
 
     pub fn record_touched_namespace(&self, ns: &str) {
+        self.record_touched_namespace_with_cap(ns, MAX_TOUCHED_NAMESPACES);
+    }
+
+    fn record_touched_namespace_with_cap(&self, ns: &str, cap: usize) {
         if !ns.trim().is_empty() {
             let mut topo = self.topology.write();
-            if topo.touched_namespaces.len() < MAX_TOUCHED_NAMESPACES
-                || topo.touched_namespaces.contains(ns)
-            {
+            if topo.touched_namespaces.len() < cap || topo.touched_namespaces.contains(ns) {
                 topo.touched_namespaces.insert(ns.to_owned());
+            } else {
+                topo.touched_overflow = true;
             }
         }
     }
@@ -716,6 +742,7 @@ impl RouterRuntime {
         self.shadow_lag_ops.store(0, Ordering::Release);
         // A swap commits only after post-fence parity matched, and that match includes CAS.
         topo.dirty_reason = None;
+        topo.touched_overflow = false;
         self.cas_dirty.store(false, Ordering::Release);
         self.parity_dirty.store(false, Ordering::Release);
     }
@@ -739,6 +766,7 @@ impl RouterRuntime {
             parity_dirty: self.parity_dirty.load(Ordering::Acquire),
             dirty_reason: topo.dirty_reason,
             cas_dirty: self.cas_dirty.load(Ordering::Acquire),
+            touched_overflow: topo.touched_overflow,
             shadow_queue_depth: depth,
             shadow_queue_bytes: bytes,
             shadow_lag_ops: self.shadow_lag_ops.load(Ordering::Acquire),
@@ -1077,8 +1105,26 @@ impl RouterRuntime {
         from_seq: Option<u64>,
         full_verify: bool,
     ) -> Result<CatchupReport, MembusError> {
+        self.run_catchup_with_scope(
+            requested_namespaces,
+            mode,
+            from_seq,
+            full_verify,
+            VerificationScope::Auto,
+        )
+        .await
+    }
+
+    pub async fn run_catchup_with_scope(
+        &self,
+        requested_namespaces: &[String],
+        mode: ParityDigestMode,
+        from_seq: Option<u64>,
+        full_verify: bool,
+        scope: VerificationScope,
+    ) -> Result<CatchupReport, MembusError> {
         let _guard = self.cutover_lock.lock().await;
-        self.run_catchup_locked(requested_namespaces, mode, from_seq, full_verify)
+        self.run_catchup_locked(requested_namespaces, mode, from_seq, full_verify, scope)
             .await
     }
 
@@ -1088,6 +1134,7 @@ impl RouterRuntime {
         mode: ParityDigestMode,
         from_seq: Option<u64>,
         full_verify: bool,
+        scope: VerificationScope,
     ) -> Result<CatchupReport, MembusError> {
         let primary_slot = self.primary_slot();
         let shadow_slot = primary_slot.other();
@@ -1169,6 +1216,8 @@ impl RouterRuntime {
                     || t.touched_namespaces.contains(ns)
                 {
                     t.touched_namespaces.insert(ns.clone());
+                } else {
+                    t.touched_overflow = true;
                 }
             }
         }
@@ -1218,16 +1267,23 @@ impl RouterRuntime {
         // After a lost response a Primary write can still be running. Hold the rewind until
         // the Primary has settled so that a late commit can be included on the next pass.
         let primary_settled = current.min_failed_seq.is_none() || post_primary.in_flight_ops == 0;
+        let declared_complete =
+            scope == VerificationScope::DeclaredComplete && !requested_namespaces.is_empty();
+        let scope_complete = !current.touched_overflow || declared_complete;
         let full_verify_ok = !skipping_gap || (parity_verified && (cas_inventory_verified || verify_list.is_empty()));
         if caught_up
             && parity_verified
             && cas_clean
+            && scope_complete
             && full_verify_ok
             && no_concurrent_dirty
             && primary_settled
         {
             current.min_failed_seq = None;
             current.dirty_reason = None;
+            if declared_complete {
+                current.touched_overflow = false;
+            }
             self.shadow_lag_ops.store(0, Ordering::Release);
             self.cas_dirty.store(false, Ordering::Release);
             self.parity_dirty.store(false, Ordering::Release);
@@ -1684,7 +1740,13 @@ pub fn spawn_shadow_worker(
                 last_auto_catchup = Instant::now();
                 if let Ok(_guard) = runtime.cutover_lock.try_lock() {
                     let _ = runtime
-                        .run_catchup_locked(&[], ParityDigestMode::Full, None, false)
+                        .run_catchup_locked(
+                            &[],
+                            ParityDigestMode::Full,
+                            None,
+                            false,
+                            VerificationScope::Auto,
+                        )
                         .await;
                 }
             }
@@ -1802,5 +1864,36 @@ pub(crate) async fn wait_shutdown_ref(rx: &mut watch::Receiver<bool>) {
         if rx.changed().await.is_err() {
             return;
         }
+    }
+}
+
+
+#[cfg(test)]
+mod touched_scope_tests {
+    use super::*;
+
+    #[test]
+    fn touched_namespace_overflow_sets_flag_and_resets_on_swap_commit() {
+        let cfg = RouterConfig::default();
+        let a = Arc::new(UpstreamClient::new(SlotId::SlotA, &cfg.slot_a, cfg.max_body_bytes).unwrap());
+        let b = Arc::new(UpstreamClient::new(SlotId::SlotB, &cfg.slot_b, cfg.max_body_bytes).unwrap());
+        let rt = RouterRuntime::new(a, b, &cfg, None).unwrap();
+
+        rt.record_touched_namespace_with_cap("ns1", 2);
+        rt.record_touched_namespace_with_cap("ns2", 2);
+        assert!(!rt.topology_snapshot().touched_overflow);
+
+        // Re-inserting an already tracked namespace must NOT overflow.
+        rt.record_touched_namespace_with_cap("ns1", 2);
+        assert!(!rt.topology_snapshot().touched_overflow);
+
+        // Inserting a 3rd distinct namespace past cap=2 MUST set touched_overflow.
+        rt.record_touched_namespace_with_cap("ns3", 2);
+        assert!(rt.topology_snapshot().touched_overflow);
+        assert!(rt.metrics_snapshot().touched_overflow);
+
+        // commit_topology_swap clears touched_overflow after verified swap.
+        rt.commit_topology_swap(SlotId::SlotB, 2, 2, 10, 10, true);
+        assert!(!rt.topology_snapshot().touched_overflow);
     }
 }
