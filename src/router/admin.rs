@@ -220,7 +220,8 @@ async fn handle_admin_cutover(
     let namespaces = state
         .runtime
         .discover_namespaces(&explicit, &BTreeSet::new())
-        .await;
+        .await
+        .map_err(map_membus_error)?;
     if namespaces.is_empty() {
         return Err(admin_error(
             StatusCode::BAD_REQUEST,
@@ -275,7 +276,8 @@ async fn handle_admin_rollback(
     let namespaces = state
         .runtime
         .discover_namespaces(&explicit, &BTreeSet::new())
-        .await;
+        .await
+        .map_err(map_membus_error)?;
     if namespaces.is_empty() {
         return Err(admin_error(
             StatusCode::BAD_REQUEST,
@@ -556,10 +558,16 @@ async fn drain_and_verify_post_fence_parity(
         return Err(compensate_restore_primary(ctx, err).await);
     }
 
-    let all_namespaces = ctx
+    let all_namespaces = match ctx
         .runtime
         .discover_namespaces(namespaces, &touched_tail)
-        .await;
+        .await
+    {
+        Ok(list) => list,
+        Err(err) => {
+            return Err(compensate_restore_primary(ctx, map_membus_error(err)).await);
+        }
+    };
 
     // `CF_LOG` replay carries records only. Copy CAS blobs (artifact chunks) the candidate
     // lacks before verifying, so promotion never strands records that name missing chunks.

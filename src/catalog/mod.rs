@@ -166,6 +166,39 @@ impl CollectionCatalog {
             .transpose()
     }
 
+    /// Compute a canonical SHA-256 hex digest over the namespace's current collection descriptor
+    /// (`cat:cur:{ns}`) and pending migration record (`cat:mig:{ns}`) in the given MVCC snapshot.
+    pub(crate) fn catalog_state_sha256_in_snapshot(
+        &self,
+        snapshot: &OwnedSnapshot,
+        namespace: &str,
+    ) -> Result<String, MembusError> {
+        #[derive(Serialize)]
+        struct CanonicalCatalogState<'a> {
+            current: Option<&'a CollectionDescriptor>,
+            pending_migration: Option<&'a PendingMigrationTarget>,
+        }
+        let current = self.get_collection_in_snapshot(snapshot, namespace)?;
+        let pending_migration = match self
+            .storage
+            .meta_get_in_snapshot(snapshot, &migration_key(namespace))?
+        {
+            Some(raw) => Some(
+                serde_json::from_slice::<PendingMigrationTarget>(&raw).map_err(|err| {
+                    MembusError::Corruption(format!("corrupt pending migration target: {err}"))
+                })?,
+            ),
+            None => None,
+        };
+        let encoded = serde_json::to_vec(&CanonicalCatalogState {
+            current: current.as_ref(),
+            pending_migration: pending_migration.as_ref(),
+        })
+        .map_err(|err| MembusError::Storage(format!("encode canonical catalog state: {err}")))?;
+        let digest: [u8; 32] = Sha256::digest(&encoded).into();
+        Ok(crate::types::encode_sha256_hex(&digest))
+    }
+
     pub fn list_collections(&self) -> Result<Vec<CollectionDescriptor>, MembusError> {
         let pairs = self.storage.meta_scan_prefix(CAT_CURRENT_PREFIX)?;
         let mut out = Vec::with_capacity(pairs.len());

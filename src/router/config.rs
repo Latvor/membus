@@ -505,6 +505,24 @@ fn validate_tls_pair(label: &str, ep: &SlotEndpointConfig) -> Result<(), MembusE
             "--{label}-tls-cert and --{label}-tls-key must both be provided together"
         )));
     }
+    let trimmed = ep.url.trim();
+    let is_https = trimmed.starts_with("https://");
+    let has_any_tls = ep.tls_ca_file.is_some()
+        || ep.tls_cert_file.is_some()
+        || ep.tls_key_file.is_some()
+        || ep.tls_server_name.is_some();
+    if !is_https && has_any_tls {
+        return Err(MembusError::InvalidArgument(format!(
+            "--{label}-url '{}' uses http://; refusing TLS options on a plaintext slot",
+            ep.url
+        )));
+    }
+    if is_https && ep.tls_ca_file.is_none() {
+        return Err(MembusError::InvalidArgument(format!(
+            "HTTPS upstream for {label} ('{}') requires --{label}-tls-ca <PATH>",
+            ep.url
+        )));
+    }
     Ok(())
 }
 

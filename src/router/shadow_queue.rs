@@ -691,7 +691,7 @@ impl RouterRuntime {
         &self,
         explicit: &[String],
         extra: &BTreeSet<String>,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>, MembusError> {
         let mut set: BTreeSet<String> = extra.clone();
         for ns in explicit {
             if !ns.trim().is_empty() {
@@ -708,12 +708,11 @@ impl RouterRuntime {
             }
         }
         let primary = self.client_for(topo.primary_slot);
-        if let Ok(collections) = primary.list_collections(self.primary_timeout).await {
-            for desc in collections {
-                set.insert(desc.namespace);
-            }
+        let collections = primary.list_collections(self.primary_timeout).await?;
+        for desc in collections {
+            set.insert(desc.namespace);
         }
-        set.into_iter().collect()
+        Ok(set.into_iter().collect())
     }
 
     /// Verify parity digests across both Slot A and Slot B for `namespaces`, including
@@ -744,9 +743,13 @@ impl RouterRuntime {
             );
             let dig_a = dig_a_res?;
             let dig_b = dig_b_res?;
+            let catalog_matched = match (&dig_a.catalog_state_sha256, &dig_b.catalog_state_sha256) {
+                (Some(a), Some(b)) => a == b,
+                _ => dig_a.catalog_schema_version == dig_b.catalog_schema_version,
+            };
             let kv_matched = dig_a.entry_count == dig_b.entry_count
                 && dig_a.xor_digest_hex == dig_b.xor_digest_hex
-                && dig_a.catalog_schema_version == dig_b.catalog_schema_version;
+                && catalog_matched;
             // CAS blobs have no keys, so a prefix-limited check compares KV only.
             let cas = match prefix {
                 Some(_) => None,
@@ -963,7 +966,7 @@ impl RouterRuntime {
 
         let verify_list = self
             .discover_namespaces(requested_namespaces, &touched_namespaces)
-            .await;
+            .await?;
 
         // `CF_LOG` carries no CAS blobs: copy what the Shadow lacks from the Primary inventory.
         let cas_sync = self.sync_cas_blobs(&verify_list, timeout).await?;

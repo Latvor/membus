@@ -301,6 +301,8 @@ pub struct NamespaceParityDigest {
     pub entry_count: u64,
     pub xor_digest_hex: String,
     pub catalog_schema_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_state_sha256: Option<String>,
 }
 
 /// Point-in-time server and storage health report.

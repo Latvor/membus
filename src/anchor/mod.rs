@@ -43,8 +43,8 @@ pub use model::{
     MANIFEST_FORMAT,
 };
 pub use resolve::{
-    resolve, verify_selector, AnchorShift, LocusChange, ReanchorMethod, RegionDelta,
-    ResolveOutcome, ResolvePolicy, ShiftSummary, StaleReason,
+    resolve, resolve_with_deadline, verify_selector, AnchorShift, LocusChange, ReanchorMethod,
+    RegionDelta, ResolveOutcome, ResolvePolicy, ShiftSummary, StaleReason,
 };
 pub use selector::{
     line_range_bytes, select, timecode, ByteRange, FrameRange, FrameSpan, GraphNodeTarget,

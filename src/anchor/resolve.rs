@@ -12,7 +12,8 @@
 //! A rebased selector is only returned after it has been rebuilt from the new revision's
 //! own bytes or fingerprints and its logical anchor hash equals the original's.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -215,11 +216,7 @@ pub fn verify_selector(
     verify_cached(selector, manifest, &mut cache)
 }
 
-fn verify_cached(
-    selector: &Selector,
-    manifest: &ArtifactManifest,
-    cache: &mut ChunkCache<'_>,
-) -> Result<(), MembusError> {
+fn check_provenance(selector: &Selector, manifest: &ArtifactManifest) -> Result<(), MembusError> {
     if selector.format != SELECTOR_FORMAT {
         return Err(MembusError::InvalidArgument(format!(
             "unknown selector format `{}`",
@@ -234,11 +231,30 @@ fn verify_cached(
             "selector was not made from the given base manifest".into(),
         ));
     }
+    Ok(())
+}
+
+fn verify_cached(
+    selector: &Selector,
+    manifest: &ArtifactManifest,
+    cache: &mut ChunkCache<'_>,
+) -> Result<(), MembusError> {
+    check_provenance(selector, manifest)?;
     let recreated = select_cached(manifest, &selector.to_request(), cache)?;
     if recreated != *selector {
         return Err(MembusError::InvalidArgument(
             "selector does not verify against its own revision".into(),
         ));
+    }
+    Ok(())
+}
+
+fn check_deadline(deadline: Option<Instant>) -> Step<()> {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(Halt::Error(MembusError::Busy {
+            retry_after_ms: 50,
+            reason: "anchor resolve deadline exceeded".into(),
+        }));
     }
     Ok(())
 }
@@ -254,13 +270,40 @@ pub fn resolve(
     source: &dyn ChunkSource,
     policy: &ResolvePolicy,
 ) -> Result<ResolveOutcome, MembusError> {
+    resolve_with_deadline(selector, base, target, source, policy, None)
+}
+
+/// Resolve `selector` (made from `base`) against `target`, aborting search work with
+/// [`MembusError::Busy`] once `deadline` elapses.
+pub fn resolve_with_deadline(
+    selector: &Selector,
+    base: &ArtifactManifest,
+    target: &ArtifactManifest,
+    source: &dyn ChunkSource,
+    policy: &ResolvePolicy,
+    deadline: Option<Instant>,
+) -> Result<ResolveOutcome, MembusError> {
     verify_manifest(base)?;
     verify_manifest(target)?;
+    check_provenance(selector, base)?;
+    let base_digests: BTreeSet<Digest> = base.chunks.iter().map(|c| c.digest).collect();
+    if selector
+        .chunk_digests()
+        .iter()
+        .any(|d| !base_digests.contains(d))
+    {
+        return Err(MembusError::InvalidArgument(
+            "selector names a chunk outside its base revision".into(),
+        ));
+    }
     if target.artifact != selector.artifact {
         return Err(MembusError::InvalidArgument(format!(
             "target revision belongs to artifact `{}`, not `{}`",
             target.artifact, selector.artifact
         )));
+    }
+    if let Err(Halt::Error(e)) = check_deadline(deadline) {
+        return Err(e);
     }
     let mut cache = ChunkCache::new(source);
     if base.locus_kind() == Some(LocusKind::Text) {
@@ -281,7 +324,7 @@ pub fn resolve(
             },
         });
     }
-    match resolve_inner(selector, base, target, &mut cache, policy) {
+    match resolve_inner(selector, base, target, &mut cache, policy, deadline) {
         Ok(outcome) => Ok(outcome),
         Err(Halt::Stale(reason)) => Ok(ResolveOutcome::Stale { reason }),
         Err(Halt::Error(e)) => Err(e),
@@ -304,7 +347,9 @@ fn resolve_inner(
     target: &ArtifactManifest,
     cache: &mut ChunkCache<'_>,
     policy: &ResolvePolicy,
+    deadline: Option<Instant>,
 ) -> Step<ResolveOutcome> {
+    check_deadline(deadline)?;
     let plan = match &selector.target {
         Target::TextSpan(t) => plan_text(
             "unit",
@@ -315,10 +360,11 @@ fn resolve_inner(
             target,
             cache,
             policy,
+            deadline,
         )?,
-        Target::TimelineRoi(t) => plan_timeline(t, base, target, policy)?,
-        Target::GraphNode(t) => plan_graph(t, base, target, policy)?,
-        Target::LayerRegion(t) => plan_layer(t, base, target, policy)?,
+        Target::TimelineRoi(t) => plan_timeline(t, base, target, policy, deadline)?,
+        Target::GraphNode(t) => plan_graph(t, base, target, policy, deadline)?,
+        Target::LayerRegion(t) => plan_layer(t, base, target, policy, deadline)?,
     };
     let rebased = match select_cached(target, &plan.request, cache) {
         Ok(s) => s,
@@ -347,39 +393,78 @@ enum Located<'a> {
     Unit(&'a LogicalUnit, ReanchorMethod),
     Ambiguous(Vec<String>),
     Missing { same_key: Option<&'a LogicalUnit> },
+    Twins { same_key: Option<&'a LogicalUnit> },
 }
 
-fn locate<'a>(anchor: &UnitAnchor, target: &'a ArtifactManifest) -> Located<'a> {
-    let same_key = target.unit(&anchor.key).filter(|u| u.kind == anchor.kind);
-    if let Some(u) = same_key {
-        if u.fingerprint == anchor.fingerprint {
-            return Located::Unit(u, ReanchorMethod::SameKey);
-        }
-    }
-    let candidates: Vec<&LogicalUnit> = target
+fn locate<'a>(
+    anchor: &UnitAnchor,
+    base: &ArtifactManifest,
+    target: &'a ArtifactManifest,
+) -> Located<'a> {
+    let base_twins = base
         .units
         .iter()
-        .filter(|u| {
-            u.kind == anchor.kind && u.fingerprint == anchor.fingerprint && u.key != anchor.key
-        })
-        .collect();
-    match candidates.len() {
-        0 => Located::Missing { same_key },
-        1 => Located::Unit(candidates[0], ReanchorMethod::FingerprintMatch),
-        _ => {
-            let by_context: Vec<&&LogicalUnit> = candidates
-                .iter()
-                .filter(|u| u.context == anchor.context)
-                .collect();
-            if by_context.len() == 1 {
-                Located::Unit(by_context[0], ReanchorMethod::ContextMatch)
-            } else {
-                let mut keys: Vec<String> = candidates.iter().map(|u| u.key.clone()).collect();
-                keys.sort();
-                Located::Ambiguous(keys)
+        .filter(|b| b.kind == anchor.kind && b.fingerprint == anchor.fingerprint)
+        .count()
+        > 1;
+    let same_key = target.unit(&anchor.key).filter(|u| u.kind == anchor.kind);
+    if !base_twins {
+        if let Some(u) = same_key {
+            if u.fingerprint == anchor.fingerprint {
+                return Located::Unit(u, ReanchorMethod::SameKey);
             }
         }
+        let candidates: Vec<&LogicalUnit> = target
+            .units
+            .iter()
+            .filter(|u| {
+                u.kind == anchor.kind && u.fingerprint == anchor.fingerprint && u.key != anchor.key
+            })
+            .collect();
+        return match candidates.len() {
+            0 => Located::Missing { same_key },
+            1 => Located::Unit(candidates[0], ReanchorMethod::FingerprintMatch),
+            _ => {
+                let by_context: Vec<&&LogicalUnit> = candidates
+                    .iter()
+                    .filter(|u| u.context == anchor.context)
+                    .collect();
+                if by_context.len() == 1 {
+                    Located::Unit(by_context[0], ReanchorMethod::ContextMatch)
+                } else {
+                    let mut keys: Vec<String> = candidates.iter().map(|u| u.key.clone()).collect();
+                    keys.sort();
+                    Located::Ambiguous(keys)
+                }
+            }
+        };
     }
+
+    let all_matches: Vec<&LogicalUnit> = target
+        .units
+        .iter()
+        .filter(|u| u.kind == anchor.kind && u.fingerprint == anchor.fingerprint)
+        .collect();
+    let by_context: Vec<&LogicalUnit> = all_matches
+        .iter()
+        .copied()
+        .filter(|u| u.context == anchor.context)
+        .collect();
+    if by_context.len() == 1 {
+        let u = by_context[0];
+        let method = if u.key == anchor.key {
+            ReanchorMethod::SameKey
+        } else {
+            ReanchorMethod::ContextMatch
+        };
+        return Located::Unit(u, method);
+    }
+    if all_matches.len() > 1 {
+        let mut keys: Vec<String> = all_matches.iter().map(|u| u.key.clone()).collect();
+        keys.sort();
+        return Located::Ambiguous(keys);
+    }
+    Located::Twins { same_key }
 }
 
 fn base_unit<'a>(base: &'a ArtifactManifest, anchor: &UnitAnchor) -> Step<&'a LogicalUnit> {
@@ -430,14 +515,71 @@ fn frame_bounds(unit: &LogicalUnit) -> (u64, u64) {
     }
 }
 
-/// All (possibly overlapping) start offsets of `needle` in `hay`.
+/// All (possibly overlapping) start offsets of `needle` in `hay`, in linear `O(hay + needle)` time
+/// via the Knuth-Morris-Pratt prefix function.
 fn find_all<T: PartialEq>(hay: &[T], needle: &[T]) -> Vec<usize> {
-    if needle.is_empty() || needle.len() > hay.len() {
+    let m = needle.len();
+    if m == 0 || m > hay.len() {
         return Vec::new();
     }
-    (0..=hay.len() - needle.len())
-        .filter(|&i| hay[i] == needle[0] && hay[i..i + needle.len()] == *needle)
-        .collect()
+    let mut pi = vec![0usize; m];
+    let mut k = 0usize;
+    for i in 1..m {
+        while k > 0 && needle[k] != needle[i] {
+            k = pi[k - 1];
+        }
+        if needle[k] == needle[i] {
+            k += 1;
+        }
+        pi[i] = k;
+    }
+    let mut out = Vec::new();
+    let mut matched = 0usize;
+    for (i, item) in hay.iter().enumerate() {
+        while matched > 0 && needle[matched] != *item {
+            matched = pi[matched - 1];
+        }
+        if needle[matched] == *item {
+            matched += 1;
+        }
+        if matched == m {
+            out.push(i + 1 - m);
+            matched = pi[matched - 1];
+        }
+    }
+    out
+}
+
+fn region_duplicated_in_base_text(
+    base: &ArtifactManifest,
+    kind: &str,
+    region: &[u8],
+    cache: &mut ChunkCache<'_>,
+    deadline: Option<Instant>,
+) -> Step<bool> {
+    let mut by_chunk: BTreeMap<u32, Vec<&LogicalUnit>> = BTreeMap::new();
+    for u in base.units.iter().filter(|u| u.kind == kind) {
+        by_chunk.entry(u.chunk).or_default().push(u);
+    }
+    let mut hits: BTreeSet<(u32, u64)> = BTreeSet::new();
+    for (chunk_idx, units) in by_chunk {
+        check_deadline(deadline)?;
+        let digest = base.chunks[chunk_idx as usize].digest;
+        let Some(bytes) = cache.get(&digest)? else {
+            return stale(StaleReason::ChunkUnavailable { digest });
+        };
+        for u in units {
+            check_deadline(deadline)?;
+            let (s, e) = text_bounds(u);
+            for i in find_all(&bytes[s as usize..e as usize], region) {
+                hits.insert((chunk_idx, s + i as u64));
+                if hits.len() > 1 {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -450,6 +592,7 @@ fn plan_text(
     target: &ArtifactManifest,
     cache: &mut ChunkCache<'_>,
     policy: &ResolvePolicy,
+    deadline: Option<Instant>,
 ) -> Step<Plan> {
     let old_unit = base_unit(base, anchor)?;
     let rel = start - text_bounds(old_unit).0;
@@ -473,7 +616,7 @@ fn plan_text(
         request: request(key, at),
         moves: vec![Move { role, method }],
     };
-    let same_key = match locate(anchor, target) {
+    let (same_key, skip_same_key_region) = match locate(anchor, base, target) {
         Located::Unit(u, method) => {
             let digest = target.chunk_of(u).digest;
             if cache.get(&digest)?.is_none() {
@@ -482,41 +625,60 @@ fn plan_text(
             return Ok(plan(&u.key, text_bounds(u).0 + rel, method));
         }
         Located::Ambiguous(keys) => return ambiguous(role, anchor, keys),
-        Located::Missing { same_key } => same_key,
+        Located::Missing { same_key } => (same_key, false),
+        Located::Twins { same_key } => {
+            let uncorroborated_twin =
+                same_key.is_some_and(|sk| sk.fingerprint == anchor.fingerprint);
+            (same_key, uncorroborated_twin)
+        }
     };
 
-    // Region search inside the unit that kept the key.
-    if let Some(sk) = same_key {
-        let (s, e) = text_bounds(sk);
-        let digest = target.chunk_of(sk).digest;
-        let Some(bytes) = cache.get(&digest)? else {
-            return stale(StaleReason::ChunkUnavailable { digest });
-        };
-        let hits: Vec<u64> = find_all(&bytes[s as usize..e as usize], &region)
-            .into_iter()
-            .map(|i| s + i as u64)
-            .collect();
-        match hits.len() {
-            0 => {}
-            1 => return Ok(plan(&sk.key, hits[0], ReanchorMethod::RegionSearch)),
-            _ => {
-                let c = hits.iter().map(|h| format!("{}@{h}", sk.key)).collect();
-                return ambiguous(role, anchor, c);
+    // Region search inside the unit that kept the key (only if its fingerprint changed, never an uncorroborated twin).
+    if !skip_same_key_region {
+        if let Some(sk) = same_key {
+            check_deadline(deadline)?;
+            let (s, e) = text_bounds(sk);
+            let digest = target.chunk_of(sk).digest;
+            let Some(bytes) = cache.get(&digest)? else {
+                return stale(StaleReason::ChunkUnavailable { digest });
+            };
+            let hits: Vec<u64> = find_all(&bytes[s as usize..e as usize], &region)
+                .into_iter()
+                .map(|i| s + i as u64)
+                .collect();
+            match hits.len() {
+                0 => {}
+                1 => return Ok(plan(&sk.key, hits[0], ReanchorMethod::RegionSearch)),
+                _ => {
+                    let c = hits.iter().map(|h| format!("{}@{h}", sk.key)).collect();
+                    return ambiguous(role, anchor, c);
+                }
             }
         }
     }
 
-    // Wide search across every unit of the same kind.
+    // Wide search across every unit of the same kind, grouped per chunk, only if the region was unique in base.
     if policy.wide_search && region.len() >= policy.min_wide_search_bytes {
-        let mut positions: BTreeSet<(u32, u64)> = BTreeSet::new();
+        if region_duplicated_in_base_text(base, &anchor.kind, &region, cache, deadline)? {
+            return gone(role, anchor, same_key);
+        }
+        let mut by_chunk: BTreeMap<u32, Vec<&LogicalUnit>> = BTreeMap::new();
         for u in target.units.iter().filter(|u| u.kind == anchor.kind) {
-            let (s, e) = text_bounds(u);
-            let digest = target.chunk_of(u).digest;
+            by_chunk.entry(u.chunk).or_default().push(u);
+        }
+        let mut positions: BTreeSet<(u32, u64)> = BTreeSet::new();
+        for (chunk_idx, units) in by_chunk {
+            check_deadline(deadline)?;
+            let digest = target.chunks[chunk_idx as usize].digest;
             let Some(bytes) = cache.get(&digest)? else {
                 return stale(StaleReason::ChunkUnavailable { digest });
             };
-            for i in find_all(&bytes[s as usize..e as usize], &region) {
-                positions.insert((u.chunk, s + i as u64));
+            for u in units {
+                check_deadline(deadline)?;
+                let (s, e) = text_bounds(u);
+                for i in find_all(&bytes[s as usize..e as usize], &region) {
+                    positions.insert((chunk_idx, s + i as u64));
+                }
             }
         }
         let placed: Vec<(&LogicalUnit, u64)> = positions
@@ -567,36 +729,51 @@ fn search_parts<'a, P>(
     anchor: &UnitAnchor,
     needle: &[Digest],
     same_key: Option<&'a LogicalUnit>,
+    skip_same_key_region: bool,
+    base: &ArtifactManifest,
     target: &'a ArtifactManifest,
     policy: &ResolvePolicy,
+    deadline: Option<Instant>,
     accept: impl Fn(&'a LogicalUnit, usize) -> Option<P>,
     describe: impl Fn(&P) -> String,
 ) -> Step<(&'a LogicalUnit, P)> {
     if needle.is_empty() {
         return gone(role, anchor, same_key);
     }
-    if let Some(sk) = same_key {
-        let hits: Vec<P> = find_all(&sk.parts, needle)
-            .into_iter()
-            .filter_map(|i| accept(sk, i))
-            .collect();
-        match hits.len() {
-            0 => {}
-            1 => return Ok((sk, hits.into_iter().next().expect("one hit"))),
-            _ => {
-                let c = hits
-                    .iter()
-                    .map(|p| format!("{}@{}", sk.key, describe(p)))
-                    .collect();
-                return ambiguous(role, anchor, c);
+    if !skip_same_key_region {
+        if let Some(sk) = same_key {
+            check_deadline(deadline)?;
+            let hits: Vec<P> = find_all(&sk.parts, needle)
+                .into_iter()
+                .filter_map(|i| accept(sk, i))
+                .collect();
+            match hits.len() {
+                0 => {}
+                1 => return Ok((sk, hits.into_iter().next().expect("one hit"))),
+                _ => {
+                    let c = hits
+                        .iter()
+                        .map(|p| format!("{}@{}", sk.key, describe(p)))
+                        .collect();
+                    return ambiguous(role, anchor, c);
+                }
             }
         }
     }
     if policy.wide_search && needle.len() >= policy.min_wide_search_parts {
+        let mut base_occ = 0usize;
+        for b in base.units.iter().filter(|u| u.kind == anchor.kind) {
+            check_deadline(deadline)?;
+            base_occ += find_all(&b.parts, needle).len();
+            if base_occ > 1 {
+                return gone(role, anchor, same_key);
+            }
+        }
         let mut hits: Vec<(&LogicalUnit, P)> = Vec::new();
         for u in target.units.iter().filter(|u| {
             u.kind == anchor.kind && Some(u.key.as_str()) != same_key.map(|s| s.key.as_str())
         }) {
+            check_deadline(deadline)?;
             for i in find_all(&u.parts, needle) {
                 if let Some(p) = accept(u, i) {
                     hits.push((u, p));
@@ -623,6 +800,7 @@ fn plan_timeline(
     base: &ArtifactManifest,
     target: &ArtifactManifest,
     policy: &ResolvePolicy,
+    deadline: Option<Instant>,
 ) -> Step<Plan> {
     let role = "unit";
     if base.settings.frame_rate != target.settings.frame_rate
@@ -647,10 +825,14 @@ fn plan_timeline(
         request: request(key, abs),
         moves: vec![Move { role, method }],
     };
-    let same_key = match locate(&t.unit, target) {
+    let (same_key, skip_same_key_region) = match locate(&t.unit, base, target) {
         Located::Unit(u, method) => return Ok(plan(&u.key, frame_bounds(u).0 + rel, method)),
         Located::Ambiguous(keys) => return ambiguous(role, &t.unit, keys),
-        Located::Missing { same_key } => same_key,
+        Located::Missing { same_key } => (same_key, false),
+        Located::Twins { same_key } => {
+            let uncorroborated = same_key.is_some_and(|sk| sk.fingerprint == t.unit.fingerprint);
+            (same_key, uncorroborated)
+        }
     };
     if old_unit.parts.is_empty() {
         return gone(role, &t.unit, same_key);
@@ -664,8 +846,11 @@ fn plan_timeline(
         &t.unit,
         needle,
         same_key,
+        skip_same_key_region,
+        base,
         target,
         policy,
+        deadline,
         |u, i| {
             let (s, e) = frame_bounds(u);
             let new_rel = i as u64 * fpp + intra;
@@ -681,12 +866,15 @@ fn plan_graph(
     base: &ArtifactManifest,
     target: &ArtifactManifest,
     policy: &ResolvePolicy,
+    deadline: Option<Instant>,
 ) -> Step<Plan> {
     let old_node = base_unit(base, &t.unit)?;
-    let (node_key, parts, node_method) = match locate(&t.unit, target) {
+    let (node_key, parts, node_method) = match locate(&t.unit, base, target) {
         Located::Unit(u, method) => (u.key.clone(), t.parts, method),
         Located::Ambiguous(keys) => return ambiguous("unit", &t.unit, keys),
-        Located::Missing { same_key } => {
+        Located::Missing { same_key } | Located::Twins { same_key } => {
+            let skip_same_key_region =
+                same_key.is_some_and(|sk| sk.fingerprint == t.unit.fingerprint);
             let Some(p) = t.parts else {
                 return gone("unit", &t.unit, same_key);
             };
@@ -697,8 +885,11 @@ fn plan_graph(
                 &t.unit,
                 needle,
                 same_key,
+                skip_same_key_region,
+                base,
                 target,
                 policy,
+                deadline,
                 |_, i| {
                     Some(PartSpan {
                         start: i as u32,
@@ -716,7 +907,7 @@ fn plan_graph(
     }];
     let reference = match &t.reference {
         None => None,
-        Some(ref_anchor) => match locate(ref_anchor, target) {
+        Some(ref_anchor) => match locate(ref_anchor, base, target) {
             Located::Unit(u, method) => {
                 if u.key == node_key {
                     return stale(StaleReason::VerificationFailed {
@@ -730,7 +921,9 @@ fn plan_graph(
                 Some(u.key.clone())
             }
             Located::Ambiguous(keys) => return ambiguous("reference", ref_anchor, keys),
-            Located::Missing { same_key } => return gone("reference", ref_anchor, same_key),
+            Located::Missing { same_key } | Located::Twins { same_key } => {
+                return gone("reference", ref_anchor, same_key)
+            }
         },
     };
     Ok(Plan {
@@ -748,6 +941,7 @@ fn plan_layer(
     base: &ArtifactManifest,
     target: &ArtifactManifest,
     policy: &ResolvePolicy,
+    deadline: Option<Instant>,
 ) -> Step<Plan> {
     let role = "unit";
     let old_unit = base_unit(base, &t.unit)?;
@@ -762,7 +956,7 @@ fn plan_layer(
         region: Some(region),
         mask: t.mask,
     };
-    let same_key = match locate(&t.unit, target) {
+    let (same_key, skip_same_key_region) = match locate(&t.unit, base, target) {
         Located::Unit(u, method) => {
             return Ok(Plan {
                 request: request(&u.key, t.region),
@@ -770,7 +964,11 @@ fn plan_layer(
             })
         }
         Located::Ambiguous(keys) => return ambiguous(role, &t.unit, keys),
-        Located::Missing { same_key } => same_key,
+        Located::Missing { same_key } => (same_key, false),
+        Located::Twins { same_key } => {
+            let uncorroborated = same_key.is_some_and(|sk| sk.fingerprint == t.unit.fingerprint);
+            (same_key, uncorroborated)
+        }
     };
     let (Some(tile), true) = (base.settings.tile_px, tiled) else {
         return gone(role, &t.unit, same_key);
@@ -827,33 +1025,45 @@ fn plan_layer(
         out
     };
     let describe = |r: &PixelRect| format!("{},{}", r.x, r.y);
-    if let Some(sk) = same_key {
-        let hits = place(sk);
-        match hits.len() {
-            0 => {}
-            1 => {
-                return Ok(Plan {
-                    request: request(&sk.key, hits[0]),
-                    moves: vec![Move {
-                        role,
-                        method: ReanchorMethod::RegionSearch,
-                    }],
-                })
-            }
-            _ => {
-                let c = hits
-                    .iter()
-                    .map(|r| format!("{}@{}", sk.key, describe(r)))
-                    .collect();
-                return ambiguous(role, &t.unit, c);
+    if !skip_same_key_region {
+        if let Some(sk) = same_key {
+            check_deadline(deadline)?;
+            let hits = place(sk);
+            match hits.len() {
+                0 => {}
+                1 => {
+                    return Ok(Plan {
+                        request: request(&sk.key, hits[0]),
+                        moves: vec![Move {
+                            role,
+                            method: ReanchorMethod::RegionSearch,
+                        }],
+                    })
+                }
+                _ => {
+                    let c = hits
+                        .iter()
+                        .map(|r| format!("{}@{}", sk.key, describe(r)))
+                        .collect();
+                    return ambiguous(role, &t.unit, c);
+                }
             }
         }
     }
     if policy.wide_search && block.len() >= policy.min_wide_search_parts {
+        let mut base_occ = 0usize;
+        for b in base.units.iter().filter(|u| u.kind == t.unit.kind) {
+            check_deadline(deadline)?;
+            base_occ += place(b).len();
+            if base_occ > 1 {
+                return gone(role, &t.unit, same_key);
+            }
+        }
         let mut hits: Vec<(&LogicalUnit, PixelRect)> = Vec::new();
         for u in target.units.iter().filter(|u| {
             u.kind == t.unit.kind && Some(u.key.as_str()) != same_key.map(|s| s.key.as_str())
         }) {
+            check_deadline(deadline)?;
             hits.extend(place(u).into_iter().map(|r| (u, r)));
         }
         match hits.len() {
@@ -1033,4 +1243,49 @@ fn summary_text(anchors: &[AnchorShift]) -> String {
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+#[cfg(test)]
+mod kmp_tests {
+    use super::find_all;
+
+    fn naive_find_all<T: PartialEq>(hay: &[T], needle: &[T]) -> Vec<usize> {
+        if needle.is_empty() || needle.len() > hay.len() {
+            return Vec::new();
+        }
+        (0..=hay.len() - needle.len())
+            .filter(|&i| hay[i..i + needle.len()] == *needle)
+            .collect()
+    }
+
+    #[test]
+    fn kmp_matches_naive_on_periodic_overlapping_and_edge_inputs() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"", b"a"),
+            (b"abc", b""),
+            (b"ab", b"abc"),
+            (b"aaaaa", b"aa"),
+            (b"ababababa", b"aba"),
+            (b"aabaaabaaabaa", b"aabaa"),
+            (b"mississippi", b"issi"),
+            (b"abcdef", b"gh"),
+        ];
+        for &(hay, needle) in cases {
+            assert_eq!(find_all(hay, needle), naive_find_all(hay, needle));
+        }
+        // Pseudo-random binary strings over small alphabet (high overlap probability).
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state & 3) as u8
+        };
+        for _ in 0..100 {
+            let hay: Vec<u8> = (0..64).map(|_| next()).collect();
+            let nlen = ((next() as usize) % 6) + 1;
+            let needle: Vec<u8> = (0..nlen).map(|_| next()).collect();
+            assert_eq!(find_all(&hay, &needle), naive_find_all(&hay, &needle));
+        }
+    }
 }

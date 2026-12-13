@@ -14,11 +14,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use super::{
-    build_manifest, resolve, select, validate_ident, verify_manifest, verify_selector,
-    ArtifactManifest, ChunkSource, Digest, ResolveOutcome, ResolvePolicy, RevisionSpec,
-    SelectRequest, Selector,
+    build_manifest, resolve_with_deadline, select, validate_ident, verify_manifest,
+    verify_selector, ArtifactManifest, ChunkSource, Digest, ResolveOutcome, ResolvePolicy,
+    RevisionSpec, SelectRequest, Selector,
 };
 use crate::storage::StorageEngine;
 use crate::types::{
@@ -37,6 +38,7 @@ pub struct AnchorStore<S: StorageEngine + ?Sized> {
     namespace: String,
     prefix: String,
     policy: ResolvePolicy,
+    deadline: Option<Instant>,
 }
 
 impl<S: StorageEngine + ?Sized> std::fmt::Debug for AnchorStore<S> {
@@ -98,12 +100,19 @@ impl<S: StorageEngine + ?Sized> AnchorStore<S> {
             namespace,
             prefix,
             policy: ResolvePolicy::default(),
+            deadline: None,
         })
     }
 
     /// Replace the resolution policy.
     pub fn with_policy(mut self, policy: ResolvePolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    /// Attach a cooperative server-side deadline to resolution search work.
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
         self
     }
 
@@ -406,7 +415,14 @@ impl<S: StorageEngine + ?Sized> AnchorStore<S> {
     ) -> Result<ResolveOutcome, MembusError> {
         let base = self.require_manifest(&selector.artifact, &selector.revision)?;
         let target = self.require_manifest(&selector.artifact, revision)?;
-        resolve(selector, &base, &target, &self.chunks(), &self.policy)
+        resolve_with_deadline(
+            selector,
+            &base,
+            &target,
+            &self.chunks(),
+            &self.policy,
+            self.deadline,
+        )
     }
 
     /// Resolve a stored selector by id.

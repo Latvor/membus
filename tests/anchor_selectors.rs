@@ -1455,3 +1455,222 @@ fn manifest_digest_is_order_independent_and_tamper_evident() {
     tampered.units[0].key.push('x');
     assert!(membus::anchor::verify_manifest(&tampered).is_err());
 }
+
+#[test]
+fn wide_search_on_repetitive_multi_mib_unit_is_bounded_and_deadline_enforced() {
+    use std::time::{Duration, Instant};
+    use membus::anchor::resolve_with_deadline;
+
+    // 2 MiB periodic 'a'*n chunk with a unique 48 KiB needle of 'a'*49151 + 'b'.
+    let mut base_body = vec![b'a'; 64 * 1024];
+    base_body[49_151] = b'b';
+    let needle_start = 0u64;
+    let needle_end = 49_152u64;
+
+    let mut target_body = vec![b'a'; 2 * 1024 * 1024];
+    let target_pos = 1_500_000usize;
+    target_body[target_pos + 49_151] = b'b';
+
+    let mut repo = Repo::default();
+    let m1 = repo.commit(RevisionSpec {
+        artifact: "kmp-bench".into(),
+        revision: "r1".into(),
+        modality: Modality::new("text").unwrap(),
+        settings: ManifestSettings::default(),
+        chunks: vec![ChunkSpec::inline("c", base_body.clone())],
+        units: vec![UnitSpec::text("u1", "para", 0, 0, base_body.len() as u64)],
+    });
+    let sel = repo.select(
+        &m1,
+        SelectRequest::TextSpan {
+            unit: "u1".into(),
+            bytes: Some(ByteRange {
+                start: needle_start,
+                end: needle_end,
+            }),
+        },
+    );
+    let m2 = repo.commit(RevisionSpec {
+        artifact: "kmp-bench".into(),
+        revision: "r2".into(),
+        modality: Modality::new("text").unwrap(),
+        settings: ManifestSettings::default(),
+        chunks: vec![ChunkSpec::inline("c", target_body.clone())],
+        units: vec![UnitSpec::text("u2", "para", 0, 0, target_body.len() as u64)],
+    });
+
+    // Past deadline returns Busy immediately without scanning.
+    let past = Instant::now() - Duration::from_secs(1);
+    let busy = resolve_with_deadline(
+        &sel,
+        &m1,
+        &m2,
+        &repo.chunks,
+        &ResolvePolicy::default(),
+        Some(past),
+    )
+    .unwrap_err();
+    assert!(matches!(busy, MembusError::Busy { .. }), "{busy:?}");
+
+    // Linear-time KMP resolves 2 MiB periodic haystack against 48 KiB periodic needle quickly.
+    let started = Instant::now();
+    let out = resolve_with_deadline(
+        &sel,
+        &m1,
+        &m2,
+        &repo.chunks,
+        &ResolvePolicy::default(),
+        Some(Instant::now() + Duration::from_secs(5)),
+    )
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "KMP wide search took too long: {:?}",
+        started.elapsed()
+    );
+    let (rebased, summary) = expect_reanchored(&out);
+    assert_eq!(summary.anchors[0].method, ReanchorMethod::RegionSearch);
+    assert_eq!(summary.anchors[0].to_key, "u2");
+    let Target::TextSpan(t) = &rebased.target else {
+        panic!()
+    };
+    assert_eq!(t.span.start_byte, target_pos as u64);
+}
+
+#[test]
+fn anchor_locate_base_twin_identity_and_base_unique_wide_search() {
+    let make_doc = |rev: &str, paras: &[&str]| -> RevisionSpec {
+        let mut body = String::new();
+        let mut units = Vec::new();
+        for (i, p) in paras.iter().enumerate() {
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            let s = body.len() as u64;
+            body.push_str(p);
+            let e = body.len() as u64;
+            units.push(UnitSpec::text(format!("p{}", i + 1), "para", 0, s, e));
+        }
+        RevisionSpec {
+            artifact: "twin-story".into(),
+            revision: rev.into(),
+            modality: Modality::new("text").unwrap(),
+            settings: ManifestSettings::default(),
+            chunks: vec![ChunkSpec::inline("story.txt", body.into_bytes())],
+            units,
+        }
+    };
+
+    let refrain = "The lantern burned steadily across the harbor mist.";
+    let mut repo = Repo::default();
+    let m1 = repo.commit(make_doc(
+        "r1",
+        &["Morning arrived quietly.", refrain, "Noon brought salt wind.", refrain, "Night settled slowly."],
+    ));
+
+    // 1. manuscript_rewritten_refrain_is_stale_not_twin
+    let s_p4 = repo.select(
+        &m1,
+        SelectRequest::TextSpan {
+            unit: "p4".into(),
+            bytes: None,
+        },
+    );
+    let m2 = repo.commit(make_doc(
+        "r2",
+        &["Morning arrived quietly.", refrain, "Noon brought salt wind.", "A completely rewritten fourth passage.", "Night settled slowly."],
+    ));
+    let out = repo.resolve(&s_p4, &m1, &m2);
+    assert!(
+        matches!(expect_stale(&out), StaleReason::ContentChanged { .. }),
+        "rewritten twin must be Stale(ContentChanged), got {out:?}"
+    );
+
+    // 2. manuscript_edit_outside_span_region_searches_own_unit
+    let p4_unit = m1.unit("p4").unwrap();
+    let Locus::Text { start_byte, .. } = p4_unit.locus else {
+        panic!()
+    };
+    let span_sel = repo.select(
+        &m1,
+        SelectRequest::TextSpan {
+            unit: "p4".into(),
+            bytes: Some(ByteRange {
+                start: start_byte + 4,
+                end: start_byte + 21,
+            }),
+        },
+    );
+    let m3 = repo.commit(make_doc(
+        "r3",
+        &[
+            "Morning arrived quietly.",
+            refrain,
+            "Noon brought salt wind.",
+            "Tonight the lantern burned steadily across the quiet cove.",
+            "Night settled slowly.",
+        ],
+    ));
+    let out = repo.resolve(&span_sel, &m1, &m3);
+    let (_, summary) = expect_reanchored(&out);
+    assert_eq!(summary.anchors[0].method, ReanchorMethod::RegionSearch);
+    assert_eq!(summary.anchors[0].to_key, "p4");
+
+    // 3. manuscript_deleted_refrain_surviving_twin_never_exact
+    let m4 = repo.commit(make_doc(
+        "r4",
+        &[
+            "Prologue one.",
+            "Prologue two.",
+            "Morning arrived quietly.",
+            refrain,
+            "Noon brought salt wind.",
+            "Night settled slowly.",
+        ],
+    ));
+    let out = repo.resolve(&s_p4, &m1, &m4);
+    assert!(
+        out.is_stale(),
+        "deleted refrain whose twin shifted into key p4 must never resolve Exact, got {out:?}"
+    );
+
+    // 4. text_wide_search_refuses_base_duplicated_region
+    let shared = "Shared forty-two byte passage right here!!";
+    assert!(shared.len() >= 32);
+    let dup_m1 = repo.commit(make_doc(
+        "dup1",
+        &[
+            &format!("First prefix. {shared} First suffix."),
+            "Middle unrelated paragraph.",
+            &format!("Third prefix. {shared} Third suffix."),
+        ],
+    ));
+    let dup_p3 = dup_m1.unit("p3").unwrap();
+    let Locus::Text { start_byte: p3s, .. } = dup_p3.locus else {
+        panic!()
+    };
+    let offset_in_p3 = "Third prefix. ".len() as u64;
+    let dup_sel = repo.select(
+        &dup_m1,
+        SelectRequest::TextSpan {
+            unit: "p3".into(),
+            bytes: Some(ByteRange {
+                start: p3s + offset_in_p3,
+                end: p3s + offset_in_p3 + shared.len() as u64,
+            }),
+        },
+    );
+    let dup_m2 = repo.commit(make_doc(
+        "dup2",
+        &[
+            &format!("First prefix. {shared} First suffix."),
+            "Middle unrelated paragraph.",
+            "Third paragraph rewritten completely without the phrase.",
+        ],
+    ));
+    let out = repo.resolve(&dup_sel, &dup_m1, &dup_m2);
+    assert!(
+        matches!(expect_stale(&out), StaleReason::ContentChanged { .. }),
+        "wide search must refuse region duplicated in base, got {out:?}"
+    );
+}

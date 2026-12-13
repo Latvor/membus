@@ -174,6 +174,7 @@ pub fn compute_namespace_parity_digest_with_timeout(
     let catalog_schema_version = catalog
         .get_collection_in_snapshot(&snapshot, namespace)?
         .map(|desc| desc.schema_version);
+    let catalog_state_sha256 = Some(catalog.catalog_state_sha256_in_snapshot(&snapshot, namespace)?);
     Ok(NamespaceParityDigest {
         node_id: digest.node_id,
         epoch: digest.epoch,
@@ -182,6 +183,7 @@ pub fn compute_namespace_parity_digest_with_timeout(
         entry_count: digest.entry_count,
         xor_digest_hex: encode_sha256_hex(&digest.xor_digest),
         catalog_schema_version,
+        catalog_state_sha256,
     })
 }
 

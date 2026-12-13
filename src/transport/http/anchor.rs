@@ -13,6 +13,7 @@
 //! access, and committing stored chunks also needs namespace blob read access.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -252,8 +253,24 @@ pub(super) async fn handle_resolve(
 ) -> Result<Json<ResolveResp>, HttpError> {
     authorize(&state, &headers, &req.namespace, Permission::Read)?;
     let mut store = store(&state, &req.namespace)?;
-    if let Some(policy) = req.policy {
-        store = store.with_policy(policy);
+    let server_policy = ResolvePolicy::default();
+    let clamped = match req.policy {
+        Some(req_policy) => ResolvePolicy {
+            wide_search: server_policy.wide_search && req_policy.wide_search,
+            min_wide_search_bytes: server_policy
+                .min_wide_search_bytes
+                .max(req_policy.min_wide_search_bytes),
+            min_wide_search_parts: server_policy
+                .min_wide_search_parts
+                .max(req_policy.min_wide_search_parts),
+        },
+        None => server_policy,
+    };
+    store = store.with_policy(clamped);
+    if let Some(timeout) = state.ctx.config.query_timeout {
+        if let Some(deadline) = Instant::now().checked_add(timeout) {
+            store = store.with_deadline(deadline);
+        }
     }
     let resp = run_blocking_query(state.ctx.config.query_timeout, "anchor resolve", move || {
         let outcome = match (req.selector_id, req.selector) {

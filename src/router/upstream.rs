@@ -262,7 +262,19 @@ impl UpstreamClient {
         };
 
         let tls = match url.scheme {
-            Scheme::Http => None,
+            Scheme::Http => {
+                if cfg.tls_ca_file.is_some()
+                    || cfg.tls_cert_file.is_some()
+                    || cfg.tls_key_file.is_some()
+                    || cfg.tls_server_name.is_some()
+                {
+                    return Err(MembusError::InvalidArgument(format!(
+                        "HTTP upstream for {} ('{}') must not specify TLS options",
+                        slot, cfg.url
+                    )));
+                }
+                None
+            }
             Scheme::Https => {
                 let ca_path = cfg.tls_ca_file.clone().ok_or_else(|| {
                     MembusError::InvalidArgument(format!(

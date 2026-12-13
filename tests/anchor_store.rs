@@ -289,3 +289,60 @@ fn stored_scene_selector_goes_stale_on_regrade() {
         .unwrap();
     assert!(store.resolve_id(&id, "r3").unwrap().is_exact());
 }
+
+#[test]
+fn resolve_forged_selector_refusal_is_blob_presence_independent() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use membus::anchor::{resolve, ChunkSource, ResolvePolicy, Target};
+
+    struct CountingSource<'a> {
+        inner: &'a dyn ChunkSource,
+        loads: AtomicUsize,
+    }
+    impl ChunkSource for CountingSource<'_> {
+        fn load_chunk(&self, digest: &Digest) -> Result<Option<Vec<u8>>, MembusError> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            self.inner.load_chunk(digest)
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let storage = open(&dir);
+    let store = AnchorStore::new(Arc::clone(&storage), NS).unwrap();
+    let m1 = store
+        .commit_revision(
+            spec("r1", ChunkSpec::inline("section-a", SECTION_V1), SECTION_V1),
+            Ack::Fast,
+        )
+        .unwrap();
+    let base_sel = store
+        .select("store-text", "r1", &quote_request(SECTION_V1))
+        .unwrap();
+    // Upload an unrelated CAS blob into the same namespace.
+    let present_unrelated = store
+        .put_chunk(b"unrelated secret blob bytes in namespace", Ack::Fast)
+        .unwrap();
+    let absent_digest = Digest::of(b"never-uploaded-blob-digest");
+
+    for probe in [present_unrelated, absent_digest] {
+        let mut forged = base_sel.clone();
+        if let Target::TextSpan(ref mut t) = forged.target {
+            t.unit.chunk_digest = probe;
+        }
+        let inner = store.chunks();
+        let counting = CountingSource {
+            inner: &inner,
+            loads: AtomicUsize::new(0),
+        };
+        let err = resolve(&forged, &m1, &m1, &counting, &ResolvePolicy::default()).unwrap_err();
+        assert!(
+            matches!(err, MembusError::InvalidArgument(ref msg) if msg.contains("outside its base revision")),
+            "{err:?}"
+        );
+        assert_eq!(
+            counting.loads.load(Ordering::SeqCst),
+            0,
+            "forged selector must be rejected before any CAS chunk read"
+        );
+    }
+}
