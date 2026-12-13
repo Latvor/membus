@@ -172,6 +172,9 @@ impl SearchEngine {
         }
         let (lock, cv) = &*self.worker_state;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(fatal) = &state.fatal {
+            return Err(fatal.clone());
+        }
         let target = state
             .pending_hint_seq
             .max(state.dirty_through_seq)
@@ -186,11 +189,14 @@ impl SearchEngine {
         state.last_error = None;
         state.flush_requested_seq = state.flush_requested_seq.max(target);
         cv.notify_all();
-        while state.committed_seq < target && !state.shutdown {
+        while state.committed_seq < target && !state.shutdown && state.fatal.is_none() {
             if let Some(err) = state.last_error.take() {
                 return Err(MembusError::Storage(err));
             }
             state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(fatal) = &state.fatal {
+            return Err(fatal.clone());
         }
         if let Some(err) = state.last_error.take() {
             return Err(MembusError::Storage(err));

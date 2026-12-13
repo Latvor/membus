@@ -289,12 +289,17 @@ impl ServerContext {
             });
         }
         if let Some(req_epoch) = supplied_role_epoch {
-            if req_epoch < state.role_epoch {
+            if req_epoch != state.role_epoch {
+                let kind = if req_epoch < state.role_epoch {
+                    "stale"
+                } else {
+                    "mismatched future"
+                };
                 return Err(MembusError::RoleFenced {
                     role: state.role,
                     role_epoch: state.role_epoch,
                     reason: format!(
-                        "stale X-Membus-Role-Epoch {req_epoch} < current role_epoch {}",
+                        "{kind} X-Membus-Role-Epoch {req_epoch} != current role_epoch {}",
                         state.role_epoch
                     ),
                 });
@@ -330,12 +335,17 @@ impl ServerContext {
             });
         }
         if let Some(req_epoch) = supplied_role_epoch {
-            if req_epoch < state.role_epoch {
+            if req_epoch != state.role_epoch {
+                let kind = if req_epoch < state.role_epoch {
+                    "stale"
+                } else {
+                    "mismatched future"
+                };
                 return Err(MembusError::RoleFenced {
                     role: state.role,
                     role_epoch: state.role_epoch,
                     reason: format!(
-                        "stale X-Membus-Role-Epoch {req_epoch} < current role_epoch {}",
+                        "{kind} X-Membus-Role-Epoch {req_epoch} != current role_epoch {}",
                         state.role_epoch
                     ),
                 });
@@ -372,12 +382,17 @@ impl ServerContext {
             });
         }
         if let Some(req_epoch) = supplied_role_epoch {
-            if req_epoch < state.role_epoch {
+            if req_epoch != state.role_epoch {
+                let kind = if req_epoch < state.role_epoch {
+                    "stale"
+                } else {
+                    "mismatched future"
+                };
                 return Err(MembusError::RoleFenced {
                     role: state.role,
                     role_epoch: state.role_epoch,
                     reason: format!(
-                        "stale X-Membus-Role-Epoch {req_epoch} < current role_epoch {}",
+                        "{kind} X-Membus-Role-Epoch {req_epoch} != current role_epoch {}",
                         state.role_epoch
                     ),
                 });

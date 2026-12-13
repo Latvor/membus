@@ -37,8 +37,8 @@ impl SearchEngine {
         let committed_seq = self.committed_seq();
         let mut merged: HashMap<String, SearchHit> = HashMap::new();
 
-        // 1. Evaluate committed Tantivy segments.
-        let tantivy_matched_estimate = match query.mode {
+        // 1. Evaluate committed Tantivy segments (and Tier-0 RAM segment for BM25).
+        let total_hits_estimate = match query.mode {
             SearchMode::Bm25 => eval_bm25_tantivy(
                 &self.index,
                 self.fields,
@@ -46,29 +46,27 @@ impl SearchEngine {
                 &overlay_snap,
                 query,
                 &mut merged,
-            )?,
-            SearchMode::LiteralSubstring => eval_literal_substring_tantivy(
-                self.fields,
-                &searcher,
-                &overlay_snap,
-                query,
-                &mut merged,
-            )?,
+            )?
+            .max(merged.len()),
+            SearchMode::LiteralSubstring => {
+                let tantivy_matched = eval_literal_substring_tantivy(
+                    self.fields,
+                    &searcher,
+                    &overlay_snap,
+                    query,
+                    &mut merged,
+                )?;
+                let live_hits = overlay_snap.evaluate_literal_hits(query);
+                let live_extra = live_hits
+                    .iter()
+                    .filter(|(k, _)| !merged.contains_key(k))
+                    .count();
+                for (doc_key, hit) in live_hits {
+                    merged.insert(doc_key, hit);
+                }
+                tantivy_matched.saturating_add(live_extra).max(merged.len())
+            }
         };
-
-        // 2. Merge live Tier-0 RAM hits (overriding any stale Tantivy version).
-        let live_hits = overlay_snap.evaluate_live_hits(query);
-        let live_extra = live_hits
-            .iter()
-            .filter(|(k, _)| !merged.contains_key(k))
-            .count();
-        for (doc_key, hit) in live_hits {
-            merged.insert(doc_key, hit);
-        }
-
-        let total_hits_estimate = tantivy_matched_estimate
-            .saturating_add(live_extra)
-            .max(merged.len());
         let mut hits: Vec<SearchHit> = merged.into_values().collect();
         hits.sort_by(|a, b| {
             b.score

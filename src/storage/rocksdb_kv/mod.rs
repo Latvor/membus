@@ -47,6 +47,7 @@ pub use log_reclamation::{
 };
 pub use helpers::META_KEY_RESTORE_LINEAGE;
 pub(crate) use opening::{generate_unique_epoch, rotate_restored_incarnation};
+pub(crate) use tier_placement::placement_key;
 pub use opening::{accepted_lineage_epochs, decode_restore_lineage, RestoreLineageEntry};
 pub use state::RocksDbStorage;
 use state::LEASE_LOCK_STRIPES;

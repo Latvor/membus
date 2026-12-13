@@ -2522,4 +2522,34 @@ mod role_table {
         assert_eq!(health["slot_role_flag_ignored"], true);
         handle.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn future_role_epoch_header_is_fenced_with_409() {
+        let slot = SlotNode::start("future-epoch-slot", SlotRole::Active, ab_auth_config()).await;
+        // Resident starts at Active@1; future X-Membus-Role-Epoch: 99 MUST be refused with 409 role_fenced!
+        let (st_future, _, body_future) = http_call(
+            slot.http_addr,
+            Method::PUT,
+            "/v2/kv/orders/future-epoch",
+            Some("tok-writer"),
+            &[("X-Membus-Role-Epoch", "99")],
+            Some(serde_json::json!({ "value_utf8": "should-fail", "ack": "Flush" })),
+        )
+        .await;
+        assert_eq!(st_future, StatusCode::CONFLICT, "{body_future}");
+        assert_eq!(body_future["error"], "role_fenced");
+
+        // Exact matching X-Membus-Role-Epoch: 1 succeeds.
+        let (st_ok, _, body_ok) = http_call(
+            slot.http_addr,
+            Method::PUT,
+            "/v2/kv/orders/exact-epoch",
+            Some("tok-writer"),
+            &[("X-Membus-Role-Epoch", "1")],
+            Some(serde_json::json!({ "value_utf8": "ok", "ack": "Flush" })),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "{body_ok}");
+        slot.shutdown().await;
+    }
 }

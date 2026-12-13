@@ -1094,3 +1094,176 @@ fn commit_worker_yields_cleanly_when_pending_hint_exceeds_settled_seq() {
     assert_eq!(hit.hits.len(), 1);
     drop(engine);
 }
+
+
+#[test]
+fn tier0_query_negation_parity() {
+    let dir = TempDir::new().unwrap();
+    let storage = Arc::new(
+        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
+            .unwrap(),
+    );
+    let engine = SearchEngine::open(
+        dir.path(),
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        SearchConfig {
+            commit_interval_ms: 60_000,
+            ..SearchConfig::default()
+        },
+    )
+    .unwrap();
+    engine
+        .index_document(
+            make_doc("t0", "neg1", "doc", "foo bar", &[], "foo bar", SearchVisibility::Public),
+            Ack::Flush,
+        )
+        .unwrap();
+    let q = SearchQuery {
+        namespace: Some("t0".to_owned()),
+        kind: None,
+        query: "foo -bar".to_owned(),
+        mode: SearchMode::Bm25,
+        limit: 10,
+    };
+    let before = engine.search(&q).unwrap();
+    assert_eq!(before.hits.len(), 0, "unflushed 'foo bar' must not match 'foo -bar'");
+    engine.flush_sync().unwrap();
+    let after = engine.search(&q).unwrap();
+    assert_eq!(after.hits.len(), 0);
+}
+
+#[test]
+fn tier0_long_token_parity() {
+    let dir = TempDir::new().unwrap();
+    let storage = Arc::new(
+        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
+            .unwrap(),
+    );
+    let engine = SearchEngine::open(
+        dir.path(),
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        SearchConfig {
+            commit_interval_ms: 60_000,
+            ..SearchConfig::default()
+        },
+    )
+    .unwrap();
+    let long_tok = "a".repeat(41);
+    engine
+        .index_document(
+            make_doc("t0", "long1", "doc", &long_tok, &[], &long_tok, SearchVisibility::Public),
+            Ack::Flush,
+        )
+        .unwrap();
+    let q = SearchQuery {
+        namespace: Some("t0".to_owned()),
+        kind: None,
+        query: long_tok,
+        mode: SearchMode::Bm25,
+        limit: 10,
+    };
+    let before = engine.search(&q).unwrap();
+    engine.flush_sync().unwrap();
+    let after = engine.search(&q).unwrap();
+    assert_eq!(before.hits.len(), 0);
+    assert_eq!(after.hits.len(), 0);
+}
+
+#[test]
+fn tier0_fresh_doc_reaches_page() {
+    let dir = TempDir::new().unwrap();
+    let storage = Arc::new(
+        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
+            .unwrap(),
+    );
+    let engine = SearchEngine::open(
+        dir.path(),
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        SearchConfig {
+            commit_interval_ms: 60_000,
+            ..SearchConfig::default()
+        },
+    )
+    .unwrap();
+    for i in 0..8 {
+        engine
+            .index_document(
+                make_doc(
+                    "t0",
+                    &format!("old-{i}"),
+                    "doc",
+                    "signal",
+                    &[],
+                    "noise padding text here",
+                    SearchVisibility::Public,
+                ),
+                Ack::Flush,
+            )
+            .unwrap();
+    }
+    engine.flush_sync().unwrap();
+
+    // Fresh unflushed doc with higher tf must rank #1 both before and after flush.
+    engine
+        .index_document(
+            make_doc(
+                "t0",
+                "fresh-top",
+                "doc",
+                "signal signal signal",
+                &["signal"],
+                "signal signal signal",
+                SearchVisibility::Public,
+            ),
+            Ack::Flush,
+        )
+        .unwrap();
+    let q = SearchQuery {
+        namespace: Some("t0".to_owned()),
+        kind: None,
+        query: "signal".to_owned(),
+        mode: SearchMode::Bm25,
+        limit: 3,
+    };
+    let before = engine.search(&q).unwrap();
+    assert_eq!(before.hits[0].doc_id, "fresh-top");
+    engine.flush_sync().unwrap();
+    let after = engine.search(&q).unwrap();
+    assert_eq!(after.hits[0].doc_id, "fresh-top");
+}
+
+#[test]
+fn tier0_and_keyword_parity() {
+    let dir = TempDir::new().unwrap();
+    let storage = Arc::new(
+        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
+            .unwrap(),
+    );
+    let engine = SearchEngine::open(
+        dir.path(),
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        SearchConfig {
+            commit_interval_ms: 60_000,
+            ..SearchConfig::default()
+        },
+    )
+    .unwrap();
+    engine
+        .index_document(
+            make_doc("t0", "and1", "doc", "and", &[], "only and here", SearchVisibility::Public),
+            Ack::Flush,
+        )
+        .unwrap();
+    let q = SearchQuery {
+        namespace: Some("t0".to_owned()),
+        kind: None,
+        query: "x AND y".to_owned(),
+        mode: SearchMode::Bm25,
+        limit: 10,
+    };
+    let before = engine.search(&q).unwrap();
+    assert_eq!(before.hits.len(), 0);
+    engine.flush_sync().unwrap();
+    let after = engine.search(&q).unwrap();
+    assert_eq!(after.hits.len(), 0);
+}

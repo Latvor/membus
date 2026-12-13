@@ -4,8 +4,7 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 
 use crate::types::{
-    sanitize_score, SearchDocument, SearchHit, SearchLogOp, SearchMode, SearchQuery,
-    SearchVisibility,
+    sanitize_score, SearchDocument, SearchHit, SearchLogOp, SearchQuery, SearchVisibility,
 };
 
 /// Composite unique document key `"{namespace}\0{doc_id}"`.
@@ -34,9 +33,6 @@ pub struct SanitizedDoc {
     pub tags: Vec<String>,
     pub tags_joined: String,
     pub body: String,
-    title_tf: HashMap<String, u32>,
-    tags_tf: HashMap<String, u32>,
-    body_tf: HashMap<String, u32>,
 }
 
 impl SanitizedDoc {
@@ -47,9 +43,6 @@ impl SanitizedDoc {
             SearchVisibility::Public => doc.body.clone(),
         };
         let tags_joined = doc.tags.join(" ");
-        let title_tf = count_tokens_lower(&doc.title);
-        let tags_tf = count_tokens_lower(&tags_joined);
-        let body_tf = count_tokens_lower(&body);
         Some(Self {
             doc_key: make_doc_key(&doc.namespace, &doc.doc_id),
             namespace: doc.namespace.clone(),
@@ -59,9 +52,6 @@ impl SanitizedDoc {
             tags: doc.tags.clone(),
             tags_joined,
             body,
-            title_tf,
-            tags_tf,
-            body_tf,
         })
     }
 }
@@ -133,17 +123,46 @@ impl OverlaySnapshot {
         is_revoked_after(&self.revocations, namespace, doc_id, hit_ver)
     }
 
-    /// Evaluate matching live Tier-0 RAM documents for 0 ms search-your-writes recall.
-    pub fn evaluate_live_hits(&self, query: &SearchQuery) -> Vec<(String, SearchHit)> {
+    /// Return all non-revoked live Tier-0 RAM documents matching optional namespace/kind filters
+    /// for unified Tantivy BM25 evaluation over a RAM segment.
+    pub fn live_docs_matching(
+        &self,
+        namespace: Option<&str>,
+        kind: Option<&str>,
+    ) -> Vec<(u64, u32, Arc<SanitizedDoc>)> {
+        let mut out = Vec::new();
+        for entry in self.entries.values() {
+            let OverlayEntryState::Live(doc) = &entry.state else {
+                continue;
+            };
+            if let Some(ns) = namespace {
+                if doc.namespace != ns {
+                    continue;
+                }
+            }
+            if let Some(k) = kind {
+                if doc.kind != k {
+                    continue;
+                }
+            }
+            if is_revoked_after(
+                &self.revocations,
+                &doc.namespace,
+                &doc.doc_id,
+                entry.version(),
+            ) {
+                continue;
+            }
+            out.push((entry.seq, entry.op_idx, Arc::clone(doc)));
+        }
+        out
+    }
+
+    /// Evaluate matching live Tier-0 RAM documents for exact case-sensitive substring recall.
+    pub fn evaluate_literal_hits(&self, query: &SearchQuery) -> Vec<(String, SearchHit)> {
         if query.query.is_empty() {
             return Vec::new();
         }
-        let bm25_terms: Vec<String> = if query.mode == SearchMode::Bm25 {
-            tokenize_lower(&query.query)
-        } else {
-            Vec::new()
-        };
-
         let mut out = Vec::new();
         for (doc_key, entry) in &self.entries {
             let OverlayEntryState::Live(doc) = &entry.state else {
@@ -168,11 +187,7 @@ impl OverlaySnapshot {
                 continue;
             }
 
-            let score = sanitize_score(match query.mode {
-                SearchMode::Bm25 => score_bm25_overlay(doc, &bm25_terms),
-                SearchMode::LiteralSubstring => score_literal_overlay(doc, &query.query),
-            });
-
+            let score = sanitize_score(score_literal_overlay(doc, &query.query));
             if score > 0.0 {
                 out.push((
                     doc_key.clone(),
@@ -337,48 +352,6 @@ impl Tier0Overlay {
         });
         guard.revocation_count = remaining;
     }
-}
-
-fn tokenize_lower(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|tok| !tok.is_empty())
-        .map(str::to_lowercase)
-        .collect()
-}
-
-fn count_tokens_lower(text: &str) -> HashMap<String, u32> {
-    let mut tf: HashMap<String, u32> = HashMap::new();
-    for tok in text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|tok| !tok.is_empty())
-    {
-        let entry = tf.entry(tok.to_lowercase()).or_insert(0);
-        *entry = entry.saturating_add(1);
-    }
-    tf
-}
-
-fn score_bm25_overlay(doc: &SanitizedDoc, terms: &[String]) -> f32 {
-    if terms.is_empty() {
-        return 0.0;
-    }
-
-    let mut score = 0.0f32;
-    for term in terms {
-        let t_hits = doc.title_tf.get(term).copied().unwrap_or(0) as f32;
-        let g_hits = doc.tags_tf.get(term).copied().unwrap_or(0) as f32;
-        let b_hits = doc.body_tf.get(term).copied().unwrap_or(0) as f32;
-        if t_hits > 0.0 {
-            score += 3.0 * (1.0 + t_hits.ln());
-        }
-        if g_hits > 0.0 {
-            score += 2.0 * (1.0 + g_hits.ln());
-        }
-        if b_hits > 0.0 {
-            score += 1.0 * (1.0 + b_hits.ln());
-        }
-    }
-    score
 }
 
 fn score_literal_overlay(doc: &SanitizedDoc, needle: &str) -> f32 {

@@ -12,7 +12,8 @@ use crate::cli::diag::verify_data_dir;
 use crate::storage::codec::{
     decode_kv_key, decode_record_parts, encode_cas_blob_key, RECORD_FLAG_COLD_REF,
 };
-use crate::storage::{CF_BLOB, CF_KV};
+use crate::storage::rocksdb_kv::placement_key;
+use crate::storage::{CF_BLOB, CF_KV, CF_META};
 use crate::tiering::ColdStore;
 use crate::types::ColdRef;
 use crate::{
@@ -213,6 +214,7 @@ impl ReclamationRestore {
         let count = remark.unreachable.len();
         if count != 0 {
             let cf = self.storage.cf(CF_BLOB)?;
+            let meta_cf = self.storage.cf(CF_META)?;
             let mut write = WriteOptions::default();
             write.set_sync(true);
             let mut expected_seq = remark.rocks_seq;
@@ -226,6 +228,7 @@ impl ReclamationRestore {
                 let mut batch = WriteBatchWithTransaction::<true>::default();
                 for digest in chunk {
                     batch.delete_cf(&cf, encode_cas_blob_key(&self.namespace, digest)?);
+                    batch.delete_cf(&meta_cf, placement_key(&self.namespace, digest)?);
                 }
                 self.storage.db.write_opt(batch, &write).map_err(rocks)?;
                 expected_seq = self.storage.db.latest_sequence_number();

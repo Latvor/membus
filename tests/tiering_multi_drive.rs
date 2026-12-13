@@ -487,3 +487,72 @@ fn interrupted_placement_reopens_at_every_publication_boundary() {
         );
     }
 }
+
+
+#[test]
+fn reclaimed_blob_is_absent_despite_cold_file_and_legacy_orphan_marker() {
+    use membus::reclamation::{ReclamationRestore, ReclamationRoots};
+    use sha2::{Digest, Sha256};
+
+    let root = TempDir::new().unwrap();
+    let hot = root.path().join("hot");
+    let cold = root.path().join("cold");
+    let restore_dir = root.path().join("restore");
+    let backup_dir = root.path().join("backup");
+
+    let payload = b"tier-placement-cas-liveness-payload-bytes";
+    let digest: [u8; 32] = Sha256::digest(payload).into();
+
+    // 1. Store identical blob in ns_a and ns_b and place both onto cold tier.
+    {
+        let mut tiers = StorageTierConfig::new(hot.clone());
+        tiers.cold_blob_root = Some(cold.clone());
+        let db = RocksDbStorage::open_tiered(tiers, cfg(), Arc::new(NoopPublisher)).unwrap();
+        db.put_cas_blob("ns_a", payload, Ack::Flush).unwrap();
+        db.put_cas_blob("ns_b", payload, Ack::Flush).unwrap();
+        assert!(db.place_cas_blob("ns_a", &digest).unwrap());
+        assert!(db.place_cas_blob("ns_b", &digest).unwrap());
+        membus::create_full_backup(&db, &backup_dir).unwrap();
+    }
+
+    // 2. Clean-room restore and reclaim ns_a (with tiers disabled on ReclamationRestore!).
+    let mut rec = ReclamationRestore::restore(
+        &backup_dir,
+        &restore_dir,
+        "ns_a",
+        std::time::Duration::from_millis(5),
+        std::collections::BTreeSet::new(),
+    )
+    .unwrap();
+    let roots = ReclamationRoots::default();
+    assert_eq!(rec.mark(&[digest], &roots, |_, _, _| Ok(vec![])).unwrap(), 1);
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    assert_eq!(rec.remark(&roots, |_, _, _| Ok(vec![])).unwrap(), 1);
+    assert_eq!(rec.sweep(&roots).unwrap(), 1);
+    drop(rec);
+
+    // 3. Reopen restored DB with cold tier enabled:
+    //    - ns_a MUST return None (even though the cold file still exists for ns_b!)
+    //    - ns_b MUST still read cleanly from cold tier!
+    //    - place_cas_blob on reclaimed ns_a MUST return Ok(false)!
+    let mut tiers = StorageTierConfig::new(restore_dir.clone());
+    tiers.cold_blob_root = Some(cold);
+    let db = RocksDbStorage::open_tiered(tiers, cfg(), Arc::new(NoopPublisher)).unwrap();
+    assert!(db.get_cas_blob("ns_a", &digest).unwrap().is_none());
+    assert!(!db.has_cas_blob("ns_a", &digest).unwrap());
+    assert!(!db.place_cas_blob("ns_a", &digest).unwrap());
+
+    // Even if a legacy orphan CF_META placement marker exists for ns_a, reads MUST return None!
+    let mut legacy_key = b"tier:cas:v1:".to_vec();
+    legacy_key.extend_from_slice(&(4u32).to_be_bytes());
+    legacy_key.extend_from_slice(b"ns_a");
+    legacy_key.extend_from_slice(&digest);
+    db.meta_put(&legacy_key, &(payload.len() as u64).to_be_bytes(), true)
+        .unwrap();
+    assert!(db.get_cas_blob("ns_a", &digest).unwrap().is_none());
+    assert!(!db.place_cas_blob("ns_a", &digest).unwrap());
+
+    // ns_b still owns the digest and reads cleanly from the cold tier.
+    assert_eq!(db.get_cas_blob("ns_b", &digest).unwrap().unwrap(), payload);
+    assert!(db.tier_read_stats().cold_hits >= 1);
+}

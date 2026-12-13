@@ -101,6 +101,7 @@ impl SearchEngine {
                 committed_seq: last_indexed_seq,
                 projected_idempotent_seqs: Default::default(),
                 last_error: None,
+                fatal: None,
                 pause_requested: false,
                 worker_paused: false,
                 shutdown: false,
@@ -109,7 +110,9 @@ impl SearchEngine {
         ));
 
         let handle = spawn_commit_worker(CommitWorkerContext {
+            index: index.clone(),
             writer,
+            writer_poisoned: false,
             reader: reader.clone(),
             fields,
             storage: Arc::clone(&storage),

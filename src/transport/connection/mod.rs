@@ -64,50 +64,60 @@ pub async fn serve_connection<S>(
     let auth_enforced = conn.ctx.auth.mode() == AuthMode::Enforced;
     let preauth_deadline = tokio::time::Instant::now() + conn.ctx.config.preauth_timeout;
 
-    loop {
-        let authed = !auth_enforced || conn.is_authenticated();
-        let frame_cap = if authed {
-            max_frame_body
-        } else {
-            max_frame_body.min(PREAUTH_MAX_FRAME_BODY)
-        };
-        let frame_opt = tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+    let writer_completed = {
+        let ingress = async {
+            loop {
+                let authed = !auth_enforced || conn.is_authenticated();
+                let frame_cap = if authed {
+                    max_frame_body
+                } else {
+                    max_frame_body.min(PREAUTH_MAX_FRAME_BODY)
+                };
+                let frame_opt = tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ = tokio::time::sleep_until(preauth_deadline), if !authed => {
+                        break;
+                    }
+                    _ = reap_interval.tick() => {
+                        conn.snapshots.lock().reap_expired(snapshot_ttl);
+                        continue;
+                    }
+                    res = read_frame(&mut reader, &mut read_buf, frame_cap) => {
+                        match res {
+                            Ok(frame_opt) => frame_opt,
+                            Err(_) => break,
+                        }
+                    }
+                };
+
+                let Some(frame) = frame_opt else {
+                    break;
+                };
+
+                if !handle_inbound_frame(&conn, frame, max_frame_body, &mut shutdown_rx).await {
                     break;
                 }
-                continue;
-            }
-            _ = tokio::time::sleep_until(preauth_deadline), if !authed => {
-                break;
-            }
-            _ = reap_interval.tick() => {
-                conn.snapshots.lock().reap_expired(snapshot_ttl);
-                continue;
-            }
-            res = read_frame(&mut reader, &mut read_buf, frame_cap) => {
-                match res {
-                    Ok(frame_opt) => frame_opt,
-                    Err(_) => break,
-                }
             }
         };
-
-        let Some(frame) = frame_opt else {
-            break;
-        };
-
-        if !handle_inbound_frame(&conn, frame, max_frame_body, &mut shutdown_rx).await {
-            break;
+        tokio::select! {
+            biased;
+            _ = &mut writer_task => true,
+            _ = ingress => false,
         }
-    }
+    };
 
     conn.close_and_cancel_all_streams();
     drop(conn);
-    if tokio::time::timeout(Duration::from_secs(5), &mut writer_task)
-        .await
-        .is_err()
+    if !writer_completed
+        && tokio::time::timeout(Duration::from_secs(5), &mut writer_task)
+            .await
+            .is_err()
     {
         writer_task.abort();
     }
@@ -414,5 +424,116 @@ async fn dispatch_unary(
                 "subscription request misrouted to unary dispatch".to_owned(),
             ))
         }
+    }
+}
+
+
+#[cfg(test)]
+mod writer_lifetime_tests {
+    use super::*;
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::atomic::Ordering;
+    use std::task::{Context, Poll};
+
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    use crate::protocol::frame::encode_frame_into;
+    use crate::signals::{SignalBroker, SignalConfig, SignalRing};
+    use crate::storage::{RocksDbStorage, SignalPublisher, StorageConfig, StorageEngine};
+    use crate::transport::{MembusServer, ServerConfig};
+
+    struct FailWriteHoldRead {
+        inbound: Vec<u8>,
+        cursor: usize,
+        fail_writes: bool,
+    }
+
+    impl AsyncRead for FailWriteHoldRead {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.cursor < self.inbound.len() {
+                let rem = &self.inbound[self.cursor..];
+                let n = rem.len().min(buf.remaining());
+                buf.put_slice(&rem[..n]);
+                self.cursor += n;
+                return Poll::Ready(Ok(()));
+            }
+            // Hold AsyncRead pending indefinitely (no peer EOF).
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for FailWriteHoldRead {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.fail_writes {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "simulated half-closed write failure",
+                )))
+            } else {
+                Poll::Ready(Ok(buf.len()))
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_completion_retires_connection_while_read_remains_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let signal_cfg = SignalConfig::default();
+        let ring = Arc::new(SignalRing::new(signal_cfg));
+        let storage = Arc::new(
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig::default(),
+                Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+            )
+            .unwrap(),
+        );
+        let broker = Arc::new(SignalBroker::new(
+            Arc::clone(&storage) as Arc<dyn StorageEngine>,
+            ring,
+            signal_cfg,
+        ));
+        let server = MembusServer::new(
+            Arc::clone(&storage) as Arc<dyn StorageEngine>,
+            broker,
+            ServerConfig::default(),
+        );
+        let ctx = server.context().clone();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // Feed one valid Ping frame, fail the Pong write, and keep AsyncRead pending forever.
+        let mut frame_buf = BytesMut::new();
+        let ping = Frame::new(FrameKind::Ping, 1, Bytes::from_static(b"hi"));
+        encode_frame_into(&ping, &mut frame_buf, 1024).unwrap();
+        let transport = FailWriteHoldRead {
+            inbound: frame_buf.to_vec(),
+            cursor: 0,
+            fail_writes: true,
+        };
+
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            serve_connection(transport, ctx.clone(), shutdown_rx),
+        )
+        .await
+        .expect("serve_connection must retire promptly once writer completes");
+        assert_eq!(ctx.active_connections.load(Ordering::Acquire), 0);
     }
 }

@@ -96,7 +96,7 @@ impl SearchEngine {
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                 state.pause_requested = false;
                 cv.notify_all();
-                while state.worker_paused && !state.shutdown {
+                while state.worker_paused && !state.shutdown && state.fatal.is_none() {
                     state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
             }
@@ -105,6 +105,9 @@ impl SearchEngine {
         let (lock, cv) = &*self.worker_state;
         {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(fatal) = &state.fatal {
+                return Err(fatal.clone());
+            }
             if state.shutdown {
                 return Err(MembusError::Closed);
             }
@@ -116,8 +119,11 @@ impl SearchEngine {
         };
         {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while !state.worker_paused && !state.shutdown {
+            while !state.worker_paused && !state.shutdown && state.fatal.is_none() {
                 state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            if let Some(fatal) = &state.fatal {
+                return Err(fatal.clone());
             }
             if state.shutdown {
                 return Err(MembusError::Closed);
