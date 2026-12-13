@@ -11,7 +11,11 @@ use super::wire::{
     take_bytes, take_count, take_expected, take_json, take_opt_u64, take_sha256, take_string,
     take_u32, take_u64, take_u8, MAX_BATCH_ITEMS,
 };
-use super::{BfsOptions, NeighborQueryOptions, OrderedKeyFilter, OrderedQueryOptions, Request};
+use crate::index::MAX_BATCH_FRONTIER;
+use super::{
+    BatchNeighborOptions, BfsOptions, NeighborQueryOptions, OrderedKeyFilter, OrderedQueryOptions,
+    Request,
+};
 
 const OP_GET: u8 = 1;
 const OP_GET_MANY: u8 = 2;
@@ -64,6 +68,7 @@ const OP_TRANSITION_SLOT_ROLE: u8 = 48;
 const OP_APPLY_REPLICATED_DELTA: u8 = 49;
 const OP_COMMIT_INDEXED_TX_LEASED: u8 = 50;
 const OP_ATOMIC_KV: u8 = 51;
+const OP_BATCH_NEIGHBORS: u8 = 52;
 
 pub fn encode_request(req: &Request) -> Result<Bytes, MembusError> {
     let mut buf = BytesMut::with_capacity(128);
@@ -103,6 +108,7 @@ pub fn encode_request(req: &Request) -> Result<Bytes, MembusError> {
         | Request::QueryOrderedIndex { .. }
         | Request::QueryNeighbors { .. }
         | Request::BfsTraverse { .. }
+        | Request::BatchNeighbors { .. }
         | Request::PutCasBlob { .. }
         | Request::GetCasBlob { .. }
         | Request::HasCasBlob { .. }
@@ -391,6 +397,32 @@ fn encode_indexed_request(req: &Request, buf: &mut BytesMut) -> Result<(), Membu
             put_json(buf, &wire_opts)?;
             put_opt_u64(buf, *snapshot_id);
         }
+        Request::BatchNeighbors {
+            namespace,
+            index_id,
+            frontier,
+            options,
+            snapshot_id,
+        } => {
+            buf.put_u8(OP_BATCH_NEIGHBORS);
+            put_str(buf, namespace);
+            put_str(buf, index_id);
+            if frontier.len() > MAX_BATCH_FRONTIER {
+                return Err(MembusError::InvalidArgument(format!(
+                    "batch neighbor frontier exceeds {MAX_BATCH_FRONTIER}"
+                )));
+            }
+            let frontier_count = u32::try_from(frontier.len()).map_err(|_| {
+                MembusError::InvalidArgument("batch neighbor frontier count exceeds u32".to_owned())
+            })?;
+            buf.put_u32(frontier_count);
+            for node in frontier {
+                put_bytes(buf, node);
+            }
+            let wire_opts = WireBatchNeighborOptions::from_options(options)?;
+            put_json(buf, &wire_opts)?;
+            put_opt_u64(buf, *snapshot_id);
+        }
         Request::PutCasBlob {
             namespace,
             data,
@@ -646,9 +678,9 @@ pub fn decode_request(raw: &[u8]) -> Result<Request, MembusError> {
             op: take_json(&mut cur)?,
         },
         OP_GET..=OP_AUTHENTICATE => decode_kv_request(op, &mut cur)?,
-        OP_PUT_INDEXED..=OP_VALIDATE_LEASE | OP_COMMIT_INDEXED_TX_LEASED => {
-            decode_indexed_request(op, &mut cur)?
-        }
+        OP_PUT_INDEXED..=OP_VALIDATE_LEASE
+        | OP_COMMIT_INDEXED_TX_LEASED
+        | OP_BATCH_NEIGHBORS => decode_indexed_request(op, &mut cur)?,
         OP_REGISTER_COLLECTION..=OP_APPLY_REPLICATED_DELTA => decode_control_request(op, &mut cur)?,
         other => {
             return Err(MembusError::Protocol(format!(
@@ -941,6 +973,29 @@ fn decode_indexed_request(op: u8, cur: &mut &[u8]) -> Result<Request, MembusErro
                 snapshot_id,
             }
         }
+        OP_BATCH_NEIGHBORS => {
+            let namespace = take_string(cur)?;
+            let index_id = take_string(cur)?;
+            let count = take_count(cur)?;
+            if count > MAX_BATCH_FRONTIER {
+                return Err(MembusError::InvalidArgument(format!(
+                    "batch neighbor frontier exceeds {MAX_BATCH_FRONTIER}"
+                )));
+            }
+            let mut frontier = Vec::with_capacity(bounded_vec_cap(count, cur.len()));
+            for _ in 0..count {
+                frontier.push(take_bytes(cur)?);
+            }
+            let wire_opts: WireBatchNeighborOptions = take_json(cur)?;
+            let snapshot_id = take_opt_u64(cur)?;
+            Request::BatchNeighbors {
+                namespace,
+                index_id,
+                frontier,
+                options: Box::new(wire_opts.into_options()),
+                snapshot_id,
+            }
+        }
         OP_PUT_CAS_BLOB => {
             let namespace = take_string(cur)?;
             let data = take_bytes(cur)?;
@@ -1220,6 +1275,8 @@ struct WireNeighborQueryOptions {
     rel_filter: Option<Vec<u8>>,
     after_cursor: Option<Vec<u8>>,
     limit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_bytes: Option<u64>,
 }
 
 impl WireNeighborQueryOptions {
@@ -1227,11 +1284,20 @@ impl WireNeighborQueryOptions {
         let limit = u32::try_from(opts.limit).map_err(|_| {
             MembusError::InvalidArgument("neighbor query limit exceeds u32".to_owned())
         })?;
+        let max_bytes = opts
+            .max_bytes
+            .map(|b| {
+                u64::try_from(b).map_err(|_| {
+                    MembusError::InvalidArgument("neighbor query max_bytes exceeds u64".to_owned())
+                })
+            })
+            .transpose()?;
         Ok(Self {
             direction: opts.direction,
             rel_filter: opts.rel_filter.clone(),
             after_cursor: opts.after_cursor.clone(),
             limit,
+            max_bytes,
         })
     }
 
@@ -1241,6 +1307,7 @@ impl WireNeighborQueryOptions {
             rel_filter: self.rel_filter,
             after_cursor: self.after_cursor,
             limit: self.limit as usize,
+            max_bytes: self.max_bytes.map(|b| usize::try_from(b).unwrap_or(usize::MAX)),
         }
     }
 }
@@ -1251,17 +1318,28 @@ struct WireBfsOptions {
     rel_filter: Option<Vec<u8>>,
     max_hops: u8,
     max_nodes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_bytes: Option<u64>,
 }
 
 impl WireBfsOptions {
     fn from_options(opts: &BfsOptions) -> Result<Self, MembusError> {
         let max_nodes = u32::try_from(opts.max_nodes)
             .map_err(|_| MembusError::InvalidArgument("bfs max_nodes exceeds u32".to_owned()))?;
+        let max_bytes = opts
+            .max_bytes
+            .map(|b| {
+                u64::try_from(b).map_err(|_| {
+                    MembusError::InvalidArgument("bfs max_bytes exceeds u64".to_owned())
+                })
+            })
+            .transpose()?;
         Ok(Self {
             direction: opts.direction,
             rel_filter: opts.rel_filter.clone(),
             max_hops: opts.max_hops,
             max_nodes,
+            max_bytes,
         })
     }
 
@@ -1271,6 +1349,44 @@ impl WireBfsOptions {
             rel_filter: self.rel_filter,
             max_hops: self.max_hops,
             max_nodes: self.max_nodes as usize,
+            max_bytes: self.max_bytes.map(|b| usize::try_from(b).unwrap_or(usize::MAX)),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireBatchNeighborOptions {
+    direction: crate::types::GraphDirection,
+    rel_filter: Option<Vec<u8>>,
+    after_cursor: Option<Vec<u8>>,
+    limit: u32,
+    max_bytes: u64,
+}
+
+impl WireBatchNeighborOptions {
+    fn from_options(opts: &BatchNeighborOptions) -> Result<Self, MembusError> {
+        let limit = u32::try_from(opts.limit).map_err(|_| {
+            MembusError::InvalidArgument("batch neighbor limit exceeds u32".to_owned())
+        })?;
+        let max_bytes = u64::try_from(opts.max_bytes).map_err(|_| {
+            MembusError::InvalidArgument("batch neighbor max_bytes exceeds u64".to_owned())
+        })?;
+        Ok(Self {
+            direction: opts.direction,
+            rel_filter: opts.rel_filter.clone(),
+            after_cursor: opts.after_cursor.clone(),
+            limit,
+            max_bytes,
+        })
+    }
+
+    fn into_options(self) -> BatchNeighborOptions {
+        BatchNeighborOptions {
+            direction: self.direction,
+            rel_filter: self.rel_filter,
+            after_cursor: self.after_cursor,
+            limit: self.limit as usize,
+            max_bytes: usize::try_from(self.max_bytes).unwrap_or(usize::MAX),
         }
     }
 }

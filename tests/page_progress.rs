@@ -172,6 +172,7 @@ fn postings(
                 rel_filter: None,
                 after_cursor: after,
                 limit: 16,
+                max_bytes: None,
             },
             max_bytes: max_bytes as usize,
         },

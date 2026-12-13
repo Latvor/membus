@@ -190,7 +190,7 @@ pub(super) async fn handle_graph_select(
             cut: req.cut,
         }
         .execute(source, cursor, scope_sha256, &mut budget);
-        meter.cost(&budget.cost);
+        meter.cost(&budget.report_cost());
         result
     })
     .await?;
@@ -361,7 +361,7 @@ impl ReadPage<'_> {
                     None => (page.next_cursor, page.truncated),
                     Some(err) if taken == 0 => {
                         let first = &page.records[0];
-                        return Err(self.refusal(err, 0, &first.key, Some(first)));
+                        return Err(self.refusal(err, 0, &first.key, Some(first), budget));
                     }
                     // Resume after the last record this page carried.
                     Some(_) => (Some(page.records[taken - 1].key.clone()), true),
@@ -386,6 +386,7 @@ impl ReadPage<'_> {
                                     rel_filter: Some(relation.clone()),
                                     after_cursor: after,
                                     limit,
+                                    max_bytes: None,
                                 },
                                 max_bytes: self.max_stored_bytes,
                             },
@@ -445,7 +446,7 @@ impl ReadPage<'_> {
                     None => (page.next_cursor, page.truncated),
                     Some((err, bytes, record)) if consumed == 0 => {
                         let owner = &page.postings[0].owner_key;
-                        return Err(self.refusal(err, bytes, owner, record.as_ref()));
+                        return Err(self.refusal(err, bytes, owner, record.as_ref(), budget));
                     }
                     Some(_) => {
                         // The same snapshot yields the same postings, so this re-read ends
@@ -491,6 +492,7 @@ impl ReadPage<'_> {
         pre_stored: usize,
         key: &[u8],
         record: Option<&StoredRecord>,
+        budget: &mut ProofBudget,
     ) -> MembusError {
         let MembusError::SizeBudgetTooSmall {
             budget: name,
@@ -506,9 +508,11 @@ impl ReadPage<'_> {
             self.try_project(pre_stored, key, record, &mut probe, &mut sink),
             Ok(Fit::Taken)
         ) {
+            budget.record_diagnostic_decode(probe.report_cost().decoded_bytes);
             return err;
         }
         let cost = probe.cost;
+        budget.record_diagnostic_decode(cost.decoded_bytes);
         let required = if name == PROOF_BUDGET {
             cost.proof_bytes
         } else {

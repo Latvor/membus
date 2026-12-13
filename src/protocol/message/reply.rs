@@ -39,6 +39,7 @@ const RESP_NAMESPACE_DIGEST: u8 = 24;
 const RESP_SLOT_ROLE: u8 = 25;
 const RESP_REPLICATED_APPLY: u8 = 26;
 const RESP_ATOMIC_KV: u8 = 27;
+const RESP_BATCH_NEIGHBORS: u8 = 28;
 const RESP_ERROR: u8 = 255;
 
 const ERR_INVALID_ARG: u8 = 1;
@@ -166,6 +167,10 @@ pub fn encode_response(resp: &Response) -> Bytes {
         Response::Bfs(res) => {
             buf.put_u8(RESP_BFS);
             put_json_infallible(&mut buf, res);
+        }
+        Response::BatchNeighbors(page) => {
+            buf.put_u8(RESP_BATCH_NEIGHBORS);
+            put_json_infallible(&mut buf, page);
         }
         Response::CasBlobDigest(digest) => {
             buf.put_u8(RESP_CAS_BLOB_DIGEST);
@@ -316,6 +321,7 @@ pub fn decode_response(raw: &[u8]) -> Result<Response, MembusError> {
         RESP_ORDERED_INDEX => Response::OrderedIndex(take_json(&mut cur)?),
         RESP_NEIGHBORS => Response::Neighbors(take_json(&mut cur)?),
         RESP_BFS => Response::Bfs(take_json(&mut cur)?),
+        RESP_BATCH_NEIGHBORS => Response::BatchNeighbors(take_json(&mut cur)?),
         RESP_CAS_BLOB_DIGEST => Response::CasBlobDigest(take_sha256(&mut cur)?),
         RESP_BOOL => Response::Bool(take_u8(&mut cur)? != 0),
         RESP_LEASE => Response::Lease(take_json(&mut cur)?),

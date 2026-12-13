@@ -312,6 +312,7 @@ fn bidirectional_graph_edges_external_targets_and_multi_hop_bfs() {
                 rel_filter: Some(b"links".to_vec()),
                 after_cursor: None,
                 limit: 16,
+                max_bytes: None,
             },
         )
         .expect("out_a");
@@ -330,6 +331,7 @@ fn bidirectional_graph_edges_external_targets_and_multi_hop_bfs() {
                 rel_filter: Some(b"cites".to_vec()),
                 after_cursor: None,
                 limit: 16,
+                max_bytes: None,
             },
         )
         .expect("in_ext");
@@ -350,6 +352,7 @@ fn bidirectional_graph_edges_external_targets_and_multi_hop_bfs() {
                 rel_filter: None,
                 after_cursor: None,
                 limit: 16,
+                max_bytes: None,
             },
         )
         .expect("both_b");
@@ -375,6 +378,7 @@ fn bidirectional_graph_edges_external_targets_and_multi_hop_bfs() {
                 rel_filter: Some(b"links".to_vec()),
                 max_hops: 2,
                 max_nodes: 100,
+                max_bytes: None,
             },
         )
         .expect("bfs 2-hop");
@@ -400,6 +404,7 @@ fn bidirectional_graph_edges_external_targets_and_multi_hop_bfs() {
                 rel_filter: Some(b"links".to_vec()),
                 max_hops: 4,
                 max_nodes: 2,
+                max_bytes: None,
             },
         )
         .expect("truncated bfs");
@@ -417,6 +422,7 @@ fn bidirectional_graph_edges_external_targets_and_multi_hop_bfs() {
             rel_filter: None,
             max_hops: 9,
             max_nodes: 100,
+            max_bytes: None,
         },
     );
     assert!(matches!(err, Err(MembusError::InvalidArgument(_))));
@@ -766,6 +772,7 @@ fn bfs_max_nodes_bounds_traversed_edges_and_frontier_nodes() {
                 rel_filter: None,
                 max_hops: 2,
                 max_nodes: 5,
+                max_bytes: None,
             },
         )
         .expect("bfs");
@@ -798,6 +805,7 @@ fn query_neighbors_rejects_invalid_and_mismatched_direction_cursors() {
             rel_filter: None,
             after_cursor: Some(vec![b'X', 0x00]),
             limit: 10,
+            max_bytes: None,
         },
     );
     assert!(matches!(err_bad, Err(MembusError::InvalidArgument(_))));
@@ -813,6 +821,7 @@ fn query_neighbors_rejects_invalid_and_mismatched_direction_cursors() {
             rel_filter: None,
             after_cursor: Some(vec![b'R', 0x00]),
             limit: 10,
+            max_bytes: None,
         },
     );
     assert!(matches!(err_out, Err(MembusError::InvalidArgument(_))));
@@ -828,6 +837,7 @@ fn query_neighbors_rejects_invalid_and_mismatched_direction_cursors() {
             rel_filter: None,
             after_cursor: Some(vec![b'F', 0x00]),
             limit: 10,
+            max_bytes: None,
         },
     );
     assert!(matches!(err_in, Err(MembusError::InvalidArgument(_))));

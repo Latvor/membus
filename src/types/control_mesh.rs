@@ -335,6 +335,43 @@ pub struct NamespaceParityDigest {
     pub catalog_state_sha256: Option<String>,
 }
 
+/// Runtime status of the resident OS cache pressure sampler.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OsCacheSamplerStatus {
+    /// One of `"running"`, `"stopped"`, or `"unavailable"`.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl OsCacheSamplerStatus {
+    pub fn running(drive: impl Into<String>) -> Self {
+        Self {
+            state: "running".to_owned(),
+            drive: Some(drive.into()),
+            reason: None,
+        }
+    }
+
+    pub fn stopped(drive: Option<String>, reason: impl Into<String>) -> Self {
+        Self {
+            state: "stopped".to_owned(),
+            drive,
+            reason: Some(reason.into()),
+        }
+    }
+
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            state: "unavailable".to_owned(),
+            drive: None,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
 /// Point-in-time server and storage health report.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthStatus {
@@ -353,6 +390,18 @@ pub struct HealthStatus {
     pub search_ingest_deferred_total: u64,
     #[serde(default)]
     pub search_dirty: bool,
+    /// Uncommitted live/tombstone entries currently buffered in the Tier-0 RAM search overlay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_overlay_entries: Option<usize>,
+    /// Status of the resident OS cache pressure sampler when `--os-cache-root` is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_cache_sampler: Option<OsCacheSamplerStatus>,
+    /// Logical OS cache admission counters when tiered blob storage is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_cache_stats: Option<crate::storage::OsCacheStats>,
+    /// Tiered CAS read routing counters when tiered blob storage is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_read_stats: Option<crate::storage::TierReadStats>,
     #[serde(default)]
     pub slot_role: SlotRole,
     #[serde(default)]

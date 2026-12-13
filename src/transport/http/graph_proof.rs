@@ -209,7 +209,10 @@ pub(super) struct Proof {
 }
 
 pub(super) struct ProofBudget {
+    /// Admitted page cost used for per-page budget enforcement and emitted witness bytes.
     pub(super) cost: ReadCost,
+    /// Monotonic cumulative attempted storage/decode work never rolled back by `try_fit`.
+    attempted: ReadCost,
     max_stored_bytes: usize,
     max_proof_bytes: usize,
 }
@@ -218,6 +221,7 @@ impl ProofBudget {
     pub(super) fn new(max_stored_bytes: usize, max_proof_bytes: usize) -> Self {
         Self {
             cost: ReadCost::default(),
+            attempted: ReadCost::default(),
             max_stored_bytes,
             max_proof_bytes,
         }
@@ -225,6 +229,7 @@ impl ProofBudget {
 
     pub(super) fn read(&mut self, record: Option<&StoredRecord>) -> Result<(), MembusError> {
         self.cost.reads += 1;
+        self.attempted.reads = self.attempted.reads.saturating_add(1);
         if let Some(record) = record {
             self.store(record.key.len() + record.value.len())?;
         }
@@ -237,6 +242,7 @@ impl ProofBudget {
     }
 
     pub(super) fn store(&mut self, bytes: usize) -> Result<(), MembusError> {
+        self.attempted.stored_bytes = self.attempted.stored_bytes.saturating_add(bytes);
         self.cost.stored_bytes = self.cost.stored_bytes.saturating_add(bytes);
         if self.cost.stored_bytes > self.max_stored_bytes {
             return Err(too_small(
@@ -249,6 +255,7 @@ impl ProofBudget {
     }
 
     fn decode(&mut self, bytes: usize) -> Result<(), MembusError> {
+        self.attempted.decoded_bytes = self.attempted.decoded_bytes.saturating_add(bytes);
         self.cost.decoded_bytes = self.cost.decoded_bytes.saturating_add(bytes);
         if self.cost.decoded_bytes > self.max_stored_bytes {
             return Err(too_small(
@@ -258,6 +265,23 @@ impl ProofBudget {
             ));
         }
         Ok(())
+    }
+
+    /// Record extra JSON decode bytes performed while diagnosing a first-entry refusal.
+    pub(super) fn record_diagnostic_decode(&mut self, bytes: usize) {
+        self.attempted.decoded_bytes = self.attempted.decoded_bytes.saturating_add(bytes);
+    }
+
+    /// Telemetry cost reported to `Meter`: reflects actual attempted reads/stored/decoded
+    /// work while keeping `proof_bytes` strictly equal to the emitted witness payload.
+    pub(super) fn report_cost(&self) -> ReadCost {
+        ReadCost {
+            reads: self.attempted.reads.max(self.cost.reads),
+            stored_bytes: self.attempted.stored_bytes.max(self.cost.stored_bytes),
+            decoded_bytes: self.attempted.decoded_bytes.max(self.cost.decoded_bytes),
+            proof_bytes: self.cost.proof_bytes,
+            revalidations: self.cost.revalidations,
+        }
     }
 
     fn check_proof(&self, bytes: usize) -> Result<(), MembusError> {

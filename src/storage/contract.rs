@@ -35,6 +35,10 @@ pub trait StorageEngine: Send + Sync {
     fn data_dir(&self) -> Option<&Path>;
     /// Root for explicit verified historical backups, if configured.
     fn cold_backup_root(&self) -> Option<&Path> { None }
+    /// OS cache admission stats when storage tiers are configured.
+    fn os_cache_stats(&self) -> Option<crate::storage::OsCacheStats> { None }
+    /// Tiered CAS read routing stats when storage tiers are configured.
+    fn tier_read_stats(&self) -> Option<crate::storage::TierReadStats> { None }
     fn epoch(&self) -> u64;
     fn latest_seq(&self) -> u64;
     /// Subscribe to monotonic updates of [`Self::latest_seq`] whenever a contiguous

@@ -11,7 +11,7 @@ pub(crate) use control_mesh::base64_bytes;
 pub use control_mesh::{
     AclGrant, AuthMode, CollectionDescriptor, CompatibilityMode, DeltaLogPage, HealthStatus,
     IndexKind, IndexSpec, LeaseGrant, LeaseInfo, LogDeltaEntry, LogMutationDelta, LogScanPage,
-    LogWatermark, MigrationState, NamespaceParityDigest, ParityDigestMode, Permission, Principal,
+    LogWatermark, MigrationState, NamespaceParityDigest, OsCacheSamplerStatus, ParityDigestMode, Permission, Principal,
     ReplicatedApplyResult, ReplicatedDelta, ReplicatedIdempotencyReceipt, ReplicationStamp,
     RetentionPolicy, SignalEvent,
     SignalKind, StoreProfile,

@@ -134,6 +134,12 @@ impl ServeOptions {
                 )));
             }
         }
+        #[cfg(not(windows))]
+        if self.os_cache_root.is_some() {
+            return Err(MembusError::InvalidArgument(
+                "--os-cache-root requires Windows OS cache pressure sampling".to_owned(),
+            ));
+        }
         if self.os_cache_root.is_none() && (self.os_max_iops.is_some() || self.os_max_inflight.is_some() || self.os_busy_cutoff_pct.is_some()) {
             return Err(MembusError::InvalidArgument("OS cache limits require --os-cache-root".into()));
         }

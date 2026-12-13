@@ -28,7 +28,7 @@ use crate::search::SearchEngine;
 use crate::signals::SignalBroker;
 use crate::storage::cluster::pins::CutPins;
 use crate::storage::StorageEngine;
-use crate::types::{AuthMode, HealthStatus, MembusError, SlotRole};
+use crate::types::{AuthMode, HealthStatus, MembusError, OsCacheSamplerStatus, SlotRole};
 
 pub use listener::{validate_listener_bind_security, Endpoint, ServerHandle};
 pub use named_pipe::validate_local_pipe_name;
@@ -119,6 +119,7 @@ pub struct ServerContext {
     pub(crate) leases: Arc<LeaseManager>,
     pub(crate) catalog: Arc<CollectionCatalog>,
     pub(crate) search: Option<Arc<SearchEngine>>,
+    pub(crate) os_cache_sampler: Option<Arc<parking_lot::RwLock<OsCacheSamplerStatus>>>,
     pub(crate) config: ServerConfig,
     pub(crate) node_id: Arc<String>,
     role_policy: Arc<RolePolicy>,
@@ -158,6 +159,7 @@ impl ServerContext {
             leases,
             catalog,
             search: None,
+            os_cache_sampler: None,
             config,
             node_id: Arc::new(node_id),
             role_policy,
@@ -188,6 +190,14 @@ impl ServerContext {
 
     pub fn with_search(mut self, search: Arc<SearchEngine>) -> Self {
         self.search = Some(search);
+        self
+    }
+
+    pub fn with_os_cache_sampler(
+        mut self,
+        status: Arc<parking_lot::RwLock<OsCacheSamplerStatus>>,
+    ) -> Self {
+        self.os_cache_sampler = Some(status);
         self
     }
 
@@ -229,10 +239,18 @@ impl ServerContext {
     }
 
     pub fn health_status(&self) -> HealthStatus {
-        let (search_ingest_deferred_total, search_dirty) = self
+        let (search_ingest_deferred_total, search_dirty, search_overlay_entries) = self
             .search
             .as_ref()
-            .map_or((0, false), |s| (s.deferred_ingest_total(), s.is_dirty()));
+            .map_or((0, false, None), |s| {
+                (s.deferred_ingest_total(), s.is_dirty(), Some(s.overlay_len()))
+            });
+        let os_cache_sampler = self
+            .os_cache_sampler
+            .as_ref()
+            .map(|status| status.read().clone());
+        let os_cache_stats = self.storage.os_cache_stats();
+        let tier_read_stats = self.storage.tier_read_stats();
         let role_state = self.slot_role_state();
         let (
             unknown_request_fields_total,
@@ -251,6 +269,10 @@ impl ServerContext {
             active_streams: self.active_streams(),
             search_ingest_deferred_total,
             search_dirty,
+            search_overlay_entries,
+            os_cache_sampler,
+            os_cache_stats,
+            tier_read_stats,
             slot_role: role_state.role,
             role_epoch: role_state.role_epoch,
             unknown_request_fields_total,
@@ -296,6 +318,14 @@ impl MembusServer {
 
     pub fn with_search(mut self, search: Arc<SearchEngine>) -> Self {
         self.ctx = self.ctx.with_search(search);
+        self
+    }
+
+    pub fn with_os_cache_sampler(
+        mut self,
+        status: Arc<parking_lot::RwLock<OsCacheSamplerStatus>>,
+    ) -> Self {
+        self.ctx = self.ctx.with_os_cache_sampler(status);
         self
     }
 

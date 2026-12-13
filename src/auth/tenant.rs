@@ -100,6 +100,21 @@ pub fn tenant_grant(
     })
 }
 
+/// Validate a token secret using the same rules enforced by [`tenant_token_binding`]:
+/// at least [`MIN_TENANT_TOKEN_LEN`] bytes, no leading/trailing whitespace, and no
+/// whitespace or ASCII control characters.
+pub fn validate_token_secret(token: &str) -> Result<(), MembusError> {
+    if token.len() < MIN_TENANT_TOKEN_LEN
+        || token.trim().len() != token.len()
+        || token.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(MembusError::InvalidArgument(format!(
+            "token must be at least {MIN_TENANT_TOKEN_LEN} bytes with no whitespace or control characters"
+        )));
+    }
+    Ok(())
+}
+
 /// Build a validated tenant-scoped [`TokenBinding`] enforcing minimum secret length and isolation.
 pub fn tenant_token_binding(
     token: impl Into<String>,
@@ -108,11 +123,7 @@ pub fn tenant_token_binding(
     permissions: Vec<Permission>,
 ) -> Result<TokenBinding, MembusError> {
     let token = token.into();
-    if token.len() < MIN_TENANT_TOKEN_LEN || token.trim().len() != token.len() {
-        return Err(MembusError::InvalidArgument(format!(
-            "tenant token must be at least {MIN_TENANT_TOKEN_LEN} non-whitespace-padded bytes"
-        )));
-    }
+    validate_token_secret(&token)?;
     let principal_id = principal_id.into();
     if principal_id.trim().is_empty() {
         return Err(MembusError::InvalidArgument(
@@ -146,6 +157,12 @@ impl AuthStore {
         }
     }
 
+    /// Construct an [`AuthStore`] after verifying `config.validate()` (rejects duplicate token digests).
+    pub fn try_new(config: AuthConfig) -> Result<Self, MembusError> {
+        config.validate()?;
+        Ok(Self::new(config))
+    }
+
     pub fn disabled() -> Self {
         Self::new(AuthConfig::disabled())
     }
@@ -159,28 +176,31 @@ impl AuthStore {
         self.inner.read().clone()
     }
 
-    /// Atomically replace the active [`AuthConfig`].
-    pub fn reload(&self, new_config: AuthConfig) {
+    /// Atomically replace the active [`AuthConfig`] after validating token uniqueness.
+    pub fn try_reload(&self, new_config: AuthConfig) -> Result<(), MembusError> {
+        new_config.validate()?;
         *self.inner.write() = new_config;
+        Ok(())
     }
 
-    /// Upsert a token binding by constant-time token match (or insert if new).
+    /// Atomically replace the active [`AuthConfig`], rejecting configs with duplicate token digests.
+    pub fn reload(&self, new_config: AuthConfig) -> Result<(), MembusError> {
+        self.try_reload(new_config)
+    }
+
+    /// Validate and upsert a token binding, replacing any matching binding uniquely.
     pub fn upsert_token(&self, binding: TokenBinding) -> Result<(), MembusError> {
-        if binding.token.is_empty() {
+        validate_token_secret(&binding.token)?;
+        if binding.principal.id.trim().is_empty() {
             return Err(MembusError::InvalidArgument(
-                "token binding must have a non-empty token".to_owned(),
+                "token binding must have a non-empty principal_id".to_owned(),
             ));
         }
         let mut guard = self.inner.write();
-        if let Some(existing) = guard
+        guard
             .tokens
-            .iter_mut()
-            .find(|b| bool::from(b.token.as_bytes().ct_eq(binding.token.as_bytes())))
-        {
-            existing.principal = binding.principal;
-        } else {
-            guard.tokens.push(binding);
-        }
+            .retain(|b| !bool::from(b.token.as_bytes().ct_eq(binding.token.as_bytes())));
+        guard.tokens.push(binding);
         Ok(())
     }
 

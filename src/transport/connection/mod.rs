@@ -279,7 +279,10 @@ async fn dispatch_unary(
         | Request::HasCasBlob { .. } => kv::dispatch_blob(conn, req).await,
         Request::QueryOrderedIndex { .. }
         | Request::QueryNeighbors { .. }
-        | Request::BfsTraverse { .. } => index_search::dispatch_index_query(conn, req).await,
+        | Request::BfsTraverse { .. }
+        | Request::BatchNeighbors { .. } => {
+            index_search::dispatch_index_query(conn, principal, req).await
+        }
         Request::IndexDocument { .. }
         | Request::DeleteSearchDocument { .. }
         | Request::RevokeSearchPrefix { .. }

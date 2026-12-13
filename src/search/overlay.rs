@@ -200,8 +200,14 @@ struct OverlayInner {
     revocation_count: usize,
 }
 
-/// Bounded in-RAM Tier-0 live delta overlay providing 0 ms search-your-writes
-/// before background Tantivy segment commits complete.
+/// In-RAM Tier-0 live delta overlay providing 0 ms search-your-writes before
+/// background Tantivy segment commits complete.
+///
+/// Correctness takes priority over memory: the overlay never refuses an operation it must
+/// shadow, because refusing admission while Tantivy commits fail would expose stale committed
+/// documents. `max_entries` is a flush trigger (`is_over_budget`), not a hard admission cap;
+/// entries are pruned only after a successful Tantivy commit (`prune_committed`). Live
+/// uncommitted overlay size is exposed via `HealthStatus::search_overlay_entries`.
 pub struct Tier0Overlay {
     inner: RwLock<OverlayInner>,
 }

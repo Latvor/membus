@@ -368,12 +368,14 @@ async fn run_serve(args: ServeArgs) -> Result<(), MembusError> {
 
     let auth_cfg = if let Some(path) = &args.auth_config {
         let raw = std::fs::read(path)?;
-        serde_json::from_slice::<AuthConfig>(&raw).map_err(|err| {
+        let parsed = serde_json::from_slice::<AuthConfig>(&raw).map_err(|err| {
             MembusError::InvalidArgument(format!(
                 "invalid auth config JSON '{}': {err}",
                 path.display()
             ))
-        })?
+        })?;
+        parsed.validate()?;
+        parsed
     } else {
         AuthConfig::disabled()
     };
@@ -445,7 +447,13 @@ async fn run_serve(args: ServeArgs) -> Result<(), MembusError> {
         Some(tiers) => RocksDbStorage::open_tiered(tiers, storage_cfg, publisher)?,
         None => RocksDbStorage::open(&args.data_dir, storage_cfg, publisher)?,
     });
-    let os_pressure = os_pressure::start(&storage);
+    let os_pressure = os_pressure::start(&storage).map_err(|err| {
+        eprintln!("os_cache_sampler=unavailable reason={}", err.reason);
+        MembusError::from(err)
+    })?;
+    if let Some(sampler) = &os_pressure {
+        println!("os_cache_sampler {}", sampler.summary_line());
+    }
     let broker = Arc::new(SignalBroker::new(
         Arc::clone(&storage) as Arc<dyn StorageEngine>,
         ring,
@@ -457,13 +465,16 @@ async fn run_serve(args: ServeArgs) -> Result<(), MembusError> {
         SearchConfig::default(),
     )?);
 
-    let server = MembusServer::new(
+    let mut server = MembusServer::new(
         Arc::clone(&storage) as Arc<dyn StorageEngine>,
         broker,
         server_cfg,
     )
     .with_auth(auth_cfg)
     .with_search(Arc::clone(&search));
+    if let Some(sampler) = &os_pressure {
+        server = server.with_os_cache_sampler(sampler.status_handle());
+    }
 
     let mut handles: Vec<ServerHandle> = Vec::new();
     if let Some(tcp_addr) = args.tcp {

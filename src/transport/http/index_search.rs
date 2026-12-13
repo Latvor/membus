@@ -206,6 +206,7 @@ pub(super) async fn handle_graph_neighbors(
         rel_filter: decode_opt_bytes_field(req.rel_filter_utf8, req.rel_filter_b64, "rel_filter")?,
         after_cursor: decode_opt_bytes_field(None, req.after_cursor_b64, "after_cursor")?,
         limit: req.limit.unwrap_or(NeighborQueryOptions::default().limit),
+        max_bytes: req.max_bytes,
     };
     if let Some(max_bytes) = req.max_bytes {
         if max_bytes == 0 {
@@ -410,6 +411,7 @@ pub(super) async fn handle_graph_postings(
                     rel_filter: scope.rel_filter.clone(),
                     after_cursor,
                     limit,
+                    max_bytes: None,
                 },
                 max_bytes,
             };
@@ -497,6 +499,7 @@ pub(super) async fn handle_graph_bfs(
         rel_filter: decode_opt_bytes_field(req.rel_filter_utf8, req.rel_filter_b64, "rel_filter")?,
         max_hops: req.max_hops.unwrap_or(defaults.max_hops),
         max_nodes: req.max_nodes.unwrap_or(defaults.max_nodes),
+        max_bytes: None,
     };
     let storage = Arc::clone(&state.ctx.storage);
     let res = run_blocking_query(

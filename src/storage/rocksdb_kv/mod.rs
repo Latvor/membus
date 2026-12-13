@@ -153,6 +153,14 @@ impl StorageEngine for RocksDbStorage {
         self.storage_tiers()?.cold_blob_root.as_deref()
     }
 
+    fn os_cache_stats(&self) -> Option<crate::storage::OsCacheStats> {
+        self.tiered_blobs.as_ref().map(|t| t.os_stats())
+    }
+
+    fn tier_read_stats(&self) -> Option<crate::storage::TierReadStats> {
+        self.tiered_blobs.as_ref().map(|t| t.stats())
+    }
+
     fn epoch(&self) -> u64 {
         self.epoch
     }

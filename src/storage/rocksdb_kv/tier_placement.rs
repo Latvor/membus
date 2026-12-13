@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use crate::storage::codec::encode_cas_blob_key;
 use crate::storage::contract::{CasReadSource, MetaCasGuard};
 use crate::storage::os_cache::OsCacheStats;
@@ -72,8 +74,19 @@ impl RocksDbStorage {
     /// Supply a fresh trusted observation for this cache device. Absent,
     /// stale, invalid or busy metrics block every optional cache read.
     pub fn observe_os_cache_pressure(&self, disk_busy_pct: f64, queue_depth: f64) {
+        self.observe_os_cache_pressure_at(Instant::now(), disk_busy_pct, queue_depth);
+    }
+
+    /// Supply a trusted observation anchored at `observed_at` (e.g. acquisition start)
+    /// so delayed counter formatting cannot extend freshness past the acquisition window.
+    pub fn observe_os_cache_pressure_at(
+        &self,
+        observed_at: Instant,
+        disk_busy_pct: f64,
+        queue_depth: f64,
+    ) {
         if let Some(tiers) = &self.tiered_blobs {
-            tiers.observe_os(disk_busy_pct, queue_depth);
+            tiers.observe_os_at(observed_at, disk_busy_pct, queue_depth);
         }
     }
 

@@ -1,7 +1,8 @@
-use crate::index::{BfsOptions, NeighborQueryOptions, OrderedQueryOptions};
+use crate::index::{BatchNeighborOptions, BfsOptions, NeighborQueryOptions, OrderedQueryOptions};
 use crate::protocol::{Request, Response};
 use crate::types::{
-    Ack, BfsResult, CommitResult, MembusError, NeighborPage, OrderedIndexPage, SearchDocument,
+    Ack, BatchNeighborPage, BfsResult, CommitResult, MembusError, NeighborPage,
+    OrderedIndexPage, SearchDocument,
     SearchPage, SearchQuery,
 };
 
@@ -80,6 +81,32 @@ impl Client {
             Response::Error(e) => Err(e),
             other => Err(MembusError::Protocol(format!(
                 "unexpected response for bfs_traverse: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn batch_neighbors(
+        &self,
+        namespace: &str,
+        index_id: &str,
+        frontier: &[Vec<u8>],
+        options: BatchNeighborOptions,
+        snapshot_id: Option<u64>,
+    ) -> Result<BatchNeighborPage, MembusError> {
+        let resp = self
+            .call(Request::BatchNeighbors {
+                namespace: namespace.to_owned(),
+                index_id: index_id.to_owned(),
+                frontier: frontier.to_vec(),
+                options: Box::new(options),
+                snapshot_id,
+            })
+            .await?;
+        match resp {
+            Response::BatchNeighbors(page) => Ok(page),
+            Response::Error(e) => Err(e),
+            other => Err(MembusError::Protocol(format!(
+                "unexpected response for batch_neighbors: {other:?}"
             ))),
         }
     }

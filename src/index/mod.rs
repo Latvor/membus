@@ -55,6 +55,8 @@ pub struct NeighborQueryOptions {
     pub rel_filter: Option<Vec<u8>>,
     pub after_cursor: Option<Vec<u8>>,
     pub limit: usize,
+    /// Optional raw byte cap per page; `None` uses the server default.
+    pub max_bytes: Option<usize>,
 }
 
 impl Default for NeighborQueryOptions {
@@ -64,6 +66,7 @@ impl Default for NeighborQueryOptions {
             rel_filter: None,
             after_cursor: None,
             limit: 256,
+            max_bytes: None,
         }
     }
 }
@@ -123,6 +126,8 @@ pub struct BfsOptions {
     pub rel_filter: Option<Vec<u8>>,
     pub max_hops: u8,
     pub max_nodes: usize,
+    /// Optional raw byte cap for traversed edges; `None` uses the server default.
+    pub max_bytes: Option<usize>,
 }
 
 impl Default for BfsOptions {
@@ -132,6 +137,7 @@ impl Default for BfsOptions {
             rel_filter: None,
             max_hops: 2,
             max_nodes: 1_000,
+            max_bytes: None,
         }
     }
 }

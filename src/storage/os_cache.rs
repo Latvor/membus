@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 
 pub const OS_CACHE_MAX_REQUEST_BYTES: usize = 128 * 1024;
 const FRESH_FOR: Duration = Duration::from_secs(2);
@@ -8,7 +9,7 @@ const HEALTHY_FOR: Duration = Duration::from_secs(5);
 
 /// Counts logical cache file dispatches and their rejection reasons. Filesystem
 /// and device-level request amplification is outside the application's control.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OsCacheStats {
     pub admitted: u64,
     pub busy_or_stale: u64,

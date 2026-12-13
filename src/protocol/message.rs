@@ -9,9 +9,12 @@ pub use reply::{
 pub(crate) use request::OP_AUTHENTICATE;
 pub use request::{decode_request, encode_request};
 
-use crate::index::{BfsOptions, NeighborQueryOptions, OrderedKeyFilter, OrderedQueryOptions};
+use crate::index::{
+    BatchNeighborOptions, BfsOptions, NeighborQueryOptions, OrderedKeyFilter, OrderedQueryOptions,
+};
 use crate::types::{
-    Ack, BfsResult, CollectionDescriptor, CommitResult, ExpectedVersion, HealthStatus,
+    Ack, BatchNeighborPage, BfsResult, CollectionDescriptor, CommitResult, ExpectedVersion,
+    HealthStatus,
     IndexMutations, IndexedMutation, LeaseGrant, LeaseGuard, LeaseInfo, MembusError,
     NamespaceParityDigest, NeighborPage, OrderedIndexPage, ParityDigestMode, ReplicatedApplyResult,
     ReplicatedDelta, ScanOptions, ScanPage, SearchDocument, SearchLogOp, SearchPage, SearchQuery,
@@ -143,6 +146,13 @@ pub enum Request {
         index_id: String,
         seed_node: Vec<u8>,
         options: BfsOptions,
+        snapshot_id: Option<u64>,
+    },
+    BatchNeighbors {
+        namespace: String,
+        index_id: String,
+        frontier: Vec<Vec<u8>>,
+        options: Box<BatchNeighborOptions>,
         snapshot_id: Option<u64>,
     },
     PutCasBlob {
@@ -288,6 +298,7 @@ pub enum Response {
     OrderedIndex(OrderedIndexPage),
     Neighbors(NeighborPage),
     Bfs(BfsResult),
+    BatchNeighbors(BatchNeighborPage),
     CasBlobDigest([u8; 32]),
     Bool(bool),
     Lease(LeaseGrant),

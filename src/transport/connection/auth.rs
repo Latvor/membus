@@ -58,6 +58,7 @@ pub(super) fn authorize_request(
         | Request::QueryOrderedIndex { .. }
         | Request::QueryNeighbors { .. }
         | Request::BfsTraverse { .. }
+        | Request::BatchNeighbors { .. }
         | Request::PutCasBlob { .. }
         | Request::GetCasBlob { .. }
         | Request::HasCasBlob { .. }
@@ -223,6 +224,7 @@ fn authorize_domain_request(
         }
         Request::PutBlob { .. } => auth.authorize(principal, "*", b"", Permission::Write),
         Request::GetBlob { .. } => auth.authorize(principal, "*", b"", Permission::Read),
+        Request::BatchNeighbors { .. } => auth.require_authenticated(principal),
         Request::QueryOrderedIndex { namespace, .. }
         | Request::QueryNeighbors { namespace, .. }
         | Request::BfsTraverse { namespace, .. }

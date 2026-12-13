@@ -313,17 +313,22 @@ impl Patch<'_> {
                 }
             }
             let expected = version.map_or(ExpectedVersion::Absent, ExpectedVersion::Version);
-            let _fence = self.state.ctx.acquire_client_write_fence(self.role_epoch)?;
-            // Indexes describe the record's entity, not its bytes, so keep them.
-            match storage.put_with_flags(
-                self.namespace,
-                self.key,
-                &encoded,
-                0,
-                true,
-                self.req.ack,
-                expected,
-            ) {
+            // Release the write fence before conflict back-off sleep so role transitions
+            // never stall on retry pauses.
+            let outcome = {
+                let _fence = self.state.ctx.acquire_client_write_fence(self.role_epoch)?;
+                // Indexes describe the record's entity, not its bytes, so keep them.
+                storage.put_with_flags(
+                    self.namespace,
+                    self.key,
+                    &encoded,
+                    0,
+                    true,
+                    self.req.ack,
+                    expected,
+                )
+            };
+            match outcome {
                 Ok(commit) => {
                     return Ok(PatchReceipt {
                         committed: true,

@@ -259,6 +259,7 @@ fn bfs_both_deduplicates_logical_edges() {
                 rel_filter: None,
                 max_hops: 3,
                 max_nodes: 32,
+                max_bytes: None,
             },
         )
         .unwrap();
@@ -275,6 +276,7 @@ fn bfs_both_deduplicates_logical_edges() {
                 rel_filter: None,
                 max_hops: 3,
                 max_nodes: 32,
+                max_bytes: None,
             },
         )
         .unwrap();

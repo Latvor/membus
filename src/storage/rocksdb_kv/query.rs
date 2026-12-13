@@ -395,10 +395,18 @@ impl RocksDbStorage {
                 .len()
                 .saturating_add(primary_key.len())
                 .saturating_add(raw_v.len());
-            if entries.len() >= options.limit
-                || (!entries.is_empty()
-                    && accum_bytes.saturating_add(item_bytes) > options.max_bytes)
-            {
+            if entries.len() >= options.limit {
+                truncated = true;
+                break;
+            }
+            if accum_bytes.saturating_add(item_bytes) > options.max_bytes {
+                if entries.is_empty() {
+                    return Err(MembusError::SizeBudgetTooSmall {
+                        budget: "max_bytes".to_owned(),
+                        required_bytes: item_bytes as u64,
+                        max_bytes: options.max_bytes as u64,
+                    });
+                }
                 truncated = true;
                 break;
             }
@@ -427,11 +435,20 @@ impl RocksDbStorage {
         node_id: &[u8],
         options: &NeighborQueryOptions,
     ) -> Result<NeighborPage, MembusError> {
-        let max_bytes = self
+        let default_max_bytes = self
             .config
             .max_value_bytes
             .saturating_mul(4)
             .max(64 * 1024 * 1024);
+        let max_bytes = match options.max_bytes {
+            Some(0) => {
+                return Err(MembusError::InvalidArgument(
+                    "query_neighbors max_bytes must be > 0".to_owned(),
+                ));
+            }
+            Some(explicit) => explicit.min(default_max_bytes),
+            None => default_max_bytes,
+        };
         let page =
             self.scan_graph_postings(snapshot, namespace, index_id, node_id, options, max_bytes)?;
         Ok(NeighborPage {
@@ -619,6 +636,20 @@ impl RocksDbStorage {
                 options.max_nodes, self.config.max_scan_limit
             )));
         }
+        let default_max_bfs_bytes = self
+            .config
+            .max_value_bytes
+            .saturating_mul(4)
+            .max(64 * 1024 * 1024);
+        let max_bfs_bytes = match options.max_bytes {
+            Some(0) => {
+                return Err(MembusError::InvalidArgument(
+                    "bfs max_bytes must be > 0".to_owned(),
+                ));
+            }
+            Some(explicit) => explicit.min(default_max_bfs_bytes),
+            None => default_max_bfs_bytes,
+        };
 
         let deadline = self.query_deadline();
         let mut visited_set: HashSet<Vec<u8>> = HashSet::new();
@@ -710,14 +741,17 @@ impl RocksDbStorage {
                         .saturating_add(meta.len())
                         .saturating_add(64);
                     let max_bfs_edges = options.max_nodes.saturating_mul(64).max(1024);
-                    let max_bfs_bytes = self
-                        .config
-                        .max_value_bytes
-                        .saturating_mul(4)
-                        .max(64 * 1024 * 1024);
+                    if traversed_bytes.saturating_add(edge_bytes) > max_bfs_bytes
+                        && traversed_edges.is_empty()
+                    {
+                        return Err(MembusError::SizeBudgetTooSmall {
+                            budget: "max_bytes".to_owned(),
+                            required_bytes: edge_bytes as u64,
+                            max_bytes: max_bfs_bytes as u64,
+                        });
+                    }
                     if traversed_edges.len() >= max_bfs_edges
-                        || (!traversed_edges.is_empty()
-                            && traversed_bytes.saturating_add(edge_bytes) > max_bfs_bytes)
+                        || traversed_bytes.saturating_add(edge_bytes) > max_bfs_bytes
                     {
                         seen_edges.remove(&edge_key);
                         truncated = true;

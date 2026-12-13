@@ -6,6 +6,7 @@ pub use tenant::{
     MAX_TENANT_ID_LEN, MAX_WORKSPACE_SLUG_LEN, MIN_TENANT_TOKEN_LEN, TENANT_NAMESPACE_PREFIX,
 };
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use ring::rand::{SecureRandom, SystemRandom};
@@ -53,6 +54,38 @@ impl AuthConfig {
             mode: AuthMode::Enforced,
             tokens,
         }
+    }
+
+    /// Construct an enforced [`AuthConfig`] after verifying token uniqueness and non-empty fields.
+    pub fn try_enforced(tokens: Vec<TokenBinding>) -> Result<Self, MembusError> {
+        let cfg = Self::enforced(tokens);
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validate that every token binding has a non-empty token and principal ID and that
+    /// no two bindings share the same SHA-256 token digest.
+    pub fn validate(&self) -> Result<(), MembusError> {
+        let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(self.tokens.len());
+        for binding in &self.tokens {
+            if binding.token.is_empty() {
+                return Err(MembusError::InvalidArgument(
+                    "auth config contains an empty token binding".to_owned(),
+                ));
+            }
+            if binding.principal.id.trim().is_empty() {
+                return Err(MembusError::InvalidArgument(
+                    "auth config token binding has an empty principal_id".to_owned(),
+                ));
+            }
+            let digest: [u8; 32] = Sha256::digest(binding.token.as_bytes()).into();
+            if !seen.insert(digest) {
+                return Err(MembusError::InvalidArgument(
+                    "auth config contains duplicate token bindings".to_owned(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn mode(&self) -> AuthMode {

@@ -837,6 +837,7 @@ fn bench_partial_ordered_queue_and_graph_bfs(root: &std::path::Path) {
         rel_filter: Some(b"links".to_vec()),
         max_hops: 2,
         max_nodes: 256,
+        max_bytes: None,
     };
     let mut bfs_lats = Vec::with_capacity(2_000);
     let b_start = Instant::now();

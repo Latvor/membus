@@ -22,7 +22,7 @@ fn pack_slot_role(state: SlotRoleState) -> u64 {
 
 fn unpack_slot_role(packed: u64) -> SlotRoleState {
     let role_bits = (packed >> 60) as u8;
-    let role = SlotRole::from_u8(role_bits).unwrap_or(SlotRole::Active);
+    let role = SlotRole::from_u8(role_bits).unwrap_or(SlotRole::ReadOnly);
     let role_epoch = packed & ROLE_EPOCH_MASK;
     SlotRoleState { role, role_epoch }
 }
@@ -441,6 +441,14 @@ fn load_or_init_slot_role(storage: &dyn StorageEngine, initial_role: SlotRole) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unpack_slot_role_fails_closed_to_read_only_on_unknown_bits() {
+        let packed = (0xFu64 << 60) | 7u64;
+        let state = super::unpack_slot_role(packed);
+        assert_eq!(state.role, crate::types::SlotRole::ReadOnly);
+        assert_eq!(state.role_epoch, 7);
+    }
+
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
     use std::sync::Arc;
     use std::thread;
