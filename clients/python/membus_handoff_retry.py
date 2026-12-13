@@ -94,7 +94,7 @@ T = TypeVar("T")
 
 MAX_IDEMPOTENCY_KEY_BYTES = 256
 DEFAULT_RETRY_STATUSES = frozenset({502, 503, 504})
-# 503 codes the resident emits before dispatching the request to storage.
+# 503 codes safe to retry: role_fenced and pre-dispatch busy refusals, plus read query_timeout busy (server settles cut pins on delivery).
 _REFUSAL_CODES = frozenset({"busy", "role_fenced"})
 _REPLAY_SAFE_READS = frozenset({
     "bfs_traverse",

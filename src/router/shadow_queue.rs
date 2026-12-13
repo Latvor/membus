@@ -1447,7 +1447,13 @@ impl RouterRuntime {
             let route_origin = format!("router:{primary_node_id}");
             let page = primary
                 .fetch_updates(cursor, CATCHUP_PAGE_LIMIT, timeout)
-                .await?;
+                .await
+                .map_err(|err| match err {
+                    MembusError::FrameTooLarge { len, max_len } => MembusError::Io(format!(
+                        "catch-up page after seq {cursor} holds an entry ({len} B) larger than the router response cap ({max_len} B)"
+                    )),
+                    other => other,
+                })?;
             for entry in &page.entries {
                 total_entries = total_entries.saturating_add(1);
                 if !entry.search_ops.is_empty() {
@@ -1540,6 +1546,14 @@ impl RouterRuntime {
                         .await?;
                     if !resp.status.is_success() {
                         let body_txt = String::from_utf8_lossy(&resp.body);
+                        if resp.status.as_u16() == 413 {
+                            return Err(MembusError::Io(format!(
+                                "shadow {} refused replication body for seq {} as too large (HTTP 413): {}",
+                                shadow.slot(),
+                                entry.seq,
+                                body_txt.trim()
+                            )));
+                        }
                         return Err(MembusError::Io(format!(
                             "shadow {} rejected catch-up delta seq {} with HTTP {}: {}",
                             shadow.slot(),

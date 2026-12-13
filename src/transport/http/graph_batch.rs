@@ -173,12 +173,41 @@ struct BatchJob {
     floor: Option<HttpMinPosition>,
 }
 
+/// RAII guard for a retained batch-neighbors cut pin: settles on delivery in the async
+/// handler task, and releases a freshly opened pin on Drop if the page fails, panics, times
+/// out, or is cancelled before delivery (preserving named continuation cuts for retry).
+struct BatchCutGuard {
+    position: Option<ShardPosition>,
+    fresh: bool,
+    pins: Arc<CutPins>,
+}
+
+impl BatchCutGuard {
+    fn settle(mut self, truncated: bool) -> ShardPosition {
+        let pos = self.position.take().expect("batch cut settled twice");
+        if !truncated {
+            self.pins.release(&pos);
+        }
+        pos
+    }
+}
+
+impl Drop for BatchCutGuard {
+    fn drop(&mut self) {
+        if self.fresh {
+            if let Some(pos) = &self.position {
+                self.pins.release(pos);
+            }
+        }
+    }
+}
+
 fn run_batch(
     storage: &dyn StorageEngine,
-    pins: &CutPins,
+    pins: &Arc<CutPins>,
     mut job: BatchJob,
     can_read: &dyn Fn(&[u8]) -> bool,
-) -> Result<(ShardPosition, BatchNeighborPage), MembusError> {
+) -> Result<(BatchCutGuard, BatchNeighborPage), MembusError> {
     let (position, fresh) = match job.cursor.as_deref() {
         Some(token) => {
             let (position, storage_cursor) = decode_cursor(token, &job.digest)?;
@@ -187,31 +216,22 @@ fn run_batch(
         }
         None => (pins.pin(storage, LOCAL_GROUP, job.retain_ms)?.0, true),
     };
-    let outcome = check_floor(&position, job.floor).and_then(|()| {
-        let snapshot = pins.resolve(&position)?;
-        storage.batch_neighbors(
-            &snapshot,
-            &job.namespace,
-            &job.index_id,
-            &job.allowed,
-            &job.options,
-            can_read,
-        )
-    });
-    match outcome {
-        Ok(page) => {
-            if !page.truncated {
-                pins.release(&position);
-            }
-            Ok((position, page))
-        }
-        Err(err) => {
-            if fresh {
-                pins.release(&position);
-            }
-            Err(err)
-        }
-    }
+    let guard = BatchCutGuard {
+        position: Some(position),
+        fresh,
+        pins: Arc::clone(pins),
+    };
+    check_floor(&position, job.floor)?;
+    let snapshot = pins.resolve(&position)?;
+    let page = storage.batch_neighbors(
+        &snapshot,
+        &job.namespace,
+        &job.index_id,
+        &job.allowed,
+        &job.options,
+        can_read,
+    )?;
+    Ok((guard, page))
 }
 
 pub(super) async fn handle_batch_neighbors(
@@ -296,12 +316,13 @@ pub(super) async fn handle_batch_neighbors(
     let storage = Arc::clone(&state.ctx.storage);
     let pins = Arc::clone(&state.ctx.cut_pins);
     let digest = job.digest.clone();
-    let (position, page) = run_blocking_query(
+    let (guard, page) = run_blocking_query(
         state.ctx.config.query_timeout,
         "graph_batch_neighbors",
         move || run_batch(storage.as_ref(), &pins, job, &can_read),
     )
     .await?;
+    let position = guard.settle(page.truncated);
     Ok(Json(HttpBatchNeighborPage {
         read_cut: position,
         next_cursor: page

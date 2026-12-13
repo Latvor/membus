@@ -44,29 +44,36 @@ enum Held {
 }
 
 /// The snapshot serving one scan page.
-pub(super) struct ScanSnapshot(Held);
+///
+/// Dropping it unsettled (the page failed, panicked, timed out in `run_blocking_query`, or
+/// its handler future was cancelled) releases a view this request opened and keeps a view
+/// the request named so the caller can retry that page.
+pub(super) struct ScanSnapshot {
+    held: Option<Held>,
+    pins: Arc<CutPins>,
+}
 
 impl ScanSnapshot {
     /// Open a fresh snapshot, retain a new one, or resolve the retained one the request names.
     pub(super) fn acquire(
         storage: &dyn StorageEngine,
-        pins: &CutPins,
+        pins: &Arc<CutPins>,
         request: &ScanPinRequest,
     ) -> Result<Self, MembusError> {
-        match (request.snapshot_seq, request.snapshot_pin) {
-            (None, None) if !request.pin => Ok(Self(Held::Fresh(storage.open_snapshot()?))),
+        let held = match (request.snapshot_seq, request.snapshot_pin) {
+            (None, None) if !request.pin => Held::Fresh(storage.open_snapshot()?),
             (None, None) => {
                 let retain_ms = request.retain_ms.unwrap_or(DEFAULT_SCAN_RETAIN_MS);
                 let (position, _) = pins.pin(storage, LOCAL_GROUP, retain_ms)?;
                 match pins.resolve(&position) {
-                    Ok(snapshot) => Ok(Self(Held::Retained {
+                    Ok(snapshot) => Held::Retained {
                         snapshot,
                         position,
                         opened: true,
-                    })),
+                    },
                     Err(err) => {
                         pins.release(&position);
-                        Err(err)
+                        return Err(err);
                     }
                 }
             }
@@ -79,11 +86,11 @@ impl ScanSnapshot {
                     pin,
                 };
                 match pins.resolve(&position) {
-                    Ok(snapshot) => Ok(Self(Held::Retained {
+                    Ok(snapshot) => Held::Retained {
                         snapshot,
                         position,
                         opened: false,
-                    })),
+                    },
                     Err(err) => {
                         let published = storage.latest_seq();
                         if snapshot_seq > published {
@@ -92,52 +99,143 @@ impl ScanSnapshot {
                                  {published}; restart the scan without snapshot_seq"
                             )));
                         }
-                        Err(MembusError::CutExpired(format!(
+                        return Err(MembusError::CutExpired(format!(
                             "scan snapshot {snapshot_seq} (pin {pin}) is no longer retained; \
                              restart the scan from its first page ({err})"
-                        )))
+                        )));
                     }
                 }
             }
-            _ => Err(MembusError::InvalidArgument(
-                "snapshot_seq and snapshot_pin continue a pinned scan and must be sent together; \
-                 copy both from the previous page"
-                    .to_owned(),
-            )),
-        }
+            _ => {
+                return Err(MembusError::InvalidArgument(
+                    "snapshot_seq and snapshot_pin continue a pinned scan and must be sent together; \
+                     copy both from the previous page"
+                        .to_owned(),
+                ))
+            }
+        };
+        Ok(Self {
+            held: Some(held),
+            pins: Arc::clone(pins),
+        })
     }
 
     pub(super) fn snapshot(&self) -> &OwnedSnapshot {
-        match &self.0 {
+        match self.held.as_ref().expect("snapshot read after settle") {
             Held::Fresh(snapshot) => snapshot,
             Held::Retained { snapshot, .. } => snapshot,
         }
     }
 
-    /// Keep the retained view while pages remain and release it otherwise. `truncated` is
-    /// `None` when the page failed; a view opened by that page is then released, and a view
-    /// named by the request stays retained so the caller can retry the page.
-    ///
-    /// Returns the handle to report with the page.
-    pub(super) fn settle(self, pins: &CutPins, truncated: Option<bool>) -> Option<u64> {
-        let Held::Retained {
-            position, opened, ..
-        } = self.0
-        else {
+    /// Settle a page that is being returned to its caller: keep the retained view while pages
+    /// remain and release it after the last page. Call on the request task after the blocking
+    /// job returned, never inside it, so an undelivered page is settled by `Drop` instead.
+    pub(super) fn settle(mut self, truncated: bool) -> Option<u64> {
+        let Some(Held::Retained { position, .. }) = self.held.take() else {
             return None;
         };
-        match truncated {
-            Some(true) => Some(position.pin),
-            Some(false) => {
-                pins.release(&position);
-                None
-            }
-            None => {
-                if opened {
-                    pins.release(&position);
-                }
-                None
-            }
+        if truncated {
+            Some(position.pin)
+        } else {
+            self.pins.release(&position);
+            None
         }
+    }
+}
+
+impl Drop for ScanSnapshot {
+    fn drop(&mut self) {
+        if let Some(Held::Retained {
+            position,
+            opened: true,
+            ..
+        }) = &self.held
+        {
+            self.pins.release(position);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{NoopPublisher, RocksDbStorage, StorageConfig};
+    use crate::types::{Ack, ExpectedVersion};
+
+    #[test]
+    fn drop_unsettled_releases_opened_and_preserves_named_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .unwrap();
+        storage
+            .put("ns", b"k1", b"v1", Ack::Flush, ExpectedVersion::Any)
+            .unwrap();
+        let pins = Arc::new(CutPins::default());
+
+        // 1. Opening pin:true dropped unsettled MUST release its CutPins slot immediately.
+        let opened = ScanSnapshot::acquire(
+            &storage,
+            &pins,
+            &ScanPinRequest {
+                pin: true,
+                ..ScanPinRequest::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pins.active(), 1);
+        drop(opened);
+        assert_eq!(pins.active(), 0, "unsettled opened pin must be released on Drop");
+
+        // 2. Settling truncated=true retains the pin; acquiring it by name and dropping unsettled
+        //    MUST preserve the named view so the caller can retry!
+        let opened = ScanSnapshot::acquire(
+            &storage,
+            &pins,
+            &ScanPinRequest {
+                pin: true,
+                ..ScanPinRequest::default()
+            },
+        )
+        .unwrap();
+        let seq = opened.snapshot().snapshot_seq();
+        let pin = opened.settle(true).expect("truncated page returns pin");
+        assert_eq!(pins.active(), 1);
+
+        let named = ScanSnapshot::acquire(
+            &storage,
+            &pins,
+            &ScanPinRequest {
+                pin: false,
+                snapshot_seq: Some(seq),
+                snapshot_pin: Some(pin),
+                retain_ms: None,
+            },
+        )
+        .unwrap();
+        drop(named);
+        assert_eq!(
+            pins.active(),
+            1,
+            "unsettled named continuation drop must preserve pin for retry"
+        );
+
+        // 3. Retry succeeds and settle(false) releases the view.
+        let retry = ScanSnapshot::acquire(
+            &storage,
+            &pins,
+            &ScanPinRequest {
+                pin: false,
+                snapshot_seq: Some(seq),
+                snapshot_pin: Some(pin),
+                retain_ms: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(retry.settle(false), None);
+        assert_eq!(pins.active(), 0);
     }
 }

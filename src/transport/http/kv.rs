@@ -535,12 +535,13 @@ pub(super) async fn handle_scan_prefix(
     });
     meter.queued();
     let encode_meter = meter.clone();
-    let (page, snapshot_pin) =
+    let (held, page) =
         run_blocking_query(state.ctx.config.query_timeout, "scan_prefix", move || {
             meter.started();
             let begin = Instant::now();
             let held = ScanSnapshot::acquire(storage.as_ref(), &pins, &pinning)?;
             let snapshot_ns = elapsed_ns(begin);
+            // On error `held` drops here: an opened view is released, a named one kept.
             let page = scan_prefix_page(
                 storage.as_ref(),
                 held.snapshot(),
@@ -551,12 +552,14 @@ pub(super) async fn handle_scan_prefix(
                 &meter,
                 snapshot_ns,
                 begin,
-            );
-            let snapshot_pin =
-                held.settle(&pins, page.as_ref().ok().map(PrefixScanPage::truncated));
-            page.map(|page| (page, snapshot_pin))
+            )?;
+            Ok((held, page))
         })
         .await?;
+    // Reached only when the page is delivered. A timed-out or cancelled job drops its
+    // `(held, page)` output on the blocking pool and `ScanSnapshot::drop` applies the
+    // failed-page rule there (no orphaned opened view; named views survive for retry).
+    let snapshot_pin = held.settle(page.truncated());
     let response = encode_meter.encode(|| match (page, projection) {
         (PrefixScanPage::Keys(page), _) => {
             HttpPrefixPage::response(page, snapshot_pin, "keys-base64/1", |key| HttpPrefixKey {
@@ -691,7 +694,7 @@ pub(super) async fn handle_scan_range(
     };
     let pins = Arc::clone(&state.ctx.cut_pins);
     let storage = Arc::clone(&state.ctx.storage);
-    let (page, snapshot_pin) =
+    let (held, page) =
         run_blocking_query(state.ctx.config.query_timeout, "scan_range", move || {
             let held = ScanSnapshot::acquire(storage.as_ref(), &pins, &pinning)?;
             let page = storage.scan_range(
@@ -700,11 +703,11 @@ pub(super) async fn handle_scan_range(
                 &start_key,
                 &end_key,
                 &options,
-            );
-            let snapshot_pin = held.settle(&pins, page.as_ref().ok().map(|page| page.truncated));
-            page.map(|page| (page, snapshot_pin))
+            )?;
+            Ok((held, page))
         })
         .await?;
+    let snapshot_pin = held.settle(page.truncated);
     let response = match projection {
         Some("records-base64/1") => {
             HttpPrefixPage::response(page, snapshot_pin, "records-base64/1", |record| {

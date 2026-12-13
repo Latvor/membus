@@ -416,9 +416,8 @@ impl UpstreamClient {
             .idle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if pool.len() >= MAX_IDLE_CONNS {
-            pool.retain(|c| c.since.elapsed() < IDLE_CONN_TTL && !c.sender.is_closed());
-        }
+        // Always evict expired or closed entries so LIFO reuse never buries aged sockets.
+        pool.retain(|c| c.since.elapsed() < IDLE_CONN_TTL && !c.sender.is_closed());
         if pool.len() < MAX_IDLE_CONNS {
             pool.push(IdleConn {
                 sender,
@@ -1293,5 +1292,143 @@ mod tests {
         let client = client_for(addr);
         let err = get(&client).await.expect_err("connect must fail");
         assert!(err.to_string().contains("failed to connect"), "{err}");
+    }
+
+    /// Spawn a peer that answers the first request on each TCP connection with 200 OK,
+    /// then reads the next request head and closes the socket without replying.
+    async fn spawn_stale_after_first_peer() -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let heads = Arc::new(AtomicUsize::new(0));
+        let accepts_c = Arc::clone(&accepts);
+        let heads_c = Arc::clone(&heads);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                accepts_c.fetch_add(1, Ordering::SeqCst);
+                let heads_h = Arc::clone(&heads_c);
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    let mut served = 0usize;
+                    loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        while let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            buf.drain(..pos + 4);
+                            heads_h.fetch_add(1, Ordering::SeqCst);
+                            if served == 0 {
+                                served += 1;
+                                let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+                                if sock.write_all(resp.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                            } else {
+                                // Drop connection silently after reading the second request head.
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (addr, accepts, heads)
+    }
+
+    #[tokio::test]
+    async fn stale_socket_never_replays_keyless_post_but_replays_keyed_put_once() {
+        // (i) Keyless POST /v2/leases/acquire on a stale reused socket MUST NOT replay.
+        let (addr, accepts, heads) = spawn_stale_after_first_peer().await;
+        let client = client_for(addr);
+        assert_eq!(get(&client).await.expect("seed pool").status, StatusCode::OK);
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        let err = client
+            .forward_client_raw(
+                Method::POST,
+                "/v2/leases/acquire",
+                HeaderMap::new(),
+                Bytes::from_static(b"{}"),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("keyless POST on stale socket must not silently replay");
+        assert!(matches!(err, MembusError::Io(_)), "{err:?}");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "no second TCP connect");
+        assert_eq!(heads.load(Ordering::SeqCst), 2, "seed GET + single POST");
+
+        // (ii) Keyed PUT /v2/kv/ns/k with x-membus-idempotency-key replays once on a fresh socket!
+        let (addr2, accepts2, heads2) = spawn_stale_after_first_peer().await;
+        let client2 = client_for(addr2);
+        assert_eq!(get(&client2).await.expect("seed pool").status, StatusCode::OK);
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-membus-idempotency-key", "idem-stale-replay".parse().unwrap());
+        let resp = client2
+            .forward_client_raw(
+                Method::PUT,
+                "/v2/kv/ns/k",
+                hdrs,
+                Bytes::from_static(b"{}"),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("keyed PUT must replay once on fresh socket");
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(accepts2.load(Ordering::SeqCst), 2);
+        assert_eq!(heads2.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn response_exceeding_max_body_bytes_returns_frame_too_large_and_leaves_pool_empty() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut tmp = [0u8; 512];
+                let _ = sock.read(&mut tmp).await;
+                let big = "x".repeat(4096);
+                let resp = format!("HTTP/1.1 200 OK\r\ncontent-length: 4096\r\n\r\n{big}");
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let client = UpstreamClient::new(
+            SlotId::SlotA,
+            &SlotEndpointConfig::new(format!("http://{addr}")),
+            1024,
+        )
+        .expect("client");
+        let err = get(&client).await.expect_err("oversized body must fail");
+        assert!(
+            matches!(err, MembusError::FrameTooLarge { max_len: 1024, .. }),
+            "{err:?}"
+        );
+        assert!(
+            client.idle.lock().expect("lock").is_empty(),
+            "oversized response must not return socket to idle pool"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_idle_evicts_expired_sockets_even_below_pool_cap() {
+        let (addr, _accepts) = spawn_peer(false, false).await;
+        let client = client_for(addr);
+        let s1 = client.connect_new().await.expect("connect 1");
+        let s2 = client.connect_new().await.expect("connect 2");
+        {
+            let mut pool = client.idle.lock().expect("lock");
+            pool.push(IdleConn {
+                sender: s1,
+                since: Instant::now() - IDLE_CONN_TTL - Duration::from_secs(1),
+            });
+        }
+        client.put_idle(s2);
+        let pool = client.idle.lock().expect("lock");
+        assert_eq!(pool.len(), 1, "expired bottom entry must be evicted below cap");
     }
 }

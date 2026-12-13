@@ -354,7 +354,7 @@ fn expected_keys(generation: u64, base: usize) -> Vec<Vec<u8>> {
     keys
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pinned_scans_stay_consistent_under_concurrent_writers() {
     const BASE: usize = 48;
     let dir = TempDir::new().expect("tempdir");
@@ -602,9 +602,16 @@ async fn retained_scan_snapshots_are_bounded_and_released() {
         }
         assert_eq!(status, StatusCode::OK, "{page}");
         open.push(page);
-        assert!(open.len() <= 1024, "pins are bounded");
+        assert!(
+            open.len() <= membus::storage::cluster::pins::DEFAULT_MAX_CUT_PINS,
+            "pins must not exceed DEFAULT_MAX_CUT_PINS"
+        );
     }
-    assert!(!open.is_empty());
+    assert_eq!(
+        open.len(),
+        membus::storage::cluster::pins::DEFAULT_MAX_CUT_PINS,
+        "retained scan pins must fill exactly DEFAULT_MAX_CUT_PINS slots"
+    );
 
     // Finishing one scan releases its snapshot for the next caller.
     let page = &open[0];
@@ -622,4 +629,129 @@ async fn retained_scan_snapshots_are_bounded_and_released() {
     // Retrying a final page after release fails closed.
     let (status, body) = post(addr, "/v2/scan/prefix", request).await;
     assert_eq!(status, StatusCode::GONE, "{body}");
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timed_out_first_pages_leave_no_retained_views() {
+    let dir = TempDir::new().expect("tempdir");
+    let signal_cfg = SignalConfig::default();
+    let ring = Arc::new(SignalRing::new(signal_cfg));
+    let storage = Arc::new(
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+        )
+        .expect("open storage"),
+    );
+    // Seed enough rows directly so a full scan exceeds a 1-microsecond query timeout.
+    for i in 0..2000u32 {
+        storage
+            .put(
+                NS,
+                format!("to-k{i:05}").as_bytes(),
+                &vec![b'v'; 256],
+                membus::Ack::Fast,
+                membus::ExpectedVersion::Any,
+            )
+            .expect("seed");
+    }
+    let broker = Arc::new(SignalBroker::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        ring,
+        signal_cfg,
+    ));
+    let server = MembusServer::new(
+        storage as Arc<dyn StorageEngine>,
+        broker,
+        ServerConfig {
+            query_timeout: Some(Duration::from_micros(1)),
+            ..ServerConfig::default()
+        },
+    );
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("bind http");
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected http endpoint");
+    };
+
+    let mut saw_busy = false;
+    for _ in 0..8 {
+        let (status, body) = post(
+            addr,
+            "/v2/scan/prefix",
+            json!({"namespace": NS, "prefix_utf8": "to-", "limit": 2000, "pin": true}),
+        )
+        .await;
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(body["error"], json!("busy"), "{body}");
+            saw_busy = true;
+        }
+    }
+    assert!(saw_busy, "expected at least one 503 busy timeout");
+
+    // Detached blocking closures drop `(held, page)` upon finishing -> `/v2/health`
+    // `active_snapshots` returns to 0 well before DEFAULT_SCAN_RETAIN_MS (30 s)!
+    let drained = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (status, health) = call(addr, Method::GET, "/v2/health", json!({})).await;
+            if status == StatusCode::OK && health["active_snapshots"].as_u64() == Some(0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await;
+    assert!(
+        drained.is_ok(),
+        "timed-out first pages must not orphan retained snapshots"
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn scan_pins_and_batch_neighbors_share_cut_pin_budget() {
+    let dir = TempDir::new().expect("tempdir");
+    let (_handle, addr) = start(&dir).await;
+    seed(addr, 8).await;
+
+    let first_scan = json!({"namespace": NS, "prefix_utf8": "inv-", "limit": 2, "pin": true});
+    let mut open = Vec::new();
+    for _ in 0..membus::storage::cluster::pins::DEFAULT_MAX_CUT_PINS {
+        let (status, page) = post(addr, "/v2/scan/prefix", first_scan.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        open.push(page);
+    }
+
+    // All 64 CutPins slots are held by scans -> /v2/index/graph/batch-neighbors MUST fail 503 busy!
+    let batch_req = json!({
+        "namespace": NS,
+        "index_id": "g",
+        "frontier": [{"utf8": "n0"}],
+        "direction": "Out",
+        "limit": 10
+    });
+    let (status, body) = post(addr, "/v2/index/graph/batch-neighbors", batch_req.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"], json!("busy"), "{body}");
+
+    // Completing one pinned scan frees a slot for batch-neighbors immediately.
+    let page = &open[0];
+    let finish = json!({
+        "namespace": NS,
+        "prefix_utf8": "inv-",
+        "limit": 100,
+        "after_key_b64": cursor_b64(page),
+        "snapshot_seq": page["snapshot_seq"],
+        "snapshot_pin": page["snapshot_pin"],
+    });
+    let (status, last) = post(addr, "/v2/scan/prefix", finish).await;
+    assert_eq!(status, StatusCode::OK, "{last}");
+    assert_eq!(last["truncated"], json!(false));
+
+    let (status, body) = post(addr, "/v2/index/graph/batch-neighbors", batch_req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
