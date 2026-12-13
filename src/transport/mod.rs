@@ -229,8 +229,11 @@ impl ServerContext {
             .as_ref()
             .map_or((0, false), |s| (s.deferred_ingest_total(), s.is_dirty()));
         let role_state = self.slot_role_state();
-        let (unknown_request_fields_total, unknown_request_fields) =
-            self.unknown_request_fields.snapshot();
+        let (
+            unknown_request_fields_total,
+            unknown_request_fields,
+            unknown_request_fields_admitted,
+        ) = self.unknown_request_fields.snapshot();
         HealthStatus {
             epoch: self.storage.epoch(),
             latest_seq: self.storage.latest_seq(),
@@ -247,6 +250,7 @@ impl ServerContext {
             role_epoch: role_state.role_epoch,
             unknown_request_fields_total,
             unknown_request_fields,
+            unknown_request_fields_admitted,
         }
     }
 }

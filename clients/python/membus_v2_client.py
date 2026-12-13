@@ -950,7 +950,7 @@ class MembusClient(MembusControlPlaneMixin):
         self,
         namespace: str,
         index_id: str,
-        node_id: str,
+        node_id: bytes | str,
         *,
         direction: str = "Out",
         rel_filter: str | None = None,
@@ -962,10 +962,13 @@ class MembusClient(MembusControlPlaneMixin):
         req: dict[str, Any] = {
             "namespace": namespace,
             "index_id": index_id,
-            "node_id_utf8": node_id,
             "direction": direction,
             "limit": limit,
         }
+        if isinstance(node_id, bytes):
+            req["node_id_b64"] = base64.b64encode(node_id).decode("ascii")
+        else:
+            req["node_id_utf8"] = node_id
         if rel_filter is not None:
             req["rel_filter_utf8"] = rel_filter
         if after_cursor is not None:
@@ -978,7 +981,15 @@ class MembusClient(MembusControlPlaneMixin):
         if max_bytes is not None:
             req["max_bytes"] = int(max_bytes)
         res = self._request_json("POST", "/v2/index/graph/neighbors", req)
-        return {
+        next_cursor = (
+            _from_byte_list(res["next_cursor"])
+            if res.get("next_cursor") is not None
+            else None
+        )
+        next_cursor_b64 = res.get("next_cursor_b64")
+        if next_cursor_b64 is None and next_cursor is not None:
+            next_cursor_b64 = base64.b64encode(next_cursor).decode("ascii")
+        page: dict[str, Any] = {
             "edges": [
                 {
                     "src_id": _from_byte_list(e["src_id"]),
@@ -989,14 +1000,18 @@ class MembusClient(MembusControlPlaneMixin):
                 }
                 for e in res["edges"]
             ],
-            "next_cursor": (
-                _from_byte_list(res["next_cursor"])
-                if res.get("next_cursor") is not None
-                else None
-            ),
+            "next_cursor": next_cursor,
+            "next_cursor_b64": next_cursor_b64,
             "truncated": bool(res["truncated"]),
             "snapshot_seq": int(res["snapshot_seq"]),
         }
+        if "direction" in res:
+            page["direction"] = res["direction"]
+        if "completed_directions" in res:
+            page["completed_directions"] = list(res["completed_directions"])
+        if "incomplete_directions" in res:
+            page["incomplete_directions"] = list(res["incomplete_directions"])
+        return page
 
     def query_graph_aliases(
         self,

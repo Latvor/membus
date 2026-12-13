@@ -486,34 +486,50 @@ pinned cohort. On Windows, pass the binary path ending in `.exe`.
 
 ## Strict HTTP Request Contract
 
-HTTP JSON request bodies may contain only the fields each route declares. Most
-request structs still ignore undeclared fields, so a misspelling changes the
-meaning of a request without any error. `{"expected_version": ...}` on
-`PUT /v2/kv/{ns}/{key}` is ignored, and the write runs with the default
-`expected: "Any"`, without a guard. `{"prefix": ...}` on `POST /v2/scan/prefix`
-is ignored, and the scan runs with an empty prefix over the whole namespace.
+HTTP JSON request bodies may contain only the fields each route declares.
 
-By default, these routes continue to accept unknown top-level JSON fields and
-report them in the `X-Membus-Unknown-Fields` response header. The header lists
-up to 16 names and summarizes additional names as `+N`. Names in the header
-are limited to 64 bytes, with commas and characters outside printable ASCII
-rendered as `?`.
+- **Required PUT value:** `PUT /v2/kv/{ns}/{key}`, `PUT /v2/index/graph/owner/{ns}/{key}`, and
+  WebSocket `Put` require `value_utf8` or `value_b64` in every mode, matching the required
+  `value` of `/v2/tx` puts. A body without either returns HTTP 400 `invalid_argument` with
+  `detail.missing_one_of: ["value_utf8", "value_b64"]` and writes nothing; pass
+  `"value_utf8": ""` (or `"value_b64": ""`) to store an empty value.
+- **Write routes fail closed on unknown fields:** `PUT`/`DELETE /v2/kv/{ns}/{key}`,
+  `POST /v2/tx`, `PUT /v2/index/graph/owner/{ns}/{key}`, and `POST /v2/index/graph/owners`
+  refuse unknown top-level JSON fields by default with HTTP 400 `invalid_argument`,
+  `detail.unknown_fields`, and `detail.accepted_fields`, without writing anything. On a server
+  started without `--strict-request-fields`, legacy callers may opt out per request with
+  `X-Membus-Strict-Fields: false` (or `0`); admitted opt-outs still return
+  `X-Membus-Unknown-Fields` and increment `GET /v2/health`
+  `unknown_request_fields_admitted["METHOD /route/template"]`.
+- **Read routes keep compatible defaults:** Other observed routes (such as `POST /v2/scan/prefix`)
+  continue to accept unknown top-level JSON fields by default and report them in the
+  `X-Membus-Unknown-Fields` response header. The header lists up to 16 names and summarizes
+  additional names as `+N`. Names in the header are limited to 64 bytes, with commas and
+  characters outside printable ASCII rendered as `?`.
 
-Send `X-Membus-Strict-Fields: 1` (or `true`) to reject unknown fields for
-one request. Set `membus serve --strict-request-fields` or
-`MEMBUS_STRICT_REQUEST_FIELDS=1` to require the same validation on every
-observed HTTP route. A strict request with unknown fields returns HTTP 400
-with `error: "invalid_argument"` and the exact names in
-`detail.unknown_fields`. The handler does not run.
+Send `X-Membus-Strict-Fields: 1` (or `true`) to reject unknown fields for one request on any
+observed route. Set `membus serve --strict-request-fields` or `MEMBUS_STRICT_REQUEST_FIELDS=1`
+to require the same validation on every observed HTTP route (ignoring `false`/`0` opt-out
+headers). A strict request with unknown fields returns HTTP 400 with `error: "invalid_argument"`
+and the exact names in `detail.unknown_fields`. The handler does not run.
 
-`GET /v2/health` reports `unknown_request_fields_total` and the
-`unknown_request_fields` map. The map counts names of up to 64 bytes by
-`METHOD /route/template field`, with 32 named counters per observed route
-and a shared `<overflow>` counter. Both ignored and rejected fields are
-counted. Compatible requests observe up to 256 distinct unknown names per
-request. Strict requests report all rejected names in the error body, and
-names beyond the first 256 contribute to the health overflow count.
-The map appears after the first observation. Counters reset on restart.
+`GET /v2/health` reports `unknown_request_fields_total`, `unknown_request_fields`, and
+`unknown_request_fields_admitted` (omitted while empty). `unknown_request_fields` counts names of
+up to 64 bytes by `METHOD /route/template field`, with 32 named counters per observed route and a
+shared `<overflow>` counter. Both ignored and rejected fields are counted. Compatible requests
+observe up to 256 distinct unknown names per request. Strict requests report all rejected names in
+the error body, and names beyond the first 256 contribute to the health overflow count. Counters
+reset on restart.
+
+- **Graph read locators & neighbor completeness:** `POST /v2/index/graph/neighbors`,
+  `POST /v2/index/graph/postings`, `POST /v2/index/graph/bfs`, and
+  `POST /v2/index/graph/batch-neighbors` reject readable cross-graph locators
+  (`graph:<namespace>:<key>`) supplied in `node_id_utf8`, `seed_node_utf8`, or `frontier[].utf8`
+  with HTTP 400 `invalid_argument` and `detail.unsupported_locator` instead of silently returning
+  zero edges; callers addressing literal raw bytes pass them via the corresponding `*_b64` field.
+  HTTP neighbor and posting pages additively report `completed_directions` and
+  `incomplete_directions` (plus `direction` and `next_cursor_b64` on `/v2/index/graph/neighbors`)
+  so callers reading a truncated `Both` page never infer absence of unscanned incoming edges.
 
 This setting covers top-level JSON body fields. Routes with their own strict
 schemas, including graph selection and chains, batch graph neighbors,

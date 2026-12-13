@@ -30,7 +30,7 @@ use crate::types::{
 };
 
 use super::graph_write::{normalize_indexes, HttpIndexes, GRAPH_OWNER_ROUTE};
-use super::request_fields::{struct_fields, RequestFields};
+use super::request_fields::{accepted_fields, struct_fields, RequestFields};
 use super::scan_pin::{ScanPinRequest, ScanSnapshot};
 use super::write_dispatch::dispatch_write;
 
@@ -148,6 +148,9 @@ pub(super) async fn handle_kv_put(
     let role_epoch = parse_role_epoch_header(&headers)?;
     state.ctx.check_client_write_allowed(role_epoch)?;
     let idem_key = parse_idempotency_key_header(&headers)?;
+    if req.value_utf8.is_none() && req.value_b64.is_none() {
+        return Ok(HttpError::missing_value(accepted_fields::<HttpKvPutReq>()));
+    }
     let value = decode_bytes_field(req.value_utf8, req.value_b64, "value")?;
     let principal_id = if state.ctx.auth.mode() == AuthMode::Enforced {
         principal.as_ref().map(|p| p.id.clone())

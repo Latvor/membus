@@ -331,4 +331,7 @@ pub struct HealthStatus {
     /// The same observations keyed by `METHOD route field` (bounded per route; see the HTTP README).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unknown_request_fields: BTreeMap<String, u64>,
+    /// Write requests carrying unknown fields that opted out via `X-Membus-Strict-Fields: false`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unknown_request_fields_admitted: BTreeMap<String, u64>,
 }

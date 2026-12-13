@@ -43,6 +43,7 @@ struct FieldCounts {
     total: u64,
     overflow: u64,
     by_route: BTreeMap<String, BTreeMap<String, u64>>,
+    admitted_by_route: BTreeMap<String, u64>,
 }
 
 /// Unknown top-level fields for the router's fixed set of observed method/path pairs.
@@ -58,6 +59,7 @@ impl UnknownRequestFields {
             total,
             overflow,
             by_route,
+            admitted_by_route: _,
         } = &mut *guard;
         let by_field = by_route.entry(route).or_default();
         *total += fields.len() as u64;
@@ -75,8 +77,13 @@ impl UnknownRequestFields {
         }
     }
 
-    /// The total observation count and the per `METHOD route field` counters.
-    pub(crate) fn snapshot(&self) -> (u64, BTreeMap<String, u64>) {
+    fn record_admitted(&self, route: String) {
+        let mut guard = self.counts.lock();
+        *guard.admitted_by_route.entry(route).or_insert(0) += 1;
+    }
+
+    /// The total observation count, per `METHOD route field` counters, and admitted opt-out counts.
+    pub(crate) fn snapshot(&self) -> (u64, BTreeMap<String, u64>, BTreeMap<String, u64>) {
         let guard = self.counts.lock();
         let mut counts: BTreeMap<_, _> = guard
             .by_route
@@ -90,7 +97,7 @@ impl UnknownRequestFields {
         if guard.overflow > 0 {
             counts.insert(OVERFLOW_KEY.to_owned(), guard.overflow);
         }
-        (guard.total, counts)
+        (guard.total, counts, guard.admitted_by_route.clone())
     }
 }
 
@@ -106,21 +113,30 @@ pub(super) trait RequestFields: DeserializeOwned {
 
 /// Validate a buffered JSON body before dispatching it. Compatible requests replay the original
 /// bytes so the handler applies its own decoding, authentication and validation.
-pub(super) async fn observe<T: RequestFields>(req: Request, next: Next) -> Response {
+///
+/// When `REFUSE` is `true` (write routes), unknown top-level fields are refused by default unless
+/// the server is not in `--strict-request-fields` mode and the request explicitly sends
+/// `X-Membus-Strict-Fields: false` (or `0`).
+pub(super) async fn observe<T: RequestFields, const REFUSE: bool>(
+    req: Request,
+    next: Next,
+) -> Response {
     let Some(policy) = req.extensions().get::<RequestFieldPolicy>().cloned() else {
         return next.run(req).await;
     };
-    let strict = policy.strict
-        || req
-            .headers()
-            .get_all(HEADER_STRICT_FIELDS)
-            .iter()
-            .any(|value| {
-                value.to_str().is_ok_and(|value| {
-                    let value = value.trim();
-                    value == "1" || value.eq_ignore_ascii_case("true")
-                })
-            });
+    let mut header_true = false;
+    let mut header_false = false;
+    for value in req.headers().get_all(HEADER_STRICT_FIELDS) {
+        if let Ok(value) = value.to_str() {
+            let value = value.trim();
+            if value == "1" || value.eq_ignore_ascii_case("true") {
+                header_true = true;
+            } else if value == "0" || value.eq_ignore_ascii_case("false") {
+                header_false = true;
+            }
+        }
+    }
+    let strict = policy.strict || header_true || (REFUSE && !header_false);
     let route = req
         .extensions()
         .get::<MatchedPath>()
@@ -141,12 +157,17 @@ pub(super) async fn observe<T: RequestFields>(req: Request, next: Next) -> Respo
     if unknown.is_empty() {
         return next.run(request).await;
     }
-    if let Some(route) = route {
+    if let Some(route) = route.clone() {
         policy.counters.record(route, &unknown);
     }
     let summary = field_summary(&unknown);
     if strict {
-        return HttpError::unknown_request_fields(unknown, accepted_fields::<T>(), &summary);
+        return HttpError::unknown_request_fields(unknown, accepted_fields::<T>(), &summary, REFUSE);
+    }
+    if REFUSE {
+        if let Some(route) = route {
+            policy.counters.record_admitted(route);
+        }
     }
     let mut response = next.run(request).await;
     if let Ok(value) = HeaderValue::from_str(&summary) {
@@ -382,12 +403,18 @@ mod tests {
             &["f0".to_owned(), "x".repeat(MAX_FIELD_NAME_BYTES + 1)],
         );
 
-        let (total, by_field) = counters.snapshot();
+        let (total, by_field, admitted) = counters.snapshot();
         assert_eq!(total, many.len() as u64 + 3);
         assert_eq!(by_field.len(), MAX_COUNTERS_PER_ROUTE + 2);
         assert_eq!(by_field[OVERFLOW_KEY], 11);
         assert_eq!(by_field["POST /scan f0"], 2);
         assert_eq!(by_field["PUT /kv/{ns}/{*key} f0"], 1);
+        assert!(admitted.is_empty());
+
+        counters.record_admitted("PUT /kv/{ns}/{*key}".to_owned());
+        counters.record_admitted("PUT /kv/{ns}/{*key}".to_owned());
+        let (_, _, admitted) = counters.snapshot();
+        assert_eq!(admitted["PUT /kv/{ns}/{*key}"], 2);
     }
 
     #[test]

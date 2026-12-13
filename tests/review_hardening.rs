@@ -160,6 +160,8 @@ async fn graph_posting_pages_carry_scope_budget_and_guarded_head_evidence() {
     assert_eq!(first["max_bytes"], 30);
     assert_eq!(first["posting_bytes"], 30);
     assert_eq!(first["truncated"], true);
+    assert_eq!(first["completed_directions"], json!([]));
+    assert_eq!(first["incomplete_directions"], json!(["In"]));
     assert_eq!(first["postings"][0]["owner_key"], json!(b"head-a"));
     assert_eq!(first["postings"][0]["edge"]["src_id"], json!(b"document"));
     assert_eq!(first["postings"][0]["edge"]["dst_id"], json!(b"shared"));
@@ -172,6 +174,8 @@ async fn graph_posting_pages_carry_scope_budget_and_guarded_head_evidence() {
     assert_eq!(second["rocksdb_seq"], first["rocksdb_seq"]);
     assert_eq!(second["postings"][0]["owner_key"], json!(b"head-b"));
     assert_eq!(second["truncated"], false);
+    assert_eq!(second["completed_directions"], json!(["In"]));
+    assert_eq!(second["incomplete_directions"], json!([]));
     assert!(second["next_cursor_b64"].is_null());
 
     for (field, value) in [
@@ -719,6 +723,9 @@ fn binary_resp_health_preserves_legacy_7_u64_wire_format_and_health_v2_roundtrip
         unknown_request_fields: [("PUT /v2/kv/{ns}/{*key} expected_version".to_owned(), 3)]
             .into_iter()
             .collect(),
+        unknown_request_fields_admitted: [("PUT /v2/kv/{ns}/{*key}".to_owned(), 2)]
+            .into_iter()
+            .collect(),
     };
 
     // Legacy RESP_HEALTH MUST stay strictly 1 tag byte + 7 * 8 bytes = 57 bytes.
@@ -747,6 +754,7 @@ fn binary_resp_health_preserves_legacy_7_u64_wire_format_and_health_v2_roundtrip
             role_epoch: 0,
             unknown_request_fields_total: 0,
             unknown_request_fields: Default::default(),
+            unknown_request_fields_admitted: Default::default(),
         })
     );
 

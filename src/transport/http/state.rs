@@ -182,6 +182,9 @@ impl From<MembusError> for HttpError {
     }
 }
 
+pub(super) const MISSING_VALUE_MESSAGE: &str =
+    "missing required value: specify 'value_utf8' or 'value_b64' (pass \"value_utf8\": \"\" to store an empty value); nothing was written";
+
 impl HttpError {
     /// A strict unknown-field rejection. `detail.accepted_fields` lists the route's sorted
     /// top-level field names when they can be introspected and is omitted otherwise.
@@ -189,8 +192,33 @@ impl HttpError {
         names: Vec<String>,
         accepted: Option<Vec<&'static str>>,
         summary: &str,
+        write_route: bool,
     ) -> AxumResponse {
         let mut detail = serde_json::json!({ "unknown_fields": names });
+        if let Some(accepted) = accepted {
+            detail["accepted_fields"] = serde_json::json!(accepted);
+        }
+        let message = if write_route {
+            format!("unknown request fields: {summary} (nothing was written)")
+        } else {
+            format!("unknown request fields: {summary}")
+        };
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: "invalid_argument",
+                message,
+                detail: Some(detail),
+            }),
+        )
+            .into_response()
+    }
+
+    /// A typed refusal for a PUT body carrying neither `value_utf8` nor `value_b64`.
+    pub(super) fn missing_value(accepted: Option<Vec<&'static str>>) -> AxumResponse {
+        let mut detail = serde_json::json!({
+            "missing_one_of": ["value_utf8", "value_b64"],
+        });
         if let Some(accepted) = accepted {
             detail["accepted_fields"] = serde_json::json!(accepted);
         }
@@ -198,8 +226,33 @@ impl HttpError {
             StatusCode::BAD_REQUEST,
             Json(ErrorBody {
                 error: "invalid_argument",
-                message: format!("unknown request fields: {summary}"),
+                message: MISSING_VALUE_MESSAGE.to_owned(),
                 detail: Some(detail),
+            }),
+        )
+            .into_response()
+    }
+
+    /// A typed refusal when a readable `graph:<namespace>:<key>` locator is supplied on a UTF-8
+    /// graph node/seed field instead of an indexed node ID.
+    pub(super) fn unsupported_graph_locator(
+        locator: &str,
+        utf8_field: &str,
+        b64_field: &str,
+    ) -> AxumResponse {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: "invalid_argument",
+                message: format!(
+                    "unsupported graph locator '{locator}' in '{utf8_field}': readable graph:<namespace>:<key> locators are not resolved by this endpoint; pass the indexed node bytes via '{b64_field}'"
+                ),
+                detail: Some(serde_json::json!({
+                    "unsupported_locator": locator,
+                    "locator_scheme": "graph",
+                    "field": utf8_field,
+                    "literal_bytes_field": b64_field,
+                })),
             }),
         )
             .into_response()
@@ -368,6 +421,31 @@ pub(super) fn decode_bytes_field(
         ))),
         (None, None) => Ok(Vec::new()),
     }
+}
+
+pub(super) fn require_value(
+    utf8: Option<String>,
+    b64: Option<String>,
+) -> Result<Vec<u8>, MembusError> {
+    match (utf8, b64) {
+        (None, None) => Err(MembusError::InvalidArgument(
+            MISSING_VALUE_MESSAGE.to_owned(),
+        )),
+        (u, b) => decode_bytes_field(u, b, "value"),
+    }
+}
+
+/// Whether `raw` has the readable cross-graph relation locator form `graph:<namespace>:<key>`.
+pub(super) fn is_readable_graph_locator(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("graph:") else {
+        return false;
+    };
+    let Some((namespace, key)) = rest.split_once(':') else {
+        return false;
+    };
+    !namespace.is_empty()
+        && !key.is_empty()
+        && !namespace.bytes().any(|b| b.is_ascii_whitespace())
 }
 
 pub(super) fn decode_opt_bytes_field(

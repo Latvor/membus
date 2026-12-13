@@ -49,7 +49,15 @@ use super::transaction::{handle_tx, HttpTxReq};
 /// graph/select, graph/chain, record/patch and anchor/* already reject unknown fields.
 macro_rules! observed {
     ($handler:expr, $req:ty) => {
-        $handler.layer(from_fn(observe::<$req>))
+        $handler.layer(from_fn(observe::<$req, false>))
+    };
+}
+
+/// Reject unknown top-level JSON fields on write routes by default unless the server is non-strict
+/// and the caller sends `X-Membus-Strict-Fields: false` (or `0`).
+macro_rules! write_observed {
+    ($handler:expr, $req:ty) => {
+        $handler.layer(from_fn(observe::<$req, true>))
     };
 }
 
@@ -78,17 +86,17 @@ pub(super) fn data_routes() -> Router<HttpState> {
             "/v2/kv/{ns}/{*key}",
             get(handle_kv_get)
                 .post(super::atomic_kv::handle_atomic_kv)
-                .put(observed!(handle_kv_put, HttpKvPutReq))
-                .delete(observed!(handle_kv_delete, HttpKvDeleteReq)),
+                .put(write_observed!(handle_kv_put, HttpKvPutReq))
+                .delete(write_observed!(handle_kv_delete, HttpKvDeleteReq)),
         )
-        .route("/v2/tx", post(observed!(handle_tx, HttpTxReq)))
+        .route("/v2/tx", post(write_observed!(handle_tx, HttpTxReq)))
         .route(
             GRAPH_OWNER_ROUTE,
-            put(observed!(handle_kv_put, HttpKvPutReq)),
+            put(write_observed!(handle_kv_put, HttpKvPutReq)),
         )
         .route(
             GRAPH_OWNERS_ROUTE,
-            post(observed!(handle_tx, HttpTxReq)),
+            post(write_observed!(handle_tx, HttpTxReq)),
         )
         .route("/v2/record/patch", post(record_patch::handle_record_patch))
         .route("/v2/anchor/revision", post(anchor::handle_revision))

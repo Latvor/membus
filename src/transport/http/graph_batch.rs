@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::Json;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -21,7 +22,8 @@ use crate::storage::cluster::pins::CutPins;
 use crate::storage::StorageEngine;
 use crate::transport::helpers::run_blocking_query;
 use crate::transport::http::state::{
-    authenticate_http, decode_bytes_field, decode_opt_bytes_field, HttpError, HttpState,
+    authenticate_http, decode_bytes_field, decode_opt_bytes_field, is_readable_graph_locator,
+    HttpError, HttpState,
 };
 use crate::types::{
     BatchNeighborPage, GraphDirection, GroupId, LogicalEdge, MembusError, Permission,
@@ -216,7 +218,7 @@ pub(super) async fn handle_batch_neighbors(
     State(state): State<HttpState>,
     headers: HeaderMap,
     Json(req): Json<HttpBatchNeighborsReq>,
-) -> Result<Json<HttpBatchNeighborPage>, HttpError> {
+) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
     state.ctx.auth.require_authenticated(principal.as_ref())?;
     if req.frontier.len() > MAX_BATCH_FRONTIER {
@@ -224,6 +226,17 @@ pub(super) async fn handle_batch_neighbors(
             "batch neighbor frontier exceeds {MAX_BATCH_FRONTIER}"
         ))
         .into());
+    }
+    for id in &req.frontier {
+        if let Some(raw) = id.utf8.as_deref() {
+            if is_readable_graph_locator(raw) {
+                return Ok(HttpError::unsupported_graph_locator(
+                    raw,
+                    "frontier[].utf8",
+                    "frontier[].b64",
+                ));
+            }
+        }
     }
     let mut unique = req
         .frontier
@@ -305,5 +318,6 @@ pub(super) async fn handle_batch_neighbors(
         posting_bytes: page.posting_bytes,
         limit,
         max_bytes,
-    }))
+    })
+    .into_response())
 }

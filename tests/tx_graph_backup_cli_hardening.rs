@@ -464,3 +464,226 @@ async fn http_neighbors_honors_max_bytes_and_pages_to_completion() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn graph_read_routes_refuse_readable_locators_and_report_direction_completeness() {
+    use base64::Engine as _;
+
+    let dir = TempDir::new().unwrap();
+    let storage = open_test_storage(&dir);
+
+    // Seed 2 Out edges and 2 In edges around "center", plus a literal edge under raw bytes
+    // "graph:ns:literal" so we verify *_b64 preserves opaque literal-byte lookup.
+    let edges = vec![
+        GraphEdgeEntry {
+            index_id: "deps".to_owned(),
+            src_id: b"center".to_vec(),
+            rel_label: b"calls".to_vec(),
+            dst_id: b"out_1".to_vec(),
+            meta: b"m".to_vec(),
+        },
+        GraphEdgeEntry {
+            index_id: "deps".to_owned(),
+            src_id: b"center".to_vec(),
+            rel_label: b"calls".to_vec(),
+            dst_id: b"out_2".to_vec(),
+            meta: b"m".to_vec(),
+        },
+        GraphEdgeEntry {
+            index_id: "deps".to_owned(),
+            src_id: b"in_1".to_vec(),
+            rel_label: b"depends_on".to_vec(),
+            dst_id: b"center".to_vec(),
+            meta: b"m".to_vec(),
+        },
+        GraphEdgeEntry {
+            index_id: "deps".to_owned(),
+            src_id: b"in_2".to_vec(),
+            rel_label: b"depends_on".to_vec(),
+            dst_id: b"center".to_vec(),
+            meta: b"m".to_vec(),
+        },
+        GraphEdgeEntry {
+            index_id: "deps".to_owned(),
+            src_id: b"graph:ns:literal".to_vec(),
+            rel_label: b"uses".to_vec(),
+            dst_id: b"target".to_vec(),
+            meta: b"m".to_vec(),
+        },
+    ];
+    storage
+        .put_indexed(
+            "ns",
+            b"owner",
+            b"v",
+            Ack::Flush,
+            ExpectedVersion::Any,
+            Some(&IndexMutations {
+                ordered: vec![],
+                edges,
+            }),
+            None,
+        )
+        .unwrap();
+
+    let ring = Arc::new(SignalRing::new(SignalConfig::default()));
+    let broker = Arc::new(SignalBroker::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        ring,
+        SignalConfig::default(),
+    ));
+    let server = MembusServer::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        broker,
+        ServerConfig::default(),
+    );
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let addr = match handle.endpoint() {
+        membus::Endpoint::Http(a) => *a,
+        other => panic!("unexpected endpoint: {other:?}"),
+    };
+
+    let readable = "graph:repo-managed-ai-coordination:mod-task-reconciliation";
+    for (route, payload, field) in [
+        (
+            "/v2/index/graph/neighbors",
+            serde_json::json!({
+                "namespace": "ns",
+                "index_id": "deps",
+                "node_id_utf8": readable,
+                "direction": "Both",
+                "limit": 10
+            }),
+            "node_id_utf8",
+        ),
+        (
+            "/v2/index/graph/postings",
+            serde_json::json!({
+                "namespace": "ns",
+                "index_id": "deps",
+                "node_id_utf8": readable,
+                "direction": "Both",
+                "limit": 10
+            }),
+            "node_id_utf8",
+        ),
+        (
+            "/v2/index/graph/bfs",
+            serde_json::json!({
+                "namespace": "ns",
+                "index_id": "deps",
+                "seed_node_utf8": readable,
+                "direction": "Both"
+            }),
+            "seed_node_utf8",
+        ),
+        (
+            "/v2/index/graph/batch-neighbors",
+            serde_json::json!({
+                "namespace": "ns",
+                "index_id": "deps",
+                "frontier": [{"utf8": readable}],
+                "direction": "Both",
+                "limit": 10
+            }),
+            "frontier[].utf8",
+        ),
+    ] {
+        let (status, raw) = http_post_json(addr, route, &payload).await;
+        assert_eq!(status, 400, "{route} should refuse readable locator: {raw}");
+        let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(body["error"], "invalid_argument", "{route}: {body}");
+        assert_eq!(body["detail"]["unsupported_locator"], readable);
+        assert_eq!(body["detail"]["locator_scheme"], "graph");
+        assert_eq!(body["detail"]["field"], field);
+    }
+
+    // Passing literal bytes starting with "graph:" via *_b64 remains accepted.
+    let literal_b64 = base64::engine::general_purpose::STANDARD.encode(b"graph:ns:literal");
+    let (status, raw) = http_post_json(
+        addr,
+        "/v2/index/graph/neighbors",
+        &serde_json::json!({
+            "namespace": "ns",
+            "index_id": "deps",
+            "node_id_b64": literal_b64,
+            "direction": "Out",
+            "limit": 10
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "b64 literal should succeed: {raw}");
+    let literal_page: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(literal_page["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(literal_page["completed_directions"], serde_json::json!(["Out"]));
+    assert_eq!(literal_page["incomplete_directions"], serde_json::json!([]));
+
+    // Both-direction pagination: page 1 (limit=1) stops in Out -> neither Out nor In is complete.
+    let (status, raw) = http_post_json(
+        addr,
+        "/v2/index/graph/neighbors",
+        &serde_json::json!({
+            "namespace": "ns",
+            "index_id": "deps",
+            "node_id_utf8": "center",
+            "direction": "Both",
+            "limit": 1
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    let p1: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(p1["truncated"], true);
+    assert_eq!(p1["direction"], "Both");
+    assert_eq!(p1["completed_directions"], serde_json::json!([]));
+    assert_eq!(p1["incomplete_directions"], serde_json::json!(["Out", "In"]));
+    let c1 = p1["next_cursor_b64"].as_str().expect("next_cursor_b64").to_owned();
+
+    // Page 2 (limit=2) finishes Out (out_2) and reads first In (in_1), truncating inside In:
+    // Out is now complete while In remains incomplete.
+    let (status, raw) = http_post_json(
+        addr,
+        "/v2/index/graph/neighbors",
+        &serde_json::json!({
+            "namespace": "ns",
+            "index_id": "deps",
+            "node_id_utf8": "center",
+            "direction": "Both",
+            "after_cursor_b64": c1,
+            "limit": 2
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    let p2: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(p2["truncated"], true);
+    assert_eq!(p2["completed_directions"], serde_json::json!(["Out"]));
+    assert_eq!(p2["incomplete_directions"], serde_json::json!(["In"]));
+    let c2 = p2["next_cursor_b64"].as_str().expect("next_cursor_b64").to_owned();
+
+    // Page 3 finishes remaining In edge -> truncated=false, both directions complete.
+    let (status, raw) = http_post_json(
+        addr,
+        "/v2/index/graph/neighbors",
+        &serde_json::json!({
+            "namespace": "ns",
+            "index_id": "deps",
+            "node_id_utf8": "center",
+            "direction": "Both",
+            "after_cursor_b64": c2,
+            "limit": 10
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    let p3: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(p3["truncated"], false);
+    assert_eq!(p3["completed_directions"], serde_json::json!(["Out", "In"]));
+    assert_eq!(p3["incomplete_directions"], serde_json::json!([]));
+    assert!(p3["next_cursor_b64"].is_null());
+
+    handle.shutdown().await;
+}

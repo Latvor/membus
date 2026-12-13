@@ -623,6 +623,56 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
         self.assertEqual(self.client.query_neighbors(ns, index, canonical)["edges"], [])
         self.assertEqual(len(self.client.query_neighbors(ns, index, raw_hash)["edges"]), 1)
 
+    def test_graph_locator_refusal_and_both_direction_completeness(self) -> None:
+        ns, index = "py_graph_completeness", "deps"
+        self.client.put(
+            ns,
+            "seed",
+            b"ok",
+            graph_edges=[
+                {"index_id": index, "src_id": "hub", "rel_label": "calls", "dst_id": "out_1"},
+                {"index_id": index, "src_id": "hub", "rel_label": "calls", "dst_id": "out_2"},
+                {"index_id": index, "src_id": "in_1", "rel_label": "uses", "dst_id": "hub"},
+                {"index_id": index, "src_id": "in_2", "rel_label": "uses", "dst_id": "hub"},
+                {"index_id": index, "src_id": b"graph:ns:raw", "rel_label": "uses", "dst_id": "dst"},
+            ],
+        )
+        with self.assertRaises(MembusError) as ctx:
+            self.client.query_neighbors(ns, index, "graph:ns:raw", direction="Both")
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(ctx.exception.code, "invalid_argument")
+
+        raw_res = self.client.query_neighbors(ns, index, b"graph:ns:raw", direction="Out")
+        self.assertEqual(len(raw_res["edges"]), 1)
+        self.assertEqual(raw_res["completed_directions"], ["Out"])
+        self.assertEqual(raw_res["incomplete_directions"], [])
+
+        p1 = self.client.query_neighbors(ns, index, "hub", direction="Both", limit=1)
+        self.assertTrue(p1["truncated"])
+        self.assertEqual(p1["direction"], "Both")
+        self.assertEqual(p1["completed_directions"], [])
+        self.assertEqual(p1["incomplete_directions"], ["Out", "In"])
+        self.assertIsNotNone(p1["next_cursor"])
+        self.assertIsNotNone(p1["next_cursor_b64"])
+
+        p2 = self.client.query_neighbors(
+            ns, index, "hub", direction="Both", after_cursor=p1["next_cursor"], limit=2
+        )
+        self.assertTrue(p2["truncated"])
+        self.assertEqual(p2["completed_directions"], ["Out"])
+        self.assertEqual(p2["incomplete_directions"], ["In"])
+
+        p3 = self.client.query_neighbors(
+            ns, index, "hub", direction="Both", after_cursor=p2["next_cursor"], limit=10
+        )
+        self.assertFalse(p3["truncated"])
+        self.assertEqual(p3["completed_directions"], ["Out", "In"])
+        self.assertEqual(p3["incomplete_directions"], [])
+        self.assertIsNone(p3["next_cursor"])
+        self.assertIsNone(p3["next_cursor_b64"])
+        all_edges = p1["edges"] + p2["edges"] + p3["edges"]
+        self.assertEqual(len(all_edges), 4)
+
     def test_02_ordered_queue_and_graph_bfs(self) -> None:
         self.client.put(
             "py_work",

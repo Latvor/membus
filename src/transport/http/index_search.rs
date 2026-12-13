@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
-use axum::response::Response as AxumResponse;
+use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::{Extension, Json};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
@@ -13,20 +13,21 @@ use super::pressure::{Meter, Mode, ReadCost};
 
 use crate::index::{
     BfsOptions, GraphPostingQueryOptions, NeighborQueryOptions, OrderedKeyFilter,
-    OrderedQueryOptions,
+    OrderedQueryOptions, EDGE_DIR_REVERSE,
 };
 use crate::transport::helpers::run_blocking_query;
 use crate::transport::http::state::{
     authenticate_http, coordinated_commit_response, decode_bytes_field, decode_opt_bytes_field,
-    default_ack, parse_ack_param, parse_role_epoch_header, HttpError, HttpState,
+    default_ack, is_readable_graph_locator, parse_ack_param, parse_role_epoch_header, HttpError,
+    HttpState,
 };
 use crate::transport::write_coord::{
     coordinated_delete_search_document, coordinated_index_document,
     coordinated_revoke_search_prefix,
 };
 use crate::types::{
-    Ack, BfsResult, GraphDirection, GraphPosting, MembusError, NeighborPage, OrderedIndexPage,
-    Permission, SearchDocument, SearchPage, SearchQuery,
+    Ack, GraphDirection, GraphEdgeRecord, GraphPosting, MembusError, NeighborPage,
+    OrderedIndexPage, Permission, SearchDocument, SearchPage, SearchQuery,
 };
 
 use super::request_fields::RequestFields;
@@ -140,11 +141,48 @@ fn default_graph_dir() -> GraphDirection {
     GraphDirection::Out
 }
 
+fn direction_completeness(
+    direction: GraphDirection,
+    truncated: bool,
+    next_cursor: Option<&[u8]>,
+) -> (Vec<GraphDirection>, Vec<GraphDirection>) {
+    if !truncated {
+        return match direction {
+            GraphDirection::Out => (vec![GraphDirection::Out], Vec::new()),
+            GraphDirection::In => (vec![GraphDirection::In], Vec::new()),
+            GraphDirection::Both => (vec![GraphDirection::Out, GraphDirection::In], Vec::new()),
+        };
+    }
+    match direction {
+        GraphDirection::Out => (Vec::new(), vec![GraphDirection::Out]),
+        GraphDirection::In => (Vec::new(), vec![GraphDirection::In]),
+        GraphDirection::Both => {
+            if next_cursor.and_then(|c| c.first().copied()) == Some(EDGE_DIR_REVERSE) {
+                (vec![GraphDirection::Out], vec![GraphDirection::In])
+            } else {
+                (Vec::new(), vec![GraphDirection::Out, GraphDirection::In])
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct HttpNeighborPage {
+    edges: Vec<GraphEdgeRecord>,
+    next_cursor: Option<Vec<u8>>,
+    next_cursor_b64: Option<String>,
+    truncated: bool,
+    snapshot_seq: u64,
+    direction: GraphDirection,
+    completed_directions: Vec<GraphDirection>,
+    incomplete_directions: Vec<GraphDirection>,
+}
+
 pub(super) async fn handle_graph_neighbors(
     State(state): State<HttpState>,
     headers: HeaderMap,
     Json(req): Json<HttpNeighborsReq>,
-) -> Result<Json<NeighborPage>, HttpError> {
+) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
     state.ctx.auth.authorize(
         principal.as_ref(),
@@ -152,9 +190,19 @@ pub(super) async fn handle_graph_neighbors(
         b"",
         Permission::Read,
     )?;
+    if let Some(raw) = req.node_id_utf8.as_deref() {
+        if is_readable_graph_locator(raw) {
+            return Ok(HttpError::unsupported_graph_locator(
+                raw,
+                "node_id_utf8",
+                "node_id_b64",
+            ));
+        }
+    }
+    let direction = req.direction;
     let node_id = decode_bytes_field(req.node_id_utf8, req.node_id_b64, "node_id")?;
     let options = NeighborQueryOptions {
-        direction: req.direction,
+        direction,
         rel_filter: decode_opt_bytes_field(req.rel_filter_utf8, req.rel_filter_b64, "rel_filter")?,
         after_cursor: decode_opt_bytes_field(None, req.after_cursor_b64, "after_cursor")?,
         limit: req.limit.unwrap_or(NeighborQueryOptions::default().limit),
@@ -208,7 +256,23 @@ pub(super) async fn handle_graph_neighbors(
         },
     )
     .await?;
-    Ok(Json(page))
+    let (completed_directions, incomplete_directions) =
+        direction_completeness(direction, page.truncated, page.next_cursor.as_deref());
+    let next_cursor_b64 = page
+        .next_cursor
+        .as_deref()
+        .map(|cursor| STANDARD.encode(cursor));
+    Ok(Json(HttpNeighborPage {
+        edges: page.edges,
+        next_cursor: page.next_cursor,
+        next_cursor_b64,
+        truncated: page.truncated,
+        snapshot_seq: page.snapshot_seq,
+        direction,
+        completed_directions,
+        incomplete_directions,
+    })
+    .into_response())
 }
 
 const MAX_GRAPH_POSTING_BYTES: usize = 32 * 1024 * 1024;
@@ -241,6 +305,8 @@ pub(super) struct HttpGraphPostingPage {
     postings: Vec<GraphPosting>,
     next_cursor_b64: Option<String>,
     truncated: bool,
+    completed_directions: Vec<GraphDirection>,
+    incomplete_directions: Vec<GraphDirection>,
     snapshot_seq: u64,
     storage_epoch: u64,
     rocksdb_seq: u64,
@@ -254,7 +320,7 @@ pub(super) async fn handle_graph_postings(
     headers: HeaderMap,
     meter: Option<Extension<Meter>>,
     Json(req): Json<HttpGraphPostingsReq>,
-) -> Result<Json<HttpGraphPostingPage>, HttpError> {
+) -> Result<AxumResponse, HttpError> {
     let req_neighbors = req.neighbors;
     let principal = authenticate_http(&state, &headers)?;
     state.ctx.auth.authorize(
@@ -263,6 +329,15 @@ pub(super) async fn handle_graph_postings(
         b"",
         Permission::Read,
     )?;
+    if let Some(raw) = req_neighbors.node_id_utf8.as_deref() {
+        if is_readable_graph_locator(raw) {
+            return Ok(HttpError::unsupported_graph_locator(
+                raw,
+                "node_id_utf8",
+                "node_id_b64",
+            ));
+        }
+    }
     let scope = GraphPostingScope {
         namespace: req_neighbors.namespace,
         index_id: req_neighbors.index_id,
@@ -349,6 +424,11 @@ pub(super) async fn handle_graph_postings(
                 stored_bytes: page.posting_bytes,
                 ..ReadCost::default()
             });
+            let (completed_directions, incomplete_directions) = direction_completeness(
+                scope.direction,
+                page.truncated,
+                page.next_cursor.as_deref(),
+            );
             let next_cursor_b64 = page.next_cursor.map(|suffix| {
                 cursor_prefix.extend(suffix);
                 STANDARD.encode(cursor_prefix)
@@ -358,6 +438,8 @@ pub(super) async fn handle_graph_postings(
                 postings: page.postings,
                 next_cursor_b64,
                 truncated: page.truncated,
+                completed_directions,
+                incomplete_directions,
                 snapshot_seq: page.snapshot_seq,
                 storage_epoch,
                 rocksdb_seq,
@@ -368,7 +450,7 @@ pub(super) async fn handle_graph_postings(
         },
     )
     .await?;
-    Ok(Json(page))
+    Ok(Json(page).into_response())
 }
 
 #[derive(Deserialize)]
@@ -391,7 +473,7 @@ pub(super) async fn handle_graph_bfs(
     State(state): State<HttpState>,
     headers: HeaderMap,
     Json(req): Json<HttpBfsReq>,
-) -> Result<Json<BfsResult>, HttpError> {
+) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
     state.ctx.auth.authorize(
         principal.as_ref(),
@@ -399,6 +481,15 @@ pub(super) async fn handle_graph_bfs(
         b"",
         Permission::Read,
     )?;
+    if let Some(raw) = req.seed_node_utf8.as_deref() {
+        if is_readable_graph_locator(raw) {
+            return Ok(HttpError::unsupported_graph_locator(
+                raw,
+                "seed_node_utf8",
+                "seed_node_b64",
+            ));
+        }
+    }
     let seed_node = decode_bytes_field(req.seed_node_utf8, req.seed_node_b64, "seed_node")?;
     let defaults = BfsOptions::default();
     let options = BfsOptions {
@@ -417,7 +508,7 @@ pub(super) async fn handle_graph_bfs(
         },
     )
     .await?;
-    Ok(Json(res))
+    Ok(Json(res).into_response())
 }
 
 #[derive(Deserialize)]

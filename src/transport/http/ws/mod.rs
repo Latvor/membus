@@ -16,8 +16,8 @@ use self::stream::{
 };
 use crate::transport::helpers::{run_blocking_query, ConnectionGuard};
 use crate::transport::http::state::{
-    decode_bytes_field, wait_shutdown_ref, AuthPrincipal, HttpCommitResp, HttpError, HttpState,
-    StreamSub,
+    decode_bytes_field, require_value, wait_shutdown_ref, AuthPrincipal, HttpCommitResp, HttpError,
+    HttpState, StreamSub,
 };
 use crate::transport::write_coord::{
     coordinated_put_indexed, coordinated_remove_indexed, CoordinatedPutArgs, CoordinatedRemoveArgs,
@@ -265,7 +265,7 @@ async fn handle_ws_kv(
             search_op,
         } => {
             let key = decode_bytes_field(key_utf8, key_b64, "key")?;
-            let value = decode_bytes_field(value_utf8, value_b64, "value")?;
+            let value = require_value(value_utf8, value_b64)?;
             conn.http
                 .ctx
                 .auth

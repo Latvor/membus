@@ -123,9 +123,10 @@ fn unknown_total(health: &Value) -> u64 {
         .expect("unknown_request_fields_total")
 }
 
-/// Compatibility mode reports the misspelled guard and preserves the write outcome.
+/// Write routes refuse misspelled CAS guards by default without overwriting the key, while
+/// `X-Membus-Strict-Fields: false` admits legacy writes and records the opt-out in `/v2/health`.
 #[tokio::test]
-async fn misspelled_cas_guard_is_reported_not_rejected() {
+async fn misspelled_cas_guard_is_refused_by_default_and_admitted_with_opt_out() {
     let dir = TempDir::new().expect("tempdir");
     let (_handle, addr) = start(&dir, ServerConfig::default()).await;
     let path = "/v2/kv/strict/guarded";
@@ -141,21 +142,42 @@ async fn misspelled_cas_guard_is_reported_not_rejected() {
     assert_eq!(reported(&headers), None);
     let first = body["versions"][0].as_u64().expect("version");
 
-    let (status, headers, body) = send_json(
+    let bad = json!({"value_utf8": "v2", "expected_version": {"Version": first + 1000}});
+    let (status, headers, body) = send_json(addr, Method::PUT, path, bad.clone()).await;
+    assert_unknown_fields(status, &body, json!(["expected_version"]));
+    assert_eq!(reported(&headers), None);
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("nothing was written"),
+        "{body}"
+    );
+    let (get_status, _, stored) = send(addr, Method::GET, path, None).await;
+    assert_eq!(get_status, StatusCode::OK);
+    assert_eq!(stored["meta"]["version"], json!(first));
+    assert_eq!(stored["value"], json!(b"v1".to_vec()));
+
+    let (status, headers, body) = send_with_strict_header(
         addr,
         Method::PUT,
         path,
-        json!({"value_utf8": "v2", "expected_version": {"Exact": first + 1000}}),
+        Some(Bytes::from(bad.to_string())),
+        Some("false"),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "compatible write failed: {body}");
+    assert_eq!(status, StatusCode::OK, "opt-out write failed: {body}");
     assert_eq!(reported(&headers), Some("expected_version"));
     assert!(body["versions"][0].as_u64().expect("version") > first);
 
     let health = health(addr).await;
-    assert_eq!(unknown_total(&health), 1);
+    assert_eq!(unknown_total(&health), 2);
     assert_eq!(
         health["unknown_request_fields"]["PUT /v2/kv/{ns}/{*key} expected_version"],
+        json!(2)
+    );
+    assert_eq!(
+        health["unknown_request_fields_admitted"]["PUT /v2/kv/{ns}/{*key}"],
         json!(1)
     );
 }
@@ -313,6 +335,16 @@ async fn every_observed_json_route_reports_and_rejects_unknown_fields() {
     let routes: &[(Method, &str, &str)] = &[
         (Method::PUT, "/v2/kv/strict/k", "/v2/kv/{ns}/{*key}"),
         (Method::DELETE, "/v2/kv/strict/k", "/v2/kv/{ns}/{*key}"),
+        (
+            Method::PUT,
+            "/v2/index/graph/owner/strict/k",
+            "/v2/index/graph/owner/{ns}/{*key}",
+        ),
+        (
+            Method::POST,
+            "/v2/index/graph/owners",
+            "/v2/index/graph/owners",
+        ),
         (Method::POST, "/v2/checkpoint", "/v2/checkpoint"),
         (Method::POST, "/v2/tx", "/v2/tx"),
         (Method::POST, "/v2/scan/prefix", "/v2/scan/prefix"),
@@ -396,9 +428,26 @@ async fn every_observed_json_route_reports_and_rejects_unknown_fields() {
         ),
         (Method::POST, "/v2/search/query", "/v2/search/query"),
     ];
+    let is_write_route = |method: &Method, path: &str| {
+        matches!(
+            (method.as_str(), path),
+            ("PUT", "/v2/kv/strict/k")
+                | ("DELETE", "/v2/kv/strict/k")
+                | ("POST", "/v2/tx")
+                | ("PUT", "/v2/index/graph/owner/strict/k")
+                | ("POST", "/v2/index/graph/owners")
+        )
+    };
     for (method, path, _) in routes {
-        let (status, headers, body) =
-            send_json(addr, method.clone(), path, json!({"zz_unknown": 1})).await;
+        let strict_default = is_write_route(method, path);
+        let (status, headers, body) = send_with_strict_header(
+            addr,
+            method.clone(),
+            path,
+            Some(Bytes::from_static(br#"{"zz_unknown":1}"#)),
+            if strict_default { Some("false") } else { None },
+        )
+        .await;
         assert_eq!(
             reported(&headers),
             Some("zz_unknown"),
@@ -409,7 +458,7 @@ async fn every_observed_json_route_reports_and_rejects_unknown_fields() {
             method.clone(),
             path,
             Some(Bytes::from_static(br#"{"zz_unknown":1}"#)),
-            Some("1"),
+            if strict_default { None } else { Some("1") },
         )
         .await;
         assert_unknown_fields(status, &body, json!(["zz_unknown"]));
@@ -635,11 +684,12 @@ async fn strict_field_names_are_complete_when_the_health_counters_overflow() {
     fields.sort();
     assert_unknown_fields(status, &error, json!(fields));
 
-    let (status, headers, body) = send_json(
+    let (status, headers, body) = send_with_strict_header(
         addr,
         Method::PUT,
         "/v2/kv/strict/k",
-        json!({"value_utf8": "v", "unknown_000": true}),
+        Some(Bytes::from_static(br#"{"value_utf8":"v","unknown_000":true}"#)),
+        Some("false"),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -652,6 +702,209 @@ async fn strict_field_names_are_complete_when_the_health_counters_overflow() {
     assert_eq!(fields["<overflow>"], 269);
     assert_eq!(fields["POST /v2/scan/prefix unknown_000"], 1);
     assert_eq!(fields["PUT /v2/kv/{ns}/{*key} unknown_000"], 1);
+    assert_eq!(
+        counters["unknown_request_fields_admitted"]["PUT /v2/kv/{ns}/{*key}"],
+        1
+    );
+}
+
+#[tokio::test]
+async fn kv_put_and_graph_owner_put_require_value_and_allow_explicit_empty() {
+    let dir = TempDir::new().expect("tempdir");
+    let (_handle, addr) = start(&dir, ServerConfig::default()).await;
+    let path = "/v2/kv/strict/valueless";
+
+    let (status, _, body) =
+        send_json(addr, Method::PUT, path, json!({"value_utf8": "keep"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for (target, payload, opt_out) in [
+        (path, json!({}), None),
+        (path, json!({"ack": "Flush", "expected": "Absent"}), None),
+        (path, json!({}), Some("false")),
+        ("/v2/index/graph/owner/strict/valueless", json!({}), None),
+    ] {
+        let (status, _, body) = send_with_strict_header(
+            addr,
+            Method::PUT,
+            target,
+            Some(Bytes::from(payload.to_string())),
+            opt_out,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{target} {payload}: {body}");
+        assert_eq!(body["error"], json!("invalid_argument"), "{body}");
+        assert_eq!(
+            body["detail"]["missing_one_of"],
+            json!(["value_utf8", "value_b64"])
+        );
+        assert_eq!(
+            body["detail"]["accepted_fields"],
+            json!(["ack", "expected", "indexes", "search_op", "value_b64", "value_utf8"])
+        );
+        let msg = body["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("value_utf8") && msg.contains("value_b64"), "{body}");
+    }
+
+    // Stored value is unchanged after all missing-value refusals.
+    let (status, _, body) = send(addr, Method::GET, path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["value"], json!(b"keep".to_vec()));
+
+    // Both value fields still return the existing mutual-exclusion error.
+    let (status, _, body) = send_json(
+        addr,
+        Method::PUT,
+        path,
+        json!({"value_utf8": "a", "value_b64": STANDARD.encode("b")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["message"].as_str().unwrap_or_default().contains("specify only one"));
+
+    // Explicit empty value_utf8 and value_b64 both succeed and store 0 bytes.
+    for empty_body in [json!({"value_utf8": ""}), json!({"value_b64": ""})] {
+        let (status, _, body) = send_json(addr, Method::PUT, path, empty_body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, _, rec) = send(addr, Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rec["value"], json!(Vec::<u8>::new()));
+    }
+}
+
+#[tokio::test]
+async fn write_routes_refuse_record_envelopes_and_allow_conformant_callers() {
+    let dir = TempDir::new().expect("tempdir");
+    let (_handle, addr) = start(&dir, ServerConfig::default()).await;
+
+    // A sealed record envelope submitted directly to PUT /v2/kv is refused and writes nothing.
+    let envelope = json!({
+        "active": true,
+        "basis": [],
+        "content": {"summary": "handoff"},
+        "format": "g60-agent-system/0.1",
+        "id": "rec-1",
+        "kind": "note",
+        "previous_object": null,
+        "relations": [],
+        "revision": 1,
+        "sha256": "0".repeat(64)
+    });
+    let (status, _, body) = send_json(addr, Method::PUT, "/v2/kv/strict/env", envelope).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_argument");
+    assert!(body["detail"]["unknown_fields"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("content")));
+    let (get_st, _, _) = send(addr, Method::GET, "/v2/kv/strict/env", None).await;
+    assert_eq!(get_st, StatusCode::NOT_FOUND);
+
+    // Conformant Information-style PUT and DELETE bodies succeed cleanly.
+    let (status, headers, body) = send_json(
+        addr,
+        Method::PUT,
+        "/v2/kv/strict/info",
+        json!({
+            "ack": "Flush",
+            "expected": "Absent",
+            "value_b64": STANDARD.encode(b"payload"),
+            "search_op": null
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(reported(&headers), None);
+
+    // Misspelled DELETE guard is refused and leaves the key present.
+    let (status, _, body) = send_json(
+        addr,
+        Method::DELETE,
+        "/v2/kv/strict/info",
+        json!({"expected_version": 999}),
+    )
+    .await;
+    assert_unknown_fields(status, &body, json!(["expected_version"]));
+    let (get_st, _, _) = send(addr, Method::GET, "/v2/kv/strict/info", None).await;
+    assert_eq!(get_st, StatusCode::OK);
+
+    // Conformant DELETE body succeeds.
+    let (status, headers, body) = send_json(
+        addr,
+        Method::DELETE,
+        "/v2/kv/strict/info",
+        json!({"ack": "Fast", "expected": "Any", "search_op": null}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(reported(&headers), None);
+
+    // POST /v2/tx with unknown top-level `namespace` is refused by default and admitted with header 0.
+    let tx_bad = json!({
+        "namespace": "strict",
+        "ack": "Flush",
+        "guards": [],
+        "mutations": [{
+            "mutation": {
+                "namespace": "strict",
+                "key": b"txk".to_vec(),
+                "op": {"Put": {"value": b"v".to_vec()}}
+            }
+        }]
+    });
+    let (status, _, body) = send_json(addr, Method::POST, "/v2/tx", tx_bad.clone()).await;
+    assert_unknown_fields(status, &body, json!(["namespace"]));
+    let (get_st, _, _) = send(addr, Method::GET, "/v2/kv/strict/txk", None).await;
+    assert_eq!(get_st, StatusCode::NOT_FOUND);
+
+    let (status, headers, body) = send_with_strict_header(
+        addr,
+        Method::POST,
+        "/v2/tx",
+        Some(Bytes::from(tx_bad.to_string())),
+        Some("0"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(reported(&headers), Some("namespace"));
+    let h = health(addr).await;
+    assert_eq!(h["unknown_request_fields_admitted"]["POST /v2/tx"], json!(1));
+}
+
+#[tokio::test]
+async fn websocket_put_without_value_is_refused() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let dir = TempDir::new().expect("tempdir");
+    let (_handle, addr) = start(&dir, ServerConfig::default()).await;
+    let url = format!("ws://{addr}/v2/ws");
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("ws connect");
+
+    let req = json!({
+        "id": 1,
+        "op": "put",
+        "namespace": "strict",
+        "key_utf8": "ws-valueless"
+    });
+    ws.send(Message::Text(req.to_string().into()))
+        .await
+        .expect("ws send");
+    let reply = ws.next().await.expect("ws reply").expect("ws frame");
+    let parsed: Value = serde_json::from_str(reply.to_text().expect("text")).expect("json");
+    assert_eq!(parsed["ok"], json!(false), "{parsed}");
+    let err_msg = parsed["error"].as_str().unwrap_or_default();
+    assert!(
+        err_msg.contains("invalid argument")
+            && err_msg.contains("value_utf8")
+            && err_msg.contains("value_b64"),
+        "{parsed}"
+    );
+
+    let (status, _, _) = send(addr, Method::GET, "/v2/kv/strict/ws-valueless", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[test]
