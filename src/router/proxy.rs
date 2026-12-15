@@ -90,7 +90,8 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
         .map(|pq| pq.as_str().to_owned())
         .unwrap_or_else(|| path.clone());
 
-    let normalized_path = match validate_and_normalize_path(&path) {
+    let raw_route = route_effect::lookup(&path);
+    let normalized_path = match validate_and_normalize_path(&path, &method, raw_route) {
         Ok(p) => p,
         Err(msg) => {
             return proxy_error(StatusCode::BAD_REQUEST, "invalid_argument", msg);
@@ -162,7 +163,6 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
     let caller_deadline_ms = parse_deadline_ms_header(&headers);
     let caller_supplied_role_epoch = headers.contains_key(&HEADER_ROLE_EPOCH);
     let charged_bytes = body.len().saturating_add(path_and_query.len()).max(1);
-    let raw_route = route_effect::lookup(&path);
     let hold_cfg = state.runtime.cutover_hold().config();
     let effective_reroute_budget_ms = match caller_deadline_ms {
         Some(limit) => limit.min(hold_cfg.timeout_ms),
@@ -684,55 +684,44 @@ fn shadow_blob(namespace: &str, data: Bytes) -> ShadowBlob {
     }
 }
 
-/// Reject ambiguous/traversal paths (`//`, raw `\`, encoded `%2f`/`%5c`, dot-segments `.`/`..`,
-/// malformed percent escapes, or decoded ASCII control bytes) and return the percent-decoded,
-/// ASCII-lowercased path used strictly for security blocking and route classification.
-fn validate_and_normalize_path(raw_path: &str) -> Result<String, String> {
+/// Classify a decoded path without changing the request target sent upstream.
+/// Only a raw key capture may contain escaped separators.
+fn validate_and_normalize_path(
+    raw_path: &str,
+    method: &Method,
+    route: Option<RouteMatch<'_>>,
+) -> Result<String, String> {
+    if raw_path == "/" {
+        return Ok("/".to_owned());
+    }
     if !raw_path.starts_with('/') {
         return Err(format!("request path '{raw_path}' must start with '/'"));
     }
-    if raw_path.contains("//") {
-        return Err(format!(
-            "request path '{raw_path}' contains prohibited empty segment ('//')"
-        ));
-    }
-    if raw_path.contains('\\') {
-        return Err(format!(
-            "request path '{raw_path}' contains prohibited backslash"
-        ));
+
+    let key_len = route.map_or(0, |m| match (m.route, method) {
+        (RouteId::Kv, &Method::GET | &Method::PUT | &Method::POST | &Method::DELETE)
+        | (RouteId::GraphOwner, &Method::PUT) => m.params[1].len(),
+        _ => 0,
+    });
+    let prefix = &raw_path.as_bytes()[..raw_path.len() - key_len];
+    if prefix.windows(3).any(|w| w.eq_ignore_ascii_case(b"%2F")) {
+        return Err(format!("encoded slash outside key in '{raw_path}'"));
     }
 
-    let mut normalized_segments = Vec::new();
-    for seg in raw_path[1..].split('/') {
-        if seg.is_empty() {
-            // Only permitted as a single trailing slash (e.g., `/v2/admin/`).
-            continue;
-        }
-        let decoded_bytes = percent_decode(seg)
-            .map_err(|()| format!("malformed percent-encoding in request path '{raw_path}'"))?;
-        if decoded_bytes
-            .iter()
-            .any(|&b| b == b'/' || b == b'\\' || b < 0x20 || b == 0x7f)
-        {
-            return Err(format!(
-                "request path '{raw_path}' contains prohibited encoded slash or control byte"
-            ));
-        }
-        let decoded_str = String::from_utf8(decoded_bytes)
-            .map_err(|_| format!("request path '{raw_path}' contains non-UTF-8 segment"))?;
-        if decoded_str == "." || decoded_str == ".." {
-            return Err(format!(
-                "request path '{raw_path}' contains prohibited dot-segment '{decoded_str}'"
-            ));
-        }
-        normalized_segments.push(decoded_str.to_ascii_lowercase());
+    // Remove only a literal trailing slash. Validate every decoded component.
+    let raw = raw_path.strip_suffix('/').unwrap_or(raw_path);
+    let bytes = percent_decode(raw)
+        .map_err(|()| format!("malformed percent-encoding in request path '{raw_path}'"))?;
+    let mut path = String::from_utf8(bytes)
+        .map_err(|_| format!("request path '{raw_path}' contains non-UTF-8 segment"))?;
+    if path.bytes().any(|b| b == b'\\' || b.is_ascii_control()) {
+        return Err(format!("backslash or control byte in '{raw_path}'"));
     }
-
-    if normalized_segments.is_empty() {
-        Ok("/".to_owned())
-    } else {
-        Ok(format!("/{}", normalized_segments.join("/")))
+    if path[1..].split('/').any(|s| matches!(s, "" | "." | "..")) {
+        return Err(format!("empty or dot segment in '{raw_path}'"));
     }
+    path.make_ascii_lowercase();
+    Ok(path)
 }
 
 fn is_self_route_origin(origin: &str) -> bool {

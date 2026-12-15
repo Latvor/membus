@@ -748,7 +748,24 @@ async fn ab_router_auth_isolation_control_plane_blocking_updates_acl_and_limits(
         assert_eq!(body["error"], "forbidden_control_plane_path");
     }
 
-    for bad_path in ["/v2/./admin/role", "//v2/updates", "/v2/kv/orders/a%2fb"] {
+    for bad_path in [
+        "/v2/./admin/role",
+        "//v2/updates",
+        "/v2/kv/orders%2Fother/key",
+        "/v2/kv/orders/a%2F..%2Fb",
+        "/v2/kv/orders/a%2f%2E",
+        "/v2/kv/orders/%2Fb",
+        "/v2/kv/orders/a%2F",
+        "/v2/kv/orders/a%2F%2Fb",
+        "/v2/kv/orders/a%2F/b",
+        "/v2/kv/orders/a%2F%5Cb",
+        "/v2/kv/orders/a%2F%00b",
+        "/v2/kv/orders/a%2F%7Fb",
+        "/v2/kv/orders/a%2F%FF",
+        "/v2/kv/orders/a%2F%ZZ",
+        "/v2/scan/orders/a%2Fb",
+        "/v2/index/graph/owner/orders/a%2Fb",
+    ] {
         let (st, _, body) = http_json(
             router.data_addr(),
             Method::GET,
@@ -854,6 +871,109 @@ async fn ab_router_auth_isolation_control_plane_blocking_updates_acl_and_limits(
     router.shutdown().await;
     slot_a.shutdown().await;
     slot_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn encoded_slashes_preserve_key_identity_on_both_slots() {
+    let a = EphemeralSlot::start("slot-a", SlotRole::Active, test_slot_auth()).await;
+    let b = EphemeralSlot::start("slot-b", SlotRole::Shadow, test_slot_auth()).await;
+    let router = start_router(a.http_addr, b.http_addr, "adm-keys").await;
+    let addr = router.data_addr();
+    let auth = Some("tok-client");
+    let value = serde_json::json!({"value_utf8": "item", "ack": "Flush"});
+    for path in [
+        "/v2/index/graph/owner/orders%2Fx/k",
+        "/v2/index/graph/owner/orders/a%2F%2e%2E%2Fb",
+        "/v2/index/graph/owner/orders/a%2F%00b",
+    ] {
+        let (status, _, body) =
+            http_json(addr, Method::PUT, path, auth, &[], Some(value.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(body["error"], "invalid_argument");
+    }
+
+    for (i, (path, key)) in [
+        ("/v2/kv/orders/Dir%2Ffile.txt/sub%2fk", "Dir/file.txt/sub/k"),
+        (
+            "/v2/index/graph/owner/orders/records%2FItem",
+            "records/Item",
+        ),
+        (
+            "/v2/kv/orders/Dir%252Ffile.txt/sub/k",
+            "Dir%2Ffile.txt/sub/k",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (status, _, body) =
+            http_json(addr, Method::PUT, path, auth, &[], Some(value.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        wait_for_status(router.admin_addr(), "adm-keys", |s| {
+            s["shadow_applied_total"].as_u64().unwrap_or(0) > i as u64
+        })
+        .await;
+        for slot in [&a, &b] {
+            let rec = slot.storage.get("orders", key.as_bytes()).unwrap().unwrap();
+            assert_eq!(rec.value, b"item");
+        }
+    }
+    for path in [
+        "/v2/kv/orders/Dir%2ffile.txt%2Fsub%2Fk?check=1",
+        "/v2/kv/orders/Dir/file.txt/sub/k",
+    ] {
+        let (status, _, body) = http_json(addr, Method::GET, path, auth, &[], None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_eq!(body["key"], serde_json::json!(b"Dir/file.txt/sub/k"));
+    }
+    let (status, _, body) = http_json(
+        addr,
+        Method::POST,
+        "/v2/kv/orders/Dir%2Ffile.txt/sub%2Fk",
+        auth,
+        &[],
+        Some(serde_json::json!({"op": "swap", "value_utf8": "updated", "ack": "Flush"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    wait_for_status(router.admin_addr(), "adm-keys", |s| {
+        s["shadow_applied_total"] == 4
+    })
+    .await;
+    for slot in [&a, &b] {
+        let rec = slot.storage.get("orders", b"Dir/file.txt/sub/k").unwrap().unwrap();
+        assert_eq!(rec.value, b"updated");
+    }
+
+    let (status, _, body) = http_json(
+        addr,
+        Method::DELETE,
+        "/v2/kv/orders/Dir%2Ffile.txt/sub%2Fk",
+        auth,
+        &[],
+        Some(serde_json::json!({"ack":"Flush"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    wait_for_status(router.admin_addr(), "adm-keys", |s| {
+        s["shadow_applied_total"] == 5
+    })
+    .await;
+    for slot in [&a, &b] {
+        assert!(slot
+            .storage
+            .get("orders", b"Dir/file.txt/sub/k")
+            .unwrap()
+            .is_none());
+        assert!(slot
+            .storage
+            .get("orders", b"Dir%2Ffile.txt/sub/k")
+            .unwrap()
+            .is_some());
+    }
+    router.shutdown().await;
+    a.shutdown().await;
+    b.shutdown().await;
 }
 
 #[tokio::test]
