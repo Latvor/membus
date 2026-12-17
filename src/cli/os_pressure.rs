@@ -10,10 +10,12 @@ use crate::storage::RocksDbStorage;
 use crate::types::MembusError;
 
 /// Maximum permitted end-to-end sample duration covering BOTH collection and formatting.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const MAX_SAMPLE_DURATION: Duration = Duration::from_millis(500);
 
 /// Maximum time `Sampler::drop` waits for the sampler thread before detaching so a hung
 /// PDH call cannot stall resident shutdown drain.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const STOP_JOIN_BUDGET: Duration = Duration::from_millis(500);
 
 /// Typed reason why the resident OS cache pressure sampler could not start.
@@ -47,6 +49,7 @@ impl From<SamplerUnavailable> for MembusError {
 /// Evaluate an entire sample acquisition (collection + counter formatting) against
 /// `MAX_SAMPLE_DURATION`, rejecting delayed pairs even if collection itself was fast
 /// and formatting was slow.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn collect_bounded_sample(
     started: Instant,
     acquire: impl FnOnce() -> Option<(f64, f64)>,
@@ -364,6 +367,7 @@ mod platform {
         }
 
         #[cfg(test)]
+        #[allow(dead_code)]
         pub(crate) fn status_snapshot(&self) -> OsCacheSamplerStatus {
             self.status.read().clone()
         }
@@ -382,10 +386,12 @@ pub(crate) fn start(storage: &Arc<RocksDbStorage>) -> Result<Option<Sampler>, Sa
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use super::*;
+    #[cfg(windows)]
     use crate::storage::{NoopPublisher, StorageConfig, StorageTierConfig};
 
     #[test]

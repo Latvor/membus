@@ -18,7 +18,9 @@ const V4: &str = "4c04e4b66a4700000000000000030000000000000007000000020100000000
 
 fn wire(hex: &str) -> Vec<u8> {
     hex.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect()
 }

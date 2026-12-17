@@ -53,7 +53,7 @@ fn resolve(_ns: &str, key: &[u8], bytes: &[u8]) -> Result<Vec<CasDigest>, Membus
         .filter(|value| value.len() == 64 && value.is_ascii())
         .ok_or_else(|| invalid("missing fixture digest"))?;
     let mut out = [0; 32];
-    for (pair, target) in digest.as_bytes().chunks_exact(2).zip(&mut out) {
+    for (pair, target) in digest.as_bytes().as_chunks::<2>().0.iter().zip(&mut out) {
         let text = std::str::from_utf8(pair).map_err(|error| invalid(&error.to_string()))?;
         *target = u8::from_str_radix(text, 16).map_err(|error| invalid(&error.to_string()))?;
     }

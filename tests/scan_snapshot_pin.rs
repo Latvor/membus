@@ -328,7 +328,7 @@ fn generation_tx(generation: u64, base: usize) -> Value {
     }
     for slot in 0..4u64 {
         let k = key(format!("gen-k{:03}-x{slot}", (slot * 13) % base as u64));
-        let op = if (generation + slot) % 2 == 0 {
+        let op = if (generation + slot).is_multiple_of(2) {
             value(format!("{generation}"))
         } else {
             json!("Remove")
@@ -346,7 +346,7 @@ fn expected_keys(generation: u64, base: usize) -> Vec<Vec<u8>> {
         .map(|i| format!("gen-k{i:03}").into_bytes())
         .collect();
     for slot in 0..4u64 {
-        if (generation + slot) % 2 == 0 {
+        if (generation + slot).is_multiple_of(2) {
             keys.push(format!("gen-k{:03}-x{slot}", (slot * 13) % base as u64).into_bytes());
         }
     }

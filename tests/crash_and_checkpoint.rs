@@ -188,7 +188,7 @@ async fn live_zero_downtime_checkpoint_under_concurrent_writes() {
         writers.push(tokio::spawn(async move {
             let mut n = 0u32;
             while !stop_ref.load(Ordering::Relaxed) {
-                let ack = if n % 4 == 0 { Ack::Flush } else { Ack::Fast };
+                let ack = if n.is_multiple_of(4) { Ack::Flush } else { Ack::Fast };
                 let _ = c
                     .put(
                         "hot",

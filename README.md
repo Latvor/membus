@@ -14,7 +14,7 @@ was retired into Membus).
 
 ## Prerequisites
 
-- **Rust `1.85+`** (`cargo`, `rustc`)
+- **Rust `1.89+`** (`cargo`, `rustc`)
 - **C/C++ & Clang toolchain** (`clang`, `libclang`, `cmake`, `g++` or MSVC Build Tools)
   for RocksDB `bindgen-runtime` compilation
 - **Python `3.11+`** (pure stdlib; zero third-party packages) if using the Python client
