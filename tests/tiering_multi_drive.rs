@@ -231,8 +231,7 @@ fn os_cache_root_is_refused_where_os_cache_sampling_is_unavailable() {
         "--os-cache-root",
         os.to_str().unwrap(),
     ])
-    .err()
-    .expect("os cache root needs Windows sampling");
+    .expect_err("os cache root needs Windows sampling");
     assert!(err.to_string().contains("requires Windows"), "{err}");
 }
 
