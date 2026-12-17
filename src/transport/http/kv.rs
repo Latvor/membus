@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Bytes;
-use axum::extract::{MatchedPath, Path, State};
+use axum::extract::{MatchedPath, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::{Extension, Json};
@@ -106,10 +106,18 @@ fn fingerprint_kv_delete(
     Ok(h.finalize().into())
 }
 
+/// Optional `?version=` on `GET /v2/kv/{ns}/{key}`. Only the newest version of a key is stored, so
+/// the parameter is a guard: it is honored when it names the current version and refused otherwise.
+#[derive(Deserialize)]
+pub(super) struct KvGetQuery {
+    version: Option<u64>,
+}
+
 pub(super) async fn handle_kv_get(
     State(state): State<HttpState>,
     headers: HeaderMap,
     Path((ns, key)): Path<(String, String)>,
+    Query(query): Query<KvGetQuery>,
     meter: Option<Extension<Meter>>,
 ) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
@@ -121,9 +129,20 @@ pub(super) async fn handle_kv_get(
     let meter = meter.map(|Extension(meter)| meter).unwrap_or_default();
     meter.mode(Mode::Full);
     meter.queued();
+    let wanted = query.version;
     let rec = tokio::task::spawn_blocking(move || {
         meter.started();
         let record = storage.get(&ns, key.as_bytes())?;
+        if let (Some(wanted), Some(record)) = (wanted, record.as_ref()) {
+            if record.meta.version != wanted {
+                return Err(MembusError::Conflict {
+                    namespace: ns,
+                    key: key.into_bytes(),
+                    expected: ExpectedVersion::Version(wanted),
+                    actual: Some(record.meta.version),
+                });
+            }
+        }
         meter.cost(&ReadCost {
             reads: 1,
             stored_bytes: record.as_ref().map_or(0, |r| r.key.len() + r.value.len()),
