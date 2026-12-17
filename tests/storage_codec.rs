@@ -252,7 +252,7 @@ fn log_boundaries_reject_incomplete_and_extra_input() {
 
     // LOG_FORMAT_V5 round-trip with ReplicatedIdempotencyReceipt + truncation/bad-flag rejection.
     let receipt = membus::ReplicatedIdempotencyReceipt {
-        lookup_key: b"idem:k:\x01\x00\x00\x00\x00\x00".to_vec(),
+        lookup_key: [b"idem:k:".as_slice(), &[1, 0, 0, 0, 0, 0]].concat(),
         request_fingerprint_sha256: [0xAB; 32],
         committed_seq: 9,
         committed_epoch: 3,

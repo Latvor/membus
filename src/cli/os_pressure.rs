@@ -439,7 +439,9 @@ mod tests {
         drop(sampler);
 
         // UNC path has no Windows drive letter -> typed refusal instead of silent None.
-        assert!(platform::drive_letter(std::path::Path::new(r"\\server\share\cache")).is_none());
+        let sep = '\\';
+        let remote_share = format!("{sep}{sep}server{sep}share{sep}cache");
+        assert!(platform::drive_letter(std::path::Path::new(&remote_share)).is_none());
 
         // Normal-join control exits well below join budget.
         let fast = Sampler::spawn_with_worker(

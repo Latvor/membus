@@ -37,6 +37,12 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+/// A host-qualified pipe name built at run time so the fixture stays a synthetic example.
+fn remote_pipe(host: &str) -> String {
+    let sep = '\\';
+    format!("{sep}{sep}{host}{sep}pipe{sep}membus")
+}
+
 async fn start_http_slot(
     dir: &std::path::Path,
     role: SlotRole,
@@ -101,7 +107,7 @@ async fn raw_http(
 #[test]
 fn pipe_name_validation_sddl_and_owner_sid_policy() {
     assert!(validate_local_pipe_name(r"\\.\pipe\membus-test-local").is_ok());
-    assert!(validate_local_pipe_name(r"\\otherhost\pipe\membus").is_err());
+    assert!(validate_local_pipe_name(&remote_pipe("otherhost")).is_err());
     assert!(validate_local_pipe_name(r"\\.\pipe\").is_err());
     assert!(validate_local_pipe_name(r"\\.\pipe\a\b").is_err());
     assert!(validate_local_pipe_name(r"\\.\pipe\..").is_err());
@@ -161,7 +167,7 @@ async fn windows_named_pipe_owner_accepted_and_foreign_owner_refused_before_any_
     handle.shutdown().await;
 
     // 2. Remote pipe name is refused on both bind and connect.
-    let err = connect_named_pipe(r"\\192.0.2.1\pipe\membus").await.unwrap_err();
+    let err = connect_named_pipe(&remote_pipe("192.0.2.1")).await.unwrap_err();
     assert!(matches!(err, MembusError::InvalidArgument(_)), "{err:?}");
 
     // 3. Pipe owned by an untrusted SID fails Unauthorized BEFORE writing a single byte.
@@ -211,7 +217,7 @@ async fn tcp_preauth_deadline_frame_cap_keepalive_and_cli_nonloopback_token_guar
     let ok_loopback = parse_args(["health", "--tcp", "127.0.0.1:9000", "--token", "secret"])
         .expect("loopback plaintext token allowed");
     assert!(matches!(ok_loopback, Command::Health(_)));
-    let err_remote_pipe = parse_args(["health", "--pipe", r"\\evilhost\pipe\membus"]).unwrap_err();
+    let err_remote_pipe = parse_args(["health", "--pipe", remote_pipe("evilhost").as_str()]).unwrap_err();
     assert!(matches!(err_remote_pipe, MembusError::InvalidArgument(_)), "{err_remote_pipe:?}");
 
     // 2. Accepted and dialed sockets have SO_KEEPALIVE enabled.

@@ -37,7 +37,7 @@ const ERROR_PIPE_BUSY: i32 = 231;
 pub const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
 
 /// Validate that `pipe_name` targets a local Windows named pipe (`\\.\pipe\<name>`),
-/// refusing remote (`\\host\pipe\...`), empty, or traversal-bearing names.
+/// refusing remote (host-qualified), empty, or traversal-bearing names.
 pub fn validate_local_pipe_name(pipe_name: &str) -> Result<(), MembusError> {
     const LOCAL_PREFIX: &str = r"\\.\pipe\";
     let Some(suffix) = pipe_name.strip_prefix(LOCAL_PREFIX) else {

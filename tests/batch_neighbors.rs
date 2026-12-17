@@ -467,7 +467,7 @@ fn two_hops_over_64_neighbors_in_8_groups_use_9_group_calls() {
 }
 
 #[test]
-fn frontier_expansion_dedups_authorizes_and_merges_views_across_groups() {
+fn seed_expansion_dedups_authorizes_and_merges_views_across_groups() {
     let cluster = GraphCluster::new();
     seed_fixture(&cluster);
     cluster.link("secret/e", "g1/n0", "g2/n0");
@@ -533,7 +533,7 @@ fn frontier_expansion_dedups_authorizes_and_merges_views_across_groups() {
 }
 
 #[test]
-fn frontier_pages_merge_deterministically_at_one_cut() {
+fn seed_pages_merge_deterministically_at_one_cut() {
     let cluster = GraphCluster::new();
     seed_fixture(&cluster);
     let cut = cluster.cut();
@@ -595,7 +595,7 @@ fn frontier_pages_merge_deterministically_at_one_cut() {
 }
 
 #[test]
-fn frontier_expansion_is_bound_to_its_cut_and_map_epoch() {
+fn seed_expansion_is_bound_to_its_cut_and_map_epoch() {
     let cluster = GraphCluster::new();
     seed_fixture(&cluster);
     let cut = cluster.cut();
@@ -687,7 +687,7 @@ async fn post(addr: SocketAddr, token: Option<&str>, body: Value) -> (StatusCode
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
-fn frontier_json(raw: &[&str]) -> Value {
+fn seed_json(raw: &[&str]) -> Value {
     Value::Array(raw.iter().map(|s| json!({ "utf8": s })).collect())
 }
 
@@ -730,7 +730,7 @@ async fn http_batch_neighbors_pages_at_a_retained_cut() {
     let base = json!({
         "namespace": NS,
         "index_id": IDX,
-        "frontier": frontier_json(&["a", "n0", "a"]),
+        "frontier": seed_json(&["a", "n0", "a"]),
         "limit": 3,
     });
     let (status, first) = post(addr, None, base.clone()).await;
@@ -775,7 +775,7 @@ async fn http_batch_neighbors_pages_at_a_retained_cut() {
     let (status, fresh) = post(
         addr,
         None,
-        json!({"namespace": NS, "index_id": IDX, "frontier": frontier_json(&["a", "n9"])}),
+        json!({"namespace": NS, "index_id": IDX, "frontier": seed_json(&["a", "n9"])}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -798,14 +798,14 @@ async fn http_batch_neighbors_enforces_scope_expiry_and_session_floor() {
     for i in 0..4 {
         put_edges(storage.as_ref(), &format!("o{i}"), vec![edge("a", "r", &format!("n{i}"))]);
     }
-    let base = json!({"namespace": NS, "index_id": IDX, "frontier": frontier_json(&["a"]), "limit": 1});
+    let base = json!({"namespace": NS, "index_id": IDX, "frontier": seed_json(&["a"]), "limit": 1});
     let (_, first) = post(addr, None, base.clone()).await;
     let cursor = first["next_cursor"].as_str().expect("cursor").to_owned();
     let generation = first["read_cut"]["generation"].as_u64().expect("generation");
     let index = first["read_cut"]["index"].as_u64().expect("index");
 
     let mut other = base.clone();
-    other["frontier"] = frontier_json(&["b"]);
+    other["frontier"] = seed_json(&["b"]);
     other["after_cursor"] = json!(cursor);
     let (status, body) = post(addr, None, other).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -860,7 +860,7 @@ async fn http_batch_neighbors_applies_frontier_and_owner_acls() {
     let body = json!({
         "namespace": NS,
         "index_id": IDX,
-        "frontier": frontier_json(&["pub/a", "priv/c"]),
+        "frontier": seed_json(&["pub/a", "priv/c"]),
     });
     let (status, _) = post(addr, None, body.clone()).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
