@@ -366,8 +366,8 @@ fn primary_lock_held(data_dir: &Path) -> Result<bool, MembusError> {
             .open(&lock_path)?;
         // SAFETY: an all-zero `flock` is a valid value; the fields the query needs are set below.
         let mut probe: libc::flock = unsafe { std::mem::zeroed() };
-        probe.l_type = libc::F_WRLCK as _;
-        probe.l_whence = libc::SEEK_SET as _;
+        probe.l_type = libc::F_WRLCK as libc::c_short;
+        probe.l_whence = libc::SEEK_SET as libc::c_short;
         probe.l_start = 0;
         probe.l_len = 0;
         // SAFETY: `file` keeps the descriptor open for the call and `probe` is a live, initialized
@@ -376,7 +376,7 @@ fn primary_lock_held(data_dir: &Path) -> Result<bool, MembusError> {
         if rc == -1 {
             return Err(std::io::Error::last_os_error().into());
         }
-        Ok(probe.l_type != libc::F_UNLCK as _)
+        Ok(probe.l_type != libc::F_UNLCK as libc::c_short)
     }
     #[cfg(not(any(unix, windows)))]
     {
