@@ -11,7 +11,6 @@ use base64::Engine as _;
 use serde::Serialize;
 use tokio::sync::watch;
 
-use super::leases::LEASE_RENEWAL_LIMIT_REASON;
 use super::write_dispatch::{WRITE_LIMIT_REASON, WRITE_START_TIMEOUT_REASON};
 use crate::signals::{EachChangeSubscription, LiveCoalescedSubscription};
 use crate::storage::admission::{STORAGE_BYTE_LIMIT, STORAGE_OP_LIMIT};
@@ -21,6 +20,7 @@ use crate::types::{
     SearchSyncStatus, SignalEvent, SlotRole, MAX_IDEMPOTENCY_KEY_BYTES,
 };
 
+pub(crate) const LEASE_RENEWAL_LIMIT_REASON: &str = "lease renewal request limit reached";
 pub(super) const HEADER_SEARCH_SYNC: HeaderName = HeaderName::from_static("x-membus-search-sync");
 pub(super) const HEADER_ROLE_EPOCH: HeaderName = HeaderName::from_static("x-membus-role-epoch");
 pub(super) const HEADER_IDEMPOTENCY_KEY: HeaderName =

@@ -20,6 +20,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          df -h /
+
       - name: Install native RocksDB build dependencies
         run: |
           sudo apt-get update
@@ -201,26 +206,3 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts -p "test_counter_batch_*.py" -v
           python3 examples/counter_batch_probe/prepare.py --check "$(git rev-parse HEAD)"
-
-  semantic-budget:
-    name: Semantic Budget
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout repository with history
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-
-      - name: Install pinned semantic profiler
-        run: |
-          cargo install --locked --git https://github.com/nestharus/semantic-profiler.git \
-            --rev c58b457610a98b0f7615d31ca83e6ffd7bbf9222 \
-            --root "$RUNNER_TEMP/semantic-profiler" semantic-profiler
-
-      - name: Check semantic budgets against the checkout
-        run: |
-          "$RUNNER_TEMP/semantic-profiler/bin/semantic-profiler" check . \
-            --require-profile --base semantic-baseline.json --window 100

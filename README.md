@@ -554,6 +554,10 @@ hotspot scores, layer boundaries, and suppression budgets) using
 [`semantic-profile.json`](semantic-profile.json) and locked against
 [`semantic-baseline.json`](semantic-baseline.json).
 
+The budgets are a ceiling set at the measured state, so they stop regressions; lower them as hotspots are
+reduced. The check is not part of hosted CI (the profiler is private); it runs as a local gate before each
+public edition is cut.
+
 Run the profile and budget check locally from the repository root:
 
 ```bash

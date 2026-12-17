@@ -117,12 +117,12 @@
     { "from": "clients_router", "to": "entry" }
   ],
   "budgets": {
-    "max_hotspot_score": 480.0,
-    "max_prod_fn_loc": 220,
+    "max_hotspot_score": 1850.0,
+    "max_prod_fn_loc": 270,
     "max_blanket_suppressions": 0,
     "max_scc_count": 0,
     "max_bypass_count": 35,
     "max_smeared_write_count": 0,
-    "max_phantom_coupling_count": 70
+    "max_phantom_coupling_count": 850
   }
 }

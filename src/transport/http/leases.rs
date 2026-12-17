@@ -13,7 +13,7 @@ use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 use super::pressure::Meter;
 use crate::transport::http::state::{
-    authenticate_http, parse_role_epoch_header, HttpError, HttpState,
+    authenticate_http, parse_role_epoch_header, HttpError, HttpState, LEASE_RENEWAL_LIMIT_REASON,
 };
 use crate::types::{LeaseGrant, MembusError, Permission, Principal};
 
@@ -21,7 +21,6 @@ use super::request_fields::RequestFields;
 
 const RENEWAL_WORKERS: usize = 4;
 pub(crate) const MAX_RENEWALS_IN_FLIGHT: usize = 64;
-pub(crate) const LEASE_RENEWAL_LIMIT_REASON: &str = "lease renewal request limit reached";
 pub(crate) type RenewalJob = Box<dyn FnOnce() + Send>;
 
 struct RenewalPool {
