@@ -1191,7 +1191,7 @@ async fn ce_r5_2_resident_rename_across_restart_preserves_echo_suppression_and_v
         Method::PUT,
         "/v2/kv/r5ce2/k1",
         &[("x-membus-idempotency-key", "r5ce2-k1")],
-        Some(json!({"value_utf8": "v1-alpha", "expected": "Absent", "ack": "Flush"})),
+        Some(json!({"value_utf8": "alpha-value", "expected": "Absent", "ack": "Flush"})),
     )
     .await;
     assert_eq!(p1_st, StatusCode::OK, "put k1 failed: {p1_body}");

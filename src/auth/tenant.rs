@@ -147,7 +147,7 @@ pub fn tenant_token_binding(
 /// Thread-safe, hot-reloadable authentication and ACL store for live token rotation and revocation.
 ///
 /// Supports lock-free-friendly concurrent reads via `parking_lot::RwLock` while allowing
-/// control planes (e.g. `managed-ai-cloud`) to atomically upsert, rotate, revoke, or reload
+/// control planes (e.g. a cloud control plane) to atomically upsert, rotate, revoke, or reload
 /// tenant tokens without restarting the resident or dropping active connections.
 #[derive(Debug)]
 pub struct AuthStore {

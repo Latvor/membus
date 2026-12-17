@@ -202,7 +202,7 @@ fn restored_store_refuses_origin_delta_chain_continuation() {
 
     // Export a delta from the rotated restored store; its epoch is the NEW incarnation epoch.
     restored
-        .put("app", b"k2", b"v2-after-restore", Ack::Flush, ExpectedVersion::Any)
+        .put("app", b"k2", b"after-restore", Ack::Flush, ExpectedVersion::Any)
         .unwrap();
     let rotated_delta_path = delta_dir.path().join("delta_rotated.json");
     let rotated_bundle = export_incremental_delta(

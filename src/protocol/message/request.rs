@@ -466,10 +466,10 @@ fn encode_indexed_request(req: &Request, buf: &mut BytesMut) -> Result<(), Membu
                     "batch neighbor frontier exceeds {MAX_BATCH_FRONTIER}"
                 )));
             }
-            let frontier_count = u32::try_from(frontier.len()).map_err(|_| {
+            let node_count = u32::try_from(frontier.len()).map_err(|_| {
                 MembusError::InvalidArgument("batch neighbor frontier count exceeds u32".to_owned())
             })?;
-            buf.put_u32(frontier_count);
+            buf.put_u32(node_count);
             for node in frontier {
                 put_bytes(buf, node);
             }

@@ -309,27 +309,27 @@ async fn graph_chains_on_distinct_keys_do_not_falsely_conflict() {
 }
 
 /// Task entries are equal-sized, so each admitted task grows the record by `ENTRY_BYTES`.
-const TASK_VALUE_BYTES: usize = 606;
+const ITEM_VALUE_BYTES: usize = 606;
 const MAX_BYTES: u64 = 128 * 1024;
 /// The serialized size at which the 194th task was refused.
 const REFUSED_AT: u64 = 119_578;
 
-fn task_pointer(n: usize) -> String {
+fn item_pointer(n: usize) -> String {
     format!("/tasks/t{n:03}")
 }
 
-fn task_value(n: usize) -> Value {
+fn item_value(n: usize) -> Value {
     let label = format!("task-{n:03}:");
     Value::String(format!(
         "{label}{}",
-        "x".repeat(TASK_VALUE_BYTES - label.len())
+        "x".repeat(ITEM_VALUE_BYTES - label.len())
     ))
 }
 
 /// The record holding `tasks` tasks, serialized exactly as the server stores it.
 fn campaign_doc(pad: &str, tasks: usize) -> Value {
     let tasks: serde_json::Map<String, Value> = (0..tasks)
-        .map(|n| (task_pointer(n)[7..].to_owned(), task_value(n)))
+        .map(|n| (item_pointer(n)[7..].to_owned(), item_value(n)))
         .collect();
     json!({"campaign": pad, "tasks": tasks})
 }
@@ -354,7 +354,7 @@ async fn recovery_reserve_is_inspectable_and_admits_193_tasks_but_not_194() {
     let admit_task = |n: usize, dry_run: bool| {
         json!({"namespace": NS, "key_utf8": "campaign/fixture", "dry_run": dry_run,
                "budget": budget(true),
-               "ops": [{"op": "set", "pointer": task_pointer(n), "value": task_value(n),
+               "ops": [{"op": "set", "pointer": item_pointer(n), "value": item_value(n),
                         "expect": "absent"}]})
     };
 
@@ -408,7 +408,7 @@ async fn recovery_reserve_is_inspectable_and_admits_193_tasks_but_not_194() {
         "one more task does not fit"
     );
 
-    // Task 194 is refused before admission by the preflight, and by the write, identically.
+    // Item 194 is refused before admission by the preflight, and by the write, identically.
     let expected = json!({
         "max_bytes": MAX_BYTES, "reserve_bytes": reserve,
         "admission_limit_bytes": REFUSED_AT - 1, "admit": true, "limit_bytes": REFUSED_AT - 1,

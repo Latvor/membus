@@ -169,10 +169,10 @@ async fn handle_ws_text_frame(
     // current AuthStore generation) so a pipelined re-authenticate cannot re-authorize it.
     let admitted_auth = conn.snapshot_auth();
     let conn_ref = Arc::clone(conn);
-    let task_shutdown = shutdown_rx.clone();
+    let conn_shutdown = shutdown_rx.clone();
     tokio::spawn(async move {
         let _permit = permit;
-        handle_ws_envelope(conn_ref, env, admitted_auth, slot, task_shutdown).await;
+        handle_ws_envelope(conn_ref, env, admitted_auth, slot, conn_shutdown).await;
     });
     true
 }

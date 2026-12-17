@@ -1,6 +1,6 @@
 """Reference model of the Membus v2 zero-downtime local handoff proxy.
 
-This module encodes design ``study/zero-downtime-membus-v2-live-handoff-20261204/design``
+This module encodes design ``the zero-downtime live-handoff design``
 (version 727902) as a self-contained, deterministic, pure-stdlib Python reference:
 
 * ``HandoffProxy`` - the stable frontend.  It alone owns a loopback HTTP/1.1 listener,
@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 from urllib.parse import unquote
 
-DESIGN_KEY = "study/zero-downtime-membus-v2-live-handoff-20261204/design"
+DESIGN_KEY = "the zero-downtime live-handoff design"
 DESIGN_VERSION = 727902
 LIVE_MEMBUS_PORT = 18421
 

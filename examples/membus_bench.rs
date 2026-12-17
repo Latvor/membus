@@ -252,7 +252,7 @@ async fn bench_ipc_fast_write_read_and_signal_wake(root: &std::path::Path) {
 
     #[cfg(windows)]
     {
-        let pipe_name = format!(r"\\.\pipe\membus-v2-bench-{}", std::process::id());
+        let pipe_name = format!(r"\\.\pipe\membus-bench-{}", std::process::id());
         let pipe_handle = server
             .bind_named_pipe(&pipe_name)
             .await
@@ -354,7 +354,7 @@ async fn bench_cross_process_signal_wake(root: &std::path::Path) {
 
     let dir = make_bench_dir(root, "xproc_sig");
     #[cfg(windows)]
-    let pipe_name = format!(r"\\.\pipe\membus-v2-xproc-bench-{}", std::process::id());
+    let pipe_name = format!(r"\\.\pipe\membus-xproc-bench-{}", std::process::id());
     let mut cmd = Command::new(&server_bin);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
@@ -771,7 +771,7 @@ fn bench_partial_ordered_queue_and_graph_bfs(root: &std::path::Path) {
             .put_indexed(
                 "work",
                 format!("task/{i:05}").as_bytes(),
-                b"task-payload",
+                b"bench-payload",
                 Ack::Fast,
                 ExpectedVersion::Any,
                 idx.as_ref(),

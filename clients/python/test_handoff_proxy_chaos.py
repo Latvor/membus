@@ -610,7 +610,7 @@ class TestChaosScenarios(ChaosBase):
             else:
                 st, body, _ = c.call("DELETE", f"/v2/kv/{NS}/g-{i % 37}", op_id=f"g-{i}", kind="delete")
             self.assertEqual(st, 200)
-        lost = "g-lost-reply"
+        lost = "lost-reply"
         self.f.b.hooks["after_commit_before_reply"] = (
             lambda be, req: (_ for _ in ()).throw(AmbiguousReply("lost", req.op_id)) if req.op_id == lost else None)
         st, body, _ = c.op({"kind": "incr", "ns": NS, "key": "gctr", "delta": 1}, op_id=lost)

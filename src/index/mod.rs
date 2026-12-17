@@ -103,7 +103,7 @@ pub fn encode_batch_cursor(node: &[u8], dir_tag: u8, suffix: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decoded `(frontier_node, dir_tag, posting_suffix)` batch neighbor continuation.
+/// Decoded `(node, dir_tag, posting_suffix)` batch neighbor continuation.
 pub type BatchCursor = (Vec<u8>, u8, Vec<u8>);
 
 /// Decode a cursor produced by [`encode_batch_cursor`].

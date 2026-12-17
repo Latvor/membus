@@ -1239,8 +1239,8 @@ async fn same_id_narrower_grant_reauth_revokes_streams_and_pending_migration_use
 
     // Verify PendingMigrationTarget in CF_META stores `target_schema_bytes` as compact base64 string.
     let catalog = membus::CollectionCatalog::new(Arc::clone(&storage) as Arc<dyn StorageEngine>);
-    let s1 = b"schema-v1-raw".to_vec();
-    let s2 = b"schema-v2-pending-raw".to_vec();
+    let s1 = b"schema-first-raw".to_vec();
+    let s2 = b"schema-second-pending-raw".to_vec();
     catalog
         .register_collection(
             None,

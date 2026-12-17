@@ -487,7 +487,7 @@ mod tests {
         (manifest, values)
     }
 
-    /// The layout the pre-66889251 decoder reads: an untagged `ReversePostings::encode()`
+    /// The layout the legacy decoder reads: an untagged `ReversePostings::encode()`
     /// manifest and the full metadata inline on both postings of every edge.
     fn assert_legacy_inline(storage: &RocksDbStorage, owner: &[u8], meta: &[u8]) {
         let (manifest, values) = stored_owner(storage, owner);

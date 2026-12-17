@@ -932,7 +932,7 @@ async fn websocket_put_without_value_is_refused() {
         "id": 1,
         "op": "put",
         "namespace": "strict",
-        "key_utf8": "ws-valueless"
+        "key_utf8": "valueless-key"
     });
     ws.send(Message::Text(req.to_string().into()))
         .await
@@ -948,7 +948,7 @@ async fn websocket_put_without_value_is_refused() {
         "{parsed}"
     );
 
-    let (status, _, _) = send(addr, Method::GET, "/v2/kv/strict/ws-valueless", None).await;
+    let (status, _, _) = send(addr, Method::GET, "/v2/kv/strict/valueless-key", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 

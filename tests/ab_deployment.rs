@@ -1130,8 +1130,8 @@ async fn binary_rpc_and_ws_ab_primitives_and_role_fencing() {
     assert_eq!(h1.epoch, h2.epoch);
 
     // Register collection v1 and exercise all binary migration RPCs.
-    let s1 = b"v1-schema".to_vec();
-    let s2 = b"v2-schema".to_vec();
+    let s1 = b"old-schema".to_vec();
+    let s2 = b"new-schema".to_vec();
     admin
         .register_collection(
             None,
@@ -1315,8 +1315,8 @@ async fn binary_rpc_and_ws_ab_primitives_and_role_fencing() {
             "id": 1,
             "op": "put",
             "namespace": "items",
-            "key_utf8": "ws-k",
-            "value_utf8": "ws-v"
+            "key_utf8": "kv-k",
+            "value_utf8": "kv-v"
         })
         .to_string()
         .into(),
@@ -1685,7 +1685,7 @@ async fn audit_catalog_write_fencing_archived_digest_and_legacy_normalization() 
 
     let s1 = b"schema-v1".to_vec();
     let s2 = b"schema-v2".to_vec();
-    let s2_conflicting = b"schema-v2-different".to_vec();
+    let s2_conflicting = b"schema-different".to_vec();
 
     // Register v1 in Active (epoch 1).
     let (st, _, _) = http_call(

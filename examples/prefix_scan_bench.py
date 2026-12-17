@@ -315,7 +315,7 @@ PRESSURE = "x-membus-rpc-pressure"
 
 def tail_fixture():
     for i in range(TAIL_KEYS):
-        key = f"{PREFIX}ws-agy-r{i % 17:02}-tail-latency-qualification-{i:06}".encode()
+        key = f"{PREFIX}bench-r{i % 17:02}-tail-latency-qualification-{i:06}".encode()
         yield key, hashlib.shake_256(key).digest(45_000 if i % 12 == 0 else 3_400)
 
 

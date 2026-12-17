@@ -474,7 +474,7 @@ mod tests {
     /// (effect class, synthesizes key, replay without key, replay with key)
     type Columns = (&'static str, bool, bool, bool);
 
-    /// One sample path per registered (method, template) pair: 58 at base 2e4c4293.
+    /// One sample path per registered (method, template) pair: 58.
     const REGISTERED: &[Case] = &[
         ("DELETE", "/v2/kv/ns/dir/k", "/v2/kv/ns/dir/k", b"", "proxied", "KvDelete", true, false, true),
         ("DELETE", "/v2/search/documents/ns/doc/1", "/v2/search/documents/ns/doc/1", b"", "proxied", "OtherWrite", false, false, false),

@@ -220,7 +220,7 @@ async fn handle_inbound_frame(
             // AuthStore generation) so pipelined frames before re-auth bind to their prior principal.
             let admitted_auth = conn.snapshot_auth();
             let conn_ref = Arc::clone(conn);
-            let task_shutdown = shutdown_rx.clone();
+            let conn_shutdown = shutdown_rx.clone();
             tokio::spawn(async move {
                 let _credit_permit = credit_permit;
                 handle_request_frame(
@@ -228,7 +228,7 @@ async fn handle_inbound_frame(
                     frame.stream_id,
                     frame.payload,
                     admitted_auth,
-                    task_shutdown,
+                    conn_shutdown,
                     renewal_permit,
                     reserved_cancel_rx,
                 )

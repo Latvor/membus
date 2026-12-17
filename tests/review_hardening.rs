@@ -740,7 +740,7 @@ fn binary_resp_health_preserves_legacy_7_u64_wire_format_and_health_v2_roundtrip
     assert_eq!(
         legacy_bytes.len(),
         1 + 7 * 8,
-        "legacy RESP_HEALTH must remain 57 bytes for 195d00d5 wire compatibility"
+        "legacy RESP_HEALTH must remain 57 bytes for wire compatibility"
     );
     let decoded_legacy = decode_response(&legacy_bytes).expect("decode legacy health");
     assert_eq!(

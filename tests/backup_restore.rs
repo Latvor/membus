@@ -54,7 +54,7 @@ fn full_backup_incremental_delta_and_clean_room_restore_with_tantivy() {
         .put_indexed(
             "app",
             b"k1",
-            b"v1-pre",
+            b"pre-value",
             Ack::Flush,
             ExpectedVersion::Any,
             Some(&pre_idx),
@@ -95,7 +95,7 @@ fn full_backup_incremental_delta_and_clean_room_restore_with_tantivy() {
         .put_indexed(
             "app",
             b"k2",
-            b"v2-post",
+            b"post-value",
             Ack::Flush,
             ExpectedVersion::Any,
             Some(&post_idx),
@@ -103,7 +103,7 @@ fn full_backup_incremental_delta_and_clean_room_restore_with_tantivy() {
         )
         .unwrap();
     storage
-        .put("app", b"k1", b"v1-updated", Ack::Flush, ExpectedVersion::Any)
+        .put("app", b"k1", b"updated-value", Ack::Flush, ExpectedVersion::Any)
         .unwrap();
 
     let delta_file = delta_dir.path().join("delta_001.json");
@@ -131,11 +131,11 @@ fn full_backup_incremental_delta_and_clean_room_restore_with_tantivy() {
     assert_eq!(restored_storage.epoch(), report.db_epoch);
     assert_eq!(
         restored_storage.get("app", b"k1").unwrap().unwrap().value,
-        b"v1-updated"
+        b"updated-value"
     );
     assert_eq!(
         restored_storage.get("app", b"k2").unwrap().unwrap().value,
-        b"v2-post"
+        b"post-value"
     );
     assert_eq!(
         restored_storage.get_cas_blob("app", &blob_sha).unwrap(),

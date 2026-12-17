@@ -550,7 +550,7 @@ async fn graph_read_routes_refuse_readable_locators_and_report_direction_complet
         other => panic!("unexpected endpoint: {other:?}"),
     };
 
-    let readable = "graph:repo-managed-ai-coordination:mod-task-reconciliation";
+    let readable = "graph:repo-a:mod-b";
     for (route, payload, field) in [
         (
             "/v2/index/graph/neighbors",

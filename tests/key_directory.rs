@@ -448,7 +448,7 @@ fn seed_matched_cardinality(storage: &RocksDbStorage) {
         batch.push(WriteMutation {
             namespace: NS.to_owned(),
             key: format!(
-                "records/ws-agy-r{:02}-tail-latency-qualification-{i:06}",
+                "records/bench-r{:02}-tail-latency-qualification-{i:06}",
                 i % 17
             )
             .into_bytes(),

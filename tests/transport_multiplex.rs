@@ -254,7 +254,7 @@ async fn tcp_single_connection_pipelined_rpcs_and_live_streams() {
 async fn named_pipe_single_connection_pipelined_rpcs_and_live_streams() {
     let dir = TempDir::new().expect("tempdir");
     let (_storage, server) = build_server(&dir, StorageConfig::default(), ServerConfig::default());
-    let pipe_name = format!(r"\\.\pipe\membus-v2-pipe-test-{}", std::process::id());
+    let pipe_name = format!(r"\\.\pipe\membus-pipe-test-{}", std::process::id());
     let handle = server
         .bind_named_pipe(&pipe_name)
         .await
@@ -314,7 +314,7 @@ async fn supports_over_256_simultaneous_tcp_connections() {
 async fn supports_over_256_simultaneous_named_pipe_connections() {
     let dir = TempDir::new().expect("tempdir");
     let (_storage, server) = build_server(&dir, StorageConfig::default(), ServerConfig::default());
-    let pipe_name = format!(r"\\.\pipe\membus-v2-scale260-{}", std::process::id());
+    let pipe_name = format!(r"\\.\pipe\membus-scale260-{}", std::process::id());
     let handle = server
         .bind_named_pipe(&pipe_name)
         .await

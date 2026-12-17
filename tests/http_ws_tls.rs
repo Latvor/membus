@@ -785,7 +785,7 @@ async fn websocket_bidirectional_concurrent_rpcs_and_live_signals() {
     // Fire PUT + GET + PING over the same WS while subscription is active.
     ws_tx
         .send(WsMessage::Text(
-            r#"{"id":1,"op":"put","namespace":"wsns","key_utf8":"item1","value_utf8":"ws-val"}"#
+            r#"{"id":1,"op":"put","namespace":"wsns","key_utf8":"item1","value_utf8":"val"}"#
                 .into(),
         ))
         .await
@@ -1512,7 +1512,7 @@ async fn ws_put_before_reauth_uses_prior_principal() {
     let dir = TempDir::new().expect("tempdir");
     let auth = AuthConfig::enforced(vec![
         TokenBinding {
-            token: "tok-ws-wide".to_owned(),
+            token: "tok-wide".to_owned(),
             principal: Principal {
                 id: "wide".to_owned(),
                 grants: vec![AclGrant {
@@ -1523,7 +1523,7 @@ async fn ws_put_before_reauth_uses_prior_principal() {
             },
         },
         TokenBinding {
-            token: "tok-ws-narrow".to_owned(),
+            token: "tok-narrow".to_owned(),
             principal: Principal {
                 id: "narrow".to_owned(),
                 grants: vec![AclGrant {
@@ -1547,7 +1547,7 @@ async fn ws_put_before_reauth_uses_prior_principal() {
     let req = tokio_tungstenite::tungstenite::http::Request::builder()
         .uri(format!("ws://{addr}/v2/ws"))
         .header("host", addr.to_string())
-        .header("authorization", "Bearer tok-ws-wide")
+        .header("authorization", "Bearer tok-wide")
         .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
         .header("sec-websocket-version", "13")
         .header("connection", "Upgrade")
@@ -1575,7 +1575,7 @@ async fn ws_put_before_reauth_uses_prior_principal() {
         ws_tx
             .send(WsMessage::Text(
                 format!(
-                    r#"{{"id":{narrow_id},"op":"authenticate","token":"tok-ws-narrow"}}"#
+                    r#"{{"id":{narrow_id},"op":"authenticate","token":"tok-narrow"}}"#
                 )
                 .into(),
             ))
@@ -1584,7 +1584,7 @@ async fn ws_put_before_reauth_uses_prior_principal() {
         ws_tx
             .send(WsMessage::Text(
                 format!(
-                    r#"{{"id":{wide_id},"op":"authenticate","token":"tok-ws-wide"}}"#
+                    r#"{{"id":{wide_id},"op":"authenticate","token":"tok-wide"}}"#
                 )
                 .into(),
             ))
@@ -1626,7 +1626,7 @@ async fn ws_reauth_resubscribe_keeps_streaming() {
     let dir = TempDir::new().expect("tempdir");
     let auth = AuthConfig::enforced(vec![
         TokenBinding {
-            token: "tok-ws-alpha".to_owned(),
+            token: "tok-alpha".to_owned(),
             principal: Principal {
                 id: "alpha".to_owned(),
                 grants: vec![AclGrant {
@@ -1637,7 +1637,7 @@ async fn ws_reauth_resubscribe_keeps_streaming() {
             },
         },
         TokenBinding {
-            token: "tok-ws-beta".to_owned(),
+            token: "tok-beta".to_owned(),
             principal: Principal {
                 id: "beta".to_owned(),
                 grants: vec![AclGrant {
@@ -1661,7 +1661,7 @@ async fn ws_reauth_resubscribe_keeps_streaming() {
     let req = tokio_tungstenite::tungstenite::http::Request::builder()
         .uri(format!("ws://{addr}/v2/ws"))
         .header("host", addr.to_string())
-        .header("authorization", "Bearer tok-ws-alpha")
+        .header("authorization", "Bearer tok-alpha")
         .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
         .header("sec-websocket-version", "13")
         .header("connection", "Upgrade")
@@ -1694,7 +1694,7 @@ async fn ws_reauth_resubscribe_keeps_streaming() {
     // Re-authenticate to beta -> old stream 77 ends cleanly with AuthChanged.
     ws_tx
         .send(WsMessage::Text(
-            r#"{"id":2,"op":"authenticate","token":"tok-ws-beta"}"#.into(),
+            r#"{"id":2,"op":"authenticate","token":"tok-beta"}"#.into(),
         ))
         .await
         .unwrap();

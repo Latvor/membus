@@ -1089,7 +1089,7 @@ async fn ab_router_idempotent_replay_does_not_resurrect_older_value_on_shadow() 
         "/v2/kv/orders/item",
         Some("tok-client"),
         &[("X-Membus-Idempotency-Key", "idem-k1")],
-        Some(serde_json::json!({ "value_utf8": "v1-old", "ack": "Flush" })),
+        Some(serde_json::json!({ "value_utf8": "old-value", "ack": "Flush" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -1105,7 +1105,7 @@ async fn ab_router_idempotent_replay_does_not_resurrect_older_value_on_shadow() 
         "/v2/kv/orders/item",
         Some("tok-client"),
         &[("X-Membus-Idempotency-Key", "idem-k2")],
-        Some(serde_json::json!({ "value_utf8": "v2-newer", "ack": "Flush" })),
+        Some(serde_json::json!({ "value_utf8": "newer-value", "ack": "Flush" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -1116,14 +1116,14 @@ async fn ab_router_idempotent_replay_does_not_resurrect_older_value_on_shadow() 
         .as_u64()
         .unwrap();
 
-    // 3. Replay older idem-k1 (v1-old). Primary replays idempotently; router MUST NOT enqueue to Shadow!
+    // 3. Replay older idem-k1 (old-value). Primary replays idempotently; router MUST NOT enqueue to Shadow!
     let (st, hdrs, _) = http_json(
         router.data_addr(),
         Method::PUT,
         "/v2/kv/orders/item",
         Some("tok-client"),
         &[("X-Membus-Idempotency-Key", "idem-k1")],
-        Some(serde_json::json!({ "value_utf8": "v1-old", "ack": "Flush" })),
+        Some(serde_json::json!({ "value_utf8": "old-value", "ack": "Flush" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -1145,7 +1145,7 @@ async fn ab_router_idempotent_replay_does_not_resurrect_older_value_on_shadow() 
         .get("orders", b"item")
         .unwrap()
         .expect("record on slot_b");
-    assert_eq!(rec_b.value, b"v2-newer");
+    assert_eq!(rec_b.value, b"newer-value");
 
     router.shutdown().await;
     slot_a.shutdown().await;
