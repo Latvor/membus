@@ -38,6 +38,9 @@ tower = "0.5.3"
 tokio-stream = "0.1.19"
 zenoh = { version = "=1.9.0", default-features = false, features = ["transport_tcp", "transport_quic"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 rcgen = "0.14.9"
 tempfile = "3.27.0"

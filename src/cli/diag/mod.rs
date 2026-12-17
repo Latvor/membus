@@ -356,18 +356,27 @@ fn primary_lock_held(data_dir: &Path) -> Result<bool, MembusError> {
     }
     #[cfg(unix)]
     {
+        use std::os::fd::AsRawFd;
+
+        // RocksDB holds its LOCK with a POSIX record lock (fcntl), which `flock` locks never
+        // conflict with, so ask the kernel whether a conflicting record lock exists.
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&lock_path)?;
-        match file.try_lock() {
-            Ok(()) => {
-                let _ = file.unlock();
-                Ok(false)
-            }
-            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
-            Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
+        // SAFETY: an all-zero `flock` is a valid value; the fields the query needs are set below.
+        let mut probe: libc::flock = unsafe { std::mem::zeroed() };
+        probe.l_type = libc::F_WRLCK as _;
+        probe.l_whence = libc::SEEK_SET as _;
+        probe.l_start = 0;
+        probe.l_len = 0;
+        // SAFETY: `file` keeps the descriptor open for the call and `probe` is a live, initialized
+        // `flock` that F_GETLK reads and writes in place.
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut probe) };
+        if rc == -1 {
+            return Err(std::io::Error::last_os_error().into());
         }
+        Ok(probe.l_type != libc::F_UNLCK as _)
     }
     #[cfg(not(any(unix, windows)))]
     {
