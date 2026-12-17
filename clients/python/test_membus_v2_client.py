@@ -1034,6 +1034,8 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
             spec = importlib.util.spec_from_file_location("standalone_membus_client", client_file)
             assert spec is not None and spec.loader is not None
             mod = importlib.util.module_from_spec(spec)
+            # dataclasses resolves string annotations through sys.modules[cls.__module__].
+            sys.modules[spec.name] = mod
             spec.loader.exec_module(mod)
             # Confirm sys.path was NOT mutated.
             self.assertNotIn(client_dir, sys.path)
