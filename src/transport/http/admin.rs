@@ -1,0 +1,259 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::HeaderMap;
+use axum::Json;
+use serde::{Deserialize, Serialize};
+
+use crate::auth::{AuthConfig, TokenBinding};
+use crate::storage::compute_namespace_parity_digest_with_timeout;
+use crate::transport::helpers::{resolve_checkpoint_path, run_blocking_query};
+use crate::transport::role_policy::DEFAULT_ROLE_DRAIN_TIMEOUT;
+use crate::transport::http::state::{
+    authenticate_http, decode_bytes_field, parse_role_epoch_header, try_acquire_http_control_permit,
+    HttpError, HttpState,
+};
+use crate::types::{
+    HealthStatus, MembusError, NamespaceParityDigest, ParityDigestMode, Permission, SlotRole,
+    SlotRoleState,
+};
+
+use super::request_fields::RequestFields;
+
+pub(super) async fn handle_health(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<HealthStatus>, HttpError> {
+    if !state.ctx.config.public_health_probe {
+        let principal = authenticate_http(&state, &headers)?;
+        state.ctx.auth.require_authenticated(principal.as_ref())?;
+    }
+    Ok(Json(state.ctx.health_status()))
+}
+
+#[derive(Deserialize)]
+pub(super) struct CheckpointReq {
+    dest_dir: String,
+}
+
+impl RequestFields for CheckpointReq {}
+
+#[derive(Serialize)]
+pub(super) struct CheckpointResp {
+    seq: u64,
+}
+
+pub(super) async fn handle_checkpoint(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<CheckpointReq>,
+) -> Result<Json<CheckpointResp>, HttpError> {
+    let principal = authenticate_http(&state, &headers)?;
+    state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
+    let safe_dest = resolve_checkpoint_path(
+        state.ctx.config.checkpoint_root.as_deref(),
+        &req.dest_dir,
+    )?;
+    let storage = Arc::clone(&state.ctx.storage);
+    let seq = tokio::task::spawn_blocking(move || storage.create_checkpoint(&safe_dest))
+        .await
+        .map_err(|e| MembusError::Storage(format!("checkpoint task failed: {e}")))??;
+    Ok(Json(CheckpointResp { seq }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ColdCheckpointReq {
+    name: String,
+}
+
+impl RequestFields for ColdCheckpointReq {}
+
+pub(super) async fn handle_cold_checkpoint(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<ColdCheckpointReq>,
+) -> Result<Json<CheckpointResp>, HttpError> {
+    let principal = authenticate_http(&state, &headers)?;
+    state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
+    let role_epoch = parse_role_epoch_header(&headers)?;
+    state.ctx.check_client_write_allowed(role_epoch)?;
+    let ctx = state.ctx.clone();
+    let storage = Arc::clone(&ctx.storage);
+    let search = ctx.search.clone();
+    let seq = tokio::task::spawn_blocking(move || {
+        // Run checkpoint copy, verification, and atomic publish outside the write fence
+        // so concurrent role transitions are never stalled for the full backup duration.
+        // Fence only the short backup:last_seq metadata update.
+        Ok::<_, MembusError>(
+            crate::backup::create_cold_backup_with_watermark_hook(
+                storage.as_ref(),
+                search.as_deref(),
+                &req.name,
+                |st, epoch, ckpt_seq| {
+                    let _fence = ctx.acquire_client_write_fence(role_epoch)?;
+                    crate::backup::update_backup_watermark(st, epoch, ckpt_seq)
+                },
+            )?
+            .checkpoint_seq,
+        )
+    })
+    .await
+    .map_err(|e| MembusError::Storage(format!("cold checkpoint failed: {e}")))??;
+    Ok(Json(CheckpointResp { seq }))
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct HttpNamespaceDigestReq {
+    #[serde(default)]
+    mode: ParityDigestMode,
+    prefix_utf8: Option<String>,
+    prefix_b64: Option<String>,
+}
+
+impl RequestFields for HttpNamespaceDigestReq {}
+
+pub(super) async fn handle_namespace_digest(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(ns): Path<String>,
+    body: Bytes,
+) -> Result<Json<NamespaceParityDigest>, HttpError> {
+    let principal = authenticate_http(&state, &headers)?;
+    let req: HttpNamespaceDigestReq = if body.is_empty() {
+        HttpNamespaceDigestReq::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|err| {
+            MembusError::InvalidArgument(format!("invalid digest request JSON: {err}"))
+        })?
+    };
+    let key_prefix = decode_bytes_field(req.prefix_utf8, req.prefix_b64, "prefix")?;
+    state
+        .ctx
+        .auth
+        .authorize(principal.as_ref(), &ns, &key_prefix, Permission::Read)?;
+    let storage = Arc::clone(&state.ctx.storage);
+    let catalog = Arc::clone(&state.ctx.catalog);
+    let node_id = state.ctx.node_id().to_owned();
+    let mode = req.mode;
+    let timeout = state.ctx.config.query_timeout;
+    let digest = run_blocking_query(timeout, "namespace_digest", move || {
+        compute_namespace_parity_digest_with_timeout(
+            storage.as_ref(),
+            catalog.as_ref(),
+            &node_id,
+            &ns,
+            &key_prefix,
+            mode,
+            timeout,
+        )
+    })
+    .await?;
+    Ok(Json(digest))
+}
+
+#[derive(Deserialize)]
+pub(super) struct AdminRoleTransitionReq {
+    expected_role: SlotRole,
+    expected_role_epoch: u64,
+    new_role: SlotRole,
+    #[serde(default)]
+    drain_timeout_ms: Option<u64>,
+}
+
+impl RequestFields for AdminRoleTransitionReq {}
+
+pub(super) async fn handle_admin_role_transition(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminRoleTransitionReq>,
+) -> Result<Json<SlotRoleState>, HttpError> {
+    let drain_timeout = req
+        .drain_timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_ROLE_DRAIN_TIMEOUT);
+    let deadline = Instant::now() + drain_timeout;
+    let principal = authenticate_http(&state, &headers)?;
+    state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
+    let permit = try_acquire_http_control_permit(&state)?;
+    let ctx = state.ctx.clone();
+    let next = tokio::task::spawn_blocking(move || {
+        // Disconnecting drops the HTTP future but cannot cancel a running transition.
+        let _permit = permit;
+        ctx.transition_slot_role_until(
+            req.expected_role,
+            req.expected_role_epoch,
+            req.new_role,
+            deadline,
+        )
+    })
+    .await
+    .map_err(|e| MembusError::Storage(format!("transition_slot_role failed: {e}")))??;
+    Ok(Json(next))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum AdminAuthOp {
+    Upsert { binding: TokenBinding },
+    RevokeToken { token: String },
+    RevokePrincipal { principal_id: String },
+    Reload { config: AuthConfig },
+}
+
+#[derive(Deserialize)]
+pub(super) struct AdminAuthReq {
+    #[serde(default)]
+    expected_generation: Option<u64>,
+    op: AdminAuthOp,
+}
+
+impl RequestFields for AdminAuthReq {}
+
+#[derive(Serialize)]
+pub(super) struct AdminAuthResp {
+    generation: u64,
+    changed: usize,
+}
+
+pub(super) async fn handle_admin_auth(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminAuthReq>,
+) -> Result<Json<AdminAuthResp>, HttpError> {
+    let principal = authenticate_http(&state, &headers)?;
+    state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
+    let (changed, generation) = match req.op {
+        AdminAuthOp::Upsert { binding } => {
+            let generation = state
+                .ctx
+                .auth
+                .upsert_token_if_generation(req.expected_generation, binding)?;
+            (1, generation)
+        }
+        AdminAuthOp::RevokeToken { token } => {
+            let (removed, generation) = state
+                .ctx
+                .auth
+                .revoke_token_if_generation(req.expected_generation, &token)?;
+            (usize::from(removed), generation)
+        }
+        AdminAuthOp::RevokePrincipal { principal_id } => state
+            .ctx
+            .auth
+            .revoke_principal_if_generation(req.expected_generation, &principal_id)?,
+        AdminAuthOp::Reload { config } => {
+            let tokens = config.tokens.len();
+            let generation = state
+                .ctx
+                .auth
+                .reload_if_generation(req.expected_generation, config)?;
+            (tokens, generation)
+        }
+    };
+    Ok(Json(AdminAuthResp {
+        generation,
+        changed,
+    }))
+}

@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Build, Clippy, Rust & Python Tests, Persistence Policy
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install native RocksDB build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev cmake g++ pkg-config
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Verify no-embedded-database persistence policy
+        run: |
+          if grep -rnE '(rusq''lite|libsq''lite3|sq''lite3|sqlx.*sq''lite)' Cargo.toml Cargo.lock src/; then
+            echo "ERROR: Embedded-database dependency or usage detected; Membus must remain RocksDB-native."
+            exit 1
+          fi
+
+      - name: Clippy (all targets, deny warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Rust unit and integration tests
+        run: cargo test --locked
+
+      - name: Build membus binary for Python E2E tests
+        run: cargo build --locked --bin membus
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Python stdlib client E2E tests
+        run: python3 -m unittest discover -s clients/python -p "test_*.py" -v
+
+      - name: Python OCI registry GC unit tests
+        run: python3 -m unittest scripts/test_registry_gc.py -v
+
+      - name: Python counter-batch qualification unit tests & probe anchor check
+        run: |
+          python3 -m unittest discover -s scripts -p "test_counter_batch_*.py" -v
+          python3 examples/counter_batch_probe/prepare.py --check "$(git rev-parse HEAD)"
