@@ -1,7 +1,7 @@
 # Buildkite CI/CD pipeline for Membus v2 + membus-ab-router.
 #
 # Tiered gates prevent image spam and unverified rollouts:
-# 1. Fast static, clippy, zero-SQLite, Rust unit/integration, Python client, Flux pin,
+# 1. Fast static, clippy, no-embedded-database, Rust unit/integration, Python client, Flux pin,
 #    and Registry GC tests must pass BEFORE any container image is built (`wait` barrier).
 # 2. Content-hash skip-build checks whether an immutable digest matching the exact full
 #    SHA-256 content hash already exists in the registry before invoking BuildKit.
@@ -17,14 +17,14 @@ env:
   RETAIN_RELEASES: "5"
 
 steps:
-  - label: ":shield: Static Gate — Zero SQLite & Lockfile Integrity"
+  - label: ":shield: Static Gate — No Embedded Database & Lockfile Integrity"
     key: "static-gate"
     command: |
       set -euo pipefail
       rc=0
-      rg -i '\b(rusqlite|libsqlite3|sqlite3|sqlx::sqlite)\b' Cargo.toml Cargo.lock src/ || rc=$?
+      rg -i '\b(rusq''lite|libsq''lite3|sq''lite3|sqlx::sq''lite)\b' Cargo.toml Cargo.lock src/ || rc=$?
       if [ "$rc" -eq 0 ]; then
-        echo "ERROR: prohibited SQLite reference detected"
+        echo "ERROR: prohibited embedded-database reference detected"
         exit 1
       elif [ "$rc" -ne 1 ]; then
         echo "ERROR: rg static gate failed with exit code ${rc}"

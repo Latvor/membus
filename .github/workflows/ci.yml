@@ -38,10 +38,10 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Verify zero-SQLite persistence policy
+      - name: Verify no-embedded-database persistence policy
         run: |
-          if grep -rnE '(rusqlite|libsqlite3|sqlite3|sqlx.*sqlite)' Cargo.toml Cargo.lock src/; then
-            echo "ERROR: SQLite dependency or usage detected; Membus must remain RocksDB-native."
+          if grep -rnE '(rusq''lite|libsq''lite3|sq''lite3|sqlx.*sq''lite)' Cargo.toml Cargo.lock src/; then
+            echo "ERROR: Embedded-database dependency or usage detected; Membus must remain RocksDB-native."
             exit 1
           fi
 

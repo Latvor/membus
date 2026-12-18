@@ -516,7 +516,7 @@ HTTP JSON request bodies may contain only the fields each route declares.
   started without `--strict-request-fields`, legacy callers may opt out per request with
   `X-Membus-Strict-Fields: false` (or `0`); admitted opt-outs still return
   `X-Membus-Unknown-Fields` and increment `GET /v2/health`
-  `unknown_request_fields_admitted["METHOD /route/template"]`.
+  `unknown_request_fields_admitted["METHOD /example/path"]`.
 - **Read routes keep compatible defaults:** Other observed routes (such as `POST /v2/scan/prefix`)
   continue to accept unknown top-level JSON fields by default and report them in the
   `X-Membus-Unknown-Fields` response header. The header lists up to 16 names and summarizes
@@ -531,7 +531,7 @@ and the exact names in `detail.unknown_fields`. The handler does not run.
 
 `GET /v2/health` reports `unknown_request_fields_total`, `unknown_request_fields`, and
 `unknown_request_fields_admitted` (omitted while empty). `unknown_request_fields` counts names of
-up to 64 bytes by `METHOD /route/template field`, with 32 named counters per observed route and a
+up to 64 bytes by `METHOD /example/path field`, with 32 named counters per observed route and a
 shared `<overflow>` counter. Both ignored and rejected fields are counted. Compatible requests
 observe up to 256 distinct unknown names per request. Strict requests report all rejected names in
 the error body, and names beyond the first 256 contribute to the health overflow count. Counters
