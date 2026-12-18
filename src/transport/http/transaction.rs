@@ -20,7 +20,7 @@ use crate::transport::write_coord::{
 };
 use crate::types::{
     encode_sha256_hex, Ack, AuthMode, IdempotencyContext, IndexedMutation, LeaseGuard, MembusError,
-    OrderedIndexVersionGuard, Permission, VersionGuard,
+    MutationOp, OrderedIndexVersionGuard, Permission, VersionGuard,
 };
 
 use super::request_fields::RequestFields;
@@ -164,6 +164,14 @@ pub(super) async fn handle_tx(
         }
         if let Some(op) = &m.search_op {
             state.ctx.auth.authorize_search_op(principal.as_ref(), op)?;
+        }
+        if let MutationOp::Put { value } = &m.mutation.op {
+            state.ctx.posting_gap_writes.observe_put(
+                &m.mutation.namespace,
+                &m.mutation.key,
+                value,
+                m.indexes.as_ref().is_some_and(|idx| !idx.edges.is_empty()),
+            );
         }
     }
     let role_epoch = parse_role_epoch_header(&headers)?;

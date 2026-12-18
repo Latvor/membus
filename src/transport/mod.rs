@@ -137,6 +137,8 @@ pub struct ServerContext {
     pub(crate) http_control_in_flight_sem: Arc<Semaphore>,
     pub(crate) http_write_sem: Arc<Semaphore>,
     pub(crate) unknown_request_fields: Arc<http::UnknownRequestFields>,
+    /// Record writes with declared `relations` and no edges (flag-only; see `posting_gap`).
+    pub(crate) posting_gap_writes: Arc<http::PostingGapWrites>,
     /// Retained MVCC views backing cut-bound continuation cursors.
     pub(crate) cut_pins: Arc<CutPins>,
     /// Per-key turn-taking for server-side record patches.
@@ -185,6 +187,7 @@ impl ServerContext {
             http_control_in_flight_sem,
             http_write_sem,
             unknown_request_fields: Arc::default(),
+            posting_gap_writes: Arc::default(),
             cut_pins: Arc::new(CutPins::default()),
             record_patch_locks: Arc::default(),
             renewals: Arc::new(http::leases::LeaseRenewals::new()),
@@ -280,6 +283,7 @@ impl ServerContext {
             unknown_request_fields,
             unknown_request_fields_admitted,
         ) = self.unknown_request_fields.snapshot();
+        let (posting_gap_writes_total, posting_gap_writes) = self.posting_gap_writes.snapshot();
         HealthStatus {
             node_id: Some(self.node_id().to_owned()),
             epoch: self.storage.epoch(),
@@ -304,6 +308,8 @@ impl ServerContext {
             unknown_request_fields_total,
             unknown_request_fields,
             unknown_request_fields_admitted,
+            posting_gap_writes_total,
+            posting_gap_writes,
         }
     }
 }

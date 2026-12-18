@@ -733,6 +733,8 @@ fn binary_resp_health_preserves_legacy_7_u64_wire_format_and_health_v2_roundtrip
         unknown_request_fields_admitted: [("PUT /v2/kv/{ns}/{*key}".to_owned(), 2)]
             .into_iter()
             .collect(),
+        posting_gap_writes_total: 4,
+        posting_gap_writes: [("ns-x".to_owned(), 4)].into_iter().collect(),
     };
 
     // Legacy RESP_HEALTH MUST stay strictly 1 tag byte + 7 * 8 bytes = 57 bytes.
@@ -769,6 +771,8 @@ fn binary_resp_health_preserves_legacy_7_u64_wire_format_and_health_v2_roundtrip
             unknown_request_fields_total: 0,
             unknown_request_fields: Default::default(),
             unknown_request_fields_admitted: Default::default(),
+            posting_gap_writes_total: 0,
+            posting_gap_writes: Default::default(),
         })
     );
 

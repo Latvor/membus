@@ -11,6 +11,7 @@ pub(crate) mod graph_write;
 mod index_search;
 mod kv;
 pub(crate) mod leases;
+mod posting_gap;
 mod pressure;
 mod record_patch;
 pub(crate) mod replication;
@@ -41,6 +42,7 @@ use crate::types::MembusError;
 use request_fields::RequestFieldPolicy;
 use state::{enforce_http_concurrency_limit, wait_shutdown, wait_shutdown_ref};
 
+pub(crate) use posting_gap::PostingGapWrites;
 pub(crate) use request_fields::UnknownRequestFields;
 pub(crate) use state::HttpState;
 

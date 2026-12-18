@@ -218,6 +218,12 @@ pub(super) async fn handle_kv_put(
         return Ok(HttpError::missing_value(accepted_fields::<HttpKvPutReq>()));
     }
     let value = decode_bytes_field(req.value_utf8, req.value_b64, "value")?;
+    state.ctx.posting_gap_writes.observe_put(
+        &ns,
+        key.as_bytes(),
+        &value,
+        indexes.as_ref().is_some_and(|idx| !idx.edges.is_empty()),
+    );
     let principal_id = if state.ctx.auth.mode() == AuthMode::Enforced {
         principal.as_ref().map(|p| p.id.clone())
     } else {

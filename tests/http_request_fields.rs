@@ -1010,3 +1010,106 @@ async fn kv_get_version_guard_is_honored_for_the_head_and_refused_otherwise() {
     let (status, _, _) = send(addr, Method::GET, "/v2/kv/ver/missing?version=1", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+fn byte_list(text: &str) -> Value {
+    json!(text.as_bytes())
+}
+
+fn relations_record(id: &str) -> String {
+    json!({
+        "id": id,
+        "relations": [{"relation": "bears-on", "target": "other"}],
+    })
+    .to_string()
+}
+
+fn one_edge() -> Value {
+    json!({
+        "ordered": [],
+        "edges": [{
+            "index_id": "gap-test",
+            "src_id": byte_list("a"),
+            "rel_label": byte_list("relation:bears-on"),
+            "dst_id": byte_list("b"),
+            "meta": [],
+        }],
+    })
+}
+
+/// A put whose body declares `relations` but sends no edges is counted per namespace on
+/// `/v2/health` through both write handlers, and is still written; a put that sends edges, a body
+/// without relations and an empty relations array are not counted.
+#[tokio::test]
+async fn posting_gap_counter_flags_relations_without_edges_on_put_and_tx() {
+    let dir = TempDir::new().expect("tempdir");
+    let (_handle, addr) = start(&dir, ServerConfig::default()).await;
+
+    let before = health(addr).await;
+    assert_eq!(before["posting_gap_writes_total"].as_u64(), Some(0));
+    assert!(before.get("posting_gap_writes").is_none());
+
+    // PUT without edges: counted, and the value is stored unchanged.
+    let body = relations_record("r1");
+    let (status, _, _) = send_json(
+        addr,
+        Method::PUT,
+        "/v2/kv/gap-ns/records/r1",
+        json!({"ack": "Flush", "expected": "Any", "value_utf8": body}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, stored) = send(addr, Method::GET, "/v2/kv/gap-ns/records/r1", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        stored["value"].as_array().expect("value bytes").len(),
+        body.len()
+    );
+
+    // PUT with an edge, a body without relations, and an empty relations array: not counted.
+    for (key, value, indexes) in [
+        ("records/r2", relations_record("r2"), Some(one_edge())),
+        ("records/r3", json!({"id": "r3"}).to_string(), None),
+        ("records/r4", json!({"relations": []}).to_string(), None),
+    ] {
+        let mut req = json!({"ack": "Flush", "expected": "Any", "value_utf8": value});
+        if let Some(indexes) = indexes {
+            req["indexes"] = indexes;
+        }
+        let (status, _, resp) =
+            send_json(addr, Method::PUT, &format!("/v2/kv/gap-ns/{key}"), req).await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+    }
+    assert_eq!(health(addr).await["posting_gap_writes_total"].as_u64(), Some(1));
+
+    // POST /v2/tx: one put without edges (counted), one with an edge (not counted).
+    let tx_mutation = |key: &str, value: String, indexes: Value| {
+        json!({
+            "mutation": {
+                "namespace": "gap-tx-ns",
+                "key": byte_list(key),
+                "op": {"Put": {"value": value.as_bytes()}},
+            },
+            "indexes": indexes,
+            "search_op": null,
+        })
+    };
+    let (status, _, resp) = send_json(
+        addr,
+        Method::POST,
+        "/v2/tx",
+        json!({
+            "ack": "Flush",
+            "mutations": [
+                tx_mutation("records/t1", relations_record("t1"), Value::Null),
+                tx_mutation("records/t2", relations_record("t2"), one_edge()),
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+
+    let after = health(addr).await;
+    assert_eq!(after["posting_gap_writes_total"].as_u64(), Some(2));
+    assert_eq!(after["posting_gap_writes"]["gap-ns"].as_u64(), Some(1));
+    assert_eq!(after["posting_gap_writes"]["gap-tx-ns"].as_u64(), Some(1));
+}
