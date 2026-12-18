@@ -554,20 +554,14 @@ record patches, atomic KV and anchor requests, keep their existing validation.
 ## Longitudinal Architecture & Semantic Profiling
 
 Membus tracks architectural health (zero circular dependency clusters, bounded function size and
-hotspot scores, layer boundaries, and suppression budgets) using
-[semantic-profiler](https://github.com/nestharus/semantic-profiler) configured via
+hotspot scores, layer boundaries, and suppression budgets) with a local profiler, configured via
 [`semantic-profile.json`](semantic-profile.json) and locked against
 [`semantic-baseline.json`](semantic-baseline.json).
 
 The budgets are a ceiling set at the measured state, so they stop regressions; lower them as hotspots are
-reduced. The check is not part of hosted CI (the profiler is private); it runs as a local gate before each
-public edition is cut.
-
-Run the profile and budget check locally from the repository root:
-
-```bash
-semantic-profiler check . --require-profile --base semantic-baseline.json
-```
+reduced. The check is not part of hosted CI (the profiler is not published); maintainers run it as a
+local gate before each release. Without the profiler the files are inert and the build and tests do not
+depend on them.
 
 ## Graph projection and guarded chains
 
