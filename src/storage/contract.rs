@@ -66,6 +66,13 @@ pub trait StorageEngine: Send + Sync {
     fn only_foreign_leases_since(&self, _namespace: &str, before: u64, after: u64) -> bool {
         before == after
     }
+    /// Namespaces that currently hold at least one key-value record, sorted by name.
+    /// Namespaces that exist only as leases, blobs or search documents are not listed.
+    fn list_namespaces(&self) -> Result<Vec<String>, MembusError> {
+        Err(MembusError::InvalidArgument(
+            "namespace listing is not supported by this storage engine".to_owned(),
+        ))
+    }
     fn in_flight_ops(&self) -> usize;
     fn in_flight_bytes(&self) -> usize;
     /// Number of currently pinned MVCC snapshots held against this storage instance.

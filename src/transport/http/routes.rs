@@ -16,6 +16,7 @@ use super::blobs::{
 };
 use super::catalog::{
     handle_catalog_get, handle_catalog_get_version, handle_catalog_list, handle_catalog_register,
+    handle_namespaces_list,
     handle_migration_abort, handle_migration_advance, handle_migration_begin,
     handle_migration_commit, handle_migration_contract, handle_migration_reverse_shadow,
     handle_migration_rollback, AbortMigrationReq, AdvanceMigrationReq, BeginMigrationReq,
@@ -195,6 +196,7 @@ pub(super) fn data_routes() -> Router<HttpState> {
             get(handle_catalog_list)
                 .post(observed!(handle_catalog_register, RegisterCollectionReq)),
         )
+        .route("/v2/namespaces", get(handle_namespaces_list))
         .route("/v2/catalog/collections/{ns}", get(handle_catalog_get))
         .route(
             "/v2/catalog/collections/{ns}/versions/{ver}",

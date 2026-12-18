@@ -546,3 +546,24 @@ fn matched_cardinality_enumeration_p95_under_concurrent_load() {
         "p95 {p95:?} over {P95_BUDGET:?}; samples {samples:?}"
     );
 }
+
+#[test]
+fn namespace_listing_names_every_namespace_with_a_key() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage = open(&dir);
+    assert!(storage.list_namespaces().expect("empty").is_empty());
+    seed_mixed(&storage);
+    let expected = vec![
+        "grap".to_owned(),
+        "graph".to_owned(),
+        "graph-".to_owned(),
+        "graqh".to_owned(),
+    ];
+    assert_eq!(storage.list_namespaces().expect("list"), expected);
+    // A namespace disappears when its last key is deleted.
+    storage
+        .remove("grap", b"records/0001", Ack::Fast, ExpectedVersion::Any)
+        .expect("remove");
+    let after = storage.list_namespaces().expect("list after delete");
+    assert_eq!(after, vec!["graph", "graph-", "graqh"]);
+}

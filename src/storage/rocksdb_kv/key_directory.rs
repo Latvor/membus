@@ -102,6 +102,46 @@ fn read_seal(
     }))
 }
 
+/// Distinct namespaces that hold at least one key, found by seeking past each namespace's
+/// directory entries rather than reading them. Cost is one seek per namespace.
+pub(crate) fn list_namespaces(db: &OptimisticTransactionDB) -> Result<Vec<String>, MembusError> {
+    let meta_cf = handle(db, CF_META)?;
+    let mut opts = ReadOptions::default();
+    opts.fill_cache(false);
+    if let Some(end) = prefix_successor(KEY_DIRECTORY_PREFIX) {
+        opts.set_iterate_upper_bound(end);
+    }
+    let mut it = db.raw_iterator_cf_opt(&meta_cf, opts);
+    it.seek(KEY_DIRECTORY_PREFIX);
+    let mut out = Vec::new();
+    loop {
+        let (namespace, next) = match it.key() {
+            None => break,
+            Some(entry) => {
+                let body = &entry[KEY_DIRECTORY_PREFIX.len()..];
+                let malformed = || MembusError::Storage("malformed key directory entry".to_owned());
+                let len_bytes: [u8; 4] = body
+                    .get(..4)
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(malformed)?;
+                let len = u32::from_be_bytes(len_bytes) as usize;
+                let name = body.get(4..4 + len).ok_or_else(malformed)?;
+                let namespace = String::from_utf8(name.to_vec()).map_err(|_| malformed())?;
+                let next = prefix_successor(&entry[..KEY_DIRECTORY_PREFIX.len() + 4 + len]);
+                (namespace, next)
+            }
+        };
+        out.push(namespace);
+        match next {
+            Some(target) => it.seek(target),
+            None => break,
+        }
+    }
+    iterator_status(&it)?;
+    out.sort();
+    Ok(out)
+}
+
 /// Merge-walk `CF_KV` keys against the directory, adding missing and removing stale entries.
 fn reconcile(
     db: &OptimisticTransactionDB,

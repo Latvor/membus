@@ -286,6 +286,10 @@ impl StorageEngine for RocksDbStorage {
             .covers(namespace, before, after)
     }
 
+    fn list_namespaces(&self) -> Result<Vec<String>, MembusError> {
+        key_directory::list_namespaces(&self.db)
+    }
+
     fn in_flight_ops(&self) -> usize {
         self.admission.in_flight_ops()
     }

@@ -84,6 +84,30 @@ pub(super) async fn handle_catalog_list(
     Ok(Json(list))
 }
 
+/// Namespaces that hold at least one key-value record. The catalog lists only registered
+/// collections; this lists what is actually stored.
+pub(super) async fn handle_namespaces_list(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    let principal = authenticate_http(&state, &headers)?;
+    state.ctx.auth.require_authenticated(principal.as_ref())?;
+    let storage = Arc::clone(&state.ctx.storage);
+    let mut list = tokio::task::spawn_blocking(move || storage.list_namespaces())
+        .await
+        .map_err(|e| MembusError::Storage(format!("list_namespaces failed: {e}")))??;
+    if state.ctx.auth.mode() == AuthMode::Enforced {
+        list.retain(|ns| {
+            state
+                .ctx
+                .auth
+                .authorize(principal.as_ref(), ns, b"", Permission::Read)
+                .is_ok()
+        });
+    }
+    Ok(Json(serde_json::json!({ "namespaces": list })))
+}
+
 pub(super) async fn handle_catalog_get(
     State(state): State<HttpState>,
     headers: HeaderMap,
