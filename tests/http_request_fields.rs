@@ -500,8 +500,9 @@ async fn every_observed_json_route_reports_and_rejects_unknown_fields() {
         )
         .await;
         assert_unknown_fields(status, &body, json!(["zz_unknown"]));
-        // Routes whose `is_known` narrows or cannot introspect the declared fields omit the list.
-        let introspectable = !matches!(*path, "/v2/scan/prefix" | "/v2/index/graph/postings");
+        // Routes whose struct cannot be introspected omit the list; a declared field the route
+        // refuses (such as the legacy scan `cursor`) is left out of it.
+        let introspectable = !matches!(*path, "/v2/index/graph/postings");
         let Some(accepted) = accepted_fields(&body) else {
             assert!(!introspectable, "{method} {path} lacks accepted_fields: {body}");
             continue;
@@ -646,8 +647,10 @@ async fn strict_scan_header_lists_exact_fields_and_preserves_valid_requests() {
         &error,
         json!(["keys_only", "cursor", "\u{e9},\nfield"]),
     );
-    // The scan route refuses its declared legacy `cursor`, so it lists no accepted fields.
-    assert_eq!(accepted_fields(&error), None);
+    // The scan route refuses its declared legacy `cursor`, so the list leaves it out.
+    let listed = accepted_fields(&error).expect("scan prefix lists its accepted fields");
+    assert!(listed.contains(&"prefix_utf8".to_owned()), "{listed:?}");
+    assert!(!listed.contains(&"cursor".to_owned()), "{listed:?}");
     assert_eq!(reported(&headers), None);
     assert!(error["message"].as_str().unwrap().contains("keys_only"));
 
