@@ -781,6 +781,7 @@ mod durable_delivery {
             .header("content-type", "application/json")
             .body(Full::new(body))
             .unwrap();
+        http.ready().await.expect("HTTP connection ready");
         let requested = Instant::now();
         let response = http.send_request(req).await.expect("HTTP response");
         let headers = Instant::now();
