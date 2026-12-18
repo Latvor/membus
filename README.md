@@ -384,6 +384,8 @@ membus diag verify --data-dir <STATE_DIR>
 membus diag restore --backup-dir <BACKUP_DIR> --target-dir <TARGET_DIR> [--delta <DELTA_BUNDLE_JSON>...]
 ```
 
+The Unix guard queries record locks with `fcntl(F_GETLK)`. The lock guard passed the live-writer test on Linux. Windows tests do not exercise this Unix code path, and other Unix platforms remain unverified. Run `cargo test --locked --test cli_diag_live_guard` on the target platform to check refusal while a writer is active and verification after it stops.
+
 ## Pure-Stdlib Python Client
 
 ```python
