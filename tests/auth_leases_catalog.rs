@@ -1412,3 +1412,52 @@ async fn binary_acquire_recovery_rejects_other_principal() {
 
     handle.shutdown().await;
 }
+
+fn lease_wire_key(namespace: &str, resource: &str) -> Vec<u8> {
+    let mut key = (namespace.len() as u32).to_be_bytes().to_vec();
+    key.extend_from_slice(namespace.as_bytes());
+    key.extend_from_slice(resource.as_bytes());
+    key
+}
+
+#[test]
+fn replicated_lease_merge_accepts_released_record_with_empty_token() {
+    let dir = TempDir::new().expect("tempdir");
+    let ring = Arc::new(SignalRing::new(SignalConfig::default()));
+    let storage = RocksDbStorage::open(
+        dir.path(),
+        StorageConfig::default(),
+        ring as Arc<dyn SignalPublisher>,
+    )
+    .expect("open");
+    let key = lease_wire_key("jobs", "shard-0");
+    let record = |generation: u64, token: &str, released: bool, holder: &str| {
+        format!(
+            r#"{{"holder":"{holder}","generation":{generation},"token":"{token}","expires_at_ms":0,"released":{released}}}"#
+        )
+        .into_bytes()
+    };
+
+    assert!(storage
+        .merge_replicated_lease(&key, &record(3, "", true, "worker-a"))
+        .expect("released lease with a cleared token merges"));
+    // The released record keeps monotonic fencing: an older generation does not replace it.
+    assert!(!storage
+        .merge_replicated_lease(&key, &record(2, "t2", false, "worker-b"))
+        .expect("older generation is ignored"));
+
+    for bad in [
+        record(4, "", false, "worker-a"),
+        record(0, "", true, "worker-a"),
+        record(4, "", true, ""),
+    ] {
+        assert!(
+            matches!(
+                storage.merge_replicated_lease(&key, &bad),
+                Err(MembusError::InvalidArgument(_))
+            ),
+            "invalid record must still be refused: {}",
+            String::from_utf8_lossy(&bad)
+        );
+    }
+}

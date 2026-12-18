@@ -803,7 +803,12 @@ impl RocksDbStorage {
             ));
         }
         let incoming = crate::storage::rocksdb_kv::helpers::decode_lease_record(raw_record)?;
-        if incoming.generation == 0 || incoming.holder.is_empty() || incoming.token.is_empty() {
+        // A released lease keeps its generation and holder but clears the token, so only an
+        // active record needs one.
+        if incoming.generation == 0
+            || incoming.holder.is_empty()
+            || (incoming.token.is_empty() && !incoming.released)
+        {
             return Err(MembusError::InvalidArgument(
                 "replicated lease record has invalid generation, holder, or token".to_owned(),
             ));
