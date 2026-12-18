@@ -90,6 +90,7 @@ pub(super) enum RouteId {
     LeasesValidate,
     Lease,
     Collections,
+    Namespaces,
     Collection,
     CollectionVersion,
     MigrationBegin,
@@ -153,6 +154,7 @@ const TEMPLATES: &[(RouteId, &str)] = &[
     (RouteId::LeasesValidate, "/v2/leases/validate"),
     (RouteId::Lease, "/v2/leases/{ns}/{*resource}"),
     (RouteId::Collections, "/v2/catalog/collections"),
+    (RouteId::Namespaces, "/v2/namespaces"),
     (RouteId::Collection, "/v2/catalog/collections/{ns}"),
     (
         RouteId::CollectionVersion,
@@ -303,6 +305,7 @@ const ROWS: &[Row] = {
         row(Post, R::LeasesValidate, Read, Never),
         row(Get, R::Lease, Read, Always),
         row(Get, R::Collections, Read, Always),
+        row(Get, R::Namespaces, Read, Always),
         row(Post, R::Collections, OtherWrite, Never),
         row(Get, R::Collection, Read, Always),
         row(Get, R::CollectionVersion, Read, Always),
@@ -474,7 +477,7 @@ mod tests {
     /// (effect class, synthesizes key, replay without key, replay with key)
     type Columns = (&'static str, bool, bool, bool);
 
-    /// One sample path per registered (method, template) pair: 58.
+    /// One sample path per registered (method, template) pair: 59.
     const REGISTERED: &[Case] = &[
         ("DELETE", "/v2/kv/ns/dir/k", "/v2/kv/ns/dir/k", b"", "proxied", "KvDelete", true, false, true),
         ("DELETE", "/v2/search/documents/ns/doc/1", "/v2/search/documents/ns/doc/1", b"", "proxied", "OtherWrite", false, false, false),
@@ -487,6 +490,7 @@ mod tests {
         ("GET", "/v2/health", "/v2/health", b"", "proxied", "Read", false, true, true),
         ("GET", "/v2/kv/ns/dir/k", "/v2/kv/ns/dir/k", b"", "proxied", "Read", false, true, true),
         ("GET", "/v2/leases/ns/res/1", "/v2/leases/ns/res/1", b"", "proxied", "Read", false, true, true),
+        ("GET", "/v2/namespaces", "/v2/namespaces", b"", "proxied", "Read", false, true, true),
         ("GET", "/v2/signals/ns/stream", "/v2/signals/ns/stream", b"", "streaming-501", "Read", false, true, true),
         ("GET", "/v2/updates", "/v2/updates", b"", "blocked-403", "Read", false, true, true),
         ("GET", "/v2/ws", "/v2/ws", b"", "streaming-501", "Read", false, true, true),
@@ -931,7 +935,7 @@ mod tests {
 
     #[test]
     fn boundary_matches_the_golden_matrix() {
-        assert_eq!(REGISTERED.len(), 58);
+        assert_eq!(REGISTERED.len(), 59);
         for &(m, raw, normalized, body, disp, class, synth, without, with) in REGISTERED
             .iter()
             .chain(BODY_CASES)
