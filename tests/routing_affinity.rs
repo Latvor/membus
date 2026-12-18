@@ -562,9 +562,9 @@ fn prefix_cursor_expires_explicitly() {
     // Retention deadline.
     let history = PartitionMapHistory::new(v1, 1).expect("history");
     let mut req = request(b"", None, 5);
-    req.ttl_ms = 1;
+    req.ttl_ms = 250;
     let page = scan_prefix_page(&history, &cluster.groups, &req).expect("p1");
-    std::thread::sleep(std::time::Duration::from_millis(25));
+    std::thread::sleep(std::time::Duration::from_millis(600));
     let err = scan_prefix_page(&history, &cluster.groups, &request(b"", page.next_cursor, 5))
         .expect_err("deadline");
     assert!(matches!(err, MembusError::CutExpired(_)), "{err}");

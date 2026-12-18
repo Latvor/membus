@@ -973,3 +973,37 @@ fn serve_accepts_the_strict_request_fields_flag() {
     };
     assert!(strict.strict_request_fields);
 }
+
+#[tokio::test]
+async fn kv_get_version_guard_is_honored_for_the_head_and_refused_otherwise() {
+    let dir = TempDir::new().expect("tempdir");
+    let (_handle, addr) = start(&dir, ServerConfig::default()).await;
+    let put = |value: &'static str| json!({"ack": "Flush", "expected": "Any", "value_utf8": value});
+
+    let (status, _, _) = send_json(addr, Method::PUT, "/v2/kv/ver/k", put("first")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, head) = send(addr, Method::GET, "/v2/kv/ver/k", None).await;
+    let v1 = head["meta"]["version"].as_u64().expect("first version");
+
+    let (status, _, _) = send_json(addr, Method::PUT, "/v2/kv/ver/k", put("second")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, head) = send(addr, Method::GET, "/v2/kv/ver/k", None).await;
+    let v2 = head["meta"]["version"].as_u64().expect("second version");
+    assert!(v2 > v1);
+
+    let path = format!("/v2/kv/ver/k?version={v2}");
+    let (status, _, body) = send(addr, Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["meta"]["version"].as_u64(), Some(v2));
+
+    let path = format!("/v2/kv/ver/k?version={v1}");
+    let (status, _, body) = send(addr, Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["detail"]["actual"].as_u64(), Some(v2), "{body}");
+
+    let (status, _, _) = send(addr, Method::GET, "/v2/kv/ver/k?version=abc", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _, _) = send(addr, Method::GET, "/v2/kv/ver/missing?version=1", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

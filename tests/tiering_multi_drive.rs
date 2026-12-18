@@ -215,6 +215,27 @@ fn cold_historical_checkpoint_is_verified_and_restorable_without_tiers() {
     assert_eq!(db.get_cas_blob("ns", &hash).unwrap().unwrap(), data);
 }
 
+#[cfg(not(windows))]
+#[test]
+fn os_cache_root_is_refused_where_os_cache_sampling_is_unavailable() {
+    use membus::cli::parse_args;
+    let root = TempDir::new().unwrap();
+    let hot = root.path().join("hot");
+    let os = root.path().join("os");
+    let err = parse_args([
+        "serve",
+        "--data-dir",
+        hot.to_str().unwrap(),
+        "--http-listen",
+        "127.0.0.1:0",
+        "--os-cache-root",
+        os.to_str().unwrap(),
+    ])
+    .expect_err("os cache root needs Windows sampling");
+    assert!(err.to_string().contains("requires Windows"), "{err}");
+}
+
+#[cfg(windows)]
 #[test]
 fn serve_configuration_is_explicit_and_guard_limits_are_validated() {
     use membus::cli::{parse_args, Command};

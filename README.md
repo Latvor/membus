@@ -21,9 +21,9 @@ was retired into Membus).
 
 ## Scope of the release checks
 
-The maintainers ran the architecture check locally on the source for this
-edition. They raised three limits to reflect the size of the existing codebase.
-The check passed under the revised limits. The dependency cycle was fixed.
+For the initial release, the maintainers raised three architecture limits to
+reflect the size of the existing codebase and fixed a dependency cycle.
+The local check passed under those revised limits for that release.
 
 | Measure | Previous limit | Current limit |
 | --- | ---: | ---: |
@@ -392,7 +392,7 @@ Break-glass diagnostics (never expose secret lease tokens):
 ```text
 membus diag inspect --data-dir <STATE_DIR>
 ```
-- **Offline-only deep verification and restore**. Stop the writer before running `membus diag verify`, or verify an offline checkpoint. Restore into a fresh offline directory. The Unix guard queries record locks with `fcntl(F_GETLK)`. Windows tests do not exercise it. Run `cargo test --locked --test cli_diag_live_guard` on the target platform to check refusal while a writer is active and verification after it stops.
+- **Offline-only deep verification and restore**. Stop the writer before running `membus diag verify`, or verify an offline checkpoint. Restore into a fresh offline directory. The Unix guard queries record locks with `fcntl(F_GETLK)`. The lock guard passed the live-writer test on Linux. Windows tests do not exercise this Unix code path. Other Unix platforms remain unverified. Run `cargo test --locked --test cli_diag_live_guard` on the target platform to check refusal while a writer is active and verification after it stops.
 ```text
 membus diag verify --data-dir <STATE_DIR>
 membus diag restore --backup-dir <BACKUP_DIR> --target-dir <TARGET_DIR> [--delta <DELTA_BUNDLE_JSON>...]
@@ -510,6 +510,10 @@ Use `--fixture` with a saved legacy page of 32 native `records/` heads and
 pinned cohort. On Windows, pass the binary path ending in `.exe`.
 
 ## Strict HTTP Request Contract
+
+For a version-checked read, use `GET /v2/kv/{ns}/{key}?version=N`.
+If the key exists but its current version differs from `N`, the server returns
+HTTP 409 Conflict. The version check does not retrieve historical values.
 
 HTTP JSON request bodies may contain only the fields each route declares.
 
