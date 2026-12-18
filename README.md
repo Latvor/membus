@@ -497,6 +497,11 @@ pinned cohort. On Windows, pass the binary path ending in `.exe`.
 
 ## Strict HTTP Request Contract
 
+For a version-checked read, use `GET /v2/kv/{ns}/{key}?version=N`.
+If the key exists but its current version differs from `N`, the server returns
+HTTP 409 Conflict with the current version in `detail.actual`. The version check
+does not retrieve historical values.
+
 HTTP JSON request bodies may contain only the fields each route declares.
 
 - **Required PUT value:** `PUT /v2/kv/{ns}/{key}`, `PUT /v2/index/graph/owner/{ns}/{key}`, and

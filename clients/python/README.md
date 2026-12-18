@@ -7,7 +7,7 @@ Pure-stdlib Python 3.11+ client package for the Membus v2 HTTP/REST and SSE API.
 Pin by full 40-hex commit SHA from the repository subdirectory:
 
 ```text
-membus-client @ git+https://github.com/nestharus/membus.git@<40-hex-commit>#subdirectory=clients/python
+membus-client @ git+https://github.com/Latvor/membus.git@<40-hex-commit>#subdirectory=clients/python
 ```
 
 The 40-hex commit SHA is the authoritative version pin; the PEP 440 package `version` field is informational.
