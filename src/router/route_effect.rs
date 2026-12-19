@@ -6,8 +6,9 @@
 //! replay and shadow extraction look up the raw path, as before this module existed.
 //!
 //! Requests outside the table keep fixed fallbacks: GET, HEAD and OPTIONS are reads and may be
-//! replayed; control-plane and streaming prefixes are refused for any method; anything else is
-//! an `OtherWrite` that is never replayed and gets no synthesized idempotency key.
+//! replayed; control-plane prefixes and WebSocket upgrades are refused for any method; signal
+//! streams and exact `/v2/updates` GETs are relayed to the primary; anything else is an
+//! `OtherWrite` that is never replayed and gets no synthesized idempotency key.
 
 use axum::http::{HeaderMap, Method};
 use serde::Deserialize;
@@ -20,8 +21,13 @@ pub(super) enum Disposition {
     Proxied,
     /// Answered 403: the path is reserved for internal control-plane operations.
     BlockedControlPlane,
-    /// Answered 501: streaming endpoints do not fit the buffered proxy.
+    /// Answered 501: WebSocket upgrades do not fit the proxy.
     UnsupportedStreaming,
+    /// A server-sent signal stream, relayed unbuffered from the primary.
+    SignalStream,
+    /// Exact `/v2/updates`: a GET is relayed to the primary as a read under the caller's own
+    /// credentials; other methods stay refused as control plane.
+    UpdatesRead,
 }
 
 /// How a proxied request affects the primary, which decides teeing and parity bookkeeping.
@@ -398,15 +404,16 @@ pub(super) fn disposition(path: &str) -> Disposition {
     if trimmed == "/v2/admin"
         || trimmed.starts_with("/v2/admin/")
         || trimmed == "/v2/checkpoint"
-        || trimmed == "/v2/updates"
         || trimmed == "/v2/replication"
         || trimmed.starts_with("/v2/replication/")
     {
         Disposition::BlockedControlPlane
-    } else if trimmed == "/v2/ws"
-        || (trimmed.starts_with("/v2/signals/") && trimmed.ends_with("/stream"))
-    {
+    } else if trimmed == "/v2/updates" {
+        Disposition::UpdatesRead
+    } else if trimmed == "/v2/ws" {
         Disposition::UnsupportedStreaming
+    } else if trimmed.starts_with("/v2/signals/") && trimmed.ends_with("/stream") {
+        Disposition::SignalStream
     } else {
         Disposition::Proxied
     }
@@ -491,8 +498,8 @@ mod tests {
         ("GET", "/v2/kv/ns/dir/k", "/v2/kv/ns/dir/k", b"", "proxied", "Read", false, true, true),
         ("GET", "/v2/leases/ns/res/1", "/v2/leases/ns/res/1", b"", "proxied", "Read", false, true, true),
         ("GET", "/v2/namespaces", "/v2/namespaces", b"", "proxied", "Read", false, true, true),
-        ("GET", "/v2/signals/ns/stream", "/v2/signals/ns/stream", b"", "streaming-501", "Read", false, true, true),
-        ("GET", "/v2/updates", "/v2/updates", b"", "blocked-403", "Read", false, true, true),
+        ("GET", "/v2/signals/ns/stream", "/v2/signals/ns/stream", b"", "signal-stream", "Read", false, true, true),
+        ("GET", "/v2/updates", "/v2/updates", b"", "updates-read", "Read", false, true, true),
         ("GET", "/v2/ws", "/v2/ws", b"", "streaming-501", "Read", false, true, true),
         ("HEAD", "/v2/blobs/ns/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "/v2/blobs/ns/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", b"", "proxied", "Read", false, true, true),
         ("POST", "/v2/admin/role", "/v2/admin/role", b"", "blocked-403", "OtherWrite", false, false, false),
@@ -719,7 +726,7 @@ mod tests {
             "/v2/signals/a/b/stream",
             "/v2/signals/a/b/stream",
             b"",
-            "streaming-501",
+            "signal-stream",
             "Read",
             false,
             true,
@@ -730,7 +737,7 @@ mod tests {
             "/v2/signals/ns/stream",
             "/v2/signals/ns/stream",
             b"",
-            "streaming-501",
+            "signal-stream",
             "OtherWrite",
             false,
             false,
@@ -914,6 +921,8 @@ mod tests {
             Disposition::Proxied => "proxied",
             Disposition::BlockedControlPlane => "blocked-403",
             Disposition::UnsupportedStreaming => "streaming-501",
+            Disposition::SignalStream => "signal-stream",
+            Disposition::UpdatesRead => "updates-read",
         }
     }
 

@@ -16,6 +16,7 @@ use base64::Engine as _;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 
 use crate::mesh::WireReplicatedIdempotencyReceipt;
 use crate::router::cutover_hold::CutoverHoldError;
@@ -25,6 +26,7 @@ use crate::router::shadow_queue::{
     mutation_value_sha256, RouterRuntime, ShadowBlob, ShadowEnqueueStatus, ShadowItem,
 };
 use crate::router::slot::SlotId;
+use crate::router::stream;
 use crate::transport::http::graph_write::{
     normalize_indexes, normalize_mutations, HttpIndexedMutation, HttpIndexes, GRAPH_OWNER_PREFIX,
 };
@@ -53,6 +55,8 @@ const HEADER_NODE_ID: HeaderName = HeaderName::from_static("x-membus-node-id");
 struct ProxyState {
     runtime: Arc<RouterRuntime>,
     max_body_bytes: usize,
+    /// Ends relayed signal streams when the data listener shuts down.
+    stream_stop: Option<watch::Receiver<bool>>,
 }
 
 #[derive(Serialize)]
@@ -63,9 +67,28 @@ struct ProxyErrorBody {
 
 /// Build the data-plane Axum router bound to `--data-listen`.
 pub fn build_data_router(runtime: Arc<RouterRuntime>, max_body_bytes: usize) -> Router {
+    data_router(runtime, max_body_bytes, None)
+}
+
+/// [`build_data_router`] whose relayed signal streams end once `shutdown` turns true, so an
+/// open stream never holds up the data listener's graceful drain.
+pub fn build_data_router_with_shutdown(
+    runtime: Arc<RouterRuntime>,
+    max_body_bytes: usize,
+    shutdown: watch::Receiver<bool>,
+) -> Router {
+    data_router(runtime, max_body_bytes, Some(shutdown))
+}
+
+fn data_router(
+    runtime: Arc<RouterRuntime>,
+    max_body_bytes: usize,
+    stream_stop: Option<watch::Receiver<bool>>,
+) -> Router {
     let state = ProxyState {
         runtime,
         max_body_bytes: max_body_bytes.max(1024),
+        stream_stop,
     };
     Router::new()
         .fallback(handle_data_request)
@@ -100,22 +123,7 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
 
     match route_effect::disposition(&normalized_path) {
         Disposition::Proxied => {}
-        Disposition::BlockedControlPlane => {
-            return proxy_error(
-                StatusCode::FORBIDDEN,
-                "forbidden_control_plane_path",
-                format!("path '{path}' is restricted to internal control-plane operations"),
-            );
-        }
-        Disposition::UnsupportedStreaming => {
-            return proxy_error(
-                StatusCode::NOT_IMPLEMENTED,
-                "streaming_not_supported",
-                format!(
-                    "streaming endpoint '{path}' is not supported over the buffered A/B proxy"
-                ),
-            );
-        }
+        other => return route_unproxied(&state, other, req, &path, &path_and_query).await,
     }
 
     // Strip standard and RFC 9110 `Connection`-nominated hop-by-hop headers BEFORE security
@@ -363,6 +371,82 @@ async fn forward_read(
             StatusCode::BAD_GATEWAY,
             "primary_upstream_error",
             format!("primary {primary_slot} read failed: {err}"),
+        ),
+    }
+}
+
+/// Answer a request whose path is not plainly proxied: control-plane paths are refused, signal
+/// streams and exact `/v2/updates` GETs are relayed to the primary under the caller's own
+/// credentials, and WebSocket upgrades are refused.
+async fn route_unproxied(
+    state: &ProxyState,
+    disposition: Disposition,
+    req: Request,
+    path: &str,
+    path_and_query: &str,
+) -> Response {
+    match disposition {
+        Disposition::SignalStream => forward_signal_stream(state, req, path_and_query).await,
+        Disposition::UpdatesRead if req.method() == Method::GET => {
+            let mut headers = strip_hop_by_hop_headers(req.headers());
+            if let Some(err_resp) = validate_and_strip_route_origin(&mut headers, false) {
+                return err_resp;
+            }
+            let primary_slot = state.runtime.primary_slot();
+            let (method, body) = (Method::GET, Bytes::new());
+            forward_read(&state.runtime, primary_slot, method, path_and_query, headers, body).await
+        }
+        Disposition::BlockedControlPlane | Disposition::UpdatesRead => proxy_error(
+            StatusCode::FORBIDDEN,
+            "forbidden_control_plane_path",
+            format!("path '{path}' is restricted to internal control-plane operations"),
+        ),
+        Disposition::UnsupportedStreaming => proxy_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "streaming_not_supported",
+            format!("streaming endpoint '{path}' is not supported over the buffered A/B proxy"),
+        ),
+        Disposition::Proxied => proxy_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            format!("path '{path}' is proxied and has no other handling"),
+        ),
+    }
+}
+
+/// Relay a server-sent signal stream from the current primary, carrying the caller's own
+/// credentials; the stream ends when that primary is replaced or the router shuts down.
+async fn forward_signal_stream(state: &ProxyState, req: Request, path_and_query: &str) -> Response {
+    if req.method() != Method::GET {
+        return proxy_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "streaming_not_supported",
+            format!("signal stream '{path_and_query}' accepts GET only"),
+        );
+    }
+    let mut headers = strip_hop_by_hop_headers(req.headers());
+    if let Some(err_resp) = validate_and_strip_route_origin(&mut headers, false) {
+        return err_resp;
+    }
+    let opened = stream::PrimaryMark::current(&state.runtime);
+    let client = state.runtime.client_for(opened.slot());
+    let timeout = state.runtime.primary_timeout();
+    match client
+        .open_client_stream(Method::GET, path_and_query, headers, timeout)
+        .await
+    {
+        Ok(upstream) => {
+            let (status, upstream_headers) = (upstream.status, upstream.headers.clone());
+            let mut resp =
+                build_client_response(status, upstream_headers, Bytes::new(), opened.slot(), None);
+            let runtime = Arc::clone(&state.runtime);
+            *resp.body_mut() = stream::relay(upstream, runtime, opened, state.stream_stop.clone());
+            resp
+        }
+        Err(err) => proxy_error(
+            StatusCode::BAD_GATEWAY,
+            "primary_upstream_error",
+            format!("primary {} signal stream failed: {err}", opened.slot()),
         ),
     }
 }

@@ -11,6 +11,7 @@ pub mod proxy;
 mod route_effect;
 pub mod shadow_queue;
 mod slot;
+mod stream;
 pub mod upstream;
 
 use std::future::Future;
@@ -216,7 +217,11 @@ impl AbRouterServer {
         let worker_task =
             shadow_queue::spawn_shadow_worker(Arc::clone(&runtime), worker_shutdown_rx);
 
-        let data_app = proxy::build_data_router(Arc::clone(&runtime), cfg.max_body_bytes);
+        let data_app = proxy::build_data_router_with_shutdown(
+            Arc::clone(&runtime),
+            cfg.max_body_bytes,
+            listener_shutdown_rx.clone(),
+        );
         let mut data_shutdown = listener_shutdown_rx.clone();
         let data_task = tokio::spawn(async move {
             if let Err(err) = axum::serve(data_listener, data_app)

@@ -730,7 +730,7 @@ async fn ab_router_auth_isolation_control_plane_blocking_updates_acl_and_limits(
     for (method, path) in [
         (Method::POST, "/v2/admin/role"),
         (Method::POST, "/v2/checkpoint"),
-        (Method::GET, "/v2/updates"),
+        (Method::POST, "/v2/updates"),
         (Method::POST, "/v2/replication/apply"),
         (Method::POST, "/V2/admin/role"),
         (Method::POST, "/v2/%61dmin/role"),
@@ -807,8 +807,9 @@ async fn ab_router_auth_isolation_control_plane_blocking_updates_acl_and_limits(
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(bad_limit["error"], "invalid_argument");
 
-    // 4. Streaming paths (/v2/ws, /v2/signals/.../stream) fail fast with 501 Not Implemented.
-    for stream_path in ["/v2/ws", "/v2/signals/orders/stream"] {
+    // 4. WebSocket upgrades fail fast with 501 Not Implemented; signal streams are relayed
+    // (see the signal stream relay tests).
+    for stream_path in ["/v2/ws"] {
         let (st, _, body) = http_json(
             router.data_addr(),
             Method::GET,
@@ -2312,6 +2313,321 @@ async fn ab_router_cli_exits_zero_after_failed_delivery_with_parity_dirty() {
     .await;
     result.expect("an empty queue after a failed delivery is recoverable by catch-up");
     assert_eq!(code, 0);
+    slot_a.shutdown().await;
+    slot_b.shutdown().await;
+}
+
+/// Opens a server-sent signal stream through the router's data plane and returns its head and
+/// body; the returned sender keeps the client connection open.
+async fn open_signal_stream(
+    data_addr: SocketAddr,
+    path: &str,
+    token: &str,
+) -> (
+    StatusCode,
+    HeaderMap,
+    hyper::body::Incoming,
+    hyper::client::conn::http1::SendRequest<Empty<Bytes>>,
+) {
+    let stream = TcpStream::connect(data_addr)
+        .await
+        .expect("connect router data plane");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("stream handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header(hyper::header::HOST, data_addr.to_string())
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .header(hyper::header::ACCEPT, "text/event-stream")
+        .body(Empty::<Bytes>::new())
+        .expect("stream request");
+    let resp = tokio::time::timeout(Duration::from_secs(5), sender.send_request(req))
+        .await
+        .expect("stream head within the bound")
+        .expect("stream head");
+    let (parts, body) = resp.into_parts();
+    (parts.status, parts.headers, body, sender)
+}
+
+/// Complete server-sent events in `text`: everything before the last blank line.
+fn complete_events(text: &str) -> Vec<&str> {
+    text.rsplit_once("\n\n")
+        .map_or(Vec::new(), |(done, _)| done.split("\n\n").collect())
+}
+
+/// Ids of the complete `signal` events in `text`, in arrival order.
+fn signal_ids(text: &str) -> Vec<u64> {
+    complete_events(text)
+        .into_iter()
+        .filter(|event| event.lines().any(|line| line == "event: signal"))
+        .filter_map(|event| event.lines().find_map(|line| line.strip_prefix("id: ")))
+        .map(|id| id.parse().expect("numeric event id"))
+        .collect()
+}
+
+/// Reads a relayed stream until `done` holds for what has arrived, failing if the stream ends
+/// first or `limit` passes, and returns what arrived.
+async fn read_stream(
+    body: &mut hyper::body::Incoming,
+    limit: Duration,
+    done: impl Fn(&str) -> bool,
+) -> String {
+    let mut seen = String::new();
+    let finished = tokio::time::timeout(limit, async {
+        while !done(&seen) {
+            match body.frame().await {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        seen.push_str(&String::from_utf8_lossy(&data));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    })
+    .await;
+    assert_eq!(
+        finished,
+        Ok(true),
+        "relayed stream did not reach the expected state; saw: {seen}"
+    );
+    seen
+}
+
+fn subscribed(text: &str) -> bool {
+    complete_events(text)
+        .iter()
+        .any(|event| event.lines().any(|line| line == "event: subscribed"))
+}
+
+/// Whether a relayed stream ends within `limit`.
+async fn stream_ends_within(body: &mut hyper::body::Incoming, limit: Duration) -> bool {
+    tokio::time::timeout(limit, async {
+        while let Some(Ok(_)) = body.frame().await {}
+    })
+    .await
+    .is_ok()
+}
+
+async fn slot_active_streams(slot: &EphemeralSlot) -> u64 {
+    let (status, _, health) = http_json(
+        slot.http_addr,
+        Method::GET,
+        "/v2/health",
+        Some("tok-client"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{health}");
+    health["active_streams"]
+        .as_u64()
+        .expect("active_streams in slot health")
+}
+
+#[tokio::test]
+async fn ab_router_relays_signal_stream_and_ends_it_when_the_primary_changes() {
+    let slot_a = EphemeralSlot::start("slot-a", SlotRole::Active, test_slot_auth()).await;
+    let slot_b = EphemeralSlot::start("slot-b", SlotRole::Shadow, test_slot_auth()).await;
+    let router =
+        start_drain_router(slot_a.http_addr, slot_b.http_addr, Duration::from_secs(2)).await;
+    let path = "/v2/signals/orders/stream?mode=each";
+
+    let (status, headers, mut body, _conn) =
+        open_signal_stream(router.data_addr(), path, "tok-client").await;
+    assert_eq!(status, StatusCode::OK);
+    let content_type = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    assert!(
+        content_type.is_some_and(|v| v.starts_with("text/event-stream")),
+        "{headers:?}"
+    );
+    assert_eq!(
+        headers.get("x-route-primary").and_then(|v| v.to_str().ok()),
+        Some("slot-a")
+    );
+    read_stream(&mut body, Duration::from_secs(5), subscribed).await;
+
+    for key in ["streamed-1", "streamed-2", "streamed-3"] {
+        assert_eq!(drain_test_write(&router, key).await.0, StatusCode::OK);
+    }
+    let seen = read_stream(&mut body, Duration::from_secs(5), |t| {
+        signal_ids(t).len() >= 3
+    })
+    .await;
+    let ids = signal_ids(&seen);
+    assert!(
+        ids.windows(2).all(|pair| pair[0] < pair[1]),
+        "events out of order: {ids:?}"
+    );
+
+    wait_for_status(router.admin_addr(), "adm-drain", |s| {
+        s["shadow_queue_depth"] == 0
+    })
+    .await;
+    let (st, cut) = drain_test_swap(&router, "/admin/cutover").await;
+    assert_eq!(st, StatusCode::OK, "cutover failed: {cut}");
+    assert!(
+        stream_ends_within(&mut body, Duration::from_secs(5)).await,
+        "a relayed stream must end once its primary is replaced"
+    );
+
+    let (status, headers, mut body, _conn) =
+        open_signal_stream(router.data_addr(), path, "tok-client").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get("x-route-primary").and_then(|v| v.to_str().ok()),
+        Some("slot-b")
+    );
+    read_stream(&mut body, Duration::from_secs(5), subscribed).await;
+
+    router.shutdown().await;
+    slot_a.shutdown().await;
+    slot_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn ab_router_signal_stream_relays_only_the_callers_credentials() {
+    let slot_a = EphemeralSlot::start("slot-a", SlotRole::Active, test_slot_auth()).await;
+    let slot_b = EphemeralSlot::start("slot-b", SlotRole::Shadow, test_slot_auth()).await;
+    let router =
+        start_drain_router(slot_a.http_addr, slot_b.http_addr, Duration::from_secs(2)).await;
+
+    let (status, _, mut body, _conn) = open_signal_stream(
+        router.data_addr(),
+        "/v2/signals/orders/stream?mode=each",
+        "tok-unknown",
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(stream_ends_within(&mut body, Duration::from_secs(5)).await);
+
+    router.shutdown().await;
+    slot_a.shutdown().await;
+    slot_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn ab_router_closes_the_upstream_stream_when_the_subscriber_disconnects() {
+    let slot_a = EphemeralSlot::start("slot-a", SlotRole::Active, test_slot_auth()).await;
+    let slot_b = EphemeralSlot::start("slot-b", SlotRole::Shadow, test_slot_auth()).await;
+    let router =
+        start_drain_router(slot_a.http_addr, slot_b.http_addr, Duration::from_secs(2)).await;
+
+    let (status, _, mut body, conn) = open_signal_stream(
+        router.data_addr(),
+        "/v2/signals/orders/stream?mode=each",
+        "tok-client",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    read_stream(&mut body, Duration::from_secs(5), subscribed).await;
+    assert_eq!(slot_active_streams(&slot_a).await, 1);
+
+    drop(body);
+    drop(conn);
+    // Writes make each hop notice its closed socket on the next event it relays.
+    let mut closed = false;
+    for round in 0..50 {
+        let key = format!("after-disconnect-{round}");
+        assert_eq!(drain_test_write(&router, &key).await.0, StatusCode::OK);
+        if slot_active_streams(&slot_a).await == 0 {
+            closed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        closed,
+        "the primary still holds the stream after the subscriber disconnected"
+    );
+
+    router.shutdown().await;
+    slot_a.shutdown().await;
+    slot_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn ab_router_shutdown_ends_relayed_signal_streams() {
+    let slot_a = EphemeralSlot::start("slot-a", SlotRole::Active, test_slot_auth()).await;
+    let slot_b = EphemeralSlot::start("slot-b", SlotRole::Shadow, test_slot_auth()).await;
+    let router =
+        start_drain_router(slot_a.http_addr, slot_b.http_addr, Duration::from_secs(2)).await;
+
+    let (status, _, mut body, _conn) = open_signal_stream(
+        router.data_addr(),
+        "/v2/signals/orders/stream?mode=live",
+        "tok-client",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    read_stream(&mut body, Duration::from_secs(5), subscribed).await;
+
+    router
+        .shutdown_with_timeout(Duration::from_secs(5))
+        .await
+        .expect("an open relayed stream must not hold up the data listener's drain");
+    assert!(stream_ends_within(&mut body, Duration::from_secs(2)).await);
+    slot_a.shutdown().await;
+    slot_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn ab_router_relays_exact_updates_reads_to_the_primary() {
+    let slot_a = EphemeralSlot::start("slot-a", SlotRole::Active, test_slot_auth()).await;
+    let slot_b = EphemeralSlot::start("slot-b", SlotRole::Shadow, test_slot_auth()).await;
+    let router =
+        start_drain_router(slot_a.http_addr, slot_b.http_addr, Duration::from_secs(2)).await;
+    for key in ["updates-1", "updates-2"] {
+        assert_eq!(drain_test_write(&router, key).await.0, StatusCode::OK);
+    }
+    let query = "/v2/updates?since_seq=0&limit=10";
+
+    let (status, headers, via_router) = http_json(
+        router.data_addr(),
+        Method::GET,
+        query,
+        Some("tok-router-admin"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{via_router}");
+    assert_eq!(
+        headers.get("x-route-primary").and_then(|v| v.to_str().ok()),
+        Some("slot-a")
+    );
+    let (status, _, direct) = http_json(
+        slot_a.http_addr,
+        Method::GET,
+        query,
+        Some("tok-router-admin"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{direct}");
+    assert_eq!(via_router, direct);
+
+    // The slot's own admin check applies to the caller's credentials.
+    let (status, _, denied) = http_json(
+        router.data_addr(),
+        Method::GET,
+        query,
+        Some("tok-client"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{denied}");
+    assert_ne!(denied["error"], "forbidden_control_plane_path");
+
+    router.shutdown().await;
     slot_a.shutdown().await;
     slot_b.shutdown().await;
 }

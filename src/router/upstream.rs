@@ -44,6 +44,14 @@ const IDLE_READY_PROBE: Duration = Duration::from_millis(100);
 
 type UpstreamSender = SendRequest<Full<Bytes>>;
 
+/// A streamed upstream response. Dropping it closes its dedicated connection.
+pub struct ClientStream {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub(crate) body: hyper::body::Incoming,
+    _connection: UpstreamSender,
+}
+
 struct IdleConn {
     sender: UpstreamSender,
     since: Instant,
@@ -332,6 +340,44 @@ impl UpstreamClient {
         let clean_headers = strip_hop_by_hop_headers(&inbound_headers);
         self.send_http_with_timeout(method, path_and_query, clean_headers, body, false, timeout)
             .await
+    }
+
+    /// Open an untrusted client request whose response body is streamed rather than buffered,
+    /// such as a server-sent signal stream. It uses a dedicated connection, never the idle pool,
+    /// forwards only the caller's own `Authorization`, and `timeout` bounds connecting and the
+    /// response head only.
+    pub async fn open_client_stream(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        inbound_headers: HeaderMap,
+        timeout: Duration,
+    ) -> Result<ClientStream, MembusError> {
+        let clean_headers = strip_hop_by_hop_headers(&inbound_headers);
+        let opened = tokio::time::timeout(timeout, async {
+            let mut sender = self.connect_new().await?;
+            let req =
+                self.build_request(&method, path_and_query, &clean_headers, &Bytes::new(), false)?;
+            let resp = sender.send_request(req).await.map_err(|err| {
+                MembusError::Io(format!("upstream {} stream request failed: {err}", self.slot))
+            })?;
+            Ok::<_, MembusError>((sender, resp))
+        })
+        .await
+        .map_err(|_| {
+            MembusError::Io(format!(
+                "upstream {} stream did not answer within {timeout:?}",
+                self.slot
+            ))
+        })?;
+        let (sender, resp) = opened?;
+        let (parts, body) = resp.into_parts();
+        Ok(ClientStream {
+            status: parts.status,
+            headers: strip_hop_by_hop_headers(&parts.headers),
+            body,
+            _connection: sender,
+        })
     }
 
     /// Send an authenticated internal control-plane JSON request using `control_bearer_token`.
