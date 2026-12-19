@@ -14,6 +14,7 @@ pub mod index;
 pub mod mesh;
 pub mod protocol;
 pub mod reclamation;
+pub mod retention;
 pub mod router;
 pub mod search;
 pub mod signals;
