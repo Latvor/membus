@@ -1243,5 +1243,135 @@ class ChaosProxyTests(unittest.TestCase):
             self.assertEqual(self.client.get(self.NS, f"w{i}").value, f"v{i}".encode())
 
 
+class _SessionReadHandler(ChaosProxyHandler):
+    def _read(self) -> None:
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        with self.server.lock:
+            self.server.requests.append((self.command, self.path, body))
+            action = self.server.script.popleft()
+        if action == "stall":
+            self.server.release_stalls.wait()
+            return
+        if action == "reset":
+            return self._reset()
+        status, payload = action
+        self._send(status, json.dumps(payload).encode(), {"Content-Type": "application/json"})
+
+    do_GET = do_POST = _read
+
+
+class SessionReadTests(unittest.TestCase):
+    def _start_reader(self, *script: Any) -> tuple[str, list[tuple[str, str, bytes]]]:
+        server = _QuietServer(("127.0.0.1", 0), _SessionReadHandler)
+        server.daemon_threads = False
+        server.lock = threading.Lock()
+        server.requests = []
+        server.script = deque(script)
+        server.release_stalls = threading.Event()
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.release_stalls.set)
+        host, port = server.server_address[:2]
+        return f"http://{host}:{port}", server.requests
+
+    def test_stalled_get_retries_until_exhausted(self) -> None:
+        url, requests = self._start_reader("stall", "stall", "stall")
+        socket_timeout = 0.1
+        client = MembusClient(url, timeout=socket_timeout)
+        policy = HandoffRetryPolicy(deadline_s=1.0, max_attempts=3)
+        events: list[RetryEvent] = []
+        reader = with_handoff_retry(client, policy, on_retry=events.append)
+
+        start = time.monotonic()
+        with self.assertRaises(HandoffRetryExhaustedError) as caught:
+            reader.get("items", "slow")
+        elapsed = time.monotonic() - start
+
+        self.assertEqual(requests, [("GET", "/v2/kv/items/slow", b"")] * 3)
+        self.assertEqual(caught.exception.operation, "get")
+        self.assertEqual(caught.exception.attempts, len(requests))
+        self.assertEqual([event.attempt for event in events], [1, 2])
+        for error in [*(event.error for event in events), caught.exception.last_error]:
+            self.assertIsInstance(error, MembusUnavailableError)
+            self.assertEqual(error.code, "transport")
+            self.assertEqual(error.message, "TimeoutError")
+        self.assertLessEqual(elapsed, policy.deadline_s + socket_timeout)
+        self.assertEqual(client.timeout, socket_timeout)
+
+    def test_unpinned_scans_retry_the_same_page(self) -> None:
+        key = b"item/2"
+        key_b64 = base64.b64encode(key).decode()
+        meta = {"version": 6, "flags": 0, "ts_ms": 1, "crc32": 0}
+        for keys_only in (True, False):
+            with self.subTest(keys_only=keys_only):
+                if keys_only:
+                    row = {"key": key_b64}
+                    cursor = key_b64
+                else:
+                    row = {"key": list(key), "value": [42], "meta": meta}
+                    cursor = list(key)
+                page_data = {
+                    "records": [row], "next_cursor": cursor,
+                    "truncated": True, "snapshot_seq": 7,
+                }
+                if keys_only:
+                    page_data["projection"] = "keys-base64/1"
+                url, requests = self._start_reader(
+                    "reset", (503, {"error": "busy"}), (200, page_data)
+                )
+                events: list[RetryEvent] = []
+                reader = with_handoff_retry(
+                    MembusClient(url),
+                    HandoffRetryPolicy(max_attempts=3),
+                    on_retry=events.append,
+                )
+                scan = reader.scan_prefix_keys if keys_only else reader.scan_prefix
+                page = scan("items", b"item/", after=b"item/1", limit=1)
+
+                self.assertTrue(page.truncated)
+                self.assertEqual(page.next_cursor, key)
+                self.assertEqual(page.snapshot_seq, 7)
+                self.assertIsNone(page.snapshot_pin)
+                if keys_only:
+                    self.assertEqual(page.records, (key,))
+                else:
+                    record, = page.records
+                    self.assertEqual((record.key, record.value), (key, b"*"))
+                    self.assertEqual(record.meta.version, 6)
+                self.assertEqual([event.error.code for event in events], ["transport", "busy"])
+                payload = {
+                    "namespace": "items", "prefix_b64": "aXRlbS8=",
+                    "after_key_b64": "aXRlbS8x", "limit": 1, "max_bytes": 256 * 1024,
+                }
+                if keys_only:
+                    payload["projection"] = "keys-base64/1"
+                self.assertEqual(
+                    [(method, path, json.loads(body)) for method, path, body in requests],
+                    [("POST", "/v2/scan/prefix", payload)] * 3,
+                )
+
+    def test_byte_budget_refusal_is_never_retried(self) -> None:
+        for method, path, operation in (
+            ("GET", "/v2/kv/items/large", "get"),
+            ("POST", "/v2/scan/prefix", "scan_prefix"),
+        ):
+            with self.subTest(operation=operation):
+                url, requests = self._start_reader((200, {"data": "x" * 128}))
+                events: list[RetryEvent] = []
+                reader = with_handoff_retry(
+                    MembusClient(url, max_response_bytes=64),
+                    on_retry=events.append,
+                )
+
+                with self.assertRaises(MembusError) as caught:
+                    getattr(reader, operation)("items", "large")
+                self.assertEqual(caught.exception.code, "response_too_large")
+                self.assertEqual([(m, p) for m, p, _ in requests], [(method, path)])
+                self.assertEqual(events, [])
+
+
 if __name__ == "__main__":
     unittest.main()
