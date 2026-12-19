@@ -11,10 +11,9 @@ async fn main() -> ExitCode {
         }
     };
 
-    if let Err(err) = membus::router::run_router_cli(command).await {
+    let result = membus::router::run_router_cli(command).await;
+    if let Err(err) = &result {
         eprintln!("error: {err}");
-        return ExitCode::FAILURE;
     }
-
-    ExitCode::SUCCESS
+    ExitCode::from(membus::router::router_cli_exit_code(&result))
 }

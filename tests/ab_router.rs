@@ -14,9 +14,9 @@ use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
 use hyper::{HeaderMap, Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use membus::router::{
-    parse_router_args, validate_router_bind_security, validate_router_config, AbRouterServer,
-    RouterCliCommand, RouterConfig, RouterHandle, RouterRuntime, ShadowQueueConfig,
-    SlotEndpointConfig, SlotId, UpstreamClient,
+    parse_router_args, router_cli_exit_code, run_router_cli_until, validate_router_bind_security,
+    validate_router_config, AbRouterServer, RouterCliCommand, RouterConfig, RouterHandle,
+    RouterRuntime, ShadowQueueConfig, SlotEndpointConfig, SlotId, UpstreamClient,
 };
 use membus::{
     AclGrant, AuthConfig, Endpoint, MembusServer, ParityDigestMode, Permission, Principal,
@@ -1941,6 +1941,12 @@ async fn start_drain_router(
     slot_b: SocketAddr,
     budget: Duration,
 ) -> RouterHandle {
+    AbRouterServer::start(drain_router_config(slot_a, slot_b, budget))
+        .await
+        .expect("start drain test router")
+}
+
+fn drain_router_config(slot_a: SocketAddr, slot_b: SocketAddr, budget: Duration) -> RouterConfig {
     let mut cfg = RouterConfig {
         data_listen: "127.0.0.1:0".parse().unwrap(),
         admin_listen: "127.0.0.1:0".parse().unwrap(),
@@ -1956,14 +1962,16 @@ async fn start_drain_router(
     };
     cfg.slot_a.inline_token = Some("tok-router-admin".to_owned());
     cfg.slot_b.inline_token = Some("tok-router-admin".to_owned());
-    AbRouterServer::start(cfg)
-        .await
-        .expect("start drain test router")
+    cfg
 }
 
 async fn drain_test_write(router: &RouterHandle, key: &str) -> (StatusCode, serde_json::Value) {
+    drain_test_write_to(router.data_addr(), key).await
+}
+
+async fn drain_test_write_to(data_addr: SocketAddr, key: &str) -> (StatusCode, serde_json::Value) {
     let (status, _, body) = http_json(
-        router.data_addr(),
+        data_addr,
         Method::PUT,
         &format!("/v2/kv/orders/{key}"),
         Some("tok-client"),
@@ -2198,6 +2206,112 @@ async fn ab_router_shutdown_after_failed_delivery_is_recoverable_and_leaves_pari
         .shutdown_with_timeout(Duration::from_secs(5))
         .await
         .expect("an empty queue after a failed delivery is recoverable by catch-up");
+    slot_a.shutdown().await;
+    slot_b.shutdown().await;
+}
+
+/// Runs the `membus-ab-router` run command against a drain test router, with `stop` in place of
+/// the process signal, and returns the command result and the process exit status it maps to.
+async fn run_drain_cli<F, Fut>(
+    slot_a: SocketAddr,
+    slot_b: SocketAddr,
+    drain: Duration,
+    stop: F,
+) -> (Result<(), membus::MembusError>, u8)
+where
+    F: FnOnce(SocketAddr, SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = Result<&'static str, membus::MembusError>>,
+{
+    let mut cfg = drain_router_config(slot_a, slot_b, Duration::from_millis(200));
+    cfg.shutdown_drain_timeout = drain;
+    let result = run_router_cli_until(RouterCliCommand::Run(Box::new(cfg)), stop).await;
+    let code = router_cli_exit_code(&result);
+    (result, code)
+}
+
+#[tokio::test]
+async fn ab_router_cli_exits_zero_when_shadow_queue_drained() {
+    let slot_a = EphemeralSlot::start("slot-a", SlotRole::Active, test_slot_auth()).await;
+    let slot_b = EphemeralSlot::start("slot-b", SlotRole::Shadow, test_slot_auth()).await;
+    let gate_b = ReplicationGate::start(&slot_b).await;
+
+    let (result, code) = run_drain_cli(
+        slot_a.http_addr,
+        gate_b.addr,
+        Duration::from_secs(5),
+        |data_addr, admin_addr| async move {
+            for key in ["cli-clean-1", "cli-clean-2", "cli-clean-3"] {
+                assert_eq!(drain_test_write_to(data_addr, key).await.0, StatusCode::OK);
+            }
+            wait_for_status(admin_addr, "adm-drain", |s| s["shadow_queue_depth"] == 0).await;
+            Ok("test stop")
+        },
+    )
+    .await;
+    result.expect("a delivered queue is a clean CLI run");
+    assert_eq!(code, 0);
+    slot_a.shutdown().await;
+    slot_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn ab_router_cli_exits_nonzero_when_shadow_work_left_undelivered() {
+    let slot_a = EphemeralSlot::start("slot-a", SlotRole::Active, test_slot_auth()).await;
+    let slot_b = EphemeralSlot::start("slot-b", SlotRole::Shadow, test_slot_auth()).await;
+    let gate_b = ReplicationGate::start(&slot_b).await;
+
+    let gate = &gate_b;
+    let (result, code) = run_drain_cli(
+        slot_a.http_addr,
+        gate_b.addr,
+        Duration::from_millis(500),
+        |data_addr, _| async move {
+            gate.open.send_replace(false);
+            for key in ["cli-left-1", "cli-left-2", "cli-left-3", "cli-left-4"] {
+                assert_eq!(drain_test_write_to(data_addr, key).await.0, StatusCode::OK);
+            }
+            gate.wait_for_delivery().await;
+            Ok("test stop")
+        },
+    )
+    .await;
+    let message = result
+        .expect_err("queued shadow work at the drain deadline must fail the CLI run")
+        .to_string();
+    assert!(message.contains("still queued"), "{message}");
+    assert_eq!(code, 1);
+    slot_a.shutdown().await;
+    slot_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn ab_router_cli_exits_zero_after_failed_delivery_with_parity_dirty() {
+    let slot_a = EphemeralSlot::start("slot-a", SlotRole::Active, test_slot_auth()).await;
+    let slot_b = EphemeralSlot::start("slot-b", SlotRole::Shadow, test_slot_auth()).await;
+    let gate_b = ReplicationGate::start(&slot_b).await;
+
+    let gate = &gate_b;
+    let (result, code) = run_drain_cli(
+        slot_a.http_addr,
+        gate_b.addr,
+        Duration::from_secs(5),
+        |data_addr, admin_addr| async move {
+            gate.open.send_replace(false);
+            assert_eq!(
+                drain_test_write_to(data_addr, "cli-failed-1").await.0,
+                StatusCode::OK
+            );
+            gate.wait_for_delivery().await;
+            wait_for_status(admin_addr, "adm-drain", |s| {
+                s["shadow_queue_depth"] == 0 && s["parity_dirty"] == true
+            })
+            .await;
+            Ok("test stop")
+        },
+    )
+    .await;
+    result.expect("an empty queue after a failed delivery is recoverable by catch-up");
+    assert_eq!(code, 0);
     slot_a.shutdown().await;
     slot_b.shutdown().await;
 }

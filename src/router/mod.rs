@@ -13,6 +13,7 @@ pub mod shadow_queue;
 mod slot;
 pub mod upstream;
 
+use std::future::Future;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -256,6 +257,17 @@ impl AbRouterServer {
 
 /// Execute a parsed CLI command for `membus-ab-router`.
 pub async fn run_router_cli(cmd: RouterCliCommand) -> Result<(), MembusError> {
+    run_router_cli_until(cmd, |_, _| wait_shutdown_signal()).await
+}
+
+/// Execute a parsed CLI command, stopping a running router when `stop` resolves instead of on a
+/// process signal. `stop` receives the bound data and admin addresses and resolves with the name
+/// of what stopped the router; the result is the router's shutdown result.
+pub async fn run_router_cli_until<F, Fut>(cmd: RouterCliCommand, stop: F) -> Result<(), MembusError>
+where
+    F: FnOnce(SocketAddr, SocketAddr) -> Fut,
+    Fut: Future<Output = Result<&'static str, MembusError>>,
+{
     match cmd {
         RouterCliCommand::Help(text) => {
             println!("{text}");
@@ -271,11 +283,17 @@ pub async fn run_router_cli(cmd: RouterCliCommand) -> Result<(), MembusError> {
             );
             let _ = std::io::stdout().flush();
 
-            let signal_name = wait_shutdown_signal().await?;
+            let signal_name = stop(handle.data_addr(), handle.admin_addr()).await?;
             eprintln!("membus-ab-router received {signal_name}; draining listeners and shadow worker...");
             handle.shutdown_with_timeout(drain_timeout).await
         }
     }
+}
+
+/// Process exit status for a finished `membus-ab-router` command: 0 on success and 1 on any
+/// error, including a shutdown that left shadow work undelivered.
+pub fn router_cli_exit_code(result: &Result<(), MembusError>) -> u8 {
+    u8::from(result.is_err())
 }
 
 async fn wait_shutdown_signal() -> Result<&'static str, MembusError> {
