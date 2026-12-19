@@ -94,7 +94,8 @@ impl RouterHandle {
             }
         }
 
-        // Phase 2: Allow the shadow worker to flush queued items within remaining budget.
+        // Phase 2: Allow the shadow worker to flush queued items within remaining budget. What is
+        // still queued once the worker has stopped is judged after phase 3.
         let flush_budget = deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_secs(5));
@@ -118,6 +119,27 @@ impl RouterHandle {
                     errors.push(format!("shadow worker drain timed out after {budget:?}"));
                 }
             }
+        }
+
+        // Shadow items still queued once the worker has stopped were never delivered. Queued
+        // deltas are recoverable from the primary's change log by the next generation's catch-up,
+        // but a queued blob is not logged anywhere else, so the result must not read as clean.
+        // An empty queue after a failed delivery is the recoverable case: it stays a success and
+        // `parity_dirty` (on `/admin/status`, and in the notice below) is the signal.
+        let pending = self.runtime.shadow_queue_depth();
+        if pending > 0 {
+            errors.push(format!(
+                "{pending} shadow item(s) still queued and undelivered at the drain deadline \
+                 (parity_dirty={}, cas_dirty={})",
+                self.runtime.is_parity_dirty(),
+                self.runtime.is_cas_dirty()
+            ));
+        } else if self.runtime.is_parity_dirty() {
+            eprintln!(
+                "membus-ab-router shutdown: shadow queue is empty but parity is dirty (cas_dirty={}); \
+                 the next generation must catch up and verify parity before any cutover",
+                self.runtime.is_cas_dirty()
+            );
         }
 
         if errors.is_empty() {

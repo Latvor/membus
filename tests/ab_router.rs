@@ -2128,6 +2128,81 @@ async fn ab_router_stalled_shadow_drain_restores_primary() {
 }
 
 #[tokio::test]
+async fn ab_router_shutdown_is_clean_when_shadow_queue_drained() {
+    let slot_a = EphemeralSlot::start("slot-a", SlotRole::Active, test_slot_auth()).await;
+    let slot_b = EphemeralSlot::start("slot-b", SlotRole::Shadow, test_slot_auth()).await;
+    let gate_b = ReplicationGate::start(&slot_b).await;
+    let router =
+        start_drain_router(slot_a.http_addr, gate_b.addr, Duration::from_millis(200)).await;
+
+    for key in ["clean-1", "clean-2", "clean-3"] {
+        assert_eq!(drain_test_write(&router, key).await.0, StatusCode::OK);
+    }
+    wait_for_status(router.admin_addr(), "adm-drain", |s| {
+        s["shadow_queue_depth"] == 0
+    })
+    .await;
+    router
+        .shutdown_with_timeout(Duration::from_secs(5))
+        .await
+        .expect("a delivered queue is a clean shutdown");
+    slot_a.shutdown().await;
+    slot_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn ab_router_shutdown_reports_shadow_work_left_undelivered() {
+    let slot_a = EphemeralSlot::start("slot-a", SlotRole::Active, test_slot_auth()).await;
+    let slot_b = EphemeralSlot::start("slot-b", SlotRole::Shadow, test_slot_auth()).await;
+    let gate_b = ReplicationGate::start(&slot_b).await;
+    let router =
+        start_drain_router(slot_a.http_addr, gate_b.addr, Duration::from_millis(200)).await;
+
+    gate_b.open.send_replace(false);
+    for key in ["left-1", "left-2", "left-3", "left-4", "left-5", "left-6"] {
+        assert_eq!(drain_test_write(&router, key).await.0, StatusCode::OK);
+    }
+    gate_b.wait_for_delivery().await;
+    let err = router
+        .shutdown_with_timeout(Duration::from_millis(500))
+        .await
+        .expect_err("queued shadow work at the drain deadline must not read as a clean shutdown");
+    let message = err.to_string();
+    assert!(message.contains("still queued"), "{message}");
+    slot_a.shutdown().await;
+    slot_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn ab_router_shutdown_after_failed_delivery_is_recoverable_and_leaves_parity_dirty() {
+    let slot_a = EphemeralSlot::start("slot-a", SlotRole::Active, test_slot_auth()).await;
+    let slot_b = EphemeralSlot::start("slot-b", SlotRole::Shadow, test_slot_auth()).await;
+    let gate_b = ReplicationGate::start(&slot_b).await;
+    let router =
+        start_drain_router(slot_a.http_addr, gate_b.addr, Duration::from_millis(200)).await;
+
+    gate_b.open.send_replace(false);
+    assert_eq!(
+        drain_test_write(&router, "failed-1").await.0,
+        StatusCode::OK
+    );
+    gate_b.wait_for_delivery().await;
+    wait_for_status(router.admin_addr(), "adm-drain", |s| {
+        s["shadow_queue_depth"] == 0 && s["parity_dirty"] == true
+    })
+    .await;
+    // The delivery failed and the queue is empty. The write is in the primary's change log, so
+    // the next generation's startup reconciliation and catch-up recover it: shutdown succeeds
+    // and parity_dirty (reported on /admin/status and at shutdown) is the signal.
+    router
+        .shutdown_with_timeout(Duration::from_secs(5))
+        .await
+        .expect("an empty queue after a failed delivery is recoverable by catch-up");
+    slot_a.shutdown().await;
+    slot_b.shutdown().await;
+}
+
+#[tokio::test]
 async fn ab_router_live_concurrent_writes_survive_cutover_and_rollback_with_zero_loss() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
