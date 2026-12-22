@@ -592,7 +592,7 @@ async fn run_health(connect: ClientConnectArgs) -> Result<(), MembusError> {
     };
     if fell_back_v1 {
         println!(
-            "ok epoch={} latest_seq={} log_horizon_seq={} in_flight_ops={} in_flight_bytes={} active_connections={} active_subscriptions={} active_snapshots={} active_streams={} search_ingest_deferred_total={} search_dirty=unknown slot_role=unknown role_epoch=unknown fallback=v1",
+            "ok epoch={} latest_seq={} log_horizon_seq={} in_flight_ops={} in_flight_bytes={} active_connections={} active_subscriptions={} active_snapshots=unknown active_streams=unknown search_ingest_deferred_total=unknown search_dirty=unknown slot_role=unknown role_epoch=unknown fallback=v1",
             status.epoch,
             status.latest_seq,
             status.log_horizon_seq,
@@ -600,9 +600,6 @@ async fn run_health(connect: ClientConnectArgs) -> Result<(), MembusError> {
             status.in_flight_bytes,
             status.active_connections,
             status.active_subscriptions,
-            status.active_snapshots,
-            status.active_streams,
-            status.search_ingest_deferred_total,
         );
     } else {
         println!(

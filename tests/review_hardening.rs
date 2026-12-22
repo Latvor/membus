@@ -782,6 +782,143 @@ fn binary_resp_health_preserves_legacy_7_u64_wire_format_and_health_v2_roundtrip
     assert_eq!(decoded_v2, Response::HealthV2(full));
 }
 
+async fn health_cli_with_peer(
+    replies: Vec<(membus::protocol::Request, membus::protocol::Response)>,
+) -> std::process::Output {
+    use bytes::BytesMut;
+    use membus::protocol::{
+        DEFAULT_MAX_FRAME_BODY, Frame, FrameKind, decode_request, encode_frame_into,
+        encode_response, read_frame,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind isolated health peer");
+    let address = listener.local_addr().expect("health peer address");
+    let cli = tokio::task::spawn_blocking(move || {
+        let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_membus"));
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
+        command
+            .args(["health", "--tcp"])
+            .arg(address.to_string())
+            .output()
+            .expect("run membus health")
+    });
+    let peer = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(15), async move {
+            let (mut stream, _) = listener.accept().await.expect("accept health CLI");
+            drop(listener);
+            let mut inbox = BytesMut::new();
+            let mut outbox = BytesMut::new();
+            for (expected, reply) in replies {
+                let frame = read_frame(&mut stream, &mut inbox, DEFAULT_MAX_FRAME_BODY)
+                    .await
+                    .expect("read health request")
+                    .expect("health request before EOF");
+                assert_eq!(frame.kind, FrameKind::Request);
+                assert_eq!(
+                    decode_request(&frame.payload).expect("decode request"),
+                    expected
+                );
+                let response = Frame::new(
+                    FrameKind::Response,
+                    frame.stream_id,
+                    encode_response(&reply),
+                );
+                outbox.clear();
+                encode_frame_into(&response, &mut outbox, DEFAULT_MAX_FRAME_BODY)
+                    .expect("frame health reply");
+                stream.write_all(&outbox).await.expect("send health reply");
+            }
+            assert!(
+                read_frame(&mut stream, &mut inbox, DEFAULT_MAX_FRAME_BODY)
+                    .await
+                    .expect("read health connection through EOF")
+                    .is_none(),
+                "unexpected extra health request"
+            );
+        })
+        .await
+        .expect("health peer timed out");
+    });
+    let (output, peer_result) = tokio::join!(cli, peer);
+    let output = output.expect("join health CLI");
+    peer_result.expect("join health peer");
+    output
+}
+
+#[tokio::test]
+async fn native_cli_health_displays_unavailable_legacy_gauges() {
+    use membus::protocol::{Request as NativeRequest, Response};
+    use membus::{HealthStatus, SlotRole};
+
+    const MEASURED: &str = "ok epoch=42 latest_seq=100 log_horizon_seq=10 in_flight_ops=3 in_flight_bytes=4096 active_connections=7 active_subscriptions=5";
+    let zero = HealthStatus {
+        epoch: 42,
+        latest_seq: 100,
+        log_horizon_seq: 10,
+        in_flight_ops: 3,
+        in_flight_bytes: 4096,
+        active_connections: 7,
+        active_subscriptions: 5,
+        ..HealthStatus::default()
+    };
+    let nonzero = HealthStatus {
+        active_snapshots: 9,
+        active_streams: 4,
+        search_ingest_deferred_total: 2,
+        search_dirty: true,
+        slot_role: SlotRole::Shadow,
+        role_epoch: 8,
+        ..zero.clone()
+    };
+    let cases = [
+        (
+            vec![
+                (
+                    NativeRequest::HealthV2,
+                    Response::Error(MembusError::Protocol("unsupported health v2".into())),
+                ),
+                (NativeRequest::Health, Response::Health(nonzero.clone())),
+            ],
+            " active_snapshots=unknown active_streams=unknown search_ingest_deferred_total=unknown search_dirty=unknown slot_role=unknown role_epoch=unknown fallback=v1",
+        ),
+        (
+            vec![(NativeRequest::HealthV2, Response::HealthV2(zero))],
+            " active_snapshots=0 active_streams=0 search_ingest_deferred_total=0 search_dirty=false slot_role=active role_epoch=0",
+        ),
+        (
+            vec![(NativeRequest::HealthV2, Response::HealthV2(nonzero))],
+            " active_snapshots=9 active_streams=4 search_ingest_deferred_total=2 search_dirty=true slot_role=shadow role_epoch=8",
+        ),
+    ];
+    for (replies, suffix) in cases {
+        let output = health_cli_with_peer(replies).await;
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).expect("health stdout"),
+            format!("{MEASURED}{suffix}\n")
+        );
+    }
+
+    let output = health_cli_with_peer(vec![(
+        NativeRequest::HealthV2,
+        Response::Error(MembusError::Unauthorized(
+            "health unavailable to caller".into(),
+        )),
+    )])
+    .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("health unavailable to caller"),
+        "{output:?}"
+    );
+}
+
 // ============================================================================
 // 2. Resident Lifecycle: Clean Shutdown & Observable Error Propagation
 // ============================================================================
