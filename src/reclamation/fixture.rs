@@ -203,6 +203,10 @@ fn prepare(dir: &Path) -> Cohort {
     let backup = dir.join("backup");
     let manifest = create_full_backup(storage.as_ref(), &backup).unwrap();
     assert!(!manifest.files.is_empty());
+    // Close the source before measuring file identities and allocation.
+    drop(blob);
+    drop(search);
+    drop(storage);
     let checkpoint = backup.join("checkpoint");
     let shared_files = account_files(&[source.clone(), checkpoint.clone()]).unwrap();
     // On filesystems where RocksDB falls back to copying, exercise a known hard link too.
