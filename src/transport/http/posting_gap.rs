@@ -13,6 +13,8 @@ use serde::Deserialize;
 use serde_json::de::from_slice;
 use serde_json::value::RawValue;
 
+use crate::types::{IndexedMutation, MutationOp};
+
 const RELATIONS_KEY: &[u8] = b"\"relations\"";
 const MAX_SCANNED_VALUE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_NAMESPACES: usize = 64;
@@ -52,6 +54,17 @@ pub(crate) fn declared_relations(value: &[u8]) -> Option<usize> {
 }
 
 impl PostingGapWrites {
+    pub(super) fn observe_mutation(&self, item: &IndexedMutation) {
+        if let MutationOp::Put { value } = &item.mutation.op {
+            self.observe_put(
+                &item.mutation.namespace,
+                &item.mutation.key,
+                value,
+                item.indexes.as_ref().is_some_and(|idx| !idx.edges.is_empty()),
+            );
+        }
+    }
+
     /// Observe one put. `has_edges` is true when the request sent at least one graph edge.
     pub(crate) fn observe_put(&self, namespace: &str, key: &[u8], value: &[u8], has_edges: bool) {
         if has_edges {

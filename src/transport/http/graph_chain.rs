@@ -445,6 +445,10 @@ pub(super) async fn handle_graph_chain(
         meter.started();
         check_deadline(deadline)?;
         let plan = Plan::compile(&state, principal.as_ref(), req, idem)?;
+        // Count authorized attempts, including idempotent retries, as /v2/tx does.
+        for item in &plan.request.mutations {
+            state.ctx.posting_gap_writes.observe_mutation(item);
+        }
         plan.execute(&state, role_epoch, deadline, &meter)
     })
     .await

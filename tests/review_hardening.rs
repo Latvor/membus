@@ -2628,6 +2628,94 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 
 #[tokio::test]
+async fn graph_chain_counts_posting_gaps_per_attempt_without_changing_readback() {
+    let dir = TempDir::new().unwrap();
+    let (storage, _search, server) =
+        open_test_stack(&dir, StorageConfig::default(), ServerConfig::default());
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected HTTP");
+    };
+    let value = br#"{"relations":[{"relation":"links","target":"b"}]}"#;
+    let put = |key: &str, body: &[u8], indexes: Value| {
+        json!({
+            "mutation": {"namespace": "project", "key": key.as_bytes(), "op": {"Put": {"value": body}}},
+            "indexes": indexes,
+        })
+    };
+    let indexes = |source: &str| {
+        json!({"ordered": [], "edges": [{
+            "index_id": "links", "src_id": source.as_bytes(), "rel_label": b"links", "dst_id": b"b", "meta": []
+        }]})
+    };
+    let previous = storage
+        .put_indexed(
+            "project",
+            b"a",
+            b"{}",
+            Ack::Fast,
+            ExpectedVersion::Absent,
+            Some(&serde_json::from_value(indexes("a")).unwrap()),
+            None,
+        )
+        .unwrap();
+    let chain = json!({
+        "capability": "graph-plan/1", "namespace": "project", "storage_epoch": storage.epoch(),
+        "heads": [
+            {"key_b64": STANDARD.encode("a"), "version": previous.seq,
+             "value_sha256": membus::types::encode_sha256_hex(&Sha256::digest(b"{}").into())},
+            {"key_b64": STANDARD.encode("b")}, {"key_b64": STANDARD.encode("c")},
+        ],
+        "mutations": [
+            put("a", value, Value::Null),
+            put("b", br#"{"relations":[]}"#, Value::Null),
+            put("c", value, indexes("c")),
+        ],
+        "fields": ["/relations"], "max_stored_bytes": 8192, "max_proof_bytes": 4096,
+    });
+    let post = |body| {
+        http1_call(
+            addr,
+            Method::POST,
+            "/v2/graph/chain",
+            Some(body),
+            Some("gap"),
+        )
+    };
+    let mut invalid = chain.clone();
+    invalid["heads"].as_array_mut().unwrap().pop();
+    assert_eq!(post(invalid).await.0, StatusCode::BAD_REQUEST);
+
+    let mut committed_seq = None;
+    for attempt in 1..=2 {
+        let (status, headers, body) = post(chain.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        if attempt == 2 {
+            assert_eq!(headers["x-membus-idempotent-replay"], "true");
+        }
+        let receipt: Value = serde_json::from_slice(&body).unwrap();
+        let seq = receipt["seq"].as_u64().unwrap();
+        assert_eq!(*committed_seq.get_or_insert(seq), seq);
+        assert_eq!(receipt["readback"]["status"], "verified");
+        assert_eq!(
+            receipt["readback"]["records"][0]["fields"]["/relations"][0]["target"],
+            "b"
+        );
+
+        let (status, _, body) =
+            http1_call_with_headers(addr, Method::GET, "/v2/health", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let health: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(health["posting_gap_writes_total"], attempt);
+        assert_eq!(health["posting_gap_writes"], json!({"project": attempt}));
+    }
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn graph_plan_projects_posting_owners_and_guards_the_complete_write_set() {
     use membus::{GraphEdgeEntry, MutationOp};
 
