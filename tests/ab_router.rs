@@ -2505,6 +2505,94 @@ async fn ab_router_relays_signal_stream_and_ends_it_when_the_primary_changes() {
 }
 
 #[tokio::test]
+async fn ab_router_signal_stream_never_leaks_post_cutover_replicated_writes_from_demoted_primary() {
+    let slot_a = EphemeralSlot::start("slot-a", SlotRole::Active, test_slot_auth()).await;
+    let slot_b = EphemeralSlot::start("slot-b", SlotRole::Shadow, test_slot_auth()).await;
+    let router =
+        start_drain_router(slot_a.http_addr, slot_b.http_addr, Duration::from_secs(2)).await;
+    let path = "/v2/signals/orders/stream?mode=each";
+
+    let (status, headers, mut body, _conn) =
+        open_signal_stream(router.data_addr(), path, "tok-client").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get("x-route-primary").and_then(|v| v.to_str().ok()),
+        Some("slot-a")
+    );
+    read_stream(&mut body, Duration::from_secs(5), subscribed).await;
+
+    assert_eq!(drain_test_write(&router, "pre-cutover").await.0, StatusCode::OK);
+    let pre = read_stream(&mut body, Duration::from_secs(5), |t| {
+        signal_ids(t).len() >= 1
+    })
+    .await;
+    let pre_key_json = serde_json::to_string(&b"pre-cutover".to_vec()).expect("json key");
+    assert!(pre.contains(&pre_key_json), "missing pre-cutover event: {pre}");
+
+    wait_for_status(router.admin_addr(), "adm-drain", |s| {
+        s["shadow_queue_depth"] == 0
+    })
+    .await;
+    let (st, cut) = drain_test_swap(&router, "/admin/cutover").await;
+    assert_eq!(st, StatusCode::OK, "cutover failed: {cut}");
+
+    // Writes immediately after cutover commit on slot-b and reverse-shadow onto demoted slot-a,
+    // which emits SSE events with slot-a's own sequence numbers. The router must fence the old
+    // relay immediately on topology commit so zero post-cutover frames leak from slot-a.
+    for key in ["post-cutover-1", "post-cutover-2", "post-cutover-3"] {
+        assert_eq!(drain_test_write(&router, key).await.0, StatusCode::OK);
+    }
+    wait_for_status(router.admin_addr(), "adm-drain", |s| {
+        s["shadow_queue_depth"] == 0 && s["shadow_applied_total"].as_u64().unwrap_or(0) >= 4
+    })
+    .await;
+
+    let mut trailing = String::new();
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = body.frame().await {
+            if let Ok(frame) = frame {
+                if let Ok(data) = frame.into_data() {
+                    trailing.push_str(&String::from_utf8_lossy(&data));
+                }
+            }
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "old relayed stream must terminate promptly after cutover"
+    );
+    assert!(
+        signal_ids(&trailing).is_empty(),
+        "old relayed stream leaked post-cutover signal events from demoted slot-a: {trailing:?}"
+    );
+    for key in ["post-cutover-1", "post-cutover-2", "post-cutover-3"] {
+        let key_json = serde_json::to_string(&key.as_bytes().to_vec()).expect("json key");
+        assert!(
+            !trailing.contains(&key_json),
+            "old relayed stream leaked post-cutover key '{key}': {trailing:?}"
+        );
+    }
+
+    let mut closed = false;
+    for _ in 0..40 {
+        if slot_active_streams(&slot_a).await == 0 {
+            closed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        closed,
+        "demoted slot-a still holds an active upstream stream after cutover"
+    );
+
+    router.shutdown().await;
+    slot_a.shutdown().await;
+    slot_b.shutdown().await;
+}
+
+#[tokio::test]
 async fn ab_router_signal_stream_relays_only_the_callers_credentials() {
     let slot_a = EphemeralSlot::start("slot-a", SlotRole::Active, test_slot_auth()).await;
     let slot_b = EphemeralSlot::start("slot-b", SlotRole::Shadow, test_slot_auth()).await;

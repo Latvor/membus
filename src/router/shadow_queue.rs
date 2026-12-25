@@ -424,6 +424,23 @@ impl Drop for AdminSwapGuard {
     }
 }
 
+/// Monotonically-fenced snapshot of the active primary slot and its role epoch.
+///
+/// Published atomically under `RouterRuntime::topology`'s write lock so relayed streams observe
+/// primary turnover or role-epoch changes immediately without polling lag or ABA aliasing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrimaryMark {
+    slot: SlotId,
+    role_epoch: u64,
+    generation: u64,
+}
+
+impl PrimaryMark {
+    pub(crate) fn slot(self) -> SlotId {
+        self.slot
+    }
+}
+
 /// Shared runtime state coordinating data-plane routing, shadow delivery, and admin control.
 pub struct RouterRuntime {
     slot_a: Arc<UpstreamClient>,
@@ -436,6 +453,7 @@ pub struct RouterRuntime {
     boot_nonce: [u8; 16],
     data_concurrency_sem: Arc<Semaphore>,
     topology: RwLock<RouteTopologyState>,
+    primary_mark_tx: watch::Sender<PrimaryMark>,
     queue: Mutex<BoundedShadowQueue>,
     queue_notify: Notify,
     drain_notify: Notify,
@@ -467,6 +485,11 @@ impl RouterRuntime {
         SystemRandom::new()
             .fill(&mut boot_nonce)
             .map_err(|_| MembusError::Io("failed to generate CSPRNG boot nonce".to_owned()))?;
+        let (primary_mark_tx, _) = watch::channel(PrimaryMark {
+            slot: cfg.initial_primary,
+            role_epoch: 0,
+            generation: 0,
+        });
 
         Ok(Self {
             slot_a,
@@ -495,6 +518,7 @@ impl RouterRuntime {
                 touched_overflow: false,
                 last_verified_parity: None,
             }),
+            primary_mark_tx,
             queue: Mutex::new(BoundedShadowQueue::new()),
             queue_notify: Notify::new(),
             drain_notify: Notify::new(),
@@ -611,6 +635,26 @@ impl RouterRuntime {
 
     pub(crate) fn topology_snapshot(&self) -> RouteTopologyState {
         self.topology.read().clone()
+    }
+
+    /// Snapshot the current primary mark and subscribe to immediate turnover/epoch notifications.
+    pub(crate) fn subscribe_primary_mark(&self) -> (PrimaryMark, watch::Receiver<PrimaryMark>) {
+        let rx = self.primary_mark_tx.subscribe();
+        let mark = *rx.borrow();
+        (mark, rx)
+    }
+
+    fn publish_primary_mark_locked(&self, topo: &RouteTopologyState) {
+        self.primary_mark_tx.send_if_modified(|current| {
+            if current.slot != topo.primary_slot || current.role_epoch != topo.primary_role_epoch {
+                current.slot = topo.primary_slot;
+                current.role_epoch = topo.primary_role_epoch;
+                current.generation = current.generation.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub fn primary_slot(&self) -> SlotId {
@@ -736,6 +780,7 @@ impl RouterRuntime {
                     topo.shadow_role_epoch = s_health.role_epoch;
                     topo.set_node_id(discovered_primary, p_health.node_id.as_deref());
                     topo.set_node_id(discovered_primary.other(), s_health.node_id.as_deref());
+                    self.publish_primary_mark_locked(&topo);
                 }
                 // Startup never infers parity from equal `latest_seq` across independent slots:
                 // whenever independent-epoch slots have committed history (`latest_seq > 0`) or
@@ -779,6 +824,7 @@ impl RouterRuntime {
                 topo.set_node_id(SlotId::SlotA, ha.node_id.as_deref());
                 if configured == SlotId::SlotA {
                     topo.primary_role_epoch = ha.role_epoch;
+                    self.publish_primary_mark_locked(&topo);
                 } else {
                     topo.shadow_role_epoch = ha.role_epoch;
                 }
@@ -800,6 +846,7 @@ impl RouterRuntime {
                 topo.set_node_id(SlotId::SlotB, hb.node_id.as_deref());
                 if configured == SlotId::SlotB {
                     topo.primary_role_epoch = hb.role_epoch;
+                    self.publish_primary_mark_locked(&topo);
                 } else {
                     topo.shadow_role_epoch = hb.role_epoch;
                 }
@@ -832,6 +879,7 @@ impl RouterRuntime {
         let mut topo = self.topology.write();
         topo.primary_role_epoch = primary_epoch;
         topo.shadow_role_epoch = shadow_epoch;
+        self.publish_primary_mark_locked(&topo);
     }
 
     /// Atomically swap the active primary slot and enable reverse-shadowing.
@@ -858,6 +906,7 @@ impl RouterRuntime {
         topo.touched_overflow = false;
         self.cas_dirty.store(false, Ordering::Release);
         self.parity_dirty.store(false, Ordering::Release);
+        self.publish_primary_mark_locked(&topo);
     }
 
     /// Return a consistent snapshot of all router operational metrics.

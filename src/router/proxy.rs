@@ -415,7 +415,7 @@ async fn route_unproxied(
 }
 
 /// Relay a server-sent signal stream from the current primary, carrying the caller's own
-/// credentials; the stream ends when that primary is replaced or the router shuts down.
+/// credentials; the stream ends immediately when that primary is replaced or the router shuts down.
 async fn forward_signal_stream(state: &ProxyState, req: Request, path_and_query: &str) -> Response {
     if req.method() != Method::GET {
         return proxy_error(
@@ -428,27 +428,127 @@ async fn forward_signal_stream(state: &ProxyState, req: Request, path_and_query:
     if let Some(err_resp) = validate_and_strip_route_origin(&mut headers, false) {
         return err_resp;
     }
-    let opened = stream::PrimaryMark::current(&state.runtime);
-    let client = state.runtime.client_for(opened.slot());
-    let timeout = state.runtime.primary_timeout();
-    match client
-        .open_client_stream(Method::GET, path_and_query, headers, timeout)
-        .await
-    {
-        Ok(upstream) => {
-            let (status, upstream_headers) = (upstream.status, upstream.headers.clone());
-            let mut resp =
-                build_client_response(status, upstream_headers, Bytes::new(), opened.slot(), None);
-            let runtime = Arc::clone(&state.runtime);
-            *resp.body_mut() = stream::relay(upstream, runtime, opened, state.stream_stop.clone());
-            resp
-        }
-        Err(err) => proxy_error(
-            StatusCode::BAD_GATEWAY,
-            "primary_upstream_error",
-            format!("primary {} signal stream failed: {err}", opened.slot()),
-        ),
+
+    let mut stop = state.stream_stop.clone();
+    if stream::is_stopped(&stop) {
+        return proxy_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "router_shutting_down",
+            "router is shutting down; refusing new signal stream".to_owned(),
+        );
     }
+
+    let deadline = Instant::now() + state.runtime.primary_timeout();
+    const MAX_PRIMARY_TURNOVER_ATTEMPTS: usize = 4;
+
+    for attempt in 0..MAX_PRIMARY_TURNOVER_ATTEMPTS {
+        let (opened, mut primary_rx) = state.runtime.subscribe_primary_mark();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return proxy_error(
+                StatusCode::BAD_GATEWAY,
+                "primary_upstream_error",
+                format!(
+                    "primary {} signal stream timed out before opening",
+                    opened.slot()
+                ),
+            );
+        }
+
+        let client = state.runtime.client_for(opened.slot());
+        let open_fut =
+            client.open_client_stream(Method::GET, path_and_query, headers.clone(), remaining);
+        tokio::pin!(open_fut);
+
+        enum OpenOutcome {
+            Opened(Result<crate::router::upstream::ClientStream, crate::types::MembusError>),
+            Stopped,
+            PrimaryChanged,
+        }
+
+        let outcome = tokio::select! {
+            biased;
+            () = stream::wait_stopped(&mut stop) => OpenOutcome::Stopped,
+            () = stream::wait_primary_changed(&mut primary_rx, opened) => {
+                OpenOutcome::PrimaryChanged
+            }
+            res = &mut open_fut => OpenOutcome::Opened(res),
+        };
+
+        match outcome {
+            OpenOutcome::Stopped => {
+                return proxy_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "router_shutting_down",
+                    "router is shutting down; signal stream aborted before open".to_owned(),
+                );
+            }
+            OpenOutcome::PrimaryChanged => {
+                // Drop the in-flight dial to the outgoing slot and re-target the current primary.
+                continue;
+            }
+            OpenOutcome::Opened(Ok(upstream)) => {
+                // Re-check shutdown and primary turnover before committing response headers so a
+                // late race never binds a response or long-lived stream to a demoted slot.
+                if stream::is_stopped(&stop) {
+                    drop(upstream);
+                    return proxy_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "router_shutting_down",
+                        "router is shutting down; signal stream aborted before response".to_owned(),
+                    );
+                }
+                if stream::primary_invalidated(&primary_rx, opened) {
+                    drop(upstream);
+                    if attempt + 1 < MAX_PRIMARY_TURNOVER_ATTEMPTS {
+                        continue;
+                    }
+                    return proxy_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "role_fenced",
+                        "primary rotated while opening signal stream; retry against current primary"
+                            .to_owned(),
+                    );
+                }
+                let (status, upstream_headers) = (upstream.status, upstream.headers.clone());
+                let mut resp = build_client_response(
+                    status,
+                    upstream_headers,
+                    Bytes::new(),
+                    opened.slot(),
+                    None,
+                );
+                *resp.body_mut() = stream::relay(upstream, opened, primary_rx, stop);
+                return resp;
+            }
+            OpenOutcome::Opened(Err(err)) => {
+                if stream::is_stopped(&stop) {
+                    return proxy_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "router_shutting_down",
+                        "router is shutting down; signal stream aborted".to_owned(),
+                    );
+                }
+                if stream::primary_invalidated(&primary_rx, opened)
+                    && attempt + 1 < MAX_PRIMARY_TURNOVER_ATTEMPTS
+                {
+                    continue;
+                }
+                return proxy_error(
+                    StatusCode::BAD_GATEWAY,
+                    "primary_upstream_error",
+                    format!("primary {} signal stream failed: {err}", opened.slot()),
+                );
+            }
+        }
+    }
+
+    proxy_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "role_fenced",
+        "primary rotated repeatedly while opening signal stream; retry against current primary"
+            .to_owned(),
+    )
 }
 
 fn validate_and_strip_route_origin(headers: &mut HeaderMap, is_write: bool) -> Option<Response> {
