@@ -66,14 +66,18 @@ impl RouterHandle {
     }
 
     /// Trigger graceful shutdown in strict drain order:
-    /// 1. Stop accepting new HTTP traffic and drain `data_task` + `admin_task`.
-    /// 2. Flush remaining queued shadow deltas within the remaining drain budget.
-    /// 3. Stop and join `worker_task`.
+    /// 1. Atomically close swap admission, stop accepting new HTTP traffic, and drain
+    ///    `data_task` + `admin_task`.
+    /// 2. Wait for all admitted admin swap tasks (including detached swaps and lock waiters)
+    ///    to reach a terminal outcome while `worker_task` remains available.
+    /// 3. Flush remaining queued shadow deltas within the remaining drain budget.
+    /// 4. Stop and join `worker_task`.
     pub async fn shutdown_with_timeout(mut self, timeout: Duration) -> Result<(), MembusError> {
         let deadline = Instant::now() + timeout;
         let mut errors = Vec::new();
 
-        // Phase 1: Drain data and admin HTTP listeners first.
+        // Phase 1: Close admin swap admission atomically, then drain data and admin listeners.
+        self.runtime.close_swap_admission();
         let _ = self.listener_shutdown_tx.send(true);
         for (label, slot) in [
             ("data listener", &mut self.data_task),
@@ -96,8 +100,41 @@ impl RouterHandle {
             }
         }
 
-        // Phase 2: Allow the shadow worker to flush queued items within remaining budget. What is
-        // still queued once the worker has stopped is judged after phase 3.
+        // Phase 2: Wait for admitted cutovers/rollbacks (including detached swaps whose HTTP
+        // caller disconnected and queued lock waiters) while the shadow worker is still running.
+        // Never abort an in-flight fenced swap to claim clean shutdown.
+        let swap_budget = deadline.saturating_duration_since(Instant::now());
+        let swap_report = self.runtime.wait_admin_swaps_drain(swap_budget).await;
+        if swap_report.remaining > 0 {
+            errors.push(format!(
+                "{} admitted admin swap task(s) still in flight at the drain deadline; \
+                 topology recovery responsibility retained",
+                swap_report.remaining
+            ));
+        }
+        if swap_report.panics > 0 {
+            errors.push(format!(
+                "{} admitted admin swap task(s) panicked before reaching a terminal outcome; \
+                 topology recovery responsibility retained",
+                swap_report.panics
+            ));
+        }
+        if swap_report.aborted > 0 {
+            errors.push(format!(
+                "{} admitted admin swap task(s) terminated without a terminal outcome; \
+                 topology recovery responsibility retained",
+                swap_report.aborted
+            ));
+        }
+        if let Some(detail) = swap_report.unresolved_fencing {
+            errors.push(format!(
+                "admitted admin swap ended with unresolved fencing ({detail}); \
+                 topology recovery responsibility retained"
+            ));
+        }
+
+        // Phase 3: Allow the shadow worker to flush queued items within remaining budget. What is
+        // still queued once the worker has stopped is judged after phase 4.
         let flush_budget = deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_secs(5));
@@ -105,7 +142,7 @@ impl RouterHandle {
             let _ = self.runtime.wait_shadow_queue_drain(flush_budget).await;
         }
 
-        // Phase 3: Signal and join the background shadow worker.
+        // Phase 4: Signal and join the background shadow worker.
         let _ = self.worker_shutdown_tx.send(true);
         if let Some(mut handle) = self.worker_task.take() {
             let budget = deadline
@@ -164,6 +201,7 @@ impl RouterHandle {
 
 impl Drop for RouterHandle {
     fn drop(&mut self) {
+        self.runtime.close_swap_admission();
         let _ = self.listener_shutdown_tx.send(true);
         let _ = self.worker_shutdown_tx.send(true);
         for task in [

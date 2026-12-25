@@ -511,6 +511,19 @@ fn test_slot_auth() -> AuthConfig {
     ])
 }
 
+async fn connect_loopback(addr: SocketAddr) -> TcpStream {
+    for attempt in 0..5 {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return stream,
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && attempt < 4 => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(err) => panic!("connect: {err:?}"),
+        }
+    }
+    unreachable!()
+}
+
 async fn http_json(
     addr: SocketAddr,
     method: Method,
@@ -519,7 +532,7 @@ async fn http_json(
     extra_headers: &[(&str, &str)],
     body: Option<serde_json::Value>,
 ) -> (StatusCode, HeaderMap, serde_json::Value) {
-    let stream = TcpStream::connect(addr).await.expect("connect");
+    let stream = connect_loopback(addr).await;
     let io = TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
@@ -3253,6 +3266,466 @@ mod swap_detach {
         router.shutdown().await;
         a.shutdown().await;
         b.shutdown().await;
+    }
+
+    struct PostFenceDelayProxy {
+        addr: SocketAddr,
+        armed: Arc<AtomicBool>,
+        delay_started: Arc<Notify>,
+        release_delay: Arc<Notify>,
+        stop_tx: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl PostFenceDelayProxy {
+        async fn start(target_addr: SocketAddr, initially_armed: bool) -> Self {
+            let armed = Arc::new(AtomicBool::new(initially_armed));
+            let fenced_seen = Arc::new(AtomicBool::new(false));
+            let delay_started = Arc::new(Notify::new());
+            let release_delay = Arc::new(Notify::new());
+
+            let armed_clone = Arc::clone(&armed);
+            let fenced_clone = Arc::clone(&fenced_seen);
+            let delay_started_clone = Arc::clone(&delay_started);
+            let release_clone = Arc::clone(&release_delay);
+
+            let proxy_app = AxumRouter::new().fallback(move |req: AxumRequest| {
+                let armed = Arc::clone(&armed_clone);
+                let fenced = Arc::clone(&fenced_clone);
+                let started = Arc::clone(&delay_started_clone);
+                let release = Arc::clone(&release_clone);
+                async move {
+                    let path = req
+                        .uri()
+                        .path_and_query()
+                        .map(|p| p.as_str())
+                        .unwrap_or("/")
+                        .to_owned();
+                    let method = req.method().clone();
+                    let headers = req.headers().clone();
+                    let body = to_bytes(req.into_body(), 1024 * 1024)
+                        .await
+                        .unwrap_or_default();
+
+                    if path == "/v2/admin/role" && armed.load(Ordering::SeqCst) {
+                        fenced.store(true, Ordering::SeqCst);
+                    } else if path == "/v2/health" && fenced.swap(false, Ordering::SeqCst) {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+
+                    let stream = connect_loopback(target_addr).await;
+                    let (mut sender, conn) =
+                        hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                            .await
+                            .expect("proxy handshake");
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    let mut builder = Request::builder().method(method).uri(path);
+                    for (k, v) in headers.iter() {
+                        builder = builder.header(k, v);
+                    }
+                    let upstream_req = builder.body(Full::new(body)).expect("proxy req");
+                    let upstream_resp =
+                        sender.send_request(upstream_req).await.expect("proxy send");
+                    let status = upstream_resp.status();
+                    let resp_headers = upstream_resp.headers().clone();
+                    let resp_bytes = upstream_resp
+                        .into_body()
+                        .collect()
+                        .await
+                        .expect("proxy body")
+                        .to_bytes();
+                    let mut out = AxumResponse::builder().status(status);
+                    for (k, v) in resp_headers.iter() {
+                        out = out.header(k, v);
+                    }
+                    out.body(axum::body::Body::from(resp_bytes))
+                        .unwrap()
+                        .into_response()
+                }
+            });
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("proxy bind");
+            let addr = listener.local_addr().expect("proxy addr");
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, proxy_app)
+                    .with_graceful_shutdown(async move {
+                        let _ = stop_rx.changed().await;
+                    })
+                    .await;
+            });
+
+            Self {
+                addr,
+                armed,
+                delay_started,
+                release_delay,
+                stop_tx,
+                task,
+            }
+        }
+
+        async fn shutdown(self) {
+            let _ = self.stop_tx.send(true);
+            let _ = self.task.await;
+        }
+    }
+
+    async fn send_raw_admin_post(
+        admin_addr: SocketAddr,
+        token: &str,
+        path: &str,
+        body: &str,
+    ) -> TcpStream {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = connect_loopback(admin_addr).await;
+        let raw = format!(
+            "POST {path} HTTP/1.1\r\n\
+             Host: {admin_addr}\r\n\
+             Authorization: Bearer {token}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n\
+             {body}",
+            body.len()
+        );
+        stream
+            .write_all(raw.as_bytes())
+            .await
+            .expect("write raw admin post");
+        stream.flush().await.expect("flush raw admin post");
+        stream
+    }
+
+    async fn slot_role_direct(addr: SocketAddr) -> String {
+        let (st, _, body) = http_json(
+            addr,
+            Method::GET,
+            "/v2/health",
+            Some("tok-router-admin"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "direct health failed: {body}");
+        body["slot_role"]
+            .as_str()
+            .expect("slot_role string")
+            .to_owned()
+    }
+
+    async fn wait_for_direct_slot_role(addr: SocketAddr, expected: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let role = slot_role_direct(addr).await;
+            if role == expected {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {addr} slot_role='{expected}', last='{role}'"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn detached_cutover_shutdown_errors_at_deadline_and_succeeds_when_released() {
+        // Case 1: Detached cutover still blocked at shutdown deadline MUST return an explicit
+        // incomplete-drain error (never Ok while both slots are Shadow) and MUST NOT abort
+        // the fenced swap.
+        let auth = test_slot_auth();
+        let a = EphemeralSlot::start("det-cut-dl-a", SlotRole::Active, auth.clone()).await;
+        let b = EphemeralSlot::start("det-cut-dl-b", SlotRole::Shadow, auth.clone()).await;
+        let proxy_a = PostFenceDelayProxy::start(a.http_addr, true).await;
+        let router = start_router(proxy_a.addr, b.http_addr, "adm-det-cut").await;
+
+        let (st, _, _) = http_json(
+            router.data_addr(),
+            Method::PUT,
+            "/v2/kv/det_ns/k1",
+            Some("tok-client"),
+            &[],
+            Some(json!({"value_utf8": "v1", "ack": "Flush"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_status(router.admin_addr(), "adm-det-cut", |s| {
+            s["shadow_applied_total"].as_u64().unwrap_or(0) >= 1 && s["shadow_queue_depth"] == 0
+        })
+        .await;
+
+        let body = json!({"namespaces": ["det_ns"], "from_primary": "slot-a"}).to_string();
+        let stream = send_raw_admin_post(
+            router.admin_addr(),
+            "adm-det-cut",
+            "/admin/cutover",
+            &body,
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), proxy_a.delay_started.notified())
+            .await
+            .expect("cutover did not reach post-fence health poll");
+        assert_eq!(slot_role_direct(a.http_addr).await, "shadow");
+        assert_eq!(slot_role_direct(b.http_addr).await, "shadow");
+
+        // Explicitly close the admin TCP connection so the HTTP handler drops and detaches the swap.
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let started = tokio::time::Instant::now();
+        let err = router
+            .shutdown_with_timeout(Duration::from_secs(1))
+            .await
+            .expect_err("shutdown must not report success while a detached cutover is still in flight");
+        let elapsed = started.elapsed();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("admitted admin swap") && msg.contains("drain deadline"),
+            "unexpected shutdown error: {msg}"
+        );
+        assert!(
+            !msg.contains("admin listener drain timed out"),
+            "admin HTTP handler should have already dropped on client disconnect: {msg}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(800),
+            "shutdown returned before waiting to deadline: {elapsed:?}"
+        );
+        assert_eq!(slot_role_direct(a.http_addr).await, "shadow");
+        assert_eq!(slot_role_direct(b.http_addr).await, "shadow");
+
+        // Releasing the gate on the still-running runtime lets the un-aborted swap complete cleanly.
+        proxy_a.release_delay.notify_one();
+        wait_for_direct_slot_role(b.http_addr, "active").await;
+        assert_eq!(slot_role_direct(a.http_addr).await, "shadow");
+
+        proxy_a.shutdown().await;
+        a.shutdown().await;
+        b.shutdown().await;
+
+        // Case 2: Releasing early (including with a queued lock-waiter swap) completes the swap
+        // cleanly and lets shutdown return Ok(()).
+        let a2 = EphemeralSlot::start("det-cut-ok-a", SlotRole::Active, auth.clone()).await;
+        let b2 = EphemeralSlot::start("det-cut-ok-b", SlotRole::Shadow, auth).await;
+        let proxy_a2 = PostFenceDelayProxy::start(a2.http_addr, true).await;
+        let router2 = start_router(proxy_a2.addr, b2.http_addr, "adm-det-cut2").await;
+
+        let (st, _, _) = http_json(
+            router2.data_addr(),
+            Method::PUT,
+            "/v2/kv/det_ns/k1",
+            Some("tok-client"),
+            &[],
+            Some(json!({"value_utf8": "v1", "ack": "Flush"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_status(router2.admin_addr(), "adm-det-cut2", |s| {
+            s["shadow_applied_total"].as_u64().unwrap_or(0) >= 1 && s["shadow_queue_depth"] == 0
+        })
+        .await;
+
+        let s1 = send_raw_admin_post(
+            router2.admin_addr(),
+            "adm-det-cut2",
+            "/admin/cutover",
+            &body,
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), proxy_a2.delay_started.notified())
+            .await
+            .expect("second cutover did not reach post-fence health poll");
+
+        // Queue a second swap waiting on `cutover_lock` (without `from_primary`) and disconnect both.
+        let waiter_body = json!({"namespaces": ["det_ns"]}).to_string();
+        let s2 = send_raw_admin_post(
+            router2.admin_addr(),
+            "adm-det-cut2",
+            "/admin/cutover",
+            &waiter_body,
+        )
+        .await;
+        let wait_admit_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while router2.runtime().active_admin_swaps() < 2 {
+            assert!(
+                tokio::time::Instant::now() < wait_admit_deadline,
+                "lock waiter swap was not registered"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(s1);
+        drop(s2);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let release_clone = Arc::clone(&proxy_a2.release_delay);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            release_clone.notify_one();
+        });
+
+        router2
+            .shutdown_with_timeout(Duration::from_secs(5))
+            .await
+            .expect("releasing before deadline should allow clean shutdown");
+        assert_eq!(slot_role_direct(a2.http_addr).await, "shadow");
+        assert_eq!(slot_role_direct(b2.http_addr).await, "active");
+
+        proxy_a2.shutdown().await;
+        a2.shutdown().await;
+        b2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn detached_rollback_shutdown_errors_at_deadline_and_succeeds_when_released() {
+        let auth = test_slot_auth();
+
+        // Case 1: Detached rollback blocked at shutdown deadline returns an explicit error
+        // while both slots remain Shadow, and still completes once released.
+        let a = EphemeralSlot::start("det-rb-dl-a", SlotRole::Active, auth.clone()).await;
+        let b = EphemeralSlot::start("det-rb-dl-b", SlotRole::Shadow, auth.clone()).await;
+        let proxy_b = PostFenceDelayProxy::start(b.http_addr, false).await;
+        let router = start_router(a.http_addr, proxy_b.addr, "adm-det-rb").await;
+
+        let (st, _, _) = http_json(
+            router.data_addr(),
+            Method::PUT,
+            "/v2/kv/det_rb_ns/k1",
+            Some("tok-client"),
+            &[],
+            Some(json!({"value_utf8": "v1", "ack": "Flush"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_status(router.admin_addr(), "adm-det-rb", |s| {
+            s["shadow_applied_total"].as_u64().unwrap_or(0) >= 1 && s["shadow_queue_depth"] == 0
+        })
+        .await;
+
+        let (st, _, cut) = http_json(
+            router.admin_addr(),
+            Method::POST,
+            "/admin/cutover",
+            Some("adm-det-rb"),
+            &[],
+            Some(json!({"namespaces": ["det_rb_ns"], "from_primary": "slot-a"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "initial cutover failed: {cut}");
+
+        // Arm the post-fence delay on slot-b before triggering /admin/rollback.
+        proxy_b.armed.store(true, Ordering::SeqCst);
+        let rb_body = json!({"namespaces": ["det_rb_ns"], "from_primary": "slot-b"}).to_string();
+        let stream = send_raw_admin_post(
+            router.admin_addr(),
+            "adm-det-rb",
+            "/admin/rollback",
+            &rb_body,
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), proxy_b.delay_started.notified())
+            .await
+            .expect("rollback did not reach post-fence health poll");
+        assert_eq!(slot_role_direct(a.http_addr).await, "shadow");
+        assert_eq!(slot_role_direct(b.http_addr).await, "shadow");
+
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let started = tokio::time::Instant::now();
+        let err = router
+            .shutdown_with_timeout(Duration::from_secs(1))
+            .await
+            .expect_err("shutdown must not report success while a detached rollback is still in flight");
+        let elapsed = started.elapsed();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("admitted admin swap") && msg.contains("drain deadline"),
+            "unexpected shutdown error: {msg}"
+        );
+        assert!(
+            !msg.contains("admin listener drain timed out"),
+            "admin HTTP handler should have already dropped on client disconnect: {msg}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(800),
+            "shutdown returned before waiting to deadline: {elapsed:?}"
+        );
+        assert_eq!(slot_role_direct(a.http_addr).await, "shadow");
+        assert_eq!(slot_role_direct(b.http_addr).await, "shadow");
+
+        proxy_b.release_delay.notify_one();
+        wait_for_direct_slot_role(a.http_addr, "active").await;
+        assert_eq!(slot_role_direct(b.http_addr).await, "shadow");
+
+        proxy_b.shutdown().await;
+        a.shutdown().await;
+        b.shutdown().await;
+
+        // Case 2: Releasing early lets the detached rollback finish and shutdown return Ok(()).
+        let a2 = EphemeralSlot::start("det-rb-ok-a", SlotRole::Active, auth.clone()).await;
+        let b2 = EphemeralSlot::start("det-rb-ok-b", SlotRole::Shadow, auth).await;
+        let proxy_b2 = PostFenceDelayProxy::start(b2.http_addr, false).await;
+        let router2 = start_router(a2.http_addr, proxy_b2.addr, "adm-det-rb2").await;
+
+        let (st, _, _) = http_json(
+            router2.data_addr(),
+            Method::PUT,
+            "/v2/kv/det_rb_ns/k1",
+            Some("tok-client"),
+            &[],
+            Some(json!({"value_utf8": "v1", "ack": "Flush"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        wait_for_status(router2.admin_addr(), "adm-det-rb2", |s| {
+            s["shadow_applied_total"].as_u64().unwrap_or(0) >= 1 && s["shadow_queue_depth"] == 0
+        })
+        .await;
+        let (st, _, cut) = http_json(
+            router2.admin_addr(),
+            Method::POST,
+            "/admin/cutover",
+            Some("adm-det-rb2"),
+            &[],
+            Some(json!({"namespaces": ["det_rb_ns"], "from_primary": "slot-a"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "initial cutover failed: {cut}");
+
+        proxy_b2.armed.store(true, Ordering::SeqCst);
+        let stream2 = send_raw_admin_post(
+            router2.admin_addr(),
+            "adm-det-rb2",
+            "/admin/rollback",
+            &rb_body,
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), proxy_b2.delay_started.notified())
+            .await
+            .expect("second rollback did not reach post-fence health poll");
+        drop(stream2);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let release_clone = Arc::clone(&proxy_b2.release_delay);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            release_clone.notify_one();
+        });
+
+        router2
+            .shutdown_with_timeout(Duration::from_secs(5))
+            .await
+            .expect("releasing detached rollback early should allow clean shutdown");
+        assert_eq!(slot_role_direct(a2.http_addr).await, "active");
+        assert_eq!(slot_role_direct(b2.http_addr).await, "shadow");
+
+        proxy_b2.shutdown().await;
+        a2.shutdown().await;
+        b2.shutdown().await;
     }
 }
 

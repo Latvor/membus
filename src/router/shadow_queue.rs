@@ -315,6 +315,115 @@ impl BoundedShadowQueue {
     }
 }
 
+/// Outcome summary collected while draining admitted admin swap tasks during shutdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdminSwapDrainReport {
+    pub(crate) remaining: usize,
+    pub(crate) panics: usize,
+    pub(crate) aborted: usize,
+    pub(crate) unresolved_fencing: Option<String>,
+}
+
+enum SwapCompletion {
+    Success,
+    CleanFailure,
+    UnresolvedFencing(String),
+}
+
+struct AdminSwapTracker {
+    closing: bool,
+    active: usize,
+    panics: usize,
+    aborted: usize,
+    unresolved_fencing: Option<String>,
+}
+
+impl AdminSwapTracker {
+    fn new() -> Self {
+        Self {
+            closing: false,
+            active: 0,
+            panics: 0,
+            aborted: 0,
+            unresolved_fencing: None,
+        }
+    }
+
+    fn snapshot(&self) -> AdminSwapDrainReport {
+        AdminSwapDrainReport {
+            remaining: self.active,
+            panics: self.panics,
+            aborted: self.aborted,
+            unresolved_fencing: self.unresolved_fencing.clone(),
+        }
+    }
+}
+
+/// Router-owned RAII guard tracking an admitted cutover or rollback task (including lock waiters)
+/// across client HTTP disconnect and graceful shutdown.
+pub(crate) struct AdminSwapGuard {
+    runtime: Arc<RouterRuntime>,
+    finished: bool,
+}
+
+impl AdminSwapGuard {
+    pub(crate) fn finish_success(mut self) {
+        self.complete(SwapCompletion::Success);
+    }
+
+    pub(crate) fn finish_clean(mut self) {
+        self.complete(SwapCompletion::CleanFailure);
+    }
+
+    pub(crate) fn finish_unresolved_fencing(mut self, detail: String) {
+        self.complete(SwapCompletion::UnresolvedFencing(detail));
+    }
+
+    fn complete(&mut self, completion: SwapCompletion) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let mut st = self.runtime.admin_swaps.lock();
+        match completion {
+            SwapCompletion::Success => {
+                st.unresolved_fencing = None;
+            }
+            SwapCompletion::CleanFailure => {}
+            SwapCompletion::UnresolvedFencing(detail) => {
+                st.unresolved_fencing = Some(detail);
+            }
+        }
+        st.active = st.active.saturating_sub(1);
+        let done = st.active == 0;
+        drop(st);
+        if done {
+            self.runtime.swap_drain_notify.notify_waiters();
+        }
+    }
+}
+
+impl Drop for AdminSwapGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let mut st = self.runtime.admin_swaps.lock();
+        if std::thread::panicking() {
+            st.panics = st.panics.saturating_add(1);
+        } else {
+            st.aborted = st.aborted.saturating_add(1);
+        }
+        st.active = st.active.saturating_sub(1);
+        let done = st.active == 0;
+        drop(st);
+        if done {
+            self.runtime.swap_drain_notify.notify_waiters();
+        }
+    }
+}
+
 /// Shared runtime state coordinating data-plane routing, shadow delivery, and admin control.
 pub struct RouterRuntime {
     slot_a: Arc<UpstreamClient>,
@@ -343,6 +452,8 @@ pub struct RouterRuntime {
     request_counter: AtomicU64,
     cutover_lock: tokio::sync::Mutex<()>,
     cutover_hold: Arc<CutoverHoldGate>,
+    admin_swaps: Mutex<AdminSwapTracker>,
+    swap_drain_notify: Notify,
 }
 
 impl RouterRuntime {
@@ -397,6 +508,8 @@ impl RouterRuntime {
             request_counter: AtomicU64::new(1),
             cutover_lock: tokio::sync::Mutex::new(()),
             cutover_hold: Arc::new(CutoverHoldGate::new(cfg.cutover_hold)),
+            admin_swaps: Mutex::new(AdminSwapTracker::new()),
+            swap_drain_notify: Notify::new(),
         })
     }
 
@@ -829,6 +942,57 @@ impl RouterRuntime {
         }
         topo.dirty_reason = Some(DirtyReason::Failure);
         self.mark_parity_dirty_locked(&mut topo);
+    }
+
+    /// Current number of admitted admin swap tasks (running or waiting on `cutover_lock`).
+    pub fn active_admin_swaps(&self) -> usize {
+        self.admin_swaps.lock().active
+    }
+
+    /// Atomically admit a new admin cutover/rollback task unless shutdown has closed admission.
+    pub(crate) fn try_admit_admin_swap(self: &Arc<Self>) -> Result<AdminSwapGuard, String> {
+        let mut st = self.admin_swaps.lock();
+        if st.closing {
+            return Err("router is shutting down; refusing new admin swap".to_owned());
+        }
+        st.active = st.active.saturating_add(1);
+        Ok(AdminSwapGuard {
+            runtime: Arc::clone(self),
+            finished: false,
+        })
+    }
+
+    /// Atomically close admission for new admin cutover/rollback tasks during shutdown.
+    pub(crate) fn close_swap_admission(&self) {
+        let mut st = self.admin_swaps.lock();
+        st.closing = true;
+    }
+
+    /// Returns `true` once shutdown has closed admin swap admission.
+    pub(crate) fn is_swap_admission_closing(&self) -> bool {
+        self.admin_swaps.lock().closing
+    }
+
+    /// Wait up to `timeout` for all admitted admin swap tasks to reach a terminal outcome.
+    /// Does not abort in-flight swaps on deadline expiry.
+    pub(crate) async fn wait_admin_swaps_drain(&self, timeout: Duration) -> AdminSwapDrainReport {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let notified = self.swap_drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let st = self.admin_swaps.lock();
+                if st.active == 0 {
+                    return st.snapshot();
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return self.admin_swaps.lock().snapshot();
+            }
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
     }
 
     /// Wait up to `timeout` for queued and in-flight shadow items to drain to zero.
@@ -1909,5 +2073,67 @@ mod touched_scope_tests {
         // commit_topology_swap clears touched_overflow after verified swap.
         rt.commit_topology_swap(SlotId::SlotB, 2, 2, 10, 10, true);
         assert!(!rt.topology_snapshot().touched_overflow);
+    }
+
+    fn test_runtime() -> Arc<RouterRuntime> {
+        let cfg = RouterConfig::default();
+        let a = Arc::new(
+            UpstreamClient::new(SlotId::SlotA, &cfg.slot_a, cfg.max_body_bytes).unwrap(),
+        );
+        let b = Arc::new(
+            UpstreamClient::new(SlotId::SlotB, &cfg.slot_b, cfg.max_body_bytes).unwrap(),
+        );
+        Arc::new(RouterRuntime::new(a, b, &cfg, None).unwrap())
+    }
+
+    #[tokio::test]
+    async fn admin_swap_admission_close_blocks_new_swaps_and_tracks_in_flight_deadline() {
+        let rt = test_runtime();
+        let guard = rt.try_admit_admin_swap().expect("admit before close");
+        assert_eq!(rt.active_admin_swaps(), 1);
+
+        rt.close_swap_admission();
+        assert!(rt.is_swap_admission_closing());
+        assert!(rt.try_admit_admin_swap().is_err());
+
+        let report = rt.wait_admin_swaps_drain(Duration::from_millis(25)).await;
+        assert_eq!(report.remaining, 1);
+        assert_eq!(report.panics, 0);
+        assert_eq!(report.aborted, 0);
+        assert!(report.unresolved_fencing.is_none());
+
+        guard.finish_success();
+        let drained = rt.wait_admin_swaps_drain(Duration::from_millis(25)).await;
+        assert_eq!(drained.remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn admin_swap_guard_propagates_unresolved_fencing_and_panic_on_unwind() {
+        let rt = test_runtime();
+
+        let g1 = rt.try_admit_admin_swap().unwrap();
+        g1.finish_unresolved_fencing("double_fenced_degraded: test".to_owned());
+        let r1 = rt.wait_admin_swaps_drain(Duration::from_millis(10)).await;
+        assert_eq!(r1.remaining, 0);
+        assert_eq!(
+            r1.unresolved_fencing.as_deref(),
+            Some("double_fenced_degraded: test")
+        );
+
+        let g2 = rt.try_admit_admin_swap().unwrap();
+        g2.finish_success();
+        let r2 = rt.wait_admin_swaps_drain(Duration::from_millis(10)).await;
+        assert!(r2.unresolved_fencing.is_none());
+
+        let g3 = rt.try_admit_admin_swap().unwrap();
+        let handle = tokio::spawn(async move {
+            let _held = g3;
+            panic!("simulated swap panic");
+        });
+        assert!(handle.await.is_err());
+
+        let r3 = rt.wait_admin_swaps_drain(Duration::from_millis(50)).await;
+        assert_eq!(r3.remaining, 0);
+        assert_eq!(r3.panics, 1);
     }
 }

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::router::shadow_queue::{RouterRuntime, VerificationScope};
+use crate::router::shadow_queue::{AdminSwapGuard, RouterRuntime, VerificationScope};
 use crate::router::slot::SlotId;
 use crate::types::{MembusError, ParityDigestMode, SlotRole};
 
@@ -51,6 +51,17 @@ struct AdminError {
     code: &'static str,
     message: String,
     current_primary: Option<SlotId>,
+}
+
+impl AdminError {
+    fn is_unresolved_fencing(&self) -> bool {
+        matches!(
+            self.code,
+            "fence_uncertain_degraded"
+                | "ambiguous_promotion_degraded"
+                | "double_fenced_degraded"
+        )
+    }
 }
 
 impl IntoResponse for AdminError {
@@ -239,47 +250,16 @@ async fn handle_admin_cutover(
     authorize_admin(&state.runtime, &headers)?;
     let req: CutoverReq = parse_optional_json(&body)?;
     let rt = Arc::clone(&state.runtime);
+    let swap_guard = rt.try_admit_admin_swap().map_err(|msg| {
+        admin_error(StatusCode::SERVICE_UNAVAILABLE, "router_shutting_down", msg)
+    })?;
     // Detach swap lifetime from the client HTTP connection so a peer disconnect mid-swap
-    // cannot cancel the future and strand a half-fenced topology.
+    // cannot cancel the future and strand a half-fenced topology, while keeping the task
+    // registered under the router-owned guard across lock waiting and shutdown drain.
     let swap = tokio::spawn(async move {
-        let _guard = rt.cutover_lock().lock().await;
-        check_from_primary(&rt, req.from_primary)?;
-        if rt.is_parity_dirty() {
-            return Err(admin_error(
-                StatusCode::CONFLICT,
-                "parity_dirty",
-                "cutover blocked: parity_dirty is true; run POST /admin/catchup and verify parity first"
-                    .to_owned(),
-            ));
-        }
-
-        let explicit = collect_namespaces(req.namespaces, req.namespace);
-        check_verification_scope(&rt, req.scope, &explicit)?;
-        let namespaces = rt
-            .discover_namespaces(&explicit, &BTreeSet::new())
-            .await
-            .map_err(|err| {
-                admin_error(
-                    StatusCode::CONFLICT,
-                    "scope_unverifiable",
-                    format!("cutover blocked: failed to enumerate primary namespaces ({err})"),
-                )
-            })?;
-        if namespaces.is_empty() {
-            return Err(admin_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_argument",
-                "cutover requires at least one declared or discovered namespace for parity verification"
-                    .to_owned(),
-            ));
-        }
-
-        // Do NOT run an unfenced `verify_parity` while the outgoing Primary is still `Active`: under
-        // live concurrent writes two unsynchronised snapshots across A and B will legitimately differ,
-        // which would spuriously mark `parity_dirty = true` and deadlock cutover. `execute_fenced_slot_swap`
-        // fences the outgoing Primary first, drains tail deltas, verifies quiescent parity digests,
-        // and compensates back to Active on any genuine mismatch.
-        execute_fenced_slot_swap(&rt, &namespaces, req.mode).await
+        let outcome = run_admin_cutover_task(&rt, req).await;
+        record_swap_outcome(swap_guard, &outcome);
+        outcome
     })
     .await
     .map_err(|err| {
@@ -308,6 +288,57 @@ async fn handle_admin_cutover(
         .into_response())
 }
 
+async fn run_admin_cutover_task(
+    rt: &RouterRuntime,
+    req: CutoverReq,
+) -> Result<FencedSwapOutcome, AdminError> {
+    let _guard = rt.cutover_lock().lock().await;
+    if rt.is_swap_admission_closing() {
+        return Err(admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "router_shutting_down",
+            "cutover aborted before fencing: router is shutting down".to_owned(),
+        ));
+    }
+    check_from_primary(rt, req.from_primary)?;
+    if rt.is_parity_dirty() {
+        return Err(admin_error(
+            StatusCode::CONFLICT,
+            "parity_dirty",
+            "cutover blocked: parity_dirty is true; run POST /admin/catchup and verify parity first"
+                .to_owned(),
+        ));
+    }
+
+    let explicit = collect_namespaces(req.namespaces, req.namespace);
+    check_verification_scope(rt, req.scope, &explicit)?;
+    let namespaces = rt
+        .discover_namespaces(&explicit, &BTreeSet::new())
+        .await
+        .map_err(|err| {
+            admin_error(
+                StatusCode::CONFLICT,
+                "scope_unverifiable",
+                format!("cutover blocked: failed to enumerate primary namespaces ({err})"),
+            )
+        })?;
+    if namespaces.is_empty() {
+        return Err(admin_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_argument",
+            "cutover requires at least one declared or discovered namespace for parity verification"
+                .to_owned(),
+        ));
+    }
+
+    // Do NOT run an unfenced `verify_parity` while the outgoing Primary is still `Active`: under
+    // live concurrent writes two unsynchronised snapshots across A and B will legitimately differ,
+    // which would spuriously mark `parity_dirty = true` and deadlock cutover. `execute_fenced_slot_swap`
+    // fences the outgoing Primary first, drains tail deltas, verifies quiescent parity digests,
+    // and compensates back to Active on any genuine mismatch.
+    execute_fenced_slot_swap(rt, &namespaces, req.mode).await
+}
+
 async fn handle_admin_rollback(
     State(state): State<AdminState>,
     headers: HeaderMap,
@@ -316,40 +347,13 @@ async fn handle_admin_rollback(
     authorize_admin(&state.runtime, &headers)?;
     let req: RollbackReq = parse_optional_json(&body)?;
     let rt = Arc::clone(&state.runtime);
+    let swap_guard = rt.try_admit_admin_swap().map_err(|msg| {
+        admin_error(StatusCode::SERVICE_UNAVAILABLE, "router_shutting_down", msg)
+    })?;
     let swap = tokio::spawn(async move {
-        let _guard = rt.cutover_lock().lock().await;
-        check_from_primary(&rt, req.from_primary)?;
-        if rt.is_parity_dirty() {
-            return Err(admin_error(
-                StatusCode::CONFLICT,
-                "parity_dirty",
-                "rollback blocked: reverse-shadow parity_dirty is true; run POST /admin/catchup first"
-                    .to_owned(),
-            ));
-        }
-
-        let explicit = collect_namespaces(req.namespaces, req.namespace);
-        check_verification_scope(&rt, req.scope, &explicit)?;
-        let namespaces = rt
-            .discover_namespaces(&explicit, &BTreeSet::new())
-            .await
-            .map_err(|err| {
-                admin_error(
-                    StatusCode::CONFLICT,
-                    "scope_unverifiable",
-                    format!("rollback blocked: failed to enumerate primary namespaces ({err})"),
-                )
-            })?;
-        if namespaces.is_empty() {
-            return Err(admin_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_argument",
-                "rollback requires at least one declared or discovered namespace for parity verification"
-                    .to_owned(),
-            ));
-        }
-
-        execute_fenced_slot_swap(&rt, &namespaces, req.mode).await
+        let outcome = run_admin_rollback_task(&rt, req).await;
+        record_swap_outcome(swap_guard, &outcome);
+        outcome
     })
     .await
     .map_err(|err| {
@@ -376,6 +380,62 @@ async fn handle_admin_rollback(
         }),
     )
         .into_response())
+}
+
+async fn run_admin_rollback_task(
+    rt: &RouterRuntime,
+    req: RollbackReq,
+) -> Result<FencedSwapOutcome, AdminError> {
+    let _guard = rt.cutover_lock().lock().await;
+    if rt.is_swap_admission_closing() {
+        return Err(admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "router_shutting_down",
+            "rollback aborted before fencing: router is shutting down".to_owned(),
+        ));
+    }
+    check_from_primary(rt, req.from_primary)?;
+    if rt.is_parity_dirty() {
+        return Err(admin_error(
+            StatusCode::CONFLICT,
+            "parity_dirty",
+            "rollback blocked: reverse-shadow parity_dirty is true; run POST /admin/catchup first"
+                .to_owned(),
+        ));
+    }
+
+    let explicit = collect_namespaces(req.namespaces, req.namespace);
+    check_verification_scope(rt, req.scope, &explicit)?;
+    let namespaces = rt
+        .discover_namespaces(&explicit, &BTreeSet::new())
+        .await
+        .map_err(|err| {
+            admin_error(
+                StatusCode::CONFLICT,
+                "scope_unverifiable",
+                format!("rollback blocked: failed to enumerate primary namespaces ({err})"),
+            )
+        })?;
+    if namespaces.is_empty() {
+        return Err(admin_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_argument",
+            "rollback requires at least one declared or discovered namespace for parity verification"
+                .to_owned(),
+        ));
+    }
+
+    execute_fenced_slot_swap(rt, &namespaces, req.mode).await
+}
+
+fn record_swap_outcome(guard: AdminSwapGuard, outcome: &Result<FencedSwapOutcome, AdminError>) {
+    match outcome {
+        Ok(_) => guard.finish_success(),
+        Err(err) if err.is_unresolved_fencing() => {
+            guard.finish_unresolved_fencing(format!("{}: {}", err.code, err.message));
+        }
+        Err(_) => guard.finish_clean(),
+    }
 }
 
 fn check_from_primary(
