@@ -352,11 +352,8 @@ async fn send_http_json(
     (status, replayed, bytes)
 }
 
-#[tokio::test]
-async fn guarded_pack_installs_fence_only_their_own_pack_and_replay_the_receipt() {
-    let (_dir, storage, _leases) = open_test_storage();
+async fn start_http(engine: Arc<dyn StorageEngine>) -> (membus::ServerHandle, SocketAddr) {
     let signal_cfg = SignalConfig::default();
-    let engine = Arc::clone(&storage) as Arc<dyn StorageEngine>;
     let broker = Arc::new(SignalBroker::new(
         Arc::clone(&engine),
         Arc::new(SignalRing::new(signal_cfg)),
@@ -369,6 +366,89 @@ async fn guarded_pack_installs_fence_only_their_own_pack_and_replay_the_receipt(
     let Endpoint::Http(addr) = *handle.endpoint() else {
         panic!("expected HTTP endpoint")
     };
+    (handle, addr)
+}
+
+#[tokio::test]
+async fn http_tx_checks_receipt_lease_before_key_absence() {
+    let (_dir, storage, leases) = open_test_storage();
+    let (handle, addr) = start_http(storage.clone()).await;
+    let ns = "slots";
+    let existing = b"receipts/first".as_slice();
+    let missing = b"receipts/second".as_slice();
+    let version = storage
+        .put(
+            ns,
+            existing,
+            b"original",
+            Ack::Flush,
+            ExpectedVersion::Absent,
+        )
+        .unwrap()
+        .versions[0];
+    let grant = leases
+        .acquire_lease(ns, "attempt", "worker", 60_000)
+        .unwrap();
+    let guard = LeaseGuard::from_grant(&grant);
+
+    // Omit the idempotency key so each request reaches lease validation.
+    let submit = async |key: &[u8], lease: &LeaseGuard| {
+        let absent = VersionGuard {
+            namespace: ns.into(),
+            key: key.to_vec(),
+            expected: ExpectedVersion::Absent,
+        };
+        let body = serde_json::json!({
+            "ack": "Flush",
+            "guards": [absent],
+            "lease_guards": [lease],
+            "mutations": [put_mutation(ns, key, b"new")],
+        });
+        send_http_json(addr, Method::POST, "/v2/tx", None, body).await
+    };
+    let assert_rejected = async |key: &[u8], expected: StatusCode, code: &str| {
+        let (status, _, body) = submit(key, &guard).await;
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status, expected, "expected {code}, got {error}");
+        assert_eq!(error["error"], code);
+        let row = storage.get(ns, existing).unwrap().unwrap();
+        assert_eq!(row.value, b"original");
+        assert_eq!(row.meta.version, version);
+        assert!(storage.get(ns, missing).unwrap().is_none());
+    };
+
+    // Only a matching lease lets the duplicate receipt reach the version check.
+    assert_rejected(existing, StatusCode::CONFLICT, "conflict").await;
+    leases
+        .release_lease(
+            ns,
+            &grant.resource,
+            &grant.holder,
+            grant.generation,
+            &grant.token,
+        )
+        .unwrap();
+    for key in [existing, missing] {
+        assert_rejected(key, StatusCode::NOT_FOUND, "not_found").await;
+    }
+
+    let successor = leases
+        .acquire_lease(ns, &grant.resource, &grant.holder, 60_000)
+        .unwrap();
+    for key in [existing, missing] {
+        assert_rejected(key, StatusCode::CONFLICT, "lease_held").await;
+    }
+
+    let (status, _, _) = submit(missing, &LeaseGuard::from_grant(&successor)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(storage.get(ns, missing).unwrap().unwrap().value, b"new");
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn guarded_pack_installs_fence_only_their_own_pack_and_replay_the_receipt() {
+    let (_dir, storage, _leases) = open_test_storage();
+    let (handle, addr) = start_http(storage.clone()).await;
 
     for (ns, same_pack, reverse) in [
         ("shared-forward", true, false),
