@@ -945,6 +945,7 @@ struct SpyStorage {
     fail_wal_flush: bool,
     get_barrier: Option<Arc<Barrier>>,
     scan_pause: Mutex<Option<StoragePause>>,
+    after_truncated_scan_pause: Mutex<Option<StoragePause>>,
     write_pauses: Mutex<Vec<StoragePause>>,
 }
 
@@ -1157,7 +1158,11 @@ impl StorageEngine for SpyStorage {
         options: &ScanOptions,
     ) -> Result<ScanPage, MembusError> {
         pause_storage_call(&self.scan_pause);
-        self.inner.scan_prefix(snapshot, namespace, prefix, options)
+        let page = self.inner.scan_prefix(snapshot, namespace, prefix, options)?;
+        if page.truncated {
+            pause_storage_call(&self.after_truncated_scan_pause);
+        }
+        Ok(page)
     }
 
     fn scan_prefix_keys(
@@ -1377,6 +1382,7 @@ async fn resident_shutdown_propagates_flush_errors_and_completes_clean_shutdown(
             fail_wal_flush: false,
             get_barrier: None,
             scan_pause: Mutex::new(None),
+            after_truncated_scan_pause: Mutex::new(None),
             write_pauses: Mutex::default(),
         });
         let search = Arc::new(
@@ -1422,6 +1428,7 @@ async fn resident_shutdown_propagates_flush_errors_and_completes_clean_shutdown(
             fail_wal_flush: true,
             get_barrier: None,
             scan_pause: Mutex::new(None),
+            after_truncated_scan_pause: Mutex::new(None),
             write_pauses: Mutex::default(),
         });
         let search = Arc::new(
@@ -1483,6 +1490,7 @@ async fn router_parity_uses_one_snapshot_for_kv_and_catalogue() {
             fail_wal_flush: false,
             get_barrier: None,
             scan_pause: Mutex::new(None),
+            after_truncated_scan_pause: Mutex::new(None),
             write_pauses: Mutex::default(),
         });
         storage
@@ -1939,6 +1947,7 @@ async fn global_snapshot_stream_http_and_scan_admission_limits_enforce_caps() {
             fail_wal_flush: false,
             get_barrier: Some(Arc::clone(&barrier)),
             scan_pause: Mutex::new(None),
+            after_truncated_scan_pause: Mutex::new(None),
             write_pauses: Mutex::default(),
         });
         let signal_cfg = SignalConfig::default();
@@ -2030,6 +2039,7 @@ async fn http_write_dispatch_refuses_without_mutation_and_drains_after_disconnec
         fail_wal_flush: false,
         get_barrier: None,
         scan_pause: Mutex::default(),
+        after_truncated_scan_pause: Mutex::default(),
         write_pauses: Mutex::new(vec![
             (second_entered, second_barrier),
             (first_entered, first_barrier),
@@ -2308,6 +2318,7 @@ fn http_lease_renewal_stays_responsive_during_prefix_and_flush_saturation() {
                 fail_wal_flush: false,
                 get_barrier: None,
                 scan_pause: Mutex::new(Some((scan_entered, scan_pause))),
+                after_truncated_scan_pause: Mutex::new(None),
                 write_pauses: Mutex::new(vec![(write_entered, write_pause)]),
             });
             let signals = SignalConfig::default();
@@ -2904,4 +2915,230 @@ fn hardening_bounds_reject_unbounded_replication_cas_list_and_batch_options() {
         storage.batch_neighbors(&snap, "ns", "idx", &[b"n1".to_vec()], &huge_opts, &|_| true),
         Err(MembusError::InvalidArgument(_))
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timed_out_first_pages_leave_no_retained_views() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use serde_json::{json, Value};
+    use tokio::sync::oneshot;
+
+    async fn active_snapshots(addr: SocketAddr) -> u64 {
+        let (status, _, body) = http1_call_with_headers(addr, Method::GET, "/v2/health", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let health: Value = serde_json::from_slice(&body).expect("health json");
+        health["active_snapshots"]
+            .as_u64()
+            .expect("active_snapshots gauge")
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let signal_cfg = SignalConfig::default();
+    let ring = Arc::new(SignalRing::new(signal_cfg));
+    let raw_storage = Arc::new(
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+        )
+        .expect("open storage"),
+    );
+    raw_storage
+        .put("inventory", b"to-k00000", b"v0", Ack::Fast, ExpectedVersion::Absent)
+        .expect("seed first row");
+    raw_storage
+        .put("inventory", b"to-k00001", b"v1", Ack::Fast, ExpectedVersion::Absent)
+        .expect("seed second row");
+
+    let (truncated_entered, mut truncated_ready) = oneshot::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let spy: Arc<dyn StorageEngine> = Arc::new(SpyStorage {
+        inner: Arc::clone(&raw_storage),
+        wal_flush_called: Arc::new(AtomicBool::new(false)),
+        fail_wal_flush: false,
+        get_barrier: None,
+        scan_pause: Mutex::new(None),
+        after_truncated_scan_pause: Mutex::new(Some((truncated_entered, resume_rx))),
+        write_pauses: Mutex::default(),
+    });
+    let broker = Arc::new(SignalBroker::new(Arc::clone(&spy), ring, signal_cfg));
+    let server = MembusServer::new(
+        spy,
+        broker,
+        ServerConfig {
+            query_timeout: Some(Duration::from_millis(200)),
+            ..ServerConfig::default()
+        },
+    );
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("bind http");
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected http endpoint");
+    };
+
+    // Negative control: a non-truncated pinned scan must not trip the truncated-scan barrier
+    // and must release its snapshot immediately upon completion.
+    let (status, _, body) = http1_call_with_headers(
+        addr,
+        Method::POST,
+        "/v2/scan/prefix",
+        Some(json!({
+            "namespace": "inventory",
+            "prefix_utf8": "to-",
+            "limit": 2,
+            "pin": true,
+            "projection": "records-base64/1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let full_page: Value = serde_json::from_slice(&body).expect("full page json");
+    assert_eq!(full_page["truncated"], json!(false));
+    assert_eq!(full_page["records"].as_array().unwrap().len(), 2);
+    assert!(full_page.get("snapshot_pin").is_none());
+    assert!(
+        matches!(
+            truncated_ready.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ),
+        "non-truncated scan must not satisfy the truncated-scan barrier"
+    );
+    assert_eq!(active_snapshots(addr).await, 0);
+
+    // Abandoned truncated first page: hold the worker after producing a truncated page until the
+    // server reports the specific scan_prefix query timeout, then verify disposal releases the pin
+    // well before DEFAULT_SCAN_RETAIN_MS (30 s).
+    let first_page_req = json!({
+        "namespace": "inventory",
+        "prefix_utf8": "to-",
+        "limit": 1,
+        "pin": true,
+        "projection": "records-base64/1"
+    });
+    let timed_out_req = tokio::spawn(http1_call_with_headers(
+        addr,
+        Method::POST,
+        "/v2/scan/prefix",
+        Some(first_page_req.clone()),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), truncated_ready)
+        .await
+        .expect("truncated first-page worker reached barrier")
+        .expect("truncated barrier sender alive");
+    assert_eq!(
+        active_snapshots(addr).await,
+        1,
+        "blocked truncated first page must hold an active retained snapshot"
+    );
+
+    let (status, _, body) = timed_out_req.await.expect("timed-out request task");
+    let timeout_body: Value = serde_json::from_slice(&body).expect("timeout json");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{timeout_body}");
+    assert_eq!(timeout_body["error"], json!("busy"), "{timeout_body}");
+    let message = timeout_body["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("scan_prefix query timeout exceeded"),
+        "expected specific scan_prefix timeout reason, got: {timeout_body}"
+    );
+    assert_eq!(
+        active_snapshots(addr).await,
+        1,
+        "detached worker still holds the unsettled snapshot until released"
+    );
+
+    resume_tx
+        .send(())
+        .expect("release timed-out scan worker");
+
+    let drained = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if active_snapshots(addr).await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await;
+    assert!(
+        drained.is_ok(),
+        "abandoned truncated first page must release its retained snapshot before expiry"
+    );
+
+    // Delivered truncated first page control: the exact same request without the barrier retains
+    // a resumable snapshot handle until the final continuation completes.
+    let (status, _, body) = http1_call_with_headers(
+        addr,
+        Method::POST,
+        "/v2/scan/prefix",
+        Some(first_page_req),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let first: Value = serde_json::from_slice(&body).expect("first page json");
+    assert_eq!(first["projection"], json!("records-base64/1"));
+    assert_eq!(first["truncated"], json!(true));
+    assert_eq!(first["records"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        STANDARD
+            .decode(first["records"][0]["key"].as_str().expect("first key"))
+            .expect("decode first key"),
+        b"to-k00000"
+    );
+    let snapshot_seq = first["snapshot_seq"].as_u64().expect("snapshot_seq");
+    let snapshot_pin = first["snapshot_pin"].as_u64().expect("snapshot_pin");
+    let next_cursor = first["next_cursor"].as_str().expect("compact next_cursor");
+    assert_eq!(
+        active_snapshots(addr).await,
+        1,
+        "delivered truncated first page must retain its snapshot until continuation"
+    );
+
+    let continuation_req = json!({
+        "namespace": "inventory",
+        "prefix_utf8": "to-",
+        "limit": 1,
+        "after_key_b64": next_cursor,
+        "snapshot_seq": snapshot_seq,
+        "snapshot_pin": snapshot_pin,
+        "projection": "records-base64/1"
+    });
+    let (status, _, body) = http1_call_with_headers(
+        addr,
+        Method::POST,
+        "/v2/scan/prefix",
+        Some(continuation_req.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let second: Value = serde_json::from_slice(&body).expect("second page json");
+    assert_eq!(second["truncated"], json!(false));
+    assert!(second.get("snapshot_pin").is_none());
+    assert_eq!(second["records"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        STANDARD
+            .decode(second["records"][0]["key"].as_str().expect("second key"))
+            .expect("decode second key"),
+        b"to-k00001"
+    );
+    assert_eq!(
+        active_snapshots(addr).await,
+        0,
+        "final continuation must release the retained snapshot"
+    );
+
+    let (status, _, body) = http1_call_with_headers(
+        addr,
+        Method::POST,
+        "/v2/scan/prefix",
+        Some(continuation_req),
+    )
+    .await;
+    let expired: Value = serde_json::from_slice(&body).expect("expired json");
+    assert_eq!(status, StatusCode::GONE, "{expired}");
+    assert_eq!(expired["error"], json!("cut_expired"), "{expired}");
+
+    handle.shutdown().await;
 }
