@@ -64,6 +64,19 @@ async fn send_with_strict_header(
     body: Option<Bytes>,
     strict: Option<&str>,
 ) -> (StatusCode, HeaderMap, Value) {
+    let (status, headers, bytes) =
+        send_raw(addr, method, path, body, strict.map(|v| (STRICT_FIELDS, v))).await;
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, value)
+}
+
+async fn send_raw(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    body: Option<Bytes>,
+    header: Option<(&str, &str)>,
+) -> (StatusCode, HeaderMap, Bytes) {
     let stream = TcpStream::connect(addr).await.expect("connect");
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -75,8 +88,8 @@ async fn send_with_strict_header(
         .method(method)
         .uri(path)
         .header("host", addr.to_string());
-    if let Some(value) = strict {
-        builder = builder.header(STRICT_FIELDS, value);
+    if let Some((name, value)) = header {
+        builder = builder.header(name, value);
     }
     let req = match body {
         Some(body) => builder
@@ -92,8 +105,7 @@ async fn send_with_strict_header(
     let resp = sender.send_request(req).await.expect("send");
     let (parts, body) = resp.into_parts();
     let bytes = body.collect().await.expect("collect").to_bytes();
-    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    (parts.status, parts.headers, value)
+    (parts.status, parts.headers, bytes)
 }
 
 async fn send_json(
@@ -1009,6 +1021,95 @@ async fn kv_get_version_guard_is_honored_for_the_head_and_refused_otherwise() {
 
     let (status, _, _) = send(addr, Method::GET, "/v2/kv/ver/missing?version=1", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn point_projection_preserves_bytes_metadata_guards_and_pressure() {
+    const PRESSURE: &str = "x-membus-rpc-pressure";
+    let dir = TempDir::new().unwrap();
+    let (_handle, addr) = start(&dir, ServerConfig::default()).await;
+    let path = "/v2/kv/ver/folder%2Fkey";
+    let key = b"folder/key";
+    for value in [vec![], vec![0, 255, 128, 1], vec![b'x'; 5700]] {
+        let (status, _, _) = send_json(
+            addr,
+            Method::PUT,
+            path,
+            json!({"value_b64": STANDARD.encode(&value)}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, headers, raw) = send_raw(addr, Method::GET, path, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key(PRESSURE));
+        let full: membus::StoredRecord = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(raw.as_ref(), serde_json::to_vec(&full).unwrap());
+        assert_eq!(full.key, key);
+        assert_eq!(full.value, value);
+        let version = full.meta.version;
+        for measured in [false, true] {
+            for projected in [false, true] {
+                let query = if projected {
+                    "&projection=records-base64%2F1"
+                } else {
+                    ""
+                };
+                let uri = format!("{path}?version={version}&unrelated=ok{query}");
+                let (status, headers, body) = send_raw(
+                    addr,
+                    Method::GET,
+                    &uri,
+                    None,
+                    measured.then_some((PRESSURE, "1")),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                if projected {
+                    let compact: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(
+                        compact,
+                        json!({
+                            "projection":"records-base64/1", "key":STANDARD.encode(key),
+                            "value":STANDARD.encode(&value), "meta":full.meta
+                        })
+                    );
+                    if value.len() == 5700 {
+                        assert!(body.len() < raw.len());
+                    }
+                } else {
+                    assert_eq!(body, raw);
+                }
+                assert_eq!(headers.contains_key(PRESSURE), measured);
+                if measured {
+                    let p: Value = serde_json::from_slice(headers[PRESSURE].as_bytes()).unwrap();
+                    assert_eq!(p["mode"], if projected { "projected" } else { "full" });
+                    assert_eq!(p["response_body_bytes"], body.len());
+                    assert_eq!(p["cost"]["internal_reads"], 1);
+                    assert_eq!(p["cost"]["stored_bytes"], key.len() + value.len());
+                }
+            }
+        }
+        let uri = format!("{path}?projection=records-base64/1&version=0");
+        let (status, _, body) = send(addr, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["detail"]["actual"], version);
+    }
+    for projection in ["keys-base64/1", "unknown", ""] {
+        let uri = format!("{path}?projection={projection}");
+        let (status, _, body) = send(addr, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_argument");
+    }
+    let bad = format!("{path}?projection=records-base64/1&version=x");
+    assert_eq!(
+        send(addr, Method::GET, &bad, None).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let missing = "/v2/kv/ver/missing?projection=records-base64/1";
+    assert_eq!(
+        send(addr, Method::GET, missing, None).await.0,
+        StatusCode::NOT_FOUND
+    );
 }
 
 fn byte_list(text: &str) -> Value {

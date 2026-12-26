@@ -111,6 +111,14 @@ fn fingerprint_kv_delete(
 #[derive(Deserialize)]
 pub(super) struct KvGetQuery {
     version: Option<u64>,
+    projection: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ProjectedGet {
+    projection: &'static str,
+    #[serde(flatten)]
+    record: HttpPrefixRecord,
 }
 
 pub(super) async fn handle_kv_get(
@@ -127,7 +135,17 @@ pub(super) async fn handle_kv_get(
         .authorize(principal.as_ref(), &ns, key.as_bytes(), Permission::Read)?;
     let storage = Arc::clone(&state.ctx.storage);
     let meter = meter.map(|Extension(meter)| meter).unwrap_or_default();
-    meter.mode(Mode::Full);
+    let mode = match query.projection.as_deref() {
+        None => Mode::Full,
+        Some("records-base64/1") => Mode::Projected,
+        Some(_) => {
+            return Err(MembusError::InvalidArgument(
+                "point read projection must be records-base64/1".to_owned(),
+            )
+            .into());
+        }
+    };
+    meter.mode(mode);
     meter.queued();
     let wanted = query.version;
     let rec = tokio::task::spawn_blocking(move || {
@@ -153,6 +171,15 @@ pub(super) async fn handle_kv_get(
     .await
     .map_err(|e| MembusError::Storage(format!("kv get failed: {e}")))??;
     match rec {
+        Some(record) if matches!(mode, Mode::Projected) => Ok(Json(ProjectedGet {
+            projection: "records-base64/1",
+            record: HttpPrefixRecord {
+                key: STANDARD.encode(record.key),
+                value: STANDARD.encode(record.value),
+                meta: record.meta,
+            },
+        })
+        .into_response()),
         Some(record) => Ok(Json(record).into_response()),
         None => Err(HttpError(MembusError::NotFound("key not found".to_owned()))),
     }

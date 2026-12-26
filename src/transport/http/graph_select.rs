@@ -15,7 +15,7 @@ use crate::types::{
 
 use super::graph_proof::{
     bound, digest, encode, invalid, key, require_capability, snapshot, Cut, GraphSnapshot,
-    Projection, Proof, ProofBudget, CAPABILITY, MAX_FIELDS, MAX_HEADS, MAX_PROOF_BYTES,
+    HeadReader, Projection, Proof, ProofBudget, CAPABILITY, MAX_FIELDS, MAX_HEADS, MAX_PROOF_BYTES,
     MAX_STORED_BYTES, PROOF_BUDGET, SHAPE, STORED_BUDGET,
 };
 use super::pressure::{Meter, Mode};
@@ -332,7 +332,12 @@ impl ReadPage<'_> {
         let mut proofs = Vec::new();
         let (next, truncated) = match source {
             Source::Keys(keys) => {
-                self.project_keys(snap, keys, budget, &mut proofs, false)?;
+                let mut heads =
+                    HeadReader::new(storage.as_ref(), &snap.inner, self.namespace, keys.iter());
+                for key in &keys {
+                    let record = heads.read(key, budget)?;
+                    self.project(key, record.as_ref(), budget, &mut proofs)?;
+                }
                 (None, false)
             }
             Source::Prefix(prefix) => {
@@ -349,6 +354,7 @@ impl ReadPage<'_> {
                 let mut taken = 0;
                 let mut full = None;
                 for record in &page.records {
+                    budget.record_fetch(1, [record]);
                     match self.try_project(0, &record.key, Some(record), budget, &mut proofs)? {
                         Fit::Taken => taken += 1,
                         Fit::Full(err) => {
@@ -406,18 +412,26 @@ impl ReadPage<'_> {
                         })
                 };
                 let page = query(after.clone(), self.limit)?;
-                // Owners are projected in posting order, each once, and each posting is
-                // charged as it is consumed, so a page can end after any posting.
+                // Scheduling an owner does not consume its posting. Only a
+                // successful fit advances the cursor or marks an owner seen.
+                let mut scheduled = BTreeSet::new();
+                let owners = page
+                    .postings
+                    .iter()
+                    .map(|p| &p.owner_key)
+                    .filter(|owner| scheduled.insert(*owner));
+                let mut heads =
+                    HeadReader::new(storage.as_ref(), &snap.inner, self.namespace, owners);
                 let mut seen = BTreeSet::new();
                 let mut consumed = 0;
                 let mut full = None;
                 for posting in &page.postings {
                     let bytes = posting_bytes(posting);
                     let owner = &posting.owner_key;
-                    let record = if seen.contains(owner) {
+                    let record = if seen.contains(&owner) {
                         None
                     } else {
-                        let record = storage.get_in_snapshot(&snap.inner, self.namespace, owner)?;
+                        let record = heads.read(owner, budget)?;
                         if record.is_none() {
                             return Err(MembusError::Corruption(
                                 "graph posting owner is absent".to_owned(),
@@ -433,7 +447,7 @@ impl ReadPage<'_> {
                     };
                     match fit {
                         Fit::Taken => {
-                            seen.insert(owner.clone());
+                            seen.insert(owner);
                             consumed += 1;
                         }
                         Fit::Full(err) => {
@@ -525,30 +539,6 @@ impl ReadPage<'_> {
         }
     }
 
-    fn project_keys(
-        &self,
-        snap: &GraphSnapshot,
-        keys: BTreeSet<Vec<u8>>,
-        budget: &mut ProofBudget,
-        proofs: &mut Vec<Proof>,
-        require_owner: bool,
-    ) -> Result<(), MembusError> {
-        for key in keys {
-            let record =
-                self.state
-                    .ctx
-                    .storage
-                    .get_in_snapshot(&snap.inner, self.namespace, &key)?;
-            if require_owner && record.is_none() {
-                return Err(MembusError::Corruption(
-                    "graph posting owner is absent".to_owned(),
-                ));
-            }
-            self.project(&key, record.as_ref(), budget, proofs)?;
-        }
-        Ok(())
-    }
-
     fn project(
         &self,
         key: &[u8],
@@ -556,7 +546,7 @@ impl ReadPage<'_> {
         budget: &mut ProofBudget,
         proofs: &mut Vec<Proof>,
     ) -> Result<(), MembusError> {
-        budget.read(record)?;
+        budget.admit(record)?;
         let occurrence = record.map(|r| (r.meta.version, r.value.as_slice()));
         if let Some(proof) = self.projection.project(key, occurrence, budget)? {
             proofs.push(proof);

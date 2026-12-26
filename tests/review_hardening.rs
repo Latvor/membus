@@ -290,6 +290,17 @@ async fn http1_call(
     body: Option<serde_json::Value>,
     idempotency_key: Option<&str>,
 ) -> (StatusCode, hyper::HeaderMap, Bytes) {
+    http1_request(addr, method, path, body, idempotency_key, &[]).await
+}
+
+async fn http1_request(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+    idempotency_key: Option<&str>,
+    extra: &[(&str, &str)],
+) -> (StatusCode, hyper::HeaderMap, Bytes) {
     let stream = TcpStream::connect(addr).await.expect("connect");
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -302,6 +313,9 @@ async fn http1_call(
         .method(method)
         .uri(path)
         .header("host", addr.to_string());
+    for &(name, value) in extra {
+        builder = builder.header(name, value);
+    }
     if let Some(key) = idempotency_key {
         builder = builder.header("x-membus-idempotency-key", key);
     }
@@ -939,7 +953,40 @@ fn wait_on_storage_pause(pause: Option<StoragePause>) {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum GraphCall {
+    Lookup,
+    Open(u64),
+    Many(u64, String, Vec<Vec<u8>>),
+    Scalar(u64, Vec<u8>),
+    Postings(usize),
+    Commit(Vec<Vec<u8>>),
+}
+
+#[derive(Clone, Copy)]
+enum BatchFault {
+    Pass,
+    Short,
+    Excess,
+    Swapped,
+    MissingTail,
+    WrongTail,
+    WrongFirst,
+    Crc,
+    Delay,
+    UnrelatedWrite,
+}
+
+#[derive(Default)]
+struct GraphTrace {
+    calls: Vec<GraphCall>,
+    faults: std::collections::VecDeque<BatchFault>,
+    miss_lookup: bool,
+    fail_open: bool,
+}
+
 struct SpyStorage {
+    graph: Mutex<GraphTrace>,
     inner: Arc<RocksDbStorage>,
     wal_flush_called: Arc<AtomicBool>,
     fail_wal_flush: bool,
@@ -1123,6 +1170,9 @@ impl StorageEngine for SpyStorage {
     ) -> Result<(CommitResult, bool), MembusError> {
         let pause = self.write_pauses.lock().unwrap().pop();
         wait_on_storage_pause(pause);
+        self.graph.lock().unwrap().calls.push(GraphCall::Commit(
+            guards.iter().map(|guard| guard.key.clone()).collect(),
+        ));
         self.inner.commit_indexed_tx_idempotent_with_leases(
             guards,
             lease_guards,
@@ -1131,8 +1181,46 @@ impl StorageEngine for SpyStorage {
             idempotency,
         )
     }
+    fn lookup_idempotent_commit(
+        &self,
+        idempotency: &membus::IdempotencyContext,
+        ack: Ack,
+    ) -> Result<Option<CommitResult>, MembusError> {
+        let mut trace = self.graph.lock().unwrap();
+        trace.calls.push(GraphCall::Lookup);
+        if std::mem::take(&mut trace.miss_lookup) {
+            return Ok(None);
+        }
+        drop(trace);
+        self.inner.lookup_idempotent_commit(idempotency, ack)
+    }
     fn open_snapshot(&self) -> Result<OwnedSnapshot, MembusError> {
-        self.inner.open_snapshot()
+        if std::mem::take(&mut self.graph.lock().unwrap().fail_open) {
+            return Err(MembusError::Storage("injected failed cut".to_owned()));
+        }
+        let snapshot = self.inner.open_snapshot()?;
+        self.graph
+            .lock()
+            .unwrap()
+            .calls
+            .push(GraphCall::Open(snapshot.snapshot_seq()));
+        Ok(snapshot)
+    }
+    fn query_graph_postings(
+        &self,
+        snapshot: &OwnedSnapshot,
+        namespace: &str,
+        index_id: &str,
+        node_id: &[u8],
+        options: &membus::GraphPostingQueryOptions,
+    ) -> Result<membus::GraphPostingPage, MembusError> {
+        self.graph
+            .lock()
+            .unwrap()
+            .calls
+            .push(GraphCall::Postings(options.neighbors.limit));
+        self.inner
+            .query_graph_postings(snapshot, namespace, index_id, node_id, options)
     }
     fn get_in_snapshot(
         &self,
@@ -1140,6 +1228,11 @@ impl StorageEngine for SpyStorage {
         namespace: &str,
         key: &[u8],
     ) -> Result<Option<StoredRecord>, MembusError> {
+        self.graph
+            .lock()
+            .unwrap()
+            .calls
+            .push(GraphCall::Scalar(snapshot.snapshot_seq(), key.to_vec()));
         self.inner.get_in_snapshot(snapshot, namespace, key)
     }
     fn get_many_in_snapshot(
@@ -1148,7 +1241,43 @@ impl StorageEngine for SpyStorage {
         namespace: &str,
         keys: &[Vec<u8>],
     ) -> Result<Vec<Option<StoredRecord>>, MembusError> {
-        self.inner.get_many_in_snapshot(snapshot, namespace, keys)
+        let fault = {
+            let mut trace = self.graph.lock().unwrap();
+            trace.calls.push(GraphCall::Many(
+                snapshot.snapshot_seq(),
+                namespace.to_owned(),
+                keys.to_vec(),
+            ));
+            trace.faults.pop_front().unwrap_or(BatchFault::Pass)
+        };
+        let mut rows = self.inner.get_many_in_snapshot(snapshot, namespace, keys)?;
+        match fault {
+            BatchFault::Pass => {}
+            BatchFault::Short => {
+                rows.pop();
+            }
+            BatchFault::Excess => rows.push(None),
+            BatchFault::Swapped => rows.swap(0, 1),
+            BatchFault::MissingTail => rows[1] = None,
+            BatchFault::WrongTail => rows[1].as_mut().unwrap().key = b"other".to_vec(),
+            BatchFault::WrongFirst => rows[0].as_mut().unwrap().key = b"other".to_vec(),
+            BatchFault::Crc => {
+                return Err(MembusError::Corruption(
+                    "second row CRC mismatch".to_owned(),
+                ))
+            }
+            BatchFault::Delay => thread::sleep(Duration::from_millis(300)),
+            BatchFault::UnrelatedWrite => {
+                self.inner.put(
+                    namespace,
+                    b"unrelated",
+                    b"{}",
+                    Ack::Fast,
+                    ExpectedVersion::Any,
+                )?;
+            }
+        }
+        Ok(rows)
     }
     fn scan_prefix(
         &self,
@@ -1383,6 +1512,7 @@ async fn resident_shutdown_propagates_flush_errors_and_completes_clean_shutdown(
             get_barrier: None,
             scan_pause: Mutex::new(None),
             after_truncated_scan_pause: Mutex::new(None),
+            graph: Mutex::default(),
             write_pauses: Mutex::default(),
         });
         let search = Arc::new(
@@ -1429,6 +1559,7 @@ async fn resident_shutdown_propagates_flush_errors_and_completes_clean_shutdown(
             get_barrier: None,
             scan_pause: Mutex::new(None),
             after_truncated_scan_pause: Mutex::new(None),
+            graph: Mutex::default(),
             write_pauses: Mutex::default(),
         });
         let search = Arc::new(
@@ -1491,6 +1622,7 @@ async fn router_parity_uses_one_snapshot_for_kv_and_catalogue() {
             get_barrier: None,
             scan_pause: Mutex::new(None),
             after_truncated_scan_pause: Mutex::new(None),
+            graph: Mutex::default(),
             write_pauses: Mutex::default(),
         });
         storage
@@ -1948,6 +2080,7 @@ async fn global_snapshot_stream_http_and_scan_admission_limits_enforce_caps() {
             get_barrier: Some(Arc::clone(&barrier)),
             scan_pause: Mutex::new(None),
             after_truncated_scan_pause: Mutex::new(None),
+            graph: Mutex::default(),
             write_pauses: Mutex::default(),
         });
         let signal_cfg = SignalConfig::default();
@@ -2040,6 +2173,7 @@ async fn http_write_dispatch_refuses_without_mutation_and_drains_after_disconnec
         get_barrier: None,
         scan_pause: Mutex::default(),
         after_truncated_scan_pause: Mutex::default(),
+        graph: Mutex::default(),
         write_pauses: Mutex::new(vec![
             (second_entered, second_barrier),
             (first_entered, first_barrier),
@@ -2319,6 +2453,7 @@ fn http_lease_renewal_stays_responsive_during_prefix_and_flush_saturation() {
                 get_barrier: None,
                 scan_pause: Mutex::new(Some((scan_entered, scan_pause))),
                 after_truncated_scan_pause: Mutex::new(None),
+                graph: Mutex::default(),
                 write_pauses: Mutex::new(vec![(write_entered, write_pause)]),
             });
             let signals = SignalConfig::default();
@@ -2960,6 +3095,7 @@ async fn timed_out_first_pages_leave_no_retained_views() {
         get_barrier: None,
         scan_pause: Mutex::new(None),
         after_truncated_scan_pause: Mutex::new(Some((truncated_entered, resume_rx))),
+        graph: Mutex::default(),
         write_pauses: Mutex::default(),
     });
     let broker = Arc::new(SignalBroker::new(Arc::clone(&spy), ring, signal_cfg));
@@ -3141,4 +3277,669 @@ async fn timed_out_first_pages_leave_no_retained_views() {
     assert_eq!(expired["error"], json!("cut_expired"), "{expired}");
 
     handle.shutdown().await;
+}
+
+mod http_heads {
+    use super::*;
+    use membus::{GraphEdgeEntry, ServerHandle};
+    use BatchFault::*;
+    use GraphCall::*;
+
+    const NS: &str = "heads";
+    const PRESSURE: &str = "x-membus-rpc-pressure";
+    const A: &[u8] = br#"{"n":1,"v":null}"#;
+    const B: &[u8] = br#"{"n":2,"v":null}"#;
+
+    struct Fixture {
+        spy: Arc<SpyStorage>,
+        addr: SocketAddr,
+        _handle: ServerHandle,
+        _dir: TempDir,
+    }
+
+    impl Fixture {
+        async fn start(config: ServerConfig, auth: Option<AuthConfig>) -> Self {
+            let dir = TempDir::new().unwrap();
+            let signal = SignalConfig::default();
+            let ring = Arc::new(SignalRing::new(signal));
+            let spy = Arc::new(SpyStorage {
+                inner: Arc::new(
+                    RocksDbStorage::open(dir.path(), StorageConfig::default(), ring.clone())
+                        .unwrap(),
+                ),
+                graph: Mutex::default(),
+                wal_flush_called: Arc::default(),
+                fail_wal_flush: false,
+                get_barrier: None,
+                scan_pause: Mutex::default(),
+                after_truncated_scan_pause: Mutex::default(),
+                write_pauses: Mutex::default(),
+            });
+            let broker = Arc::new(SignalBroker::new(spy.clone(), ring, signal));
+            let mut server = MembusServer::new(spy.clone(), broker, config);
+            if let Some(auth) = auth {
+                server = server.with_auth(auth);
+            }
+            let handle = server
+                .bind_http("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let Endpoint::Http(addr) = *handle.endpoint() else {
+                panic!("expected HTTP")
+            };
+            Self {
+                spy,
+                addr,
+                _handle: handle,
+                _dir: dir,
+            }
+        }
+
+        async fn new() -> Self {
+            Self::start(ServerConfig::default(), None).await
+        }
+
+        fn put(&self, key: &[u8], value: &[u8]) -> u64 {
+            self.spy
+                .inner
+                .put(NS, key, value, Ack::Fast, ExpectedVersion::Any)
+                .unwrap()
+                .seq
+        }
+
+        fn calls(&self) -> Vec<GraphCall> {
+            std::mem::take(&mut self.spy.graph.lock().unwrap().calls)
+        }
+
+        fn inject(&self, faults: &[BatchFault]) {
+            self.spy.graph.lock().unwrap().faults.extend(faults);
+        }
+
+        async fn request(
+            &self,
+            req: &Value,
+            idem: Option<&str>,
+            expected: StatusCode,
+        ) -> (Value, Value, hyper::HeaderMap) {
+            let path = if idem.is_some() {
+                "/v2/graph/chain"
+            } else {
+                "/v2/graph/select"
+            };
+            let (status, headers, bytes) = http1_request(
+                self.addr,
+                Method::POST,
+                path,
+                Some(req.clone()),
+                idem,
+                &[(PRESSURE, "1")],
+            )
+            .await;
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(status, expected, "{body}");
+            let pressure: Value = serde_json::from_slice(headers[PRESSURE].as_bytes()).unwrap();
+            (body, pressure["cost"].clone(), headers)
+        }
+    }
+
+    fn many(seq: u64, keys: &[&[u8]]) -> GraphCall {
+        Many(
+            seq,
+            NS.to_owned(),
+            keys.iter().map(|k| k.to_vec()).collect(),
+        )
+    }
+
+    fn select(source: Value) -> Value {
+        json!({
+            "capability":"graph-plan/1", "namespace":NS, "source":source,
+            "projection":{"fields":["/v","/n","/missing"]},
+            "limit":64, "max_stored_bytes":8192, "max_proof_bytes":65536,
+        })
+    }
+
+    fn keys(raw: &[&[u8]]) -> Value {
+        select(
+            json!({"kind":"keys","keys_b64":raw.iter().map(|k|STANDARD.encode(k)).collect::<Vec<_>>() }),
+        )
+    }
+
+    fn sha(value: &[u8]) -> String {
+        membus::types::encode_sha256_hex(&Sha256::digest(value).into())
+    }
+
+    #[tokio::test]
+    async fn keys_preserve_order_misses_filters_and_exact_budgets() {
+        let f = Fixture::new().await;
+        let z = f.put(b"z", B);
+        let a = f.put(b"a", A);
+        let mut req = keys(&[b"z", b"m", b"a"]);
+        let (page, cost, _) = f.request(&req, None, StatusCode::OK).await;
+        assert_eq!(
+            page["records"],
+            json!([
+                {"key_b64":"YQ==","version":a,"value_sha256":sha(A),"fields":{"/n":1,"/v":null}},
+                {"key_b64":"bQ==","version":null,"value_sha256":null,"fields":{}},
+                {"key_b64":"eg==","version":z,"value_sha256":sha(B),"fields":{"/n":2,"/v":null}},
+            ])
+        );
+        assert_eq!(page["fields"], req["projection"]["fields"]);
+        assert_eq!(page["complete"], true);
+        assert!(page["continuation"].is_null());
+        assert_eq!(
+            f.calls(),
+            [Open(a), many(a, &[b"a", b"m"]), many(a, &[b"z"])]
+        );
+        let stored = A.len() + B.len() + 2;
+        let proof: usize = page["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.to_string().len())
+            .sum();
+        assert_eq!(cost["internal_reads"], 3);
+        assert_eq!(cost["stored_bytes"], stored);
+        assert_eq!(cost["proof_bytes"], proof);
+        req["max_stored_bytes"] = json!(stored);
+        req["max_proof_bytes"] = json!(proof);
+        assert_eq!(f.request(&req, None, StatusCode::OK).await.0, page);
+        for (field, limit) in [("max_stored_bytes", stored), ("max_proof_bytes", proof)] {
+            let mut short = req.clone();
+            short[field] = json!(limit - 1);
+            let (body, _, _) = f
+                .request(&short, None, StatusCode::UNPROCESSABLE_ENTITY)
+                .await;
+            assert_eq!(body["detail"]["budget"], field);
+            assert!(body.get("records").is_none());
+        }
+        req["projection"]["filter"] = json!({"pointer":"/n","equals":2});
+        let filtered = f.request(&req, None, StatusCode::OK).await.0;
+        assert_eq!(filtered["records"], json!([page["records"][2]]));
+        f.calls();
+        f.request(&keys(&[b"a", b"a"]), None, StatusCode::BAD_REQUEST)
+            .await;
+        req["continuation"] = json!(STANDARD.encode(
+            json!({
+                "scope_sha256":filtered["scope_sha256"],"cut":filtered["cut"],"after":[1]
+            })
+            .to_string()
+        ));
+        f.request(&req, None, StatusCode::BAD_REQUEST).await;
+        assert!(f.calls().is_empty());
+        f.put(b"a", b"{");
+        assert_eq!(
+            f.request(&keys(&[b"a"]), None, StatusCode::BAD_REQUEST)
+                .await
+                .0["error"],
+            "invalid_argument"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_windows_and_batch_faults_do_not_truncate_or_reorder_keys() {
+        let f = Fixture::new().await;
+        f.put(b"a", A);
+        let seq = f.put(b"b", B);
+        let req = keys(&[b"b", b"a"]);
+        f.request(&req, None, StatusCode::OK).await;
+        assert_eq!(f.calls(), [Open(seq), many(seq, &[b"a", b"b"])]);
+        for fault in [Short, Excess, Swapped, WrongTail, Crc] {
+            f.inject(&[fault]);
+            let (body, _, _) = f
+                .request(&req, None, StatusCode::INTERNAL_SERVER_ERROR)
+                .await;
+            assert_eq!(body["error"], "corruption");
+        }
+        f.calls();
+        let all: Vec<_> = (0..64u8).map(|i| vec![255, i]).collect();
+        let req = keys(&all.iter().rev().map(Vec::as_slice).collect::<Vec<_>>());
+        let (page, cost, _) = f.request(&req, None, StatusCode::OK).await;
+        assert_eq!(page["records"].as_array().unwrap().len(), 64);
+        assert_eq!(cost["internal_reads"], 64);
+        let mut expected = vec![Open(seq)];
+        expected.extend(
+            all.chunks(2)
+                .map(|pair| Many(seq, NS.to_owned(), pair.to_vec())),
+        );
+        assert_eq!(f.calls(), expected);
+    }
+
+    #[tokio::test]
+    async fn permission_checks_precede_projection_validation_and_mixed_key_reads() {
+        let auth = AuthConfig::enforced(vec![TokenBinding {
+            token: "reader-token".to_owned(),
+            principal: Principal {
+                id: "reader".to_owned(),
+                grants: vec![AclGrant {
+                    namespace_pattern: NS.to_owned(),
+                    key_prefix: b"a".to_vec(),
+                    permissions: vec![Permission::Read],
+                }],
+            },
+        }]);
+        let f = Fixture::start(ServerConfig::default(), Some(auth)).await;
+        let auth = [("authorization", "Bearer reader-token")];
+        for uri in [
+            "/v2/kv/heads/b?projection=keys-base64/1",
+            "/v2/kv/heads/b?projection=records-base64/1",
+        ] {
+            assert_eq!(
+                http1_request(f.addr, Method::GET, uri, None, None, &auth)
+                    .await
+                    .0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let select = "/v2/graph/select";
+        assert_eq!(
+            http1_request(
+                f.addr,
+                Method::POST,
+                select,
+                Some(keys(&[b"a", b"b"])),
+                None,
+                &auth
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(f.calls().is_empty());
+        assert_eq!(
+            http1_request(
+                f.addr,
+                Method::POST,
+                select,
+                Some(keys(&[b"a"])),
+                None,
+                &auth
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+
+    // Each posting is four bytes: node, relation, destination and owner.
+    fn postings(f: &Fixture, owners: &[u8]) -> Value {
+        for key in owners
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            let edges = owners
+                .iter()
+                .enumerate()
+                .filter(|(_, owner)| **owner == key)
+                .map(|(i, _)| GraphEdgeEntry {
+                    index_id: "links".to_owned(),
+                    src_id: vec![b'x'],
+                    rel_label: vec![b'r'],
+                    dst_id: vec![b'0' + i as u8],
+                    meta: vec![],
+                })
+                .collect();
+            let value = if key == b'a' { A } else { B };
+            f.spy
+                .inner
+                .put_indexed(
+                    NS,
+                    &[key],
+                    value,
+                    Ack::Fast,
+                    ExpectedVersion::Any,
+                    Some(&IndexMutations {
+                        ordered: vec![],
+                        edges,
+                    }),
+                    None,
+                )
+                .unwrap();
+        }
+        select(
+            json!({"kind":"postings","index_id":"links","direction":"Out",
+            "node_b64":STANDARD.encode("x"),"relation_b64":STANDARD.encode("r")}),
+        )
+    }
+
+    #[tokio::test]
+    async fn owner_prefetch_does_not_advance_or_poison_the_cursor() {
+        let f = Fixture::new().await;
+        let mut req = postings(&f, b"abacd");
+        let seq = f.spy.latest_seq();
+        req["projection"]["filter"] = json!({"pointer":"/n","equals":2});
+        let (all, _, _) = f.request(&req, None, StatusCode::OK).await;
+        assert_eq!(all["records"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            f.calls(),
+            [
+                Open(seq),
+                Postings(64),
+                many(seq, &[b"a", b"b"]),
+                many(seq, &[b"c", b"d"])
+            ]
+        );
+        let proof = all["records"][0].to_string().len();
+        req["max_proof_bytes"] = json!(proof);
+        for fault in [Pass, MissingTail, WrongTail, Crc] {
+            f.inject(&[Pass, fault]);
+            let (page, cost, _) = f.request(&req, None, StatusCode::OK).await;
+            assert_eq!(page["records"], json!([all["records"][0]]));
+            assert_eq!(page["records"][0]["key_b64"], STANDARD.encode("b"));
+            assert_eq!(page["complete"], false);
+            assert_eq!(cost["proof_bytes"], proof);
+            assert_eq!(cost["decoded_bytes"], A.len() + 2 * B.len());
+            let calls = f.calls();
+            assert_eq!(calls.last(), Some(&Postings(3)));
+            if matches!(fault, Pass) {
+                assert_eq!(cost["internal_reads"], 4);
+                assert_eq!(cost["stored_bytes"], 4 * 4 + 4 * (1 + B.len()));
+            }
+            let mut resume = req.clone();
+            resume["continuation"] = page["continuation"].clone();
+            let (next, _, _) = f.request(&resume, None, StatusCode::OK).await;
+            assert_eq!(next["records"][0]["key_b64"], STANDARD.encode("c"));
+            assert_eq!(next["cut"], page["cut"]);
+            assert_ne!(next["continuation"], page["continuation"]);
+            f.calls();
+        }
+        req["projection"]["filter"]["equals"] = json!(9);
+        let (empty, cost, _) = f.request(&req, None, StatusCode::OK).await;
+        assert_eq!(empty["records"], json!([]));
+        assert_eq!(empty["complete"], true);
+        assert_eq!(cost["stored_bytes"], 5 * 4 + 4 * (1 + B.len()));
+        req["source"]["node_b64"] = json!(STANDARD.encode("empty"));
+        let (empty, cost, _) = f.request(&req, None, StatusCode::OK).await;
+        assert_eq!(empty["records"], json!([]));
+        assert_eq!(cost["internal_reads"], 0);
+    }
+
+    #[tokio::test]
+    async fn duplicate_posting_boundary_and_cut_are_based_on_consumed_entries() {
+        let f = Fixture::new().await;
+        let mut req = postings(&f, b"aa");
+        let required = 4 + 1 + A.len();
+        req["max_stored_bytes"] = json!(required + 4);
+        let (both, cost, _) = f.request(&req, None, StatusCode::OK).await;
+        assert_eq!(both["records"].as_array().unwrap().len(), 1);
+        assert_eq!(both["complete"], true);
+        assert_eq!(cost["stored_bytes"], required + 4);
+        assert_eq!(cost["internal_reads"], 1);
+        req["max_stored_bytes"] = json!(required + 3);
+        let (first, _, _) = f.request(&req, None, StatusCode::OK).await;
+        assert_eq!(first["complete"], false);
+        let mut resume = req.clone();
+        resume["continuation"] = first["continuation"].clone();
+        let (second, _, _) = f.request(&resume, None, StatusCode::OK).await;
+        assert_eq!(first["records"], second["records"]);
+        assert_eq!(second["complete"], true);
+        let mut wrong = resume.clone();
+        wrong["projection"]["fields"] = json!(["/n"]);
+        f.request(&wrong, None, StatusCode::BAD_REQUEST).await;
+        req["max_stored_bytes"] = json!(required - 1);
+        let (err, cost, _) = f
+            .request(&req, None, StatusCode::UNPROCESSABLE_ENTITY)
+            .await;
+        assert_eq!(
+            err["detail"],
+            json!({"budget":"max_stored_bytes","required_bytes":required,"max_bytes":required-1})
+        );
+        assert_eq!(cost["decoded_bytes"], A.len());
+        assert_eq!(cost["proof_bytes"], 0);
+        f.put(b"other", B);
+        f.request(&resume, None, StatusCode::CONFLICT).await;
+    }
+
+    #[tokio::test]
+    async fn posting_errors_surface_only_when_reached() {
+        let f = Fixture::new().await;
+        let mut req = postings(&f, b"ba");
+        let seq = f.spy.latest_seq();
+        let (all, _, _) = f.request(&req, None, StatusCode::OK).await;
+        assert_eq!(
+            f.calls(),
+            [Open(seq), Postings(64), many(seq, &[b"b", b"a"])]
+        );
+        let required = all["records"][0].to_string().len();
+        for fault in [MissingTail, Crc, WrongTail] {
+            f.inject(&[fault]);
+            let (err, _, _) = f
+                .request(&req, None, StatusCode::INTERNAL_SERVER_ERROR)
+                .await;
+            assert_eq!(err["error"], "corruption");
+        }
+        req["max_proof_bytes"] = json!(required - 1);
+        f.inject(&[Crc]);
+        let (err, cost, _) = f
+            .request(&req, None, StatusCode::UNPROCESSABLE_ENTITY)
+            .await;
+        assert_eq!(
+            err["detail"],
+            json!({"budget":"max_proof_bytes","required_bytes":required,"max_bytes":required-1})
+        );
+        assert_eq!(cost["internal_reads"], 3);
+        assert_eq!(cost["stored_bytes"], 4 + 1 + B.len());
+        assert_eq!(cost["decoded_bytes"], 2 * B.len());
+    }
+
+    fn chain(f: &Fixture, a: u64) -> Value {
+        json!({
+            "capability":"graph-plan/1", "namespace":NS,"storage_epoch":f.spy.epoch(),
+            "heads":[{"key_b64":"Yg=="},{"key_b64":"YQ==","version":a,"value_sha256":sha(A)}],
+            "mutations":[
+                {"mutation":{"namespace":NS,"key":b"b","op":{"Put":{"value":B}}}},
+                {"mutation":{"namespace":NS,"key":b"a","op":"Remove"}}
+            ],
+            "fields":["/n"],"max_stored_bytes":8192,"max_proof_bytes":4096,"ack":"Fast"
+        })
+    }
+
+    #[tokio::test]
+    async fn chain_orders_pins_and_writes_independently_and_replays_only_readback() {
+        let f = Fixture::new().await;
+        let a = f.put(b"a", A);
+        let req = chain(&f, a);
+        let idem = Some("ordered");
+        f.inject(&[UnrelatedWrite]);
+        let (receipt, cost, headers) = f.request(&req, idem, StatusCode::OK).await;
+        let seq = receipt["seq"].as_u64().unwrap();
+        assert!(seq > a);
+        assert_eq!(headers["x-membus-search-sync"], "synced");
+        assert_eq!(receipt["idempotent_replay"], false);
+        assert_eq!(receipt["readback"]["status"], "verified");
+        assert_eq!(receipt["readback"]["cut"]["snapshot_seq"], seq);
+        assert_eq!(
+            receipt["readback"]["records"],
+            json!([
+                {"key_b64":"Yg==","version":receipt["versions"][0],"value_sha256":sha(B),"fields":{"/n":2}},
+                {"key_b64":"YQ==","version":null,"value_sha256":null,"fields":{}}
+            ])
+        );
+        assert_eq!(cost["internal_reads"], 4);
+        assert_eq!(cost["revalidations"], 2);
+        assert_eq!(cost["stored_bytes"], A.len() + B.len() + 2);
+        assert_eq!(
+            f.calls(),
+            [
+                Lookup,
+                Open(a),
+                many(a, &[b"a", b"b"]),
+                Commit(vec![b"a".to_vec(), b"b".to_vec()]),
+                Open(seq),
+                many(seq, &[b"b", b"a"])
+            ]
+        );
+        let (replay, cost, headers) = f.request(&req, idem, StatusCode::OK).await;
+        assert_eq!(headers["x-membus-idempotent-replay"], "true");
+        assert_eq!(replay["seq"], seq);
+        assert_eq!(replay["readback"], receipt["readback"]);
+        assert_eq!(cost["internal_reads"], 2);
+        assert_eq!(cost["revalidations"], 2);
+        assert_eq!(f.calls(), [Lookup, Open(seq), many(seq, &[b"b", b"a"])]);
+
+        // Simulate a delivery becoming visible between lookup and pin verification.
+        f.spy.graph.lock().unwrap().miss_lookup = true;
+        let (racing, _, _) = f.request(&req, idem, StatusCode::OK).await;
+        assert_eq!(racing["seq"], seq);
+        assert_eq!(racing["idempotent_replay"], true);
+        assert_eq!(
+            f.calls(),
+            [
+                Lookup,
+                Open(seq),
+                many(seq, &[b"a", b"b"]),
+                Lookup,
+                Open(seq),
+                many(seq, &[b"b", b"a"])
+            ]
+        );
+        let mut changed = req.clone();
+        changed["fields"] = json!(["/v"]);
+        assert_eq!(
+            f.request(&changed, idem, StatusCode::CONFLICT).await.0["error"],
+            "idempotency_conflict"
+        );
+        assert_eq!(f.calls(), [Lookup]);
+
+        let later = f.put(b"b", A);
+        f.inject(&[Crc]);
+        let (replay, cost, _) = f.request(&req, idem, StatusCode::OK).await;
+        assert_eq!(replay["seq"], seq);
+        assert_eq!(
+            replay["readback"],
+            json!({"status":"unverified","reason":"head_changed"})
+        );
+        assert_eq!(cost["revalidations"], 1);
+        assert_eq!(cost["proof_bytes"], 0);
+        assert_eq!(
+            f.calls(),
+            [
+                Lookup,
+                Open(later),
+                many(later, &[b"b", b"a"]),
+                Scalar(later, b"b".to_vec())
+            ]
+        );
+        assert_eq!(f.spy.latest_seq(), later);
+    }
+
+    #[tokio::test]
+    async fn failed_readback_retains_the_commit_without_partial_proofs() {
+        let f = Fixture::new().await;
+        let req = chain(&f, f.put(b"a", A));
+        let idem = Some("retained");
+        f.inject(&[Pass, Crc]);
+        let (first, cost, _) = f.request(&req, idem, StatusCode::OK).await;
+        let seq = f.spy.latest_seq();
+        let unavailable = json!({"status":"unverified","reason":"readback_unavailable"});
+        assert_eq!(first["seq"], seq);
+        assert_eq!(first["readback"], unavailable);
+        assert_eq!(cost["proof_bytes"], 0);
+        assert_eq!(cost["internal_reads"], 5);
+        assert_eq!(cost["revalidations"], 1);
+        assert_eq!(f.spy.inner.get(NS, b"b").unwrap().unwrap().value, B);
+        assert!(f.spy.inner.get(NS, b"a").unwrap().is_none());
+        f.spy.graph.lock().unwrap().fail_open = true;
+        assert_eq!(
+            f.request(&req, idem, StatusCode::OK).await.0["readback"],
+            unavailable
+        );
+        for fault in [Short, Excess, WrongFirst] {
+            f.inject(&[fault]);
+            let (replay, cost, headers) = f.request(&req, idem, StatusCode::OK).await;
+            assert_eq!(headers["x-membus-idempotent-replay"], "true");
+            assert_eq!(replay["seq"], seq);
+            assert_eq!(replay["versions"], first["versions"]);
+            assert_eq!(replay["readback"], unavailable);
+            assert_eq!(cost["proof_bytes"], 0);
+        }
+        assert_eq!(
+            f.request(&req, idem, StatusCode::OK).await.0["readback"]["status"],
+            "verified"
+        );
+        assert_eq!(f.spy.latest_seq(), seq);
+        assert_eq!(
+            f.calls().iter().filter(|x| matches!(x, Commit(_))).count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn pin_errors_stop_before_mutation_and_budget_precedes_mismatch() {
+        let f = Fixture::new().await;
+        let a = f.put(b"a", A);
+        let mut req = chain(&f, a);
+        let idem = Some("pins");
+        for fault in [Short, Excess, WrongFirst, Crc] {
+            f.inject(&[fault]);
+            let (err, _, _) = f
+                .request(&req, idem, StatusCode::INTERNAL_SERVER_ERROR)
+                .await;
+            assert_eq!(err["error"], "corruption");
+            assert!(!f.calls().iter().any(|c| matches!(c, Commit(_))));
+        }
+        let mut wrong = req.clone();
+        wrong["heads"][1]["value_sha256"] = json!("0".repeat(64));
+        f.inject(&[Crc]);
+        let (err, _, _) = f.request(&wrong, idem, StatusCode::CONFLICT).await;
+        assert_eq!(err["error"], "tx_conflict");
+        assert_eq!(
+            f.calls(),
+            [
+                Lookup,
+                Open(a),
+                many(a, &[b"a", b"b"]),
+                Scalar(a, b"a".to_vec()),
+                Lookup
+            ]
+        );
+        wrong = req.clone();
+        wrong["heads"][1]["version"] = json!(a + 10);
+        f.request(&wrong, idem, StatusCode::CONFLICT).await;
+        assert_eq!(f.calls(), [Lookup, Open(a), many(a, &[b"a", b"b"]), Lookup]);
+
+        // A support pin that is not written must still participate.
+        let mut support = req.clone();
+        support["mutations"].as_array_mut().unwrap().pop();
+        f.put(b"a", A);
+        f.request(&support, idem, StatusCode::CONFLICT).await;
+        assert!(f.spy.inner.get(NS, b"b").unwrap().is_none());
+        req["heads"][1]["version"] = json!(f.spy.latest_seq());
+        let seq = f.put(b"b", B);
+        f.request(&req, idem, StatusCode::CONFLICT).await;
+        f.calls();
+        let max = 1 + A.len();
+        req["max_stored_bytes"] = json!(max);
+        let (err, cost, _) = f
+            .request(&req, idem, StatusCode::UNPROCESSABLE_ENTITY)
+            .await;
+        assert_eq!(
+            err["detail"],
+            json!({"budget":"max_stored_bytes","required_bytes":2*max,"max_bytes":max})
+        );
+        assert_eq!(cost["stored_bytes"], 2 * max);
+        assert_eq!(f.calls(), [Lookup, Open(seq), many(seq, &[b"a", b"b"])]);
+        assert_eq!(f.spy.latest_seq(), seq);
+    }
+
+    #[tokio::test]
+    async fn expired_pin_mismatch_never_rechecks_the_receipt() {
+        let f = Fixture::start(
+            ServerConfig {
+                query_timeout: Some(Duration::from_millis(150)),
+                ..ServerConfig::default()
+            },
+            None,
+        )
+        .await;
+        let a = f.put(b"a", A);
+        let req = chain(&f, a + 1);
+        f.inject(&[Delay]);
+        let (err, _, _) = f
+            .request(&req, Some("expired"), StatusCode::SERVICE_UNAVAILABLE)
+            .await;
+        assert_eq!(err["error"], "busy");
+        assert_eq!(f.calls(), [Lookup, Open(a), many(a, &[b"a", b"b"])]);
+        assert_eq!(f.spy.latest_seq(), a);
+    }
 }

@@ -17,8 +17,8 @@ use crate::types::{
 };
 
 use super::graph_proof::{
-    bound, digest, encode, invalid, key, require_capability, snapshot, Cut, Projection, Proof,
-    ProofBudget, CAPABILITY, MAX_HEADS, MAX_PROOF_BYTES, MAX_STORED_BYTES, SHAPE,
+    bound, digest, encode, invalid, key, require_capability, snapshot, Cut, HeadReader, Projection,
+    Proof, ProofBudget, CAPABILITY, MAX_HEADS, MAX_PROOF_BYTES, MAX_STORED_BYTES, SHAPE,
 };
 use super::pressure::{Meter, Mode};
 use super::state::{
@@ -176,9 +176,15 @@ impl Plan {
         // Pins compare versions and digests of their own keys. They need one consistent view,
         // not an exact cut, so commits to other keys cannot fail them.
         let snap = storage.open_snapshot()?;
+        let mut heads = HeadReader::new(
+            storage.as_ref(),
+            &snap,
+            &self.request.namespace,
+            self.pins.keys(),
+        );
         for (key, (expected, digest_expected)) in &self.pins {
-            let record = storage.get_in_snapshot(&snap, &self.request.namespace, key)?;
-            budget.read(record.as_ref())?;
+            let record = heads.read(key, budget)?;
+            budget.admit(record.as_ref())?;
             let matches = match (expected, record.as_ref(), digest_expected) {
                 (ExpectedVersion::Absent, None, _) => true,
                 (ExpectedVersion::Version(version), Some(record), Some(sha)) => {
@@ -204,6 +210,8 @@ impl Plan {
         let storage = &ctx.storage;
         let mut budget =
             ProofBudget::new(self.request.max_stored_bytes, self.request.max_proof_bytes);
+        let mut readback_budget =
+            ProofBudget::new(self.request.max_stored_bytes, self.request.max_proof_bytes);
         let result = (|| {
             if storage.epoch() != self.request.storage_epoch {
                 return Err(MembusError::TxConflict(
@@ -213,24 +221,24 @@ impl Plan {
             let _fence = ctx.acquire_client_write_fence(role_epoch)?;
             check_deadline(deadline)?;
             let commit = self.commit(state, deadline, &mut budget)?;
-            let mut readback_budget =
-                ProofBudget::new(self.request.max_stored_bytes, self.request.max_proof_bytes);
             let readback = self
                 .readback(state, &commit.commit, &mut readback_budget)
                 .unwrap_or(Readback::Unverified {
                     reason: "readback_unavailable",
                 });
-            budget.cost.stored_bytes += readback_budget.cost.stored_bytes;
-            budget.cost.decoded_bytes += readback_budget.cost.decoded_bytes;
-            budget.cost.reads += readback_budget.cost.reads;
-            budget.cost.revalidations = readback_budget.cost.reads;
             if matches!(readback, Readback::Verified { .. }) {
                 budget.cost.proof_bytes = readback_budget.cost.proof_bytes;
             }
             let ts = lookup_commit_ts_ms(storage.as_ref(), commit.commit.seq);
             Ok(self.response(commit, ts, readback, ctx.node_id()))
         })();
-        meter.cost(&budget.cost);
+        let mut cost = budget.report_cost();
+        let readback = readback_budget.report_cost();
+        cost.stored_bytes += readback.stored_bytes;
+        cost.decoded_bytes += readback.decoded_bytes;
+        cost.reads += readback.reads;
+        cost.revalidations = readback_budget.cost.reads;
+        meter.cost(&cost);
         result
     }
 
@@ -289,9 +297,15 @@ impl Plan {
             ));
         }
         let mut records = Vec::with_capacity(self.writes.len());
+        let mut heads = HeadReader::new(
+            storage.as_ref(),
+            &snap.inner,
+            &self.request.namespace,
+            self.writes.iter().map(|(key, _)| key),
+        );
         for ((key, expected_sha), version) in self.writes.iter().zip(&commit.versions) {
-            let record = storage.get_in_snapshot(&snap.inner, &self.request.namespace, key)?;
-            budget.read(record.as_ref())?;
+            let record = heads.read(key, budget)?;
+            budget.admit(record.as_ref())?;
             if !matches_write(record.as_ref(), *version, expected_sha.as_deref()) {
                 return Ok(Readback::Unverified {
                     reason: "head_changed",

@@ -208,6 +208,86 @@ pub(super) struct Proof {
     fields: BTreeMap<String, Value>,
 }
 
+/// Fetch at most one speculative head. Consume results in request order so a
+/// refused entry or mismatched pin takes precedence over a bad later row.
+pub(super) struct HeadReader<'a, I> {
+    storage: &'a dyn StorageEngine,
+    snapshot: &'a OwnedSnapshot,
+    namespace: &'a str,
+    keys: I,
+    pending: Option<Result<Option<StoredRecord>, MembusError>>,
+}
+
+impl<'a, I: Iterator<Item = &'a Vec<u8>>> HeadReader<'a, I> {
+    pub(super) fn new(
+        storage: &'a dyn StorageEngine,
+        snapshot: &'a OwnedSnapshot,
+        namespace: &'a str,
+        keys: I,
+    ) -> Self {
+        Self {
+            storage,
+            snapshot,
+            namespace,
+            keys,
+            pending: None,
+        }
+    }
+
+    pub(super) fn read(
+        &mut self,
+        key: &[u8],
+        budget: &mut ProofBudget,
+    ) -> Result<Option<StoredRecord>, MembusError> {
+        let record = match self.pending.take() {
+            Some(row) => row?,
+            None => self.fetch(budget)?,
+        };
+        if record.as_ref().is_some_and(|r| r.key != key) {
+            return Err(MembusError::Corruption("graph head key differs".to_owned()));
+        }
+        Ok(record)
+    }
+
+    fn fetch(&mut self, budget: &mut ProofBudget) -> Result<Option<StoredRecord>, MembusError> {
+        let keys: Vec<_> = self.keys.by_ref().take(2).cloned().collect();
+        if keys.is_empty() {
+            return Err(MembusError::Corruption(
+                "graph head list exhausted".to_owned(),
+            ));
+        }
+        let result = self
+            .storage
+            .get_many_in_snapshot(self.snapshot, self.namespace, &keys);
+        budget.record_fetch(keys.len(), result.iter().flatten().flatten());
+        match result {
+            Ok(rows) => {
+                if rows.len() != keys.len() {
+                    return Err(MembusError::Corruption(
+                        "graph head count differs".to_owned(),
+                    ));
+                }
+                let mut rows = rows.into_iter();
+                let first = rows.next().expect("nonempty batch with checked length");
+                self.pending = rows.next().map(Ok);
+                Ok(first)
+            }
+            Err(err) if keys.len() == 2 => {
+                // Multi-get has no per-row errors. Only the first row can
+                // establish an earlier stop. Never turn a failed pair into
+                // two successful reads, even if the fault is transient.
+                self.pending = Some(Err(err));
+                let first = self
+                    .storage
+                    .get_in_snapshot(self.snapshot, self.namespace, &keys[0]);
+                budget.record_fetch(1, first.iter().flatten());
+                first
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
 pub(super) struct ProofBudget {
     /// Admitted page cost used for per-page budget enforcement and emitted witness bytes.
     pub(super) cost: ReadCost,
@@ -227,11 +307,23 @@ impl ProofBudget {
         }
     }
 
-    pub(super) fn read(&mut self, record: Option<&StoredRecord>) -> Result<(), MembusError> {
+    /// Physical work includes unused lookahead, misses and failed attempts.
+    pub(super) fn record_fetch<'a>(
+        &mut self,
+        count: usize,
+        records: impl IntoIterator<Item = &'a StoredRecord>,
+    ) {
+        self.attempted.reads += count;
+        for record in records {
+            self.attempted.stored_bytes += record.key.len() + record.value.len();
+        }
+    }
+
+    /// Admit only the current row, independently of the fetch window.
+    pub(super) fn admit(&mut self, record: Option<&StoredRecord>) -> Result<(), MembusError> {
         self.cost.reads += 1;
-        self.attempted.reads = self.attempted.reads.saturating_add(1);
         if let Some(record) = record {
-            self.store(record.key.len() + record.value.len())?;
+            self.admit_bytes(record.key.len() + record.value.len())?;
         }
         Ok(())
     }
@@ -243,6 +335,10 @@ impl ProofBudget {
 
     pub(super) fn store(&mut self, bytes: usize) -> Result<(), MembusError> {
         self.attempted.stored_bytes = self.attempted.stored_bytes.saturating_add(bytes);
+        self.admit_bytes(bytes)
+    }
+
+    fn admit_bytes(&mut self, bytes: usize) -> Result<(), MembusError> {
         self.cost.stored_bytes = self.cost.stored_bytes.saturating_add(bytes);
         if self.cost.stored_bytes > self.max_stored_bytes {
             return Err(too_small(
