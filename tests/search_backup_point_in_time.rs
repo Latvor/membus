@@ -305,3 +305,119 @@ fn restored_index_has_no_docs_above_restored_checkpoint_and_revoke_prefix_remove
         .unwrap();
     assert_eq!(after_revoke.hits.len(), 0);
 }
+
+#[test]
+fn backup_drains_default_log_merge_policy_merges_and_resumes_cleanly() {
+    let root = TempDir::new().unwrap();
+    let origin = root.path().join("origin");
+    fs::create_dir_all(&origin).unwrap();
+
+    let storage = open_storage(&origin);
+    let search = SearchEngine::open(
+        &origin,
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        SearchConfig {
+            commit_interval_ms: 10,
+            max_buffered_docs: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Commit 10 distinct single-segment batches so Tantivy's default LogMergePolicy
+    // (min_num_segments = 8) schedules real background merge threads right before backup.
+    for batch in 0..10u64 {
+        for j in 0..5u64 {
+            let doc = SearchDocument {
+                namespace: "merge".to_owned(),
+                doc_id: format!("b{batch}/d{j}"),
+                kind: "doc".to_owned(),
+                title: format!("MergeBatch {batch} Doc {j}"),
+                tags: vec![],
+                body: format!("MergeDrainToken batch_{batch} item_{j}"),
+                visibility: SearchVisibility::Public,
+            };
+            let commit = storage
+                .put_indexed(
+                    "merge",
+                    format!("b{batch}/d{j}").as_bytes(),
+                    b"v",
+                    Ack::Flush,
+                    ExpectedVersion::Any,
+                    None,
+                    Some(&SearchLogOp::Index(doc.clone())),
+                )
+                .unwrap();
+            search
+                .ingest_committed_op(commit.seq, 0, commit.epoch, SearchLogOp::Index(doc))
+                .unwrap();
+        }
+        search.flush_sync().unwrap();
+    }
+
+    // Immediately trigger online backup right as the 8+ segment merge is in flight.
+    let backup_dir = root.path().join("backup-after-merges");
+    let manifest =
+        create_full_backup_with_search(storage.as_ref(), Some(&search), &backup_dir).unwrap();
+    assert!(!manifest.search_files.is_empty());
+
+    // Restore and verify clean point-in-time consistency (zero ghost reconciliation needed).
+    let restore_dir = root.path().join("restored");
+    let report = restore_clean_room(&backup_dir, &[], &restore_dir).unwrap();
+    assert!(!report.search_index_reconciled);
+    assert_eq!(report.search_committed_seq, report.restored_seq);
+
+    let restored_storage = open_storage(&restore_dir);
+    let restored_search = SearchEngine::open(
+        &restore_dir,
+        Arc::clone(&restored_storage) as Arc<dyn StorageEngine>,
+        SearchConfig::default(),
+    )
+    .unwrap();
+    let restored_hits = restored_search
+        .search(&SearchQuery {
+            namespace: Some("merge".to_owned()),
+            query: "MergeDrainToken".to_owned(),
+            mode: SearchMode::LiteralSubstring,
+            kind: None,
+            limit: 100,
+        })
+        .unwrap();
+    assert_eq!(restored_hits.hits.len(), 50);
+
+    // Verify the live SearchEngine rebuilt its writer cleanly after unpausing.
+    let post_doc = SearchDocument {
+        namespace: "merge".to_owned(),
+        doc_id: "post-backup/1".to_owned(),
+        kind: "doc".to_owned(),
+        title: "PostBackup".to_owned(),
+        tags: vec![],
+        body: "PostBackupResumeToken".to_owned(),
+        visibility: SearchVisibility::Public,
+    };
+    let post_commit = storage
+        .put_indexed(
+            "merge",
+            b"post-backup/1",
+            b"v",
+            Ack::Flush,
+            ExpectedVersion::Any,
+            None,
+            Some(&SearchLogOp::Index(post_doc.clone())),
+        )
+        .unwrap();
+    search
+        .ingest_committed_op(post_commit.seq, 0, post_commit.epoch, SearchLogOp::Index(post_doc))
+        .unwrap();
+    search.flush_sync().unwrap();
+    let live_hits = search
+        .search(&SearchQuery {
+            namespace: Some("merge".to_owned()),
+            query: "PostBackupResumeToken".to_owned(),
+            mode: SearchMode::LiteralSubstring,
+            kind: None,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(live_hits.hits.len(), 1);
+}

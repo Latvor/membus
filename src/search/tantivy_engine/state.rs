@@ -78,8 +78,9 @@ impl SearchEngine {
         self.search_dirty.load(Ordering::Acquire)
     }
 
-    /// Flush all settled search ops, pause background commits and switch the Tantivy writer to
-    /// `NoMergePolicy` while `f` executes, then restore the default merge policy and resume.
+    /// Flush all settled search ops, pause background commits, switch the Tantivy writer to
+    /// `NoMergePolicy`, and drain all active merge threads before `f` executes, then restore
+    /// the writer with the default merge policy and resume.
     /// Used by online backup to capture a point-in-time `search/` copy matching `search:checkpoint`.
     pub fn with_commits_paused<T>(
         &self,
@@ -112,6 +113,7 @@ impl SearchEngine {
             if state.shutdown {
                 return Err(MembusError::Closed);
             }
+            state.pause_error = None;
             state.pause_requested = true;
             cv.notify_all();
         }
@@ -122,6 +124,9 @@ impl SearchEngine {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             while !state.worker_paused && !state.shutdown && state.fatal.is_none() {
                 state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            if let Some(err) = state.pause_error.take() {
+                return Err(err);
             }
             if let Some(fatal) = &state.fatal {
                 return Err(fatal.clone());

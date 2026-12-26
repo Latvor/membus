@@ -113,7 +113,7 @@ pub(super) struct OpStamp {
 
 pub(super) struct CommitWorkerContext {
     pub(super) index: Index,
-    pub(super) writer: IndexWriter,
+    pub(super) writer: Option<IndexWriter>,
     pub(super) writer_poisoned: bool,
     pub(super) reader: IndexReader,
     pub(super) fields: SearchSchemaFields,
@@ -198,17 +198,51 @@ fn handle_pause_if_requested(ctx: &mut CommitWorkerContext) {
             return;
         }
     }
-    ctx.writer.set_merge_policy(Box::new(NoMergePolicy));
+    // Setting NoMergePolicy alone only prevents *new* merges; already-running merge threads
+    // would keep mutating meta.json and deleting superseded segments while backup copies `search/`.
+    // Consuming the writer via `wait_merging_threads()` drains all active merges and GC to
+    // completion before we signal `worker_paused`.
+    let mut drain_err: Option<MembusError> = None;
+    if let Some(writer) = ctx.writer.take() {
+        if !ctx.writer_poisoned {
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+            if let Err(err) = writer.wait_merging_threads() {
+                drain_err = Some(map_tantivy_err(err));
+            } else {
+                let _ = ctx.reader.reload();
+            }
+        }
+    }
     {
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = drain_err {
+            state.pause_error = Some(err);
+        }
         state.worker_paused = true;
         cv.notify_all();
         while state.pause_requested && !state.shutdown {
             state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
         }
     }
-    ctx.writer
-        .set_merge_policy(Box::new(LogMergePolicy::default()));
+    let shutting_down = {
+        let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.shutdown
+    };
+    if !shutting_down {
+        let heap = ctx.config.writer_heap_bytes.max(15 * 1024 * 1024);
+        match ctx.index.writer(heap) {
+            Ok(writer) => {
+                writer.set_merge_policy(Box::new(LogMergePolicy::default()));
+                ctx.writer = Some(writer);
+                ctx.writer_poisoned = false;
+            }
+            Err(err) => {
+                ctx.writer_poisoned = true;
+                ctx.search_dirty.store(true, Ordering::Release);
+                eprintln!("search: failed to rebuild tantivy writer after pause: {err}");
+            }
+        }
+    }
     {
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         state.worker_paused = false;
@@ -267,11 +301,12 @@ fn wait_for_commit_trigger(
 
 fn run_commit_step(ctx: &mut CommitWorkerContext, shutting_down: bool, last_commit: &mut Instant) {
     let (lock, cv) = &*ctx.worker_state;
-    if ctx.writer_poisoned {
+    if ctx.writer_poisoned || ctx.writer.is_none() {
+        let _ = ctx.writer.take();
         let heap = ctx.config.writer_heap_bytes.max(15 * 1024 * 1024);
         match ctx.index.writer(heap) {
             Ok(w) => {
-                ctx.writer = w;
+                ctx.writer = Some(w);
                 ctx.writer_poisoned = false;
             }
             Err(err) => {
@@ -307,8 +342,12 @@ fn run_commit_step(ctx: &mut CommitWorkerContext, shutting_down: bool, last_comm
             "injected search commit failure".to_owned(),
         ))
     } else {
+        let writer = ctx
+            .writer
+            .as_mut()
+            .expect("tantivy writer must exist after initialization/rebuild");
         commit_settled_log_batch(
-            &mut ctx.writer,
+            writer,
             &ctx.reader,
             ctx.fields,
             ctx.storage.as_ref(),
@@ -344,9 +383,12 @@ fn run_commit_step(ctx: &mut CommitWorkerContext, shutting_down: bool, last_comm
             // Roll back uncommitted Tantivy ops; never re-roll a poisoned writer (Tantivy 0.22
             // releases its directory lock on a failed rollback and panics on a second rollback).
             if !ctx.writer_poisoned {
-                if let Err(rb) = ctx.writer.rollback() {
-                    ctx.writer_poisoned = true;
-                    eprintln!("search: tantivy rollback failed, rebuilding writer: {rb}");
+                if let Some(writer) = ctx.writer.as_mut() {
+                    if let Err(rb) = writer.rollback() {
+                        ctx.writer_poisoned = true;
+                        ctx.writer = None;
+                        eprintln!("search: tantivy rollback failed, rebuilding writer: {rb}");
+                    }
                 }
             }
             ctx.search_dirty.store(true, Ordering::Release);
@@ -671,6 +713,7 @@ mod liveness_tests {
                 fatal: None,
                 pause_requested: false,
                 worker_paused: false,
+                pause_error: None,
                 shutdown: false,
             }),
             Condvar::new(),
@@ -678,7 +721,7 @@ mod liveness_tests {
 
         let mut ctx = CommitWorkerContext {
             index: index.clone(),
-            writer,
+            writer: Some(writer),
             writer_poisoned: false,
             reader: reader.clone(),
             fields,
@@ -773,5 +816,254 @@ mod liveness_tests {
         assert!(matches!(err1, MembusError::Storage(_)));
         let err2 = engine.flush_sync().expect_err("second flush must also return fatal");
         assert!(matches!(err2, MembusError::Storage(_)));
+    }
+
+    #[derive(Clone, Debug)]
+    struct MergeGateDirectory {
+        inner: RamDirectory,
+        gate_armed: Arc<AtomicBool>,
+        gate_hit: Arc<(Mutex<bool>, Condvar)>,
+        gate_release: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Directory for MergeGateDirectory {
+        fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+            self.inner.get_file_handle(path)
+        }
+
+        fn delete(&self, path: &Path) -> Result<(), DeleteError> {
+            self.inner.delete(path)
+        }
+
+        fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
+            self.inner.exists(path)
+        }
+
+        fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
+            if self.gate_armed.swap(false, Ordering::AcqRel) {
+                {
+                    let (lock, cv) = &*self.gate_hit;
+                    let mut hit = lock.lock().unwrap();
+                    *hit = true;
+                    cv.notify_all();
+                }
+                let (lock, cv) = &*self.gate_release;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+            }
+            self.inner.open_write(path)
+        }
+
+        fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
+            self.inner.atomic_read(path)
+        }
+
+        fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+            self.inner.atomic_write(path, data)
+        }
+
+        fn sync_directory(&self) -> io::Result<()> {
+            self.inner.sync_directory()
+        }
+
+        fn watch(&self, watch_callback: WatchCallback) -> tantivy::Result<WatchHandle> {
+            self.inner.watch(watch_callback)
+        }
+    }
+
+    #[test]
+    fn pause_drains_in_flight_merge_before_signaling_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig::default(),
+                Arc::new(NoopPublisher),
+            )
+            .unwrap(),
+        );
+        let (schema, fields) = build_schema();
+        let gate_armed = Arc::new(AtomicBool::new(false));
+        let gate_hit = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let gated_dir = MergeGateDirectory {
+            inner: RamDirectory::create(),
+            gate_armed: Arc::clone(&gate_armed),
+            gate_hit: Arc::clone(&gate_hit),
+            gate_release: Arc::clone(&gate_release),
+        };
+        let index = Index::open_or_create(gated_dir, schema).unwrap();
+        let mut writer = index.writer(15 * 1024 * 1024).unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .unwrap();
+
+        // Commit two separate segments so an explicit merge has real work to execute.
+        let epoch = storage.epoch();
+        let mut staged = HashMap::new();
+        for i in 1..=2u64 {
+            let doc = SearchDocument {
+                namespace: "ns".to_owned(),
+                doc_id: format!("seg-{i}"),
+                kind: "doc".to_owned(),
+                title: format!("Seg {i}"),
+                tags: vec![],
+                body: format!("merge drain body {i}"),
+                visibility: SearchVisibility::Public,
+            };
+            let commit = storage
+                .append_search_log_op(SearchLogOp::Index(doc.clone()), Ack::Flush)
+                .unwrap();
+            let mut op_ctx = OpWriteContext {
+                writer: &mut writer,
+                reader: &reader,
+                fields,
+                staged_docs: &mut staged,
+            };
+            apply_op_to_writer(
+                &mut op_ctx,
+                OpStamp {
+                    seq: commit.seq,
+                    op_idx: 0,
+                    epoch,
+                },
+                &SearchLogOp::Index(doc),
+            )
+            .unwrap();
+            commit_stamped(&mut writer, 99, commit.seq).unwrap();
+            reader.reload().unwrap();
+        }
+        let seg_ids = index.searchable_segment_ids().unwrap();
+        assert_eq!(seg_ids.len(), 2, "expected 2 segments before merge");
+
+        // Arm the merge gate and start a real background merge thread.
+        gate_armed.store(true, Ordering::Release);
+        let _merge_future = writer.merge(&seg_ids);
+        {
+            let (lock, cv) = &*gate_hit;
+            let mut hit = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !*hit {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "merge thread never entered open_write");
+                let (guard, _) = cv.wait_timeout(hit, remaining).unwrap();
+                hit = guard;
+            }
+        }
+
+        let committed_seq_val = storage.latest_seq();
+        let overlay = Arc::new(Tier0Overlay::new(epoch, 64));
+        let committed_seq = Arc::new(AtomicU64::new(committed_seq_val));
+        let search_dirty = Arc::new(AtomicBool::new(false));
+        let worker_state = Arc::new((
+            Mutex::new(WorkerState {
+                pending_hint_seq: committed_seq_val,
+                dirty_through_seq: 0,
+                pending_count: 0,
+                flush_requested_seq: 0,
+                committed_seq: committed_seq_val,
+                projected_idempotent_seqs: Default::default(),
+                last_error: None,
+                failed_attempts: 0,
+                consecutive_failures: 0,
+                retry_not_before: None,
+                fatal: None,
+                pause_requested: true,
+                worker_paused: false,
+                pause_error: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+
+        let mut ctx = CommitWorkerContext {
+            index: index.clone(),
+            writer: Some(writer),
+            writer_poisoned: false,
+            reader: reader.clone(),
+            fields,
+            storage: Arc::clone(&storage) as Arc<dyn StorageEngine>,
+            overlay: Arc::clone(&overlay),
+            committed_seq_atomic: Arc::clone(&committed_seq),
+            search_dirty: Arc::clone(&search_dirty),
+            worker_state: Arc::clone(&worker_state),
+            epoch,
+            accepted_log_epochs: Arc::from([epoch]),
+            index_id: 99,
+            config: SearchConfig::default(),
+            fail_commit_remaining: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let pause_thread = thread::spawn(move || {
+            handle_pause_if_requested(&mut ctx);
+            ctx
+        });
+
+        // While the merge thread is still blocked at the gate, pause MUST NOT report paused.
+        {
+            let (lock, cv) = &*worker_state;
+            let state = lock.lock().unwrap();
+            let (state, _) = cv.wait_timeout(state, Duration::from_millis(80)).unwrap();
+            assert!(
+                !state.worker_paused,
+                "handle_pause_if_requested signaled worker_paused while a merge thread was still running"
+            );
+        }
+
+        // Release the merge thread and wait for pause to complete.
+        {
+            let (lock, cv) = &*gate_release;
+            let mut released = lock.lock().unwrap();
+            *released = true;
+            cv.notify_all();
+        }
+        {
+            let (lock, cv) = &*worker_state;
+            let mut state = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !state.worker_paused {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "pause never completed after merge drained");
+                let (guard, _) = cv.wait_timeout(state, remaining).unwrap();
+                state = guard;
+            }
+            assert!(state.pause_error.is_none());
+            // The merge MUST have finished updating meta.json before pause completed.
+            assert_eq!(
+                index.searchable_segment_ids().unwrap().len(),
+                1,
+                "in-flight merge must be fully committed before worker_paused is signaled"
+            );
+            state.pause_requested = false;
+            cv.notify_all();
+        }
+
+        let mut ctx = pause_thread.join().unwrap();
+        assert!(ctx.writer.is_some(), "writer must be rebuilt on unpause");
+        assert!(!ctx.writer_poisoned);
+
+        // Verify the rebuilt writer commits subsequent documents cleanly.
+        let c3 = storage
+            .append_search_log_op(
+                SearchLogOp::Index(SearchDocument {
+                    namespace: "ns".to_owned(),
+                    doc_id: "seg-3".to_owned(),
+                    kind: "doc".to_owned(),
+                    title: "AfterPause".to_owned(),
+                    tags: vec![],
+                    body: "post pause commit works".to_owned(),
+                    visibility: SearchVisibility::Public,
+                }),
+                Ack::Flush,
+            )
+            .unwrap();
+        let mut last = Instant::now();
+        run_commit_step(&mut ctx, false, &mut last);
+        assert_eq!(committed_seq.load(Ordering::Acquire), c3.seq);
     }
 }

@@ -898,30 +898,110 @@ impl Drop for StagingDirGuard {
     }
 }
 
-fn copy_search_dir(src_root: &Path, dst_root: &Path) -> Result<(), MembusError> {
-    fs::create_dir_all(dst_root)?;
-    copy_search_recursive(src_root, dst_root)
+const COPY_SEARCH_MAX_ATTEMPTS: usize = 5;
+
+enum CopySearchError {
+    Transient(io::Error),
+    Fatal(MembusError),
 }
 
-/// Copy `search/` and retry if `meta.json` changed during the copy (e.g., an already-scheduled
-/// background merge finishing right after `NoMergePolicy` was installed).
+fn is_transient_copy_io_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::NotFound {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33) while Tantivy
+        // atomically replaces meta.json or unlinks a superseded segment file.
+        if matches!(err.raw_os_error(), Some(32 | 33)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_copy_io_error(err: io::Error) -> CopySearchError {
+    if is_transient_copy_io_error(&err) {
+        CopySearchError::Transient(err)
+    } else {
+        CopySearchError::Fatal(err.into())
+    }
+}
+
+fn copy_search_dir_with_hook(
+    src_root: &Path,
+    dst_root: &Path,
+    attempt: usize,
+    before_copy_file: &mut impl FnMut(&Path, usize),
+) -> Result<(), CopySearchError> {
+    fs::create_dir_all(dst_root).map_err(|err| CopySearchError::Fatal(err.into()))?;
+    copy_search_recursive_with_hook(src_root, dst_root, attempt, before_copy_file)
+}
+
+/// Copy `search/` and retry if `meta.json` changed or a source segment/temp file vanished
+/// concurrently during the copy (e.g., when copying without `SearchEngine` pause or if a
+/// background GC/merge raced the walk).
 fn copy_search_dir_stable(src_root: &Path, dst_root: &Path) -> Result<(), MembusError> {
+    copy_search_dir_stable_with_hook(src_root, dst_root, |_, _| {})
+}
+
+fn copy_search_dir_stable_with_hook(
+    src_root: &Path,
+    dst_root: &Path,
+    mut before_copy_file: impl FnMut(&Path, usize),
+) -> Result<(), MembusError> {
     let meta_path = src_root.join("meta.json");
-    for attempt in 0..3 {
+    for attempt in 0..COPY_SEARCH_MAX_ATTEMPTS {
         let before = fs::read(&meta_path).ok();
         if dst_root.exists() {
             fs::remove_dir_all(dst_root)?;
         }
-        copy_search_dir(src_root, dst_root)?;
+        match copy_search_dir_with_hook(src_root, dst_root, attempt, &mut before_copy_file) {
+            Ok(()) => {}
+            Err(CopySearchError::Transient(err)) => {
+                if !src_root.exists() {
+                    let _ = fs::remove_dir_all(dst_root);
+                    return Err(err.into());
+                }
+                if attempt + 1 == COPY_SEARCH_MAX_ATTEMPTS {
+                    let _ = fs::remove_dir_all(dst_root);
+                    return Err(MembusError::Corruption(format!(
+                        "source search directory changed concurrently during backup copy: {err}"
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5 * (attempt as u64 + 1)));
+                continue;
+            }
+            Err(CopySearchError::Fatal(err)) => {
+                // On Windows, a concurrently unlinked segment can surface as PermissionDenied
+                // (STATUS_DELETE_PENDING) while meta.json also advances. Retry if meta.json
+                // demonstrably changed and src_root still exists.
+                let after = fs::read(&meta_path).ok();
+                if matches!(err, MembusError::Io(_))
+                    && before != after
+                    && src_root.exists()
+                    && attempt + 1 < COPY_SEARCH_MAX_ATTEMPTS
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5 * (attempt as u64 + 1)));
+                    continue;
+                }
+                let _ = fs::remove_dir_all(dst_root);
+                return Err(err);
+            }
+        }
         let after = fs::read(&meta_path).ok();
-        if before == after {
+        let meta_stable =
+            before == after && (before.is_some() || !dst_root.join("meta.json").exists());
+        if meta_stable {
             return Ok(());
         }
-        if attempt == 2 {
+        if attempt + 1 == COPY_SEARCH_MAX_ATTEMPTS {
+            let _ = fs::remove_dir_all(dst_root);
             return Err(MembusError::Corruption(
                 "source search meta.json changed concurrently during backup copy".to_owned(),
             ));
         }
+        std::thread::sleep(std::time::Duration::from_millis(5 * (attempt as u64 + 1)));
     }
     Ok(())
 }
@@ -1087,15 +1167,21 @@ fn reconcile_restored_search_dir(
     Ok(true)
 }
 
-fn copy_search_recursive(src: &Path, dst: &Path) -> Result<(), MembusError> {
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let ft = entry.file_type()?;
+fn copy_search_recursive_with_hook(
+    src: &Path,
+    dst: &Path,
+    attempt: usize,
+    before_copy_file: &mut impl FnMut(&Path, usize),
+) -> Result<(), CopySearchError> {
+    let entries = fs::read_dir(src).map_err(classify_copy_io_error)?;
+    for entry in entries {
+        let entry = entry.map_err(classify_copy_io_error)?;
+        let ft = entry.file_type().map_err(classify_copy_io_error)?;
         if ft.is_symlink() {
-            return Err(MembusError::Corruption(format!(
+            return Err(CopySearchError::Fatal(MembusError::Corruption(format!(
                 "refusing symlink '{}' inside search directory",
                 entry.path().display()
-            )));
+            ))));
         }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -1106,10 +1192,11 @@ fn copy_search_recursive(src: &Path, dst: &Path) -> Result<(), MembusError> {
         let src_path = entry.path();
         let dst_path = dst.join(&name);
         if ft.is_dir() {
-            fs::create_dir_all(&dst_path)?;
-            copy_search_recursive(&src_path, &dst_path)?;
+            fs::create_dir_all(&dst_path).map_err(|err| CopySearchError::Fatal(err.into()))?;
+            copy_search_recursive_with_hook(&src_path, &dst_path, attempt, before_copy_file)?;
         } else if ft.is_file() {
-            fs::copy(&src_path, &dst_path)?;
+            before_copy_file(&src_path, attempt);
+            fs::copy(&src_path, &dst_path).map_err(classify_copy_io_error)?;
         }
     }
     Ok(())
@@ -1417,4 +1504,106 @@ pub(crate) fn encode_hex(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod search_copy_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn copy_search_dir_stable_retries_on_deleted_segment_and_meta_rotation() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src_search");
+        let dst = root.path().join("dst_search");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("meta.json"), br#"{"gen":1}"#).unwrap();
+        fs::write(src.join("old_seg.store"), b"old-segment").unwrap();
+        fs::write(src.join("keep_seg.store"), b"keep-segment").unwrap();
+
+        let attempts_seen = AtomicUsize::new(0);
+        let res = copy_search_dir_stable_with_hook(&src, &dst, |path, attempt| {
+            attempts_seen.store(attempt + 1, Ordering::Relaxed);
+            if attempt == 0 && path.file_name().and_then(|n| n.to_str()) == Some("old_seg.store") {
+                // Simulate a background merge finishing mid-copy: unlink old segment,
+                // write merged segment, and advance meta.json.
+                fs::remove_file(path).unwrap();
+                fs::write(src.join("merged_seg.store"), b"merged-segment").unwrap();
+                fs::write(src.join("meta.json"), br#"{"gen":2}"#).unwrap();
+            }
+        });
+        assert!(res.is_ok(), "transient segment deletion must retry and succeed: {res:?}");
+        assert_eq!(attempts_seen.load(Ordering::Relaxed), 2);
+        assert_eq!(fs::read(dst.join("meta.json")).unwrap(), br#"{"gen":2}"#);
+        assert_eq!(fs::read(dst.join("keep_seg.store")).unwrap(), b"keep-segment");
+        assert_eq!(fs::read(dst.join("merged_seg.store")).unwrap(), b"merged-segment");
+        assert!(!dst.join("old_seg.store").exists());
+    }
+
+    #[test]
+    fn copy_search_dir_stable_retries_on_post_meta_gc_deletion() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src_search");
+        let dst = root.path().join("dst_search");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("meta.json"), br#"{"gen":2}"#).unwrap();
+        fs::write(src.join("stale_gc.store"), b"gc-target").unwrap();
+        fs::write(src.join("live.store"), b"live-segment").unwrap();
+
+        let mut deleted_once = false;
+        let res = copy_search_dir_stable_with_hook(&src, &dst, |path, attempt| {
+            if attempt == 0
+                && !deleted_once
+                && path.file_name().and_then(|n| n.to_str()) == Some("stale_gc.store")
+            {
+                // Meta.json is already updated; GC deletes the superseded segment mid-walk.
+                deleted_once = true;
+                fs::remove_file(path).unwrap();
+            }
+        });
+        assert!(res.is_ok(), "GC deletion after meta.json update must retry cleanly: {res:?}");
+        assert!(deleted_once);
+        assert_eq!(fs::read(dst.join("meta.json")).unwrap(), br#"{"gen":2}"#);
+        assert_eq!(fs::read(dst.join("live.store")).unwrap(), b"live-segment");
+        assert!(!dst.join("stale_gc.store").exists());
+    }
+
+    #[test]
+    fn copy_search_dir_stable_fails_closed_after_retry_exhaustion() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src_search");
+        let dst = root.path().join("dst_search");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("meta.json"), br#"{"gen":1}"#).unwrap();
+        fs::write(src.join("ephemeral_0.store"), b"v0").unwrap();
+
+        let res = copy_search_dir_stable_with_hook(&src, &dst, |path, attempt| {
+            let expected = format!("ephemeral_{attempt}.store");
+            if path.file_name().and_then(|n| n.to_str()) == Some(expected.as_str()) {
+                fs::remove_file(path).unwrap();
+                fs::write(
+                    src.join(format!("ephemeral_{}.store", attempt + 1)),
+                    format!("v{}", attempt + 1),
+                )
+                .unwrap();
+            }
+        });
+        assert!(
+            matches!(res, Err(MembusError::Corruption(_))),
+            "persistent transient churn must fail closed with Corruption, got: {res:?}"
+        );
+        assert!(!dst.exists(), "partial destination dir must be cleaned up on failure");
+    }
+
+    #[test]
+    fn copy_search_dir_stable_fails_immediately_if_src_root_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("does_not_exist");
+        let dst = root.path().join("dst_search");
+        let res = copy_search_dir_stable(&src, &dst);
+        assert!(
+            matches!(res, Err(MembusError::Io(_))),
+            "missing src_root must fail with Io, got: {res:?}"
+        );
+    }
 }

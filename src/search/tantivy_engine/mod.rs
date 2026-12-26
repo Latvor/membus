@@ -108,6 +108,7 @@ impl SearchEngine {
                 fatal: None,
                 pause_requested: false,
                 worker_paused: false,
+                pause_error: None,
                 shutdown: false,
             }),
             Condvar::new(),
@@ -115,7 +116,7 @@ impl SearchEngine {
 
         let handle = spawn_commit_worker(CommitWorkerContext {
             index: index.clone(),
-            writer,
+            writer: Some(writer),
             writer_poisoned: false,
             reader: reader.clone(),
             fields,

@@ -56,6 +56,7 @@ pub(super) struct WorkerState {
     pub(super) fatal: Option<MembusError>,
     pub(super) pause_requested: bool,
     pub(super) worker_paused: bool,
+    pub(super) pause_error: Option<MembusError>,
     pub(super) shutdown: bool,
 }
 
