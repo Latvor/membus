@@ -262,6 +262,14 @@ def _retry_after_s(err: BaseException) -> float | None:
     return None
 
 
+def _has_keep_alive_pool(client: Any) -> bool:
+    return (
+        getattr(client, "keep_alive", False) is True
+        and isinstance(getattr(client, "_pool_local", None), threading.local)
+        and callable(getattr(client, "close", None))
+    )
+
+
 class HandoffRetryClient:
     """A ``MembusClient`` view that retries handoff-transient failures safely.
 
@@ -314,21 +322,7 @@ class HandoffRetryClient:
         secret = secrets.token_hex(32) if recovery_secret is None else recovery_secret
 
         def send(client: Any) -> _client_mod.LeaseGrant:
-            # A bounded copy must neither borrow a longer-lived socket nor leave
-            # its shorter timeout in the caller's pool. Keep the same HTTP transport.
-            isolated = (
-                client is not self._client
-                and getattr(client, "keep_alive", False) is True
-                and isinstance(getattr(client, "_pool_local", None), threading.local)
-            )
-            if isolated:
-                client._pool_local = threading.local()
-                client._pool_conns = []
-            try:
-                return client.acquire_lease(namespace, resource, holder, ttl_ms, recovery_secret=secret)
-            finally:
-                if isolated:
-                    client.close()
+            return client.acquire_lease(namespace, resource, holder, ttl_ms, recovery_secret=secret)
 
         # Keep the secret out of receipt lookups, retry events and exception messages.
         return self._run(
@@ -552,6 +546,24 @@ class HandoffRetryClient:
             return self._client
         bounded = copy.copy(self._client)
         bounded.timeout = remaining
+        # Defense-in-depth for duck-typed keep-alive clients without __copy__:
+        # never let a bounded attempt alias the wrapped client's pool state.
+        if _has_keep_alive_pool(bounded):
+            if hasattr(self._client, "_pool_lock") and bounded._pool_lock is self._client._pool_lock:
+                bounded._pool_lock = threading.Lock()
+            if bounded._pool_local is self._client._pool_local:
+                bounded._pool_local = threading.local()
+            if hasattr(self._client, "_pool_conns") and bounded._pool_conns is self._client._pool_conns:
+                bounded._pool_conns = []
+            if hasattr(self._client, "_pool_stats") and bounded._pool_stats is self._client._pool_stats:
+                bounded._pool_stats = {
+                    "connections_opened": 0,
+                    "requests": 0,
+                    "reused_requests": 0,
+                    "resends": 0,
+                }
+            if hasattr(bounded, "_pool_generation"):
+                bounded._pool_generation = 0
         return bounded
 
     def _run(
@@ -599,6 +611,7 @@ class HandoffRetryClient:
                 lease_replay = ambiguous and lease_ttl_ms is not None
                 started = self._clock() if lease_ttl_ms is not None else 0.0
                 sends += 1
+                client = self._client
                 try:
                     client = self._attempt_client(deadline, lease_replay=lease_replay)
                     if lease_replay and self._clock() >= deadline:
@@ -629,6 +642,9 @@ class HandoffRetryClient:
                         late = TimeoutError("lease replay returned outside the recovery window")
                         raise self._failure(name, key, sends, True, late) from late
                     return result
+                finally:
+                    if client is not self._client and _has_keep_alive_pool(client):
+                        client.close()
             assert last_error is not None
             retries += 1
             delay = policy.backoff_s(retries, self._unit_random())

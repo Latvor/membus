@@ -955,7 +955,8 @@ class LeaseReplayTransportTests(unittest.TestCase):
             def do_GET(self) -> None:
                 if self.server.secrets:
                     time.sleep(0.2)  # longer than the replay budget, well within the client timeout
-                self._reply(200, {"key": [107], "value": [118],
+                key_bytes = list(self.path.rsplit("/", 1)[-1].encode())
+                self._reply(200, {"key": key_bytes, "value": [118],
                                   "meta": {"version": 1, "flags": 0, "ts_ms": 1, "crc32": 0}})
 
         for warm in (False, True):
@@ -979,6 +980,128 @@ class LeaseReplayTransportTests(unittest.TestCase):
                         self.assertIs(client._pooled_connection(), original)
                     self.assertEqual(len(client._pool_conns), 1)
                     self.assertEqual(client.transport_stats()["reused_requests"], int(warm))
+
+    def test_bounded_non_lease_rpcs_isolate_keep_alive_pool_and_close_sockets(self) -> None:
+        class Handler(FakeResidentHandler):
+            def do_GET(self) -> None:
+                if self.path.endswith("/slow"):
+                    time.sleep(0.2)  # exceeds bounded attempt timeout, well within caller timeout
+                elif self.path.endswith("/retried"):
+                    with self.server.lock:
+                        busy = self.server.busy_left > 0
+                        self.server.busy_left -= int(busy)
+                    if busy:
+                        self._reply(503, {"error": "busy", "message": "handoff freeze"})
+                        return
+                key_bytes = list(self.path.rsplit("/", 1)[-1].encode())
+                self._reply(200, {"key": key_bytes, "value": [118],
+                                  "meta": {"version": 1, "flags": 0, "ts_ms": 1, "crc32": 0}})
+
+            def do_PUT(self) -> None:
+                with self.server.lock:
+                    busy = self.server.busy_left > 0
+                    self.server.busy_left -= int(busy)
+                if busy:
+                    self._reply(503, {"error": "busy", "message": "handoff freeze"})
+                    return
+                self._reply(200, {"seq": 1, "epoch": 1, "versions": [1], "idempotent_replay": False})
+
+        for op in ("get", "put"):
+            for warm in (False, True):
+                with self.subTest(op=op, warm=warm):
+                    server = _start(Handler, lock=threading.Lock(), busy_left=1)
+                    self.addCleanup(server.server_close)
+                    self.addCleanup(server.shutdown)
+                    host, port = server.server_address[:2]
+                    with MembusClient(f"http://{host}:{port}", timeout=10.0, keep_alive=True) as client:
+                        if warm:
+                            client.get("ns", "warm")
+                            original = client._pooled_connection()
+                        clock = FakeClock()
+                        wrapped = _wrap(
+                            client,
+                            clock,
+                            base_delay_s=0.1,
+                            deadline_s=0.12,
+                            min_attempt_timeout_s=0.05,
+                        )
+                        if op == "get":
+                            self.assertEqual(wrapped.get("ns", "retried").value, b"v")
+                        else:
+                            self.assertEqual(wrapped.put("ns", "retried", b"v").seq, 1)
+                        # Caller's pool must neither contain bounded sockets nor lose its 10s timeout.
+                        self.assertEqual(len(client._pool_conns), int(warm))
+                        self.assertEqual(client.get("ns", "slow").value, b"v")
+                        self.assertEqual(client._pooled_connection().sock.gettimeout(), 10.0)
+                        if warm:
+                            self.assertIs(client._pooled_connection(), original)
+                        self.assertEqual(len(client._pool_conns), 1)
+                        self.assertEqual(client.transport_stats()["reused_requests"], int(warm))
+
+    def test_bounded_non_lease_rpc_enforces_deadline_on_warm_keep_alive_pool(self) -> None:
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        class Handler(FakeResidentHandler):
+            def do_GET(self) -> None:
+                if self.path.endswith("/stall"):
+                    release.wait(timeout=2.0)
+                key_bytes = list(self.path.rsplit("/", 1)[-1].encode())
+                self._reply(200, {"key": key_bytes, "value": [118],
+                                  "meta": {"version": 1, "flags": 0, "ts_ms": 1, "crc32": 0}})
+
+        server = _start(Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        host, port = server.server_address[:2]
+        with MembusClient(f"http://{host}:{port}", timeout=10.0, keep_alive=True) as client:
+            self.assertEqual(client.get("ns", "warm").value, b"v")
+            original = client._pooled_connection()
+            wrapped = with_handoff_retry(
+                client,
+                HandoffRetryPolicy(base_delay_s=0.01, deadline_s=0.15, max_attempts=3),
+            )
+            started = time.monotonic()
+            with self.assertRaises(HandoffRetryExhaustedError):
+                wrapped.get("ns", "stall")
+            self.assertLess(time.monotonic() - started, 1.0)
+            # Warm caller connection stays intact with its full 10.0s timeout.
+            self.assertIs(client._pooled_connection(), original)
+            self.assertEqual(original.sock.gettimeout(), 10.0)
+            self.assertEqual(client.get("ns", "after").value, b"v")
+            self.assertEqual(client.transport_stats()["reused_requests"], 1)
+
+    def test_bounded_non_lease_rpc_survives_caller_close_and_reconnect(self) -> None:
+        class Handler(FakeResidentHandler):
+            def do_GET(self) -> None:
+                key_bytes = list(self.path.rsplit("/", 1)[-1].encode())
+                self._reply(200, {"key": key_bytes, "value": [118],
+                                  "meta": {"version": 1, "flags": 0, "ts_ms": 1, "crc32": 0}})
+
+            def do_PUT(self) -> None:
+                self._reply(200, {"seq": 2, "epoch": 1, "versions": [2], "idempotent_replay": False})
+
+        server = _start(Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        host, port = server.server_address[:2]
+        with MembusClient(f"http://{host}:{port}", timeout=10.0, keep_alive=True) as client:
+            self.assertEqual(client.get("ns", "warm").value, b"v")
+            closed_conn = client._pool_local.conn
+            client.close()
+            self.assertIsNone(closed_conn.sock)
+            self.assertEqual(client._pool_generation, 1)
+
+            wrapped = _wrap(client, FakeClock(), deadline_s=0.5)
+            self.assertEqual(wrapped.get("ns", "k").value, b"v")
+            self.assertEqual(wrapped.put("ns", "k", b"v").seq, 2)
+            self.assertEqual(client._pool_conns, [])
+
+            # Caller reconnects cleanly on its own 10.0s connection afterwards.
+            self.assertEqual(client.get("ns", "after").value, b"v")
+            self.assertEqual(len(client._pool_conns), 1)
+            self.assertIsNot(client._pool_local.conn, closed_conn)
+            self.assertEqual(client._pool_local.conn.sock.gettimeout(), 10.0)
 
 
 class ServerRetryHintEndToEndTests(unittest.TestCase):

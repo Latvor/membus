@@ -252,11 +252,22 @@ class MembusClient(MembusControlPlaneMixin):
         )
         self._opener = urllib.request.build_opener(_RefuseRedirects())
         self.keep_alive = keep_alive
+        self._reset_pool_state()
+
+    def _reset_pool_state(self) -> None:
         self._pool_lock = threading.Lock()
         self._pool_local = threading.local()
         self._pool_generation = 0
         self._pool_conns: list[http.client.HTTPConnection] = []
         self._pool_stats = {"connections_opened": 0, "requests": 0, "reused_requests": 0, "resends": 0}
+
+    def __copy__(self) -> "MembusClient":
+        """Return a shallow copy with an isolated keep-alive connection pool."""
+        cls = self.__class__
+        clone = cls.__new__(cls)
+        clone.__dict__.update(self.__dict__)
+        clone._reset_pool_state()
+        return clone
 
     # --- Connection lifecycle ---
 

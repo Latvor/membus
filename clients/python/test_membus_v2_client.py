@@ -4,6 +4,7 @@ against a live spawned `membus serve --http-listen 127.0.0.1:0` resident."""
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import io
 import json
@@ -1960,6 +1961,71 @@ class MembusPythonKeepAliveTransportTest(unittest.TestCase):
         self.assertEqual(stats["reused_requests"], workers * (per_worker - 1))
         self.assertEqual(len(set(self.fake.ports())), workers)
         self.assertEqual(client._pool_conns, [])
+
+    def test_copy_isolates_keep_alive_pool_generation_and_reconnect(self) -> None:
+        client = MembusClient(self.fake.endpoint, keep_alive=True, timeout=10.0)
+        self.addCleanup(client.close)
+        self.assertEqual(client.health(), {"status": "ok"})
+        orig_conn = client._pool_local.conn
+        self.assertIsNotNone(orig_conn)
+        self.assertEqual(orig_conn.sock.gettimeout(), 10.0)
+
+        clone = copy.copy(client)
+        self.addCleanup(clone.close)
+        clone.timeout = 0.25
+
+        self.assertIsNot(clone._pool_lock, client._pool_lock)
+        self.assertIsNot(clone._pool_local, client._pool_local)
+        self.assertIsNot(clone._pool_conns, client._pool_conns)
+        self.assertIsNot(clone._pool_stats, client._pool_stats)
+        self.assertEqual(clone._pool_generation, 0)
+        self.assertEqual(clone._pool_conns, [])
+
+        self.assertEqual(clone.health(), {"status": "ok"})
+        clone_conn = clone._pool_local.conn
+        self.assertIsNotNone(clone_conn)
+        self.assertIsNot(clone_conn, orig_conn)
+        self.assertEqual(clone_conn.sock.gettimeout(), 0.25)
+        self.assertEqual(client._pool_local.conn.sock.gettimeout(), 10.0)
+        self.assertEqual(len(client._pool_conns), 1)
+        self.assertEqual(len(clone._pool_conns), 1)
+
+        # Closing the original bumps only its generation and closes only its socket.
+        client.close()
+        self.assertIsNone(orig_conn.sock)
+        self.assertIsNotNone(clone_conn.sock)
+        self.assertEqual(client._pool_generation, 1)
+        self.assertEqual(clone._pool_generation, 0)
+
+        # Clone continues reusing its own socket; original reconnects cleanly.
+        self.assertEqual(clone.health(), {"status": "ok"})
+        self.assertEqual(clone.transport_stats()["reused_requests"], 1)
+        self.assertEqual(client.health(), {"status": "ok"})
+        reconnected_client = client._pool_local.conn
+        self.assertIsNot(reconnected_client, orig_conn)
+        self.assertEqual(reconnected_client.sock.gettimeout(), 10.0)
+        self.assertEqual(client.transport_stats()["connections_opened"], 2)
+
+        # Closing the clone bumps only the clone's generation and never closes the original.
+        clone.close()
+        self.assertIsNone(clone_conn.sock)
+        self.assertIsNotNone(reconnected_client.sock)
+        self.assertEqual(clone._pool_generation, 1)
+        self.assertEqual(client._pool_generation, 1)
+        self.assertEqual(client.health(), {"status": "ok"})
+        self.assertEqual(client.transport_stats()["reused_requests"], 1)
+        self.assertEqual(clone.health(), {"status": "ok"})
+        self.assertEqual(clone.transport_stats()["connections_opened"], 2)
+
+        # Copying after close() starts with an empty pool rather than inheriting stale state.
+        client.close()
+        after_close = copy.copy(client)
+        self.addCleanup(after_close.close)
+        self.assertEqual(after_close._pool_generation, 0)
+        self.assertEqual(after_close._pool_conns, [])
+        self.assertEqual(after_close.health(), {"status": "ok"})
+        self.assertEqual(client.health(), {"status": "ok"})
+        self.assertIsNot(after_close._pool_local.conn, client._pool_local.conn)
 
 
 class MembusPythonColdTierEndToEndTest(unittest.TestCase):
