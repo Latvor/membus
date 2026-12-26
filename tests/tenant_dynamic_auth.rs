@@ -544,3 +544,364 @@ async fn write_only_guarded_put_requires_read_http() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn revoke_ends_open_sse_stream_and_blocks_post_revocation_signals() {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Empty};
+    use hyper::{Method, Request, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpStream;
+    use tokio::time::{timeout, Duration};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let signal_cfg = SignalConfig::default();
+    let ring = Arc::new(SignalRing::new(signal_cfg));
+    let storage = Arc::new(
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+        )
+        .unwrap(),
+    );
+    let broker = Arc::new(SignalBroker::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        ring,
+        signal_cfg,
+    ));
+    let tok = "test-revsse-aaaa";
+    let binding = tenant_token_binding(
+        tok,
+        "tenant:revsse",
+        "revsse",
+        vec![Permission::Read, Permission::Write],
+    )
+    .unwrap();
+    let auth_store = Arc::new(AuthStore::new(AuthConfig::enforced(vec![binding])));
+    let server = MembusServer::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        broker,
+        ServerConfig::default(),
+    )
+    .with_auth_store(Arc::clone(&auth_store));
+    let handle = server.bind_http("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let membus::Endpoint::Http(addr) = *handle.endpoint() else {
+        panic!("expected http endpoint");
+    };
+
+    let ns = tenant_namespace("revsse", "ws1").unwrap();
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/v2/signals/{ns}/stream?mode=each&since_seq=0"))
+        .header("host", addr.to_string())
+        .header("authorization", format!("Bearer {tok}"))
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+
+    // 1. Expect `event: subscribed`.
+    let mut buf = String::new();
+    while !buf.contains("event: subscribed") {
+        let frame = timeout(Duration::from_secs(3), body.frame())
+            .await
+            .expect("timed out waiting for subscribed")
+            .expect("sse stream open")
+            .expect("valid frame");
+        if let Some(data) = frame.data_ref() {
+            buf.push_str(&String::from_utf8_lossy(data));
+        }
+    }
+
+    // 2. Pre-revocation write arrives as `event: signal`.
+    storage
+        .put(&ns, b"k_before", b"visible", Ack::Flush, membus::ExpectedVersion::Any)
+        .unwrap();
+    while !buf.contains("event: signal") {
+        let frame = timeout(Duration::from_secs(3), body.frame())
+            .await
+            .expect("timed out waiting for pre-revoke signal")
+            .expect("sse stream open")
+            .expect("valid frame");
+        if let Some(data) = frame.data_ref() {
+            buf.push_str(&String::from_utf8_lossy(data));
+        }
+    }
+
+    // 3. Revoke token -> SSE stream MUST emit `event: error` and close, never delivering post-revoke writes!
+    assert!(auth_store.revoke_token(tok));
+    storage
+        .put(&ns, b"k_after", b"secret", Ack::Flush, membus::ExpectedVersion::Any)
+        .unwrap();
+
+    let mut post_buf = String::new();
+    while let Some(frame) = timeout(Duration::from_secs(3), body.frame())
+        .await
+        .expect("sse stream did not terminate promptly after revoke")
+    {
+        let frame = frame.expect("valid frame");
+        if let Some(data) = frame.data_ref() {
+            post_buf.push_str(&String::from_utf8_lossy(data));
+        }
+    }
+    assert!(
+        post_buf.contains("event: error") && post_buf.to_ascii_lowercase().contains("revoked"),
+        "expected revocation error event before close, got: {post_buf:?}"
+    );
+    assert!(
+        !post_buf.contains("k_after"),
+        "revoked SSE stream must not deliver post-revocation signals: {post_buf:?}"
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_revoke_during_subscribe_never_retains_live_stream_all_transports() {
+    use bytes::Bytes;
+    use futures_util::{SinkExt, StreamExt};
+    use http_body_util::{BodyExt, Empty};
+    use hyper::{Method, Request, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpStream;
+    use tokio::time::{timeout, Duration};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let signal_cfg = SignalConfig::default();
+    let ring = Arc::new(SignalRing::new(signal_cfg));
+    let storage = Arc::new(
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::clone(&ring) as Arc<dyn SignalPublisher>,
+        )
+        .unwrap(),
+    );
+    let broker = Arc::new(SignalBroker::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        ring,
+        signal_cfg,
+    ));
+    let auth_store = Arc::new(AuthStore::new(AuthConfig::enforced(Vec::new())));
+    let server = MembusServer::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        broker,
+        ServerConfig::default(),
+    )
+    .with_auth_store(Arc::clone(&auth_store));
+    let tcp_handle = server.bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let http_handle = server.bind_http("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let membus::Endpoint::Http(http_addr) = *http_handle.endpoint() else {
+        panic!("expected http endpoint");
+    };
+
+    let ns = tenant_namespace("raceall", "ws1").unwrap();
+
+    // 1. Binary TCP transport race: subscribe vs revoke across 12 iterations.
+    for i in 0..12u64 {
+        let tok = format!("race-bin-token-{i:016x}");
+        let binding =
+            tenant_token_binding(&tok, "tenant:raceall", "raceall", vec![Permission::Read])
+                .unwrap();
+        auth_store.upsert_token(binding).unwrap();
+
+        let client = Client::connect(tcp_handle.endpoint()).await.unwrap();
+        client.authenticate(&tok).await.unwrap();
+
+        let auth_clone = Arc::clone(&auth_store);
+        let tok_clone = tok.clone();
+        let revoker = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            auth_clone.revoke_token(&tok_clone)
+        });
+        let sub_res = client.subscribe_each_change(&ns, b"", 0, 0).await;
+        assert!(revoker.await.unwrap());
+
+        match sub_res {
+            Err(MembusError::Unauthorized(_)) => {}
+            Ok(mut sub) => {
+                // If subscribe succeeded before revoke, it MUST terminate promptly with Unauthorized.
+                storage
+                    .put(
+                        &ns,
+                        format!("bin_after_{i}").as_bytes(),
+                        b"x",
+                        Ack::Flush,
+                        membus::ExpectedVersion::Any,
+                    )
+                    .unwrap();
+                let mut terminated = false;
+                for _ in 0..8 {
+                    match timeout(Duration::from_secs(3), sub.next_event())
+                        .await
+                        .expect("binary stream hung after concurrent revoke")
+                    {
+                        Err(MembusError::Unauthorized(_)) => {
+                            terminated = true;
+                            break;
+                        }
+                        Ok(Some(_)) => continue,
+                        other => panic!("unexpected binary stream result: {other:?}"),
+                    }
+                }
+                assert!(terminated, "binary stream did not end Unauthorized on iter {i}");
+            }
+            Err(other) => panic!("unexpected binary subscribe error: {other:?}"),
+        }
+    }
+
+    // 2. WebSocket transport race: subscribe_each vs revoke across 12 iterations.
+    for i in 0..12u64 {
+        let tok = format!("race-ws-token--{i:016x}");
+        let binding =
+            tenant_token_binding(&tok, "tenant:raceall", "raceall", vec![Permission::Read])
+                .unwrap();
+        auth_store.upsert_token(binding).unwrap();
+
+        let req = tokio_tungstenite::tungstenite::http::Request::builder()
+            .uri(format!("ws://{http_addr}/v2/ws"))
+            .header("host", http_addr.to_string())
+            .header("authorization", format!("Bearer {tok}"))
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("sec-websocket-version", "13")
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .body(())
+            .unwrap();
+        let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let (mut ws_tx, mut ws_rx) = ws.split();
+
+        let auth_clone = Arc::clone(&auth_store);
+        let tok_clone = tok.clone();
+        let revoker = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            auth_clone.revoke_token(&tok_clone)
+        });
+        ws_tx
+            .send(WsMessage::Text(
+                format!(
+                    r#"{{"id":100,"op":"subscribe_each","namespace":"{ns}","prefix_utf8":""}}"#
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+        assert!(revoker.await.unwrap());
+
+        storage
+            .put(
+                &ns,
+                format!("ws_after_{i}").as_bytes(),
+                b"x",
+                Ack::Flush,
+                membus::ExpectedVersion::Any,
+            )
+            .unwrap();
+
+        let mut finished = false;
+        for _ in 0..8 {
+            let txt = timeout(Duration::from_secs(3), ws_rx.next())
+                .await
+                .expect("ws stream hung after concurrent revoke")
+                .expect("ws open")
+                .expect("ws ok")
+                .into_text()
+                .expect("ws text");
+            let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+            if v["id"] == 100 && v["ok"] == false {
+                finished = true;
+                break;
+            }
+            if v["id"] == 100 && v["kind"] == "stream_end" && v["error"].as_str().is_some() {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "ws stream remained open after revoke on iter {i}");
+        let _ = ws_tx.close().await;
+    }
+
+    // 3. HTTP SSE transport race: GET /v2/signals/{ns}/stream vs revoke across 12 iterations.
+    for i in 0..12u64 {
+        let tok = format!("race-sse-token-{i:016x}");
+        let binding =
+            tenant_token_binding(&tok, "tenant:raceall", "raceall", vec![Permission::Read])
+                .unwrap();
+        auth_store.upsert_token(binding).unwrap();
+
+        let stream = TcpStream::connect(http_addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let auth_clone = Arc::clone(&auth_store);
+        let tok_clone = tok.clone();
+        let revoker = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            auth_clone.revoke_token(&tok_clone)
+        });
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/v2/signals/{ns}/stream?mode=each&since_seq=0"))
+            .header("host", http_addr.to_string())
+            .header("authorization", format!("Bearer {tok}"))
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert!(revoker.await.unwrap());
+
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            continue;
+        }
+        assert_eq!(resp.status(), StatusCode::OK);
+        storage
+            .put(
+                &ns,
+                format!("sse_after_{i}").as_bytes(),
+                b"x",
+                Ack::Flush,
+                membus::ExpectedVersion::Any,
+            )
+            .unwrap();
+
+        let mut body = resp.into_body();
+        let mut all = String::new();
+        while let Some(frame) = timeout(Duration::from_secs(3), body.frame())
+            .await
+            .expect("sse stream hung after concurrent revoke")
+        {
+            let frame = frame.expect("valid frame");
+            if let Some(data) = frame.data_ref() {
+                all.push_str(&String::from_utf8_lossy(data));
+            }
+        }
+        assert!(
+            all.contains("event: error"),
+            "sse stream must emit error before close on iter {i}, got: {all:?}"
+        );
+    }
+
+    for _ in 0..40 {
+        if server.context().active_streams() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(server.context().active_streams(), 0);
+
+    tcp_handle.shutdown().await;
+    http_handle.shutdown().await;
+}

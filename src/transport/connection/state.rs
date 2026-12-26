@@ -108,9 +108,9 @@ impl ConnectionState {
         }
     }
 
-    pub(super) fn snapshot_auth(&self) -> (Option<Principal>, u64) {
-        let cur_gen = self.ctx.auth.generation();
+    pub(super) fn snapshot_auth_with_closed(&self) -> (Option<Principal>, u64, bool) {
         let mut table = self.active_streams.lock();
+        let cur_gen = self.ctx.auth.generation();
         if table.auth_generation != cur_gen {
             let resolved = match table.token_digest.as_ref() {
                 Some(dig) => self.ctx.auth.authenticate_digest(dig).ok().flatten(),
@@ -127,7 +127,12 @@ impl ConnectionState {
             }
             table.auth_generation = cur_gen;
         }
-        (table.authenticated.clone(), table.auth_epoch)
+        (table.authenticated.clone(), table.auth_epoch, table.closed)
+    }
+
+    pub(super) fn snapshot_auth(&self) -> (Option<Principal>, u64) {
+        let (principal, auth_epoch, _) = self.snapshot_auth_with_closed();
+        (principal, auth_epoch)
     }
 
     pub(super) fn is_authenticated(&self) -> bool {
