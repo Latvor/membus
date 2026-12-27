@@ -624,6 +624,150 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
         self.assertEqual(self.client.query_neighbors(ns, index, canonical)["edges"], [])
         self.assertEqual(len(self.client.query_neighbors(ns, index, raw_hash)["edges"]), 1)
 
+    def test_owner_pages_preserve_inventory_and_foreign_lease_cut(self):
+        ns = "py_owner_pages"
+        history = _write_owners(self.client, ns)
+        expected = {key: {"version": version} for key, (version, _) in history.items()}
+        for size, names in ((1, ["A", "B", "A"]), (2, ["A", "B", "A"]), (3, ["A", "B"])):
+            with self.subTest(size=size):
+                got = self.client.read_graph_owners(
+                    ns, posting=_OWNER_POSTING, fields=_OWNER_FIELDS, limit=size, cut="fresh",
+                    expected=expected, **_OWNER_BUDGET)
+                self.assertIsNone(got["gap"], got)
+                self.assertEqual(got["pages"], (3 + size - 1) // size)
+                self.assertEqual([r["key"] for r in got["records"]], names)
+                for row in got["records"]:
+                    version, raw = history[row["key"]]
+                    self.assertEqual((row["version"], row["value"]), (version, raw))
+                    self.assertEqual(row["value_sha256"], hashlib.sha256(raw).hexdigest())
+                self.assertIn("/n", got["records"][0]["fields"])
+                self.assertNotIn("/absent", got["records"][0]["fields"])
+                incoming = self.client.read_graph_owners(
+                    ns, posting=dict(_OWNER_POSTING, direction="In", node_id="2"),
+                    cut=got["cut"], fields=["/id"], **_OWNER_BUDGET)
+                self.assertEqual([row["value"] for row in incoming["records"]], [history["B"][1]])
+                self.assertEqual(incoming["cut"], got["cut"])
+        request = self.client._request_full
+        lease = None
+
+        def with_lease(method, path, **kwargs):
+            nonlocal lease
+            response = request(method, path, **kwargs)
+            if path == _SELECT and lease is None:
+                lease = self.client.acquire_lease("py_foreign", "resource", "reader", 30000)
+            return response
+
+        try:
+            with patch.object(self.client, "_request_full", with_lease):
+                continued = self.client.read_graph_owners(
+                    ns, posting=_OWNER_POSTING, cut="fresh", fields=["/id"], limit=1, **_OWNER_BUDGET)
+            self.assertIsNone(continued["gap"], continued)
+            self.assertEqual(continued["cut"], got["cut"])
+            self.assertEqual(continued["pages"], 3)
+            stale = self.client.read_graph_owners(
+                ns, key="A", fields=["/id"], cut=got["cut"], **_OWNER_BUDGET)
+            self.assertEqual(stale["gap"], "cut_mismatch")
+        finally:
+            if lease is not None:
+                self.client.release_lease(lease)
+        for option in ("max_stored_bytes", "max_proof_bytes"):
+            tiny = self.client.read_graph_owners(
+                ns, posting=_OWNER_POSTING, cut="fresh", fields=["/id"],
+                **_OWNER_BUDGET, **{option: 1})
+            self.assertEqual(tiny["gap"], "byte_limit", tiny)
+
+    def test_owner_changes_between_pages_hops_and_guarded_get(self):
+        client = self.client
+        for phase in ("between_pages", "before_get", "between_hops"):
+            with self.subTest(phase=phase):
+                ns = "py_owner_" + phase
+                old = _write_owners(client, ns)
+                request = client._request_full
+                calls = []
+                new = {}
+
+                def read(name, cut):
+                    return client.read_graph_owners(ns, key=name, cut=cut, fields=["/id"], **_OWNER_BUDGET)
+
+                def interleave(method, path, **kwargs):
+                    calls.append(path)
+                    if phase == "before_get" and path.startswith("/v2/kv/") and not new:
+                        new.update(_write_owners(client, ns, changed=True))
+                    if phase == "between_pages" and path == _SELECT and calls.count(_SELECT) == 2:
+                        new.update(_write_owners(client, ns, changed=True))
+                    return request(method, path, **kwargs)
+
+                if phase == "between_hops":
+                    first = read("A", "fresh")
+                    second = read("B", first["cut"])
+                    self.assertEqual([first["records"][0]["value"], second["records"][0]["value"]],
+                                     [old["A"][1], old["B"][1]])
+                    new = _write_owners(client, ns, changed=True)
+                    failed = read("B", first["cut"])
+                else:
+                    with patch.object(client, "_request_full", interleave):
+                        failed = client.read_graph_owners(
+                            ns, posting=_OWNER_POSTING, limit=1, cut="fresh",
+                            fields=["/id"], **_OWNER_BUDGET)
+                    self.assertEqual(calls.count(_SELECT), 2 if phase == "between_pages" else 1)
+                self.assertEqual(failed["records"], [])
+                self.assertEqual(failed["gap"], "stale_head" if phase == "before_get" else "cut_mismatch")
+                self.assertEqual(set(new), {"A", "B"})
+                self.assertTrue(all(old[k][0] != new[k][0] for k in new))
+                fresh = read("A", "fresh")
+                next_hop = read("B", fresh["cut"])
+                self.assertEqual([(x["records"][0]["version"], x["records"][0]["value"])
+                                  for x in (fresh, next_hop)], [new["A"], new["B"]])
+
+    def test_owner_deleted_or_recreated_after_selection(self):
+        ns, key = "py_owner_delete", "owners/A"
+        client = self.client
+        request = client._request_full
+        for recreate in (False, True):
+            original = client.put(ns, key, _OWNER_A, ack="Flush").versions[0]
+
+            def replace(method, path, **kwargs):
+                if path.startswith("/v2/kv/") and method == "GET":
+                    client.delete(ns, key, expected=original, ack="Flush")
+                    if recreate:
+                        client.put(ns, key, _OWNER_A, ack="Flush")
+                return request(method, path, **kwargs)
+
+            with patch.object(client, "_request_full", replace):
+                result = client.read_graph_owners(
+                    ns, key=key, fields=_OWNER_FIELDS, cut="fresh", **_OWNER_BUDGET)
+            self.assertEqual(result["gap"], "stale_head" if recreate else "missing_source")
+            self.assertEqual(result["records"], [])
+
+    def test_owner_resident_authorization_and_json_pointer_escapes(self):
+        ns = "py_owner_acl"
+        auth = self.temp_dir / "owner-auth.json"
+        auth.write_text(json.dumps({"mode": "Enforced", "tokens": [
+            {"token": "test-owner", "principal": {"id": "owner", "grants": [
+                {"namespace_pattern": ns, "key_prefix": list(b"public/"), "permissions": ["Read", "Write"]}
+            ]}}
+        ]}), encoding="utf-8")
+        type(self)._stop_resident()
+        try:
+            type(self)._start_resident(auth)
+            with MembusClient(self.client.base_url, token="test-owner", keep_alive=True) as client:
+                args = dict(_OWNER_BUDGET, fields=["/a~1b/~0/0", "/a~1b/~0/00"], cut="fresh")
+                denied = client.read_graph_owners(ns, key="private/key", **args)
+                self.assertEqual(denied["gap"], "scope_restricted")
+                self.assertEqual(denied["records"], [])
+                missing = client.read_graph_owners(ns, key="public/missing", **args)
+                self.assertEqual(missing["gap"], "missing_source")
+                key = "public/space ?#%/\u03b1"
+                raw = b'{"a/b":{"~":[null]}}'
+                client.put(ns, key, raw, ack="Flush")
+                allowed = client.read_graph_owners(ns, key=key, **args)
+                self.assertIsNone(allowed["gap"], allowed)
+                self.assertEqual(allowed["records"][0]["value"], raw)
+                self.assertEqual(allowed["records"][0]["fields"], {"/a~1b/~0/0": None})
+        finally:
+            type(self)._stop_resident()
+            type(self)._start_resident()
+
     def test_graph_locator_refusal_and_both_direction_completeness(self) -> None:
         ns, index = "py_graph_completeness", "deps"
         self.client.put(
@@ -1597,6 +1741,259 @@ class _RecordingMembusServer:
 
     def ports(self) -> list[int]:
         return [record["port"] for record in self.records]
+
+
+# Synthetic storage evidence. These bytes deliberately include whitespace and
+# two independent occurrences of the same target; they are not a native seal.
+_OWNER_A = b'{"id":"A", "uses":[{"to":"B","role":"left"},{"to":"B","role":"right"}],"n":null}'
+_OWNER_SHA = "a646f15856b606dc8186258f2407488a77db1445f5b344e5301df5ab1a175b6b"
+_OWNER_FIELDS = ["/uses/1/role", "/n", "/absent", "/uses/0/role"]
+_OWNER_POSTING = dict(index_id="links", node_id=b"hub", direction="Out", relation="uses")
+_OWNER_BUDGET = dict(max_reads=12, max_pages=4, max_bytes=65536)
+_CAPS = "/v2/graph/capabilities"
+_SELECT = "/v2/graph/select"
+_GUARDED = "/v2/kv/books/owners%2FA?version=7"
+
+
+class GraphOwnerWireTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.server = _RecordingMembusServer()
+        self.addCleanup(self.server.stop)
+        self.cap = dict(capability="graph-plan/1", projection="json-pointers/1",
+                        sources=["keys", "postings"], max_heads=16, max_fields=8,
+                        max_stored_bytes=16384, max_proof_bytes=4096)
+        self.server.json_route("GET", _CAPS, self.cap)
+        self.cut = dict(storage_epoch=13, rocksdb_seq=29, snapshot_seq=11)
+        self.source = {"kind": "keys", "keys_b64": ["b3duZXJzL0E="]}
+        self.proof = dict(key_b64="b3duZXJzL0E=", version=7, value_sha256=_OWNER_SHA,
+                          fields={"/n": None, "/uses/0/role": "left", "/uses/1/role": "right"})
+        self.page = dict(capability="graph-plan/1", projection="json-pointers/1",
+                         fields=_OWNER_FIELDS, scope_sha256=self.scope(self.source),
+                         cut=self.cut, complete=True, continuation=None, records=[self.proof])
+        self.point = dict(key=list(b"owners/A"), value=list(_OWNER_A),
+                          meta=dict(version=7, flags=0, ts_ms=1, crc32=0))
+        self.server.json_route("POST", _SELECT, self.page)
+        self.server.json_route("GET", _GUARDED, self.point)
+        self.client = MembusClient(self.server.endpoint, allowed_namespaces=["books"])
+        self.addCleanup(self.client.close)
+
+    @staticmethod
+    def scope(source):
+        wire = ["books", source, {"fields": _OWNER_FIELDS, "filter": None}]
+        return hashlib.sha256(json.dumps(wire, separators=(",", ":")).encode()).hexdigest()
+
+    def read(self, client=None, **options):
+        args = dict(_OWNER_BUDGET, fields=_OWNER_FIELDS, key="owners/A", cut="fresh")
+        args.update(options)
+        return (client or self.client).read_graph_owners("books", **args)
+
+    def gap(self, result, reason):
+        self.assertEqual(result["gap"], reason, result)
+        self.assertEqual(result["records"], [])
+        self.assertNotIn("cut", result)
+        self.assertNotIn("private", repr(result))
+
+    def test_exact_wire_scope_limits_and_parallel_occurrences(self):
+        self.assertEqual(len(_OWNER_A), 80)
+        self.assertEqual(hashlib.sha256(_OWNER_A).hexdigest(), _OWNER_SHA)
+        lengths = [len(reply[2]) for reply in self.server.routes.values()]
+        total = sum(lengths)
+        for pooled in (False, True):
+            with self.subTest(pooled=pooled), MembusClient(
+                self.server.endpoint, token="test-read", keep_alive=pooled,
+                max_response_bytes=max(lengths),
+            ) as client:
+                self.server.records.clear()
+                got = self.read(client, max_bytes=total, max_reads=3, max_pages=1,
+                                expected={"owners/A": {"version": 7, "value_sha256": _OWNER_SHA}})
+                self.assertIsNone(got["gap"], got)
+                self.assertEqual((got["reads"], got["pages"], got["response_bytes"]), (3, 1, total))
+                self.assertEqual(got["cut"].wire(), self.cut)
+                self.assertEqual(got["scope_sha256"], self.scope(self.source))
+                self.assertEqual(got["records"], [dict(key="owners/A", version=7, value=_OWNER_A,
+                                                       value_sha256=_OWNER_SHA, fields=self.proof["fields"])])
+                uses = json.loads(got["records"][0]["value"])["uses"]
+                self.assertEqual([(i, x["to"], x["role"]) for i, x in enumerate(uses)],
+                                 [(0, "B", "left"), (1, "B", "right")])
+                reqs = self.server.records
+                self.assertEqual([(r["method"], r["path"]) for r in reqs],
+                                 [("GET", _CAPS), ("POST", _SELECT), ("GET", _GUARDED)])
+                self.assertTrue(all(r["headers"]["authorization"] == "Bearer test-read" for r in reqs))
+                self.assertEqual(json.loads(reqs[1]["body"]), dict(
+                    capability="graph-plan/1", namespace="books", source=self.source,
+                    projection=dict(fields=_OWNER_FIELDS, filter=None),
+                    limit=16, max_proof_bytes=4096, max_stored_bytes=16384))
+                self.gap(self.read(client, max_bytes=total - 1), "byte_limit")
+                self.gap(self.read(client, max_reads=2), "read_limit")
+            with MembusClient(self.server.endpoint, max_response_bytes=max(lengths) - 1,
+                              keep_alive=pooled) as client:
+                self.gap(self.read(client), "byte_limit")
+
+    def test_peer_cannot_bypass_the_per_page_or_wire_ceilings(self):
+        size = len(_OWNER_A) + len(b"owners/A")
+        proof_size = len(json.dumps(self.proof, separators=(",", ":")).encode())
+        result = self.read(max_stored_bytes=size, max_proof_bytes=proof_size)
+        self.assertIsNone(result["gap"], result)
+        self.gap(self.read(max_stored_bytes=size - 1), "byte_limit")
+        self.gap(self.read(max_proof_bytes=proof_size - 1), "byte_limit")
+        self.server.routes["GET", _GUARDED] = (200, {}, b"x" * ((2 << 20) + 1))
+        self.gap(self.read(max_bytes=3 << 20), "byte_limit")
+
+    def test_local_refusals_send_nothing(self):
+        self.gap(self.client.read_graph_owners("other", key="owners/A", fields=_OWNER_FIELDS,
+                                              cut="fresh", **_OWNER_BUDGET), "scope_restricted")
+        for invalid in (dict(fields=[]), dict(fields=["/a"] * 2), dict(fields=["/~3"]),
+                        dict(fields=[f"/{i}" for i in range(17)]), dict(max_pages=True),
+                        dict(max_reads=0), dict(max_bytes=None), dict(max_proof_bytes=-1),
+                        dict(posting=_OWNER_POSTING), dict(key=None), dict(key=""),
+                        dict(expected={"owners/B": {"version": 7}}),
+                        dict(expected={"owners/A": {"version": True}}),
+                        dict(key=None, posting=dict(_OWNER_POSTING, filter={"x": 1}))):
+            with self.subTest(invalid=invalid):
+                self.gap(self.read(**invalid), "invalid_request")
+        self.gap(self.read(cut="latest"), "unsupported_policy")
+        # At t=10 only the first of these groups has closed the write.
+        # Equal scalar positions on different lineages still cannot join.
+        vector = [dict(group=1, index=8, closed_time_ms=12),
+                  dict(group=2, index=8, closed_time_ms=8)]
+        for unsupported in (8, None, {"snapshot_pin": 7}, vector, dict(members=vector, cut_ts_ms=10)):
+            self.gap(self.read(cut=unsupported), "unverified_cut")
+        self.assertEqual(self.server.records, [])
+
+    def test_failures_are_sanitized_and_never_rebased(self):
+        for route, code, error, reason in (
+            (("GET", _CAPS), 404, "not_found", "unsupported_adapter"),
+            (("POST", _SELECT), 403, "unauthorized", "scope_restricted"),
+            (("POST", _SELECT), 409, "tx_conflict", "cut_mismatch"),
+            (("POST", _SELECT), 410, "cut_expired", "cut_expired"),
+            (("POST", _SELECT), 422, "size_budget_too_small", "byte_limit"),
+            (("POST", _SELECT), 503, "busy", "incomplete_page"),
+            (("GET", _GUARDED), 409, "conflict", "stale_head"),
+            (("GET", _GUARDED), 404, "not_found", "missing_source"),
+            (("GET", _GUARDED), 404, "http_error", "unsupported_adapter"),
+            (("GET", _GUARDED), 401, "unauthorized", "scope_restricted"),
+        ):
+            with self.subTest(route=route, code=code), patch.dict(self.server.routes):
+                self.server.records.clear()
+                self.server.json_route(*route, dict(error=error, message="private"), status=code)
+                result = self.read()
+                self.gap(result, reason)
+                self.assertIsNone(result["response_bytes"])
+                paths = [_CAPS, _SELECT, _GUARDED]
+                self.assertEqual([r["path"] for r in self.server.records], paths[:paths.index(route[1]) + 1])
+        self.server.stop()
+        self.gap(self.read(), "incomplete_page")
+
+    def test_required_cut_and_changed_authority(self):
+        first = self.read()["cut"]
+        for name in self.cut:
+            with self.subTest(coordinate=name):
+                changed = dict(self.cut)
+                changed[name] += 1
+                self.server.json_route("POST", _SELECT, dict(self.page, cut=changed))
+                self.gap(self.read(cut=first), "cut_mismatch")
+                self.assertEqual(json.loads(self.server.records[-1]["body"])["cut"], self.cut)
+        self.server.json_route("POST", _SELECT, self.page)
+        reply = self.server.routes["POST", _SELECT]
+
+        def change_scope():
+            self.client.token = "private"
+            return reply
+
+        self.server.routes["POST", _SELECT] = change_scope
+        self.gap(self.read(), "scope_restricted")
+        self.assertEqual(self.server.records[-1]["path"], _SELECT)
+        self.server.records.clear()
+        self.gap(self.read(cut=first), "scope_restricted")
+        self.assertEqual(self.server.records, [])
+
+    def test_bad_selection_or_byte_echo_cannot_supply_evidence(self):
+        for key, value, reason in (
+            ("capability", "graph-plan/2", "unsupported_adapter"),
+            ("projection", "other", "unsupported_adapter"),
+            ("fields", list(reversed(_OWNER_FIELDS)), "unsupported_adapter"),
+            ("scope_sha256", "0" * 64, "scope_restricted"),
+            ("redacted_views", 1, "scope_restricted"),
+            ("denied_frontier", ["private"], "scope_restricted"),
+            ("cut", dict(self.cut, snapshot_seq=True), "unverified_cut"),
+            ("records", [], "incomplete_page"),
+            ("records", [dict(self.proof, key_b64="Qg==")], "scope_restricted"),
+            ("records", [dict(self.proof, fields={})], "digest_mismatch"),
+            ("records", [dict(self.proof, redacted=True)], "scope_restricted"),
+            ("records", [dict(self.proof, version=None, value_sha256=None, fields={})], "missing_source"),
+            ("records", [dict(self.proof, version=True)], "incomplete_page"),
+            ("records", [dict(self.proof, value_sha256="a" * 64)], "digest_mismatch"),
+            ("complete", False, "incomplete_page"),
+            ("continuation", "bogus", "incomplete_page"),
+        ):
+            with self.subTest(key=key, value=value), patch.dict(self.server.routes):
+                self.server.json_route("POST", _SELECT, {**self.page, key: value})
+                self.gap(self.read(), reason)
+        for change, reason in (
+            (dict(key=[65]), "scope_restricted"),
+            (dict(value=list(_OWNER_A.replace(b", ", b","))), "digest_mismatch"),
+            (dict(meta={"version": 8}), "stale_head"),
+            (dict(value=[True]), "incomplete_page"),
+            (dict(meta=dict(self.point["meta"], flags=False)), "incomplete_page"),
+        ):
+            with self.subTest(change=change), patch.dict(self.server.routes):
+                self.server.json_route("GET", _GUARDED, dict(self.point, **change))
+                self.gap(self.read(), reason)
+        self.gap(self.read(expected={"owners/A": {"version": 6}}), "stale_head")
+        self.gap(self.read(expected={"owners/A": {"value_sha256": "b" * 64}}), "digest_mismatch")
+        self.server.json_route("GET", _CAPS, dict(self.cap, sources=["postings"]))
+        self.gap(self.read(), "unsupported_adapter")
+        self.assertEqual(self.server.records[-1]["path"], _CAPS)
+
+    def test_posting_cursor_progress_and_required_coverage(self):
+        source = dict(kind="postings", index_id="links", node_b64="aHVi",
+                      direction="Out", relation_b64="dXNlcw==")
+        scope = self.scope(source)
+        last = dict(self.page, scope_sha256=scope)
+
+        def partial(position):
+            cursor = dict(cut=self.cut, scope_sha256=scope, after=[position])
+            token = base64.b64encode(json.dumps(cursor).encode()).decode()
+            return dict(last, complete=False, continuation=token)
+
+        def read(pages, **args):
+            self.server.records.clear()
+            replies = iter(pages)
+            self.server.routes["POST", _SELECT] = lambda: (
+                200, {}, json.dumps(next(replies, {})).encode())
+            return self.read(key=None, posting=_OWNER_POSTING, limit=1, **args)
+
+        result = read([partial(3), last], max_pages=2, max_reads=4)
+        self.assertEqual([x["value"] for x in result["records"]], [_OWNER_A, _OWNER_A])
+        self.assertEqual([r["path"] for r in self.server.records], [_CAPS, _SELECT, _GUARDED, _SELECT])
+        resume = json.loads(self.server.records[-1]["body"])
+        self.assertEqual((resume["source"], resume["cut"], resume["continuation"]),
+                         (source, self.cut, partial(3)["continuation"]))
+        for bad in (partial(3), partial(2), dict(last, complete=False), dict(last, truncated=True)):
+            self.gap(read([partial(3), bad]), "incomplete_page")
+        self.gap(read([partial(3)], max_pages=1), "page_limit")
+        self.gap(read([partial(3), dict(last, cut=dict(self.cut, storage_epoch=14))]), "cut_mismatch")
+        for change in (dict(index_id="other"), dict(direction="In"), dict(relation_b64="YQ==")):
+            self.gap(read([dict(last, scope_sha256=self.scope(dict(source, **change)))]), "scope_restricted")
+        self.gap(read([dict(last, records=[])]), "index_unavailable")
+        # Finding the caller alone does not supply the omitted HeadReader dependency.
+        self.gap(read([last], expected={"graph_proof.rs": {"version": 3}}), "missing_role")
+
+
+def _write_owners(client, namespace, *, changed=False):
+    # The posting inventory sorted by destination is A, B, A. Reverse
+    # mutation order so neither receipt order nor key order is the oracle.
+    values = {"B": b'{"id":"B1"}' if changed else b'{"id":"B"}',
+              "A": b'{"id":"A1"}' if changed else _OWNER_A}
+    destinations = {"A": ["1", "3"], "B": ["2"]}
+    mutations = [
+        dict(namespace=namespace, key=key, value=value, graph_edges=[
+            dict(index_id="links", src_id="hub", rel_label="uses", dst_id=dst)
+            for dst in destinations[key]
+        ]) for key, value in values.items()
+    ]
+    receipt = client.commit_tx(mutations=mutations, ack="Flush")
+    return {key: (version, values[key]) for key, version in zip(values, receipt.versions, strict=True)}
 
 
 class MembusPythonCasTypedRoutesWireTest(unittest.TestCase):

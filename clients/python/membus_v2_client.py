@@ -12,10 +12,12 @@ manager.
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.client
 import importlib.util
 import json
 import pathlib
+import re
 import sys
 import threading
 import urllib.error
@@ -1041,6 +1043,66 @@ class MembusClient(MembusControlPlaneMixin):
             page["incomplete_directions"] = list(res["incomplete_directions"])
         return page
 
+    def _owner_partition(self) -> object:
+        # Cuts retain an opaque identity, never a bearer token. A different
+        # endpoint or authority invalidates earlier cuts on this client.
+        scope = (self.base_url, self.token, self._allowed_namespaces)
+        with self._pool_lock:
+            current = getattr(self, "_owner_binding", None)
+            if current is None or current[0] != scope:
+                current = self._owner_binding = (scope, object())
+            return current[1]
+
+    def read_graph_owners(
+        self,
+        namespace: str,
+        *,
+        fields: Sequence[str],
+        cut: str | _OwnerCut,
+        max_reads: int,
+        max_pages: int,
+        max_bytes: int,
+        key: str | None = None,
+        posting: Mapping[str, str | bytes] | None = None,
+        expected: Mapping[str, Mapping[str, Any]] | None = None,
+        limit: int = 64,
+        max_stored_bytes: int = 4 << 20,
+        max_proof_bytes: int = 1 << 20,
+    ) -> dict[str, Any]:
+        """Verify exact JSON owner bytes at one graph-plan/1 snapshot.
+
+        Supply one UTF-8 key or a posting with index_id, node_id, direction
+        (In, Out or Both) and relation. Fields are ordered JSON pointers.
+        Every key in expected is required, with a version and/or value_sha256.
+        Start with cut="fresh". For a dependent hop pass the returned cut
+        unchanged on this client in the same namespace. A gap invalidates the
+        assembly. Only a new, independent attempt may start fresh.
+
+        Reads count HTTP operations (including capability discovery), pages
+        count selections, and max_bytes bounds their combined response bodies.
+        Transport-level retries follow the usual client policy. Each selection
+        also respects the resident's head, stored-byte and proof-byte limits.
+
+        Success has gap=None and records in proof order, including repeated
+        owners across pages. Each has key, version, value_sha256, raw value
+        bytes and verified fields. An omitted pointer differs from JSON null.
+        A gap carries a reason and no records. Unknown byte counts are None.
+        This is storage evidence only. The caller checks index coverage, native
+        seals and required occurrences before using an assembly.
+        """
+        attempt = _OwnerRead(self, namespace)
+        try:
+            return attempt.read(
+                key, posting, fields, cut, expected, limit, max_stored_bytes,
+                max_proof_bytes, max_reads, max_pages, max_bytes,
+            )
+        except _OwnerGap as gap:
+            return attempt.result(gap.args[0])
+        except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+            # Malformed caller input or an undecodable peer reply. Neither
+            # exception details nor partial owner bytes cross this boundary.
+            return attempt.result("incomplete_page" if attempt.reads else "invalid_request")
+
     def query_graph_aliases(
         self,
         namespace: str,
@@ -1254,3 +1316,371 @@ class MembusClient(MembusControlPlaneMixin):
         except (KeyError, TypeError):
             raise MembusError(500, "protocol", "invalid cold checkpoint receipt") from None
         return seq
+
+
+class _OwnerGap(Exception):
+    """A closed failure of one owner assembly, carrying only a public reason."""
+
+
+@dataclass(frozen=True)
+class _OwnerCut:
+    storage_epoch: int
+    rocksdb_seq: int
+    snapshot_seq: int
+    namespace: str
+    _partition: object = field(repr=False)
+
+    def wire(self) -> dict[str, int]:
+        return {
+            "storage_epoch": self.storage_epoch,
+            "rocksdb_seq": self.rocksdb_seq,
+            "snapshot_seq": self.snapshot_seq,
+        }
+
+
+def _owner_json(value: Any) -> bytes:
+    # The selection scope is a serde tuple. Its struct field order is significant.
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+
+
+def _owner_decode(raw: bytes) -> Any:
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON member")
+        return obj
+
+    def invalid_number(_text):
+        raise ValueError("invalid JSON number")
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_number)
+
+
+def _owner_bytes(value: Any) -> bytes:
+    if not isinstance(value, list) or any(type(v) is not int for v in value):
+        raise _OwnerGap("incomplete_page")
+    return bytes(value)
+
+
+def _owner_uint(value: Any, minimum: int = 0) -> bool:
+    return type(value) is int and minimum <= value < 1 << 64
+
+
+def _owner_key(key: str) -> bytes:
+    if not isinstance(key, str) or key in (".", "..") or not 0 < len(key.encode()) <= 65536:
+        raise ValueError("invalid owner key")
+    return key.encode()
+
+
+def _owner_source(key: str | None, posting: Mapping[str, Any] | None) -> dict[str, Any]:
+    def encode(value):
+        if not isinstance(value, (str, bytes)) or not 0 < len(_to_bytes(value)) <= 65536:
+            raise ValueError("invalid graph locator")
+        return base64.b64encode(_to_bytes(value)).decode("ascii")
+
+    if key is not None and posting is None:
+        return {"kind": "keys", "keys_b64": [encode(_owner_key(key))]}
+    if key is not None or not isinstance(posting, Mapping) or set(posting) != {
+        "index_id", "node_id", "direction", "relation"
+    }:
+        raise ValueError("expected one key or posting")
+    index, direction = posting["index_id"], posting["direction"]
+    if (not isinstance(index, str) or not 0 < len(index.encode()) <= 128 or "\0" in index
+            or direction not in ("In", "Out", "Both")):
+        raise ValueError("invalid posting scope")
+    return {
+        "kind": "postings", "index_id": index, "node_b64": encode(posting["node_id"]),
+        "direction": direction, "relation_b64": encode(posting["relation"]),
+    }
+
+
+def _owner_fields(raw: bytes, pointers: list[str]) -> dict[str, Any]:
+    root = _owner_decode(raw)
+    fields = {}
+    for pointer in pointers:
+        value = root
+        for part in pointer[1:].split("/"):
+            name = part.replace("~1", "/").replace("~0", "~")
+            if isinstance(value, dict) and name in value:
+                value = value[name]
+            elif (isinstance(value, list) and re.fullmatch(r"0|[1-9][0-9]*", name)
+                  and int(name) < len(value)):
+                value = value[int(name)]
+            else:
+                break
+        else:
+            fields[pointer] = value
+    return fields
+
+
+def _owner_error(err: MembusError, point: bool) -> str:
+    if err.status in (401, 403) or err.code in ("namespace_scope", "unauthorized"):
+        return "scope_restricted"
+    if err.code in ("response_too_large", "size_budget_too_small") or err.status == 413:
+        return "byte_limit"
+    if err.status == 410:
+        return "cut_expired"
+    if err.status in (409, 412):
+        return "stale_head" if point else "cut_mismatch"
+    if point and is_key_miss(err):
+        return "missing_source"
+    if err.code in ("index_unavailable", "index_not_found"):
+        return "index_unavailable"
+    if err.status in (404, 405, 501):
+        return "unsupported_adapter"
+    if err.status == 400:
+        return "invalid_request"
+    return "incomplete_page"
+
+
+class _OwnerRead:
+    """Single-use selection and corroboration. Never retry a failed cut."""
+
+    def __init__(self, client: MembusClient, namespace: str) -> None:
+        self.client = client
+        self.namespace = namespace
+        self.reads = self.pages = 0
+        self.response_bytes = 0
+        self.wire_limit = min(client._max_response_bytes or (2 << 20), 2 << 20)
+
+    def result(self, gap: str | None, records: list | None = None, **evidence: Any) -> dict[str, Any]:
+        return dict(gap=gap, reads=self.reads, pages=self.pages,
+                    response_bytes=self.response_bytes, records=records or [], **evidence)
+
+    def _check_scope(self) -> None:
+        if self.client._owner_partition() is not self.partition:
+            raise _OwnerGap("scope_restricted")
+
+    def _fetch(self, path: str, payload: dict | None = None, *, point: bool = False) -> dict:
+        self._check_scope()
+        if self.reads == self.max_reads:
+            raise _OwnerGap("read_limit")
+        remaining = self.max_bytes - self.response_bytes
+        if remaining <= 0:
+            raise _OwnerGap("byte_limit")
+        self.reads += 1
+        if payload is not None:
+            self.pages += 1
+        try:
+            status, raw, headers = self.client._request_full(
+                "GET" if payload is None else "POST", path,
+                body=None if payload is None else _owner_json(payload),
+                content_type=None if payload is None else "application/json",
+                max_response_bytes=min(remaining, self.wire_limit),
+            )
+        except MembusError as err:
+            # The transport can stop partway through a bounded error body.
+            self.response_bytes = None
+            raise _OwnerGap(_owner_error(err, point)) from None
+        self.response_bytes += len(raw)
+        self._check_scope()
+        if status != 200 or int(headers.get("content-length", len(raw))) != len(raw):
+            raise _OwnerGap("incomplete_page")
+        data = _owner_decode(raw)
+        if not isinstance(data, dict):
+            raise _OwnerGap("incomplete_page")
+        if data.get("namespace", self.namespace) != self.namespace:
+            raise _OwnerGap("scope_restricted")
+        if data.get("denied_frontier") or data.get("redacted_views") or data.get("redacted"):
+            raise _OwnerGap("scope_restricted")
+        if data.get("truncated") or data.get("incomplete_directions"):
+            raise _OwnerGap("incomplete_page")
+        return data
+
+    def _cut(self, wire: Any) -> _OwnerCut:
+        if (not isinstance(wire, dict) or set(wire) != {"storage_epoch", "rocksdb_seq", "snapshot_seq"}
+                or not all(_owner_uint(x) for x in wire.values())):
+            raise _OwnerGap("unverified_cut")
+        return _OwnerCut(**wire, namespace=self.namespace, _partition=self.partition)
+
+    def _cursor(self, page: dict, cut: _OwnerCut, previous: bytes) -> bytes:
+        token = page["continuation"]
+        if page["complete"] is True and token is None:
+            return b""
+        if page["complete"] is not False or not isinstance(token, str) or not page["records"]:
+            raise _OwnerGap("incomplete_page")
+        # The resident encodes a scoped, exclusive posting position. Check
+        # progress on the position, so re-encoding a cursor cannot hide a loop.
+        cursor = _owner_decode(base64.b64decode(token, validate=True))
+        if not isinstance(cursor, dict) or cursor["scope_sha256"] != page["scope_sha256"]:
+            raise _OwnerGap("incomplete_page")
+        if self._cut(cursor["cut"]) != cut:
+            raise _OwnerGap("cut_mismatch")
+        after = _owner_bytes(cursor["after"])
+        if after <= previous:
+            raise _OwnerGap("incomplete_page")
+        return after
+
+    def _point(self, key: str, version: int, digest: str, fields: list[str]) -> dict:
+        path = f"/v2/kv/{_quote_segment(self.namespace)}/{_quote_segment(key)}?version={version}"
+        row = self._fetch(path, point=True)
+        if _owner_bytes(row["key"]) != key.encode():
+            raise _OwnerGap("scope_restricted")
+        actual = row["meta"]["version"]
+        if not _owner_uint(actual, 1) or actual != version:
+            raise _OwnerGap("stale_head")
+        for name, bits in (("flags", 8), ("ts_ms", 64), ("crc32", 32)):
+            value = row["meta"][name]
+            if not _owner_uint(value) or value >= 1 << bits:
+                raise _OwnerGap("incomplete_page")
+        raw = _owner_bytes(row["value"])
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise _OwnerGap("digest_mismatch")
+        return dict(key=key, version=version, value_sha256=digest, value=raw,
+                    fields=_owner_fields(raw, fields))
+
+    def _verify(self, proof: dict, requested: str | None, fields: list[str]) -> dict:
+        raw_key = base64.b64decode(proof["key_b64"], validate=True)
+        key = raw_key.decode("utf-8")
+        if base64.b64encode(_owner_key(key)).decode("ascii") != proof["key_b64"]:
+            raise _OwnerGap("incomplete_page")
+        if requested is not None and key != requested:
+            raise _OwnerGap("scope_restricted")
+        if proof.get("redacted") or proof.get("namespace", self.namespace) != self.namespace:
+            raise _OwnerGap("scope_restricted")
+        version, digest = proof["version"], proof["value_sha256"]
+        if version is None and digest is None and proof["fields"] == {}:
+            raise _OwnerGap("missing_source")
+        if not _owner_uint(version, 1) or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise _OwnerGap("incomplete_page")
+        pin = self.expected.get(key, {})
+        if pin.get("version", version) != version:
+            raise _OwnerGap("stale_head")
+        if pin.get("value_sha256", digest) != digest:
+            raise _OwnerGap("digest_mismatch")
+        # A posting page can repeat a previously verified owner. Keep each
+        # occurrence but never accept a second edition at the same cut.
+        if key not in self.owners:
+            self.owners[key] = self._point(key, version, digest, fields)
+        owner = self.owners[key]
+        if owner["version"] != version or owner["value_sha256"] != digest:
+            raise _OwnerGap("cut_mismatch")
+        # JSON equality must distinguish true from 1 and absence from null.
+        if json.dumps(owner["fields"], sort_keys=True) != json.dumps(proof["fields"], sort_keys=True):
+            raise _OwnerGap("digest_mismatch")
+        return owner
+
+    def read(self, key, posting, fields, cut, expected, limit, stored, proof_bytes,
+             max_reads, max_pages, max_bytes) -> dict[str, Any]:
+        ns = self.namespace
+        if not isinstance(ns, str) or not 0 < len(ns.encode()) <= 256 or "\0" in ns or ns in (".", ".."):
+            raise _OwnerGap("invalid_request")
+        try:
+            self.client._check_namespace(ns)
+        except MembusError:
+            raise _OwnerGap("scope_restricted") from None
+        self.partition = self.client._owner_partition()
+        if cut == "fresh":
+            required = None
+        elif isinstance(cut, _OwnerCut):
+            if cut.namespace != ns or cut._partition is not self.partition:
+                raise _OwnerGap("scope_restricted")
+            required = self._cut(cut.wire())
+        else:
+            raise _OwnerGap("unsupported_policy" if isinstance(cut, str) else "unverified_cut")
+
+        for size in (max_reads, max_pages, max_bytes, limit, stored, proof_bytes):
+            if not _owner_uint(size, 1):
+                raise _OwnerGap("invalid_request")
+        self.max_reads, self.max_bytes = max_reads, max_bytes
+        if isinstance(fields, (str, bytes)) or not isinstance(fields, Sequence) or not 1 <= len(fields) <= 16:
+            raise _OwnerGap("invalid_request")
+        fields = list(fields)
+        if len(set(fields)) != len(fields) or any(
+            not isinstance(f, str) or not f.startswith("/") or len(f.encode()) > 256
+            or re.search(r"~(?![01])", f) for f in fields
+        ):
+            raise _OwnerGap("invalid_request")
+        source = _owner_source(key, posting)
+        projection = {"fields": fields, "filter": None}
+        scope = hashlib.sha256(_owner_json([ns, source, projection])).hexdigest()
+        self.expected = self._pins(key, expected)
+        payload = self._selection(source, projection, limit, stored, proof_bytes)
+        return self._collect(payload, scope, required, key, max_pages)
+
+    @staticmethod
+    def _pins(key, expected) -> dict[str, dict]:
+        pins = {}
+        if expected is not None:
+            if not isinstance(expected, Mapping):
+                raise _OwnerGap("invalid_request")
+            for name, pin in expected.items():
+                _owner_key(name)
+                if (key is not None and name != key or not isinstance(pin, Mapping) or not pin
+                        or set(pin) - {"version", "value_sha256"}
+                        or not _owner_uint(pin.get("version", 1), 1)
+                        or "value_sha256" in pin and not re.fullmatch("[0-9a-f]{64}", pin["value_sha256"])):
+                    raise _OwnerGap("invalid_request")
+                pins[name] = dict(pin)
+        return pins
+
+    def _selection(self, source, projection, limit, stored, proof_bytes) -> dict:
+        cap = self._fetch("/v2/graph/capabilities")
+        if (cap.get("capability") != "graph-plan/1" or cap.get("projection") != "json-pointers/1"
+                or not isinstance(cap.get("sources"), list) or source["kind"] not in cap["sources"]
+                or any(not _owner_uint(cap.get(k), 1) for k in
+                       ("max_heads", "max_fields", "max_stored_bytes", "max_proof_bytes"))
+                or len(projection["fields"]) > cap["max_fields"]):
+            raise _OwnerGap("unsupported_adapter")
+        return dict(
+            capability="graph-plan/1", namespace=self.namespace, source=source, projection=projection,
+            limit=min(limit, cap["max_heads"], 64),
+            max_stored_bytes=min(stored, cap["max_stored_bytes"], 4 << 20),
+            max_proof_bytes=min(proof_bytes, cap["max_proof_bytes"], 1 << 20),
+        )
+
+    def _collect(self, payload, scope, required, key, max_pages) -> dict:
+        fields = payload["projection"]["fields"]
+        self.owners: dict[str, dict] = {}
+        records = []
+        after = b""
+        while True:
+            if required is not None:
+                payload["cut"] = required.wire()
+            page = self._fetch("/v2/graph/select", payload)
+            if (page.get("capability") != "graph-plan/1" or page.get("projection") != "json-pointers/1"
+                    or page.get("fields") != fields):
+                raise _OwnerGap("unsupported_adapter")
+            if (page.get("scope_sha256") != scope
+                    or page.get("source", payload["source"]) != payload["source"]):
+                raise _OwnerGap("scope_restricted")
+            current = self._cut(page.get("cut"))
+            if required is not None and required != current:
+                raise _OwnerGap("cut_mismatch")
+            required = current
+            rows = page["records"]
+            if not isinstance(rows, list) or len(rows) > payload["limit"]:
+                raise _OwnerGap("incomplete_page")
+            if after and not rows:
+                raise _OwnerGap("incomplete_page")
+            after = self._cursor(page, current, after)
+            if key is not None and (after or len(rows) != 1):
+                raise _OwnerGap("incomplete_page")
+            if after and self.pages == max_pages:
+                raise _OwnerGap("page_limit")
+            if sum(len(_owner_json(row)) for row in rows) > payload["max_proof_bytes"]:
+                raise _OwnerGap("byte_limit")
+            stored = 0
+            seen = set()
+            for proof in rows:
+                if not isinstance(proof, dict) or proof["key_b64"] in seen:
+                    raise _OwnerGap("incomplete_page")
+                seen.add(proof["key_b64"])
+                owner = self._verify(proof, key, fields)
+                # Posting bytes are accounted for by the resident. Check the
+                # independently measurable part of the same limit here.
+                stored += len(owner["key"].encode()) + len(owner["value"])
+                if stored > payload["max_stored_bytes"]:
+                    raise _OwnerGap("byte_limit")
+                records.append(owner)
+            if not after:
+                break
+            payload["continuation"] = page["continuation"]
+
+        if self.expected.keys() - self.owners.keys():
+            raise _OwnerGap("missing_role")
+        if not records:
+            # An empty posting scan alone cannot establish index coverage.
+            raise _OwnerGap("index_unavailable")
+        self._check_scope()
+        return self.result(None, records, namespace=self.namespace, scope_sha256=scope, cut=required)
