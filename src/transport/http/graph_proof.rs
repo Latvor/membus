@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -164,6 +165,7 @@ impl Projection {
         occurrence: Option<(u64, &[u8])>,
         budget: &mut ProofBudget,
     ) -> Result<Option<Proof>, MembusError> {
+        let value: Value;
         let mut proof = Proof {
             key_b64: STANDARD.encode(key),
             version: None,
@@ -172,7 +174,7 @@ impl Projection {
         };
         if let Some((version, raw)) = occurrence {
             budget.decode(raw.len())?;
-            let value: Value = serde_json::from_slice(raw)
+            value = serde_json::from_slice(raw)
                 .map_err(|_| invalid("graph projection requires JSON values"))?;
             if self
                 .filter
@@ -183,29 +185,55 @@ impl Projection {
             }
             proof.version = Some(version);
             proof.value_sha256 = Some(digest(raw));
-            // Charge each field before copying it, including overlapping projections.
-            let mut field_bytes = 0;
             for pointer in &self.fields {
                 if let Some(field) = value.pointer(pointer) {
-                    field_bytes += encode(pointer)?.len() + encode(field)?.len() + 2;
-                    budget.check_proof(field_bytes)?;
-                    proof.fields.insert(pointer.clone(), field.clone());
+                    proof.fields.insert(pointer.as_str(), field);
                 }
             }
         } else if self.filter.is_some() {
             return Ok(None);
         }
-        budget.add_proof(encode(&proof)?.len())?;
-        Ok(Some(proof))
+        // Measure the entire wire row while its fields still borrow the decoded
+        // value. Overlapping pointers can expand far beyond the page budget.
+        let mut size = ProofSize(0);
+        serde_json::to_writer(&mut size, &proof)
+            .map_err(|_| MembusError::Protocol("encode graph proof".to_owned()))?;
+        budget.add_proof(size.0)?;
+        if budget.measure_only {
+            return Ok(None);
+        }
+        Ok(Some(Proof {
+            key_b64: proof.key_b64,
+            version: proof.version,
+            value_sha256: proof.value_sha256,
+            fields: proof
+                .fields
+                .into_iter()
+                .map(|(pointer, field)| (pointer.to_owned(), field.clone()))
+                .collect(),
+        }))
+    }
+}
+
+struct ProofSize(usize);
+
+impl io::Write for ProofSize {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
 #[derive(Serialize)]
-pub(super) struct Proof {
+pub(super) struct Proof<Fields = BTreeMap<String, Value>> {
     pub(super) key_b64: String,
     pub(super) version: Option<u64>,
     pub(super) value_sha256: Option<String>,
-    fields: BTreeMap<String, Value>,
+    fields: Fields,
 }
 
 /// Fetch at most one speculative head. Consume results in request order so a
@@ -295,6 +323,7 @@ pub(super) struct ProofBudget {
     attempted: ReadCost,
     max_stored_bytes: usize,
     max_proof_bytes: usize,
+    measure_only: bool,
 }
 
 impl ProofBudget {
@@ -304,6 +333,7 @@ impl ProofBudget {
             attempted: ReadCost::default(),
             max_stored_bytes,
             max_proof_bytes,
+            measure_only: false,
         }
     }
 
@@ -328,9 +358,12 @@ impl ProofBudget {
         Ok(())
     }
 
-    /// An unlimited budget, used to measure what one entry needs.
-    pub(super) fn unbounded() -> Self {
-        Self::new(usize::MAX, usize::MAX)
+    /// Diagnose the first entry of a paginated source without copying its fields.
+    pub(super) fn measurement() -> Self {
+        Self {
+            measure_only: true,
+            ..Self::new(usize::MAX, usize::MAX)
+        }
     }
 
     pub(super) fn store(&mut self, bytes: usize) -> Result<(), MembusError> {
@@ -380,17 +413,12 @@ impl ProofBudget {
         }
     }
 
-    fn check_proof(&self, bytes: usize) -> Result<(), MembusError> {
+    fn add_proof(&mut self, bytes: usize) -> Result<(), MembusError> {
         let needed = self.cost.proof_bytes.saturating_add(bytes);
         if needed > self.max_proof_bytes {
             return Err(too_small(PROOF_BUDGET, needed, self.max_proof_bytes));
         }
-        Ok(())
-    }
-
-    fn add_proof(&mut self, bytes: usize) -> Result<(), MembusError> {
-        self.check_proof(bytes)?;
-        self.cost.proof_bytes += bytes;
+        self.cost.proof_bytes = needed;
         Ok(())
     }
 }

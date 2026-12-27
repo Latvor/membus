@@ -3476,6 +3476,127 @@ mod http_heads {
     }
 
     #[tokio::test]
+    async fn key_refusal_counts_whole_witnesses_through_the_first_failure_only() {
+        let f = Fixture::new().await;
+        let z = f.put(b"z", B);
+        let a = f.put(b"a", A);
+        let seq = f.put(b"zz", b"{"); // Malformed lookahead must not replace the earlier error.
+        let first = json!({"key_b64":"YQ==","version":a,"value_sha256":sha(A),
+                           "fields":{"/n":1,"/v":null}});
+        let missing = json!({"key_b64":"bQ==","version":null,"value_sha256":null,"fields":{}});
+        let last = json!({"key_b64":"eg==","version":z,"value_sha256":sha(B),
+                          "fields":{"/n":2,"/v":null}});
+        let prefix = first.to_string().len() + missing.to_string().len();
+        let total = prefix + last.to_string().len();
+        let stored = A.len() + B.len() + 2;
+        for fields in [
+            json!(["/n", "/v", "/missing"]),
+            json!(["/missing", "/v", "/n"]),
+        ] {
+            let mut req = keys(&[b"z", b"m", b"a"]);
+            req["projection"]["fields"] = fields;
+            req["max_proof_bytes"] = json!(total);
+            req["max_stored_bytes"] = json!(stored);
+            let (page, cost, _) = f.request(&req, None, StatusCode::OK).await;
+            assert_eq!(page["records"], json!([first, missing, last]));
+            assert_eq!(cost["proof_bytes"], total);
+            assert_eq!(
+                f.calls(),
+                [Open(seq), many(seq, &[b"a", b"m"]), many(seq, &[b"z"])]
+            );
+
+            for (name, cap, needed) in [
+                ("max_proof_bytes", 1, first.to_string().len()),
+                ("max_proof_bytes", prefix, total),
+                ("max_proof_bytes", total - 1, total),
+                ("max_stored_bytes", stored - 1, stored),
+            ] {
+                for suffix in [false, true] {
+                    let mut short = req.clone();
+                    if suffix {
+                        short["source"] =
+                            keys(&[b"a", b"m", b"z", b"zz", b"zzz"])["source"].clone();
+                    }
+                    short[name] = json!(cap);
+                    let (err, cost, _) = f
+                        .request(&short, None, StatusCode::UNPROCESSABLE_ENTITY)
+                        .await;
+                    assert_eq!(err["error"], "size_budget_too_small");
+                    assert_eq!(
+                        err["detail"],
+                        json!({"budget":name,"max_bytes":cap,"required_bytes":needed})
+                    );
+                    assert!(err.get("records").is_none());
+                    assert_eq!(cost["proof_bytes"], 0);
+                    let mut calls = vec![Open(seq), many(seq, &[b"a", b"m"])];
+                    let mut fetched = 1 + A.len();
+                    let mut decoded = A.len();
+                    if cap != 1 {
+                        calls.push(if suffix {
+                            many(seq, &[b"z", b"zz"])
+                        } else {
+                            many(seq, &[b"z"])
+                        });
+                        fetched = stored + if suffix { 3 } else { 0 };
+                        if name == "max_proof_bytes" {
+                            decoded += B.len();
+                        }
+                    }
+                    assert_eq!(f.calls(), calls);
+                    assert_eq!(
+                        cost["internal_reads"],
+                        if cap == 1 {
+                            2
+                        } else if suffix {
+                            4
+                        } else {
+                            3
+                        }
+                    );
+                    assert_eq!(cost["stored_bytes"], fetched);
+                    assert_eq!(cost["decoded_bytes"], decoded);
+                }
+            }
+            req["projection"]["filter"] = json!({"pointer":"/n","equals":2});
+            req["max_proof_bytes"] = json!(total - prefix);
+            let (page, cost, _) = f.request(&req, None, StatusCode::OK).await;
+            assert_eq!(page["records"], json!([last]));
+            assert_eq!(cost["proof_bytes"], total - prefix);
+            f.calls();
+        }
+    }
+
+    #[tokio::test]
+    async fn key_refusal_sizes_overlapping_fields_before_copying_them() {
+        let f = Fixture::new().await;
+        let text = "a\"b\n".repeat(1024);
+        let value = json!({"nested":{"s":text}}).to_string();
+        let version = f.put(b"k", value.as_bytes());
+        let expected = json!({"key_b64":"aw==","version":version,"value_sha256":sha(value.as_bytes()),
+                              "fields":{"/nested":{"s":text},"/nested/s":text}});
+        let size = expected.to_string().len();
+        let mut req = keys(&[b"k"]);
+        for fields in [
+            json!(["/nested", "/nested/s"]),
+            json!(["/nested/s", "/nested"]),
+        ] {
+            req["projection"]["fields"] = fields;
+            req["max_proof_bytes"] = json!(size);
+            assert_eq!(
+                f.request(&req, None, StatusCode::OK).await.0["records"],
+                json!([expected])
+            );
+            req["max_proof_bytes"] = json!(1);
+            let (err, cost, _) = f
+                .request(&req, None, StatusCode::UNPROCESSABLE_ENTITY)
+                .await;
+            assert_eq!(err["detail"]["required_bytes"], size);
+            assert_eq!(cost["proof_bytes"], 0);
+            assert_eq!(cost["decoded_bytes"], value.len());
+        }
+    }
+
+    #[tokio::test]
     async fn bounded_windows_and_batch_faults_do_not_truncate_or_reorder_keys() {
         let f = Fixture::new().await;
         f.put(b"a", A);

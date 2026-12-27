@@ -190,7 +190,12 @@ pub(super) async fn handle_graph_select(
             cut: req.cut,
         }
         .execute(source, cursor, scope_sha256, &mut budget);
-        meter.cost(&budget.report_cost());
+        let mut cost = budget.report_cost();
+        if result.is_err() {
+            // A refused page emits no witnesses, even if earlier keys fit.
+            cost.proof_bytes = 0;
+        }
+        meter.cost(&cost);
         result
     })
     .await?;
@@ -290,10 +295,7 @@ impl ReadPage<'_> {
         // A standalone cut pins an exact snapshot. Alongside a continuation
         // it can also name the verified original cut.
         if let Some(expected) = self.cut {
-            if expected.storage_epoch != cut.storage_epoch
-                || (expected.rocksdb_seq != cut.rocksdb_seq
-                    && expected.rocksdb_seq != snap.cut.rocksdb_seq)
-            {
+            if expected != cut && expected != snap.cut {
                 return Err(expired());
             }
         }
@@ -516,7 +518,7 @@ impl ReadPage<'_> {
         else {
             return err;
         };
-        let mut probe = ProofBudget::unbounded();
+        let mut probe = ProofBudget::measurement();
         let mut sink = Vec::new();
         if !matches!(
             self.try_project(pre_stored, key, record, &mut probe, &mut sink),

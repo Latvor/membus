@@ -1353,7 +1353,48 @@ def _owner_decode(raw: bytes) -> Any:
     def invalid_number(_text):
         raise ValueError("invalid JSON number")
 
-    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_number)
+    def finite_float(token):
+        value = float(token)
+        if abs(value) == float("inf"):
+            invalid_number(token)
+        return value
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_number,
+                      parse_float=finite_float)
+
+
+def _owner_proof_bytes(raw: bytes, count: int) -> int:
+    """Count compact row bytes in an already validated, duplicate-free page."""
+    if not count:
+        return 0
+    # Re-encoding a decoded float can grow or shrink its spelling. Locate the
+    # top-level records array and skip strings intact, including their escapes.
+    text = raw.decode("utf-8")
+    decoder = json.JSONDecoder()
+    token = re.compile(r'["{}\[\]]|[ \t\r\n]+')
+    array = re.compile(r'[ \t\r\n]*:[ \t\r\n]*\[')
+    pos = depth = spaces = 0
+    start = None
+    while match := token.search(text, pos):
+        pos = match.end()
+        char = text[match.start()]
+        if char == '"':
+            string, pos = decoder.raw_decode(text, match.start())
+            if start is not None and not string.isascii():
+                string.encode("utf-8")  # Reject unpaired surrogate escapes.
+            if depth == 1 and string == "records" and (opening := array.match(text, pos)):
+                start = pos = opening.end()
+                depth += 1
+        elif char in "[{":
+            depth += 1
+        elif char in "]}":
+            depth -= 1
+            if start is not None and depth == 1:
+                # The array brackets and commas between rows are page overhead.
+                return len(text[start:match.start()].encode()) - spaces - (count - 1)
+        elif start is not None:
+            spaces += pos - match.start()
+    raise _OwnerGap("incomplete_page")
 
 
 def _owner_bytes(value: Any) -> bytes:
@@ -1451,7 +1492,7 @@ class _OwnerRead:
         if self.client._owner_partition() is not self.partition:
             raise _OwnerGap("scope_restricted")
 
-    def _fetch(self, path: str, payload: dict | None = None, *, point: bool = False) -> dict:
+    def _fetch(self, path: str, payload: dict | None = None, *, point: bool = False) -> tuple[dict, bytes]:
         self._check_scope()
         if self.reads == self.max_reads:
             raise _OwnerGap("read_limit")
@@ -1485,7 +1526,7 @@ class _OwnerRead:
             raise _OwnerGap("scope_restricted")
         if data.get("truncated") or data.get("incomplete_directions"):
             raise _OwnerGap("incomplete_page")
-        return data
+        return data, raw
 
     def _cut(self, wire: Any) -> _OwnerCut:
         if (not isinstance(wire, dict) or set(wire) != {"storage_epoch", "rocksdb_seq", "snapshot_seq"}
@@ -1513,7 +1554,7 @@ class _OwnerRead:
 
     def _point(self, key: str, version: int, digest: str, fields: list[str]) -> dict:
         path = f"/v2/kv/{_quote_segment(self.namespace)}/{_quote_segment(key)}?version={version}"
-        row = self._fetch(path, point=True)
+        row, _ = self._fetch(path, point=True)
         if _owner_bytes(row["key"]) != key.encode():
             raise _OwnerGap("scope_restricted")
         actual = row["meta"]["version"]
@@ -1615,7 +1656,7 @@ class _OwnerRead:
         return pins
 
     def _selection(self, source, projection, limit, stored, proof_bytes) -> dict:
-        cap = self._fetch("/v2/graph/capabilities")
+        cap, _ = self._fetch("/v2/graph/capabilities")
         if (cap.get("capability") != "graph-plan/1" or cap.get("projection") != "json-pointers/1"
                 or not isinstance(cap.get("sources"), list) or source["kind"] not in cap["sources"]
                 or any(not _owner_uint(cap.get(k), 1) for k in
@@ -1637,7 +1678,7 @@ class _OwnerRead:
         while True:
             if required is not None:
                 payload["cut"] = required.wire()
-            page = self._fetch("/v2/graph/select", payload)
+            page, raw = self._fetch("/v2/graph/select", payload)
             if (page.get("capability") != "graph-plan/1" or page.get("projection") != "json-pointers/1"
                     or page.get("fields") != fields):
                 raise _OwnerGap("unsupported_adapter")
@@ -1658,7 +1699,7 @@ class _OwnerRead:
                 raise _OwnerGap("incomplete_page")
             if after and self.pages == max_pages:
                 raise _OwnerGap("page_limit")
-            if sum(len(_owner_json(row)) for row in rows) > payload["max_proof_bytes"]:
+            if _owner_proof_bytes(raw, len(rows)) > payload["max_proof_bytes"]:
                 raise _OwnerGap("byte_limit")
             stored = 0
             seen = set()

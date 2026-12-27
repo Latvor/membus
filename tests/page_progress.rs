@@ -418,6 +418,36 @@ fn seed_prefix(storage: &dyn StorageEngine, namespace: &str) {
 }
 
 #[tokio::test]
+async fn standalone_graph_cut_requires_all_three_coordinates() {
+    let dir = TempDir::new().unwrap();
+    let (handle, addr, storage) = start(&dir).await;
+    seed_prefix(storage.as_ref(), NS);
+    let path = "/v2/graph/select";
+    let mut request = prefix_page(NS);
+    let (status, first) = post(addr, path, request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    request["cut"] = first["cut"].clone();
+    for coordinate in ["storage_epoch", "rocksdb_seq", "snapshot_seq"] {
+        assert_eq!(
+            post(addr, path, request.clone()).await,
+            (status, first.clone())
+        );
+        let mut changed = request.clone();
+        let original = first["cut"][coordinate].as_u64().unwrap();
+        changed["cut"][coordinate] = json!(original ^ 1);
+        let (code, refusal) = post(addr, path, changed).await;
+        assert_eq!(
+            post(addr, path, request.clone()).await,
+            (status, first.clone())
+        );
+        assert_eq!(code, StatusCode::CONFLICT, "{coordinate}: {refusal}");
+        assert!(refusal.get("records").is_none());
+        assert!(refusal.get("cut").is_none());
+    }
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn graph_cut_distinguishes_lease_namespaces_and_rejects_changed_data() {
     const PATH: &str = "/v2/graph/select";
     let dir = TempDir::new().unwrap();

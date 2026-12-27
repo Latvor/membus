@@ -676,6 +676,50 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
                 **_OWNER_BUDGET, **{option: 1})
             self.assertEqual(tiny["gap"], "byte_limit", tiny)
 
+    def test_owner_proof_boundaries_against_resident_wire(self):
+        ns, key = "py_owner_numbers", "owners/A"
+        request = self.client._request_full
+        calls = []
+
+        def capture(method, path, **kwargs):
+            try:
+                status, raw, headers = request(method, path, **kwargs)
+            except MembusError as err:
+                calls.append((path, err.status, err.detail))
+                raise
+            calls.append((path, status, raw))
+            return status, raw, headers
+
+        for token in (b"1e-6", b"0.00001", b"0.125"):
+            raw = b'{"n":' + token + b"}"
+            version = self.client.put(ns, key, raw, ack="Flush").versions[0]
+            witness = _numeric_witness(key, version, raw, token)
+            size = len(witness)
+            guard = f"/v2/kv/{ns}/owners%2FA?version={version}"
+            cut = "fresh"
+            for cap in (size, size - 1, size + 1):
+                with self.subTest(token=token, cap=cap), patch.object(self.client, "_request_full", capture):
+                    calls.clear()
+                    got = self.client.read_graph_owners(
+                        ns, key=key, fields=["/n"], cut=cut, max_proof_bytes=cap, **_OWNER_BUDGET)
+                    if cap < size:
+                        self.assertEqual((got["gap"], got["records"]), ("byte_limit", []))
+                        self.assertNotIn("cut", got)
+                        self.assertEqual([(p, s) for p, s, _ in calls], [(_CAPS, 200), (_SELECT, 422)])
+                        self.assertEqual(calls[1][2], dict(budget="max_proof_bytes",
+                                                          required_bytes=size, max_bytes=cap))
+                        continue
+                    self.assertIsNone(got["gap"], got)
+                    self.assertEqual([(p, s) for p, s, _ in calls], [(_CAPS, 200), (_SELECT, 200), (guard, 200)])
+                    self.assertIn(b'"records":[' + witness + b']', calls[1][2])
+                    self.assertEqual(got["response_bytes"], sum(len(body) for _, _, body in calls))
+                    self.assertEqual(got["cut"].wire(), json.loads(calls[1][2])["cut"])
+                    self.assertEqual(bytes(json.loads(calls[2][2])["value"]), raw)
+                    self.assertEqual((got["records"][0]["value"], got["records"][0]["version"]), (raw, version))
+                    if cut != "fresh":
+                        self.assertEqual(got["cut"], cut)
+                    cut = got["cut"]
+
     def test_owner_changes_between_pages_hops_and_guarded_get(self):
         client = self.client
         for phase in ("between_pages", "before_get", "between_hops"):
@@ -1755,6 +1799,13 @@ _SELECT = "/v2/graph/select"
 _GUARDED = "/v2/kv/books/owners%2FA?version=7"
 
 
+def _numeric_witness(key, version, raw, token):
+    # Freeze the resident's compact row independently of Python float formatting.
+    return (b'{"key_b64":"' + base64.b64encode(key.encode()) + b'","version":' + str(version).encode()
+            + b',"value_sha256":"' + hashlib.sha256(raw).hexdigest().encode()
+            + b'","fields":{"/n":' + token + b'}}')
+
+
 class GraphOwnerWireTest(unittest.TestCase):
     def setUp(self) -> None:
         self.server = _RecordingMembusServer()
@@ -1778,8 +1829,8 @@ class GraphOwnerWireTest(unittest.TestCase):
         self.addCleanup(self.client.close)
 
     @staticmethod
-    def scope(source):
-        wire = ["books", source, {"fields": _OWNER_FIELDS, "filter": None}]
+    def scope(source, fields=_OWNER_FIELDS):
+        wire = ["books", source, {"fields": fields, "filter": None}]
         return hashlib.sha256(json.dumps(wire, separators=(",", ":")).encode()).hexdigest()
 
     def read(self, client=None, **options):
@@ -1838,6 +1889,66 @@ class GraphOwnerWireTest(unittest.TestCase):
         self.gap(self.read(max_proof_bytes=proof_size - 1), "byte_limit")
         self.server.routes["GET", _GUARDED] = (200, {}, b"x" * ((2 << 20) + 1))
         self.gap(self.read(max_bytes=3 << 20), "byte_limit")
+
+    def numeric_page(self, source, rows):
+        # A peer that returns 200 even if the entire page exceeds the requested cap.
+        page = dict(self.page, fields=["/n"], scope_sha256=self.scope(source, ["/n"]),
+                    records=None, extra={"records": ["ignored"]})
+        body = json.dumps(page).encode().replace(
+            b'"records": null', b'"records": [\n  ' + b',\n  '.join(rows) + b'\n]')
+        self.server.routes["POST", _SELECT] = (200, {}, body)
+
+    def test_numeric_proof_uses_received_spelling_before_guarded_get(self):
+        for pooled in (False, True):
+            with MembusClient(self.server.endpoint, keep_alive=pooled) as client:
+                for token, size in ((b"1e-6", 141), (b"0.00001", 144), (b"0.125", 142)):
+                    with self.subTest(pooled=pooled, token=token):
+                        raw = b'{"n":' + token + b"}"
+                        row = _numeric_witness("owners/A", 7, raw, token)
+                        self.assertEqual(len(row), size)
+                        self.numeric_page(self.source, [row])
+                        self.server.json_route("GET", _GUARDED, dict(self.point, value=list(raw)))
+                        self.server.records.clear()
+                        got = self.read(client, fields=["/n"], max_proof_bytes=size)
+                        self.assertIsNone(got["gap"], got)
+                        self.assertEqual(got["cut"].wire(), self.cut)
+                        self.assertEqual(got["records"], [dict(
+                            key="owners/A", version=7, value=raw, value_sha256=hashlib.sha256(raw).hexdigest(),
+                            fields={"/n": json.loads(token)})])
+                        self.assertEqual([r["path"] for r in self.server.records], [_CAPS, _SELECT, _GUARDED])
+                        self.server.records.clear()
+                        self.gap(self.read(client, fields=["/n"], max_proof_bytes=size - 1), "byte_limit")
+                        self.assertEqual([r["path"] for r in self.server.records], [_CAPS, _SELECT])
+                        self.server.json_route("GET", _GUARDED, dict(self.point, value=list(raw + b" ")))
+                        self.gap(self.read(client, fields=["/n"], max_proof_bytes=size), "digest_mismatch")
+
+    def test_posting_proof_sum_ignores_only_formatting_whitespace(self):
+        source = dict(kind="postings", index_id="links", node_b64="aHVi",
+                      direction="Out", relation_b64="dXNlcw==")
+        nested = r'["α  \t\" ] } \\ \u0020",{"n":0.00001,"s":null}]'.encode()
+        rows = []
+        for key, token in (("owners/A", nested), ("owners/B", b"1e-6")):
+            raw = b'{"n":' + token + b"}"
+            rows.append(_numeric_witness(key, 7, raw, token))
+            self.server.json_route("GET", _GUARDED.replace("2FA", "2F" + key[-1]),
+                                   dict(self.point, key=list(key.encode()), value=list(raw)))
+        size = sum(map(len, rows))
+        formatted = [r.replace(b'":', b'" : \t').replace(b',"', b',\n"') for r in rows]
+        self.numeric_page(source, formatted)
+        opts = dict(fields=["/n"], key=None, posting=_OWNER_POSTING)
+        for pooled in (False, True):
+            with self.subTest(pooled=pooled), MembusClient(self.server.endpoint, keep_alive=pooled) as client:
+                self.server.records.clear()
+                self.gap(self.read(client, max_proof_bytes=size - 1, **opts), "byte_limit")
+                self.assertEqual([r["path"] for r in self.server.records], [_CAPS, _SELECT])
+                got = self.read(client, max_proof_bytes=size, **opts)
+                self.assertIsNone(got["gap"], got)
+                self.assertEqual([r["fields"]["/n"] for r in got["records"]], [json.loads(nested), 1e-6])
+                self.assertEqual(got["response_bytes"], sum(len(v[2]) for v in self.server.routes.values()))
+        for bad in (b'{"n":1,"n":2}', b'1e999', br'"\ud800"'):
+            self.numeric_page(source, [rows[0].replace(nested, bad)])
+            self.gap(self.read(**opts), "incomplete_page")
+            self.assertEqual(self.server.records[-1]["path"], _SELECT)
 
     def test_local_refusals_send_nothing(self):
         self.gap(self.client.read_graph_owners("other", key="owners/A", fields=_OWNER_FIELDS,
@@ -1978,6 +2089,42 @@ class GraphOwnerWireTest(unittest.TestCase):
         self.gap(read([dict(last, records=[])]), "index_unavailable")
         # Finding the caller alone does not supply the omitted HeadReader dependency.
         self.gap(read([last], expected={"graph_proof.rs": {"version": 3}}), "missing_role")
+        for bad, reason in (
+            (dict(last, cut=dict(self.cut, snapshot_seq=10)), "cut_mismatch"),
+            (dict(last, redacted=True), "scope_restricted"),
+            (dict(last, denied_frontier=["private"]), "scope_restricted"),
+            (dict(last, records=[dict(self.proof, version=8)]), "cut_mismatch"),
+            (dict(last, records=[dict(self.proof, value_sha256="0" * 64)]), "cut_mismatch"),
+            (dict(last, records=[dict(self.proof, fields={"/n": 1})]), "digest_mismatch"),
+        ):
+            self.gap(read([partial(3), bad]), reason)
+            self.assertEqual([r["path"] for r in self.server.records], [_CAPS, _SELECT, _GUARDED, _SELECT])
+        self.gap(read([partial(3), last], expected={"owners/B": {"version": 8}}), "missing_role")
+        self.gap(read([partial(3), last], max_reads=3), "read_limit")
+        for code, reason in ((403, "scope_restricted"), (410, "cut_expired"), (503, "incomplete_page")):
+            replies = iter([(200, {}, json.dumps(partial(3)).encode()), (code, {}, b"{}")])
+            self.server.routes["POST", _SELECT] = lambda: next(replies)
+            self.gap(self.read(key=None, posting=_OWNER_POSTING), reason)
+        self.server.records.clear()
+        self.gap(self.client.read_graph_owners("other", cut=result["cut"], key="owners/A",
+                                               fields=_OWNER_FIELDS, **_OWNER_BUDGET), "scope_restricted")
+        self.assertEqual(self.server.records, [])
+        fetch = self.client._request_full
+        for interrupt in (True, False):
+            def late_failure(method, path, **kwargs):
+                if path == _SELECT and "continuation" in json.loads(kwargs["body"]):
+                    if interrupt:
+                        raise MembusError(0, "transport", "interrupted")
+                    self.client.token = "private"
+                return fetch(method, path, **kwargs)
+
+            with patch.object(self.client, "_request_full", late_failure):
+                self.gap(read([partial(3), last]), "incomplete_page" if interrupt else "scope_restricted")
+        self.server.records.clear()
+        with MembusClient(self.server.endpoint) as other:
+            self.gap(self.read(other, cut=result["cut"]), "scope_restricted")
+        self.gap(self.read(cut=result["cut"]), "scope_restricted")
+        self.assertEqual(self.server.records, [])
 
 
 def _write_owners(client, namespace, *, changed=False):
