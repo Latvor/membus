@@ -264,10 +264,11 @@ class MembusClient(MembusControlPlaneMixin):
         self._pool_stats = {"connections_opened": 0, "requests": 0, "reused_requests": 0, "resends": 0}
 
     def __copy__(self) -> "MembusClient":
-        """Return a shallow copy with an isolated keep-alive connection pool."""
+        """Return a shallow copy with its own connection pool and owner cut identity."""
         cls = self.__class__
         clone = cls.__new__(cls)
         clone.__dict__.update(self.__dict__)
+        clone.__dict__.pop("_owner_binding", None)
         clone._reset_pool_state()
         return clone
 

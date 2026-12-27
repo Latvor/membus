@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import closing
+from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from unittest.mock import patch
@@ -1994,6 +1994,79 @@ class GraphOwnerWireTest(unittest.TestCase):
                 self.assertEqual([r["path"] for r in self.server.records], paths[:paths.index(route[1]) + 1])
         self.server.stop()
         self.gap(self.read(), "incomplete_page")
+
+    def assert_cut_refused_locally(self, client, cut, **options):
+        before = len(self.server.records)
+        with patch.object(client, "_request_full", wraps=client._request_full) as transport:
+            result = self.read(client, cut=cut, **options)
+            transport.assert_not_called()
+        self.assertEqual(len(self.server.records), before)
+        self.assertEqual(result, dict(gap="scope_restricted", records=[], reads=0,
+                                      pages=0, response_bytes=0))
+
+    def test_owner_cuts_belong_to_the_issuing_client(self):
+        posting = dict(kind="postings", index_id="links", node_b64="aHVi",
+                       direction="Out", relation_b64="dXNlcw==")
+        for source, options in ((self.source, {}), (posting, dict(key=None, posting=_OWNER_POSTING))):
+            self.server.json_route("POST", _SELECT, dict(self.page, scope_sha256=self.scope(source)))
+            for pooled in (False, True):
+                config = dict(keep_alive=pooled, allowed_namespaces=["books"])
+                with self.subTest(source=source, pooled=pooled), ExitStack() as stack:
+                    self.server.records.clear()
+                    original = stack.enter_context(MembusClient(self.server.endpoint, **config))
+                    early = stack.enter_context(copy.copy(original))
+                    self.gap(self.read(original, fields=[]), "invalid_request")
+                    self.assertEqual(self.server.records, [])
+                    after_error = stack.enter_context(copy.copy(original))
+                    first = self.read(original, **options)
+                    late = stack.enter_context(copy.copy(original))
+                    independent = stack.enter_context(MembusClient(self.server.endpoint, **config))
+                    clients = [original, early, after_error, late, independent]
+                    issued = [first] + [self.read(x, **options) for x in clients[1:]]
+                    for result in issued:
+                        self.assertEqual(result["records"], first["records"])
+                        self.assertEqual(result["response_bytes"], 1188)
+                        self.assertEqual(result["cut"].wire(), self.cut)
+
+                    def check_issuers():
+                        for client, result in zip(clients, issued):
+                            got = self.read(client, cut=result["cut"], **options)
+                            self.assertIsNone(got["gap"], got)
+
+                    check_issuers()
+                    for client in clients:
+                        for issuer, result in zip(clients, issued):
+                            if issuer is not client:
+                                self.assert_cut_refused_locally(client, result["cut"], **options)
+                    check_issuers()
+                    self.assertEqual(len(self.server.records), 45)
+
+    def test_copy_lineage_close_and_authority_changes(self):
+        with MembusClient(self.server.endpoint, keep_alive=True) as original:
+            first = self.read(original)["cut"]
+            original.close()
+            with copy.copy(original) as child:
+                second = self.read(child)["cut"]
+                with copy.copy(child) as grandchild:
+                    third = self.read(grandchild)["cut"]
+                    for source, cut in ((original, first), (child, second)):
+                        self.assert_cut_refused_locally(grandchild, cut)
+                        self.assert_cut_refused_locally(source, third)
+                    self.assert_cut_refused_locally(original, second)
+                    self.assert_cut_refused_locally(child, first)
+                    self.assertIsNone(self.read(original, cut=first)["gap"])
+                    self.assertEqual(len(set(self.server.ports()[-9:])), 3)
+                    self.assertEqual(original.transport_stats()["connections_opened"], 2)
+                    self.assertEqual(child.transport_stats()["connections_opened"], 1)
+                    for name, changed in (("token", "changed"), ("base_url", self.server.endpoint + "/alt"),
+                                          ("_allowed_namespaces", frozenset({"books"}))):
+                        with patch.object(child, name, changed):
+                            self.assert_cut_refused_locally(child, second)
+                        self.assert_cut_refused_locally(child, second)
+                        second = self.read(child)["cut"]
+                    child.close()
+                    self.assertIsNone(self.read(grandchild, cut=third)["gap"])
+                    self.assertIsNone(self.read(original, cut=first)["gap"])
 
     def test_required_cut_and_changed_authority(self):
         first = self.read()["cut"]
