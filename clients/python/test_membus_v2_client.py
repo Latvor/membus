@@ -676,6 +676,87 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
                 **_OWNER_BUDGET, **{option: 1})
             self.assertEqual(tiny["gap"], "byte_limit", tiny)
 
+    def test_owner_compact_point_parity_and_budgets(self):
+        ns, key = "py_owner_compact", "owners/A"
+        raw = '{"a/b": {"~":1}, "n":null, "name":"caf\u00e9"}\n'.encode()
+        version = self.client.put(ns, key, raw, ack="Flush").versions[0]
+        guard = f"/v2/kv/{ns}/owners%2FA?version={version}"
+        expected = {"/a~1b/~0": 1, "/a~1b": {"~": 1}, "/n": None}
+        fields = [*expected, "/absent"]
+        digest = hashlib.sha256(raw).hexdigest()
+        stored = len(key.encode()) + len(raw)
+        for pooled in (False, True):
+            with MembusClient(self.client.base_url, keep_alive=pooled) as client:
+                legacy = client._request_json("GET", guard)
+                projected = client._request_json("GET", guard + "&projection=records-base64%2F1")
+                self.assertEqual(legacy["key"], list(key.encode()))
+                self.assertEqual(legacy["value"], list(raw))
+                self.assertEqual(projected, dict(projection="records-base64/1", meta=legacy["meta"],
+                                                 key=base64.b64encode(key.encode()).decode(),
+                                                 value=base64.b64encode(raw).decode()))
+                args = dict(key=key, fields=fields, cut="fresh", max_reads=3, max_pages=1,
+                            expected={key: dict(version=version, value_sha256=digest)})
+                request = client._request_full
+                calls = []
+
+                def capture(method, path, **kwargs):
+                    calls.append(path)
+                    response = request(method, path, **kwargs)
+                    bodies.append(response[1])
+                    return response
+
+                for compact in (False, True):
+                    calls.clear()
+                    bodies = []
+                    with patch.object(client, "_request_full", capture):
+                        got = client.read_graph_owners(ns, compact=compact, max_bytes=65536, **args)
+                    self.assertIsNone(got["gap"], got)
+                    self.assertEqual(calls, [_CAPS, _SELECT, guard + ("&projection=records-base64%2F1" if compact else "")])
+                    self.assertEqual(got["records"], [dict(key=key, version=version, value=raw,
+                                                           value_sha256=digest, fields=expected)])
+                    total = sum(map(len, bodies))
+                    self.assertEqual(got["response_bytes"], total)
+                    args["cut"] = got["cut"]
+                    row = json.loads(bodies[1])["records"][0]
+                    witness = json.dumps(row, separators=(",", ":")).encode()
+                    self.assertIn(witness, bodies[1])
+                    exact = dict(args, compact=compact, max_bytes=total, max_proof_bytes=len(witness),
+                                 max_stored_bytes=stored)
+                    self.assertEqual(client.read_graph_owners(ns, **exact), got)
+                    for bound in ("max_bytes", "max_proof_bytes", "max_stored_bytes"):
+                        calls.clear()
+                        with patch.object(client, "_request_full", capture):
+                            short = client.read_graph_owners(ns, **{**exact, bound: exact[bound] - 1})
+                        self.assertEqual((short["gap"], short["records"]), ("byte_limit", []))
+                        self.assertNotIn("cut", short)
+                        if bound != "max_bytes":
+                            self.assertEqual(calls, [_CAPS, _SELECT])
+
+    def test_owner_compact_posting_repagination(self):
+        ns = "py_owner_pagination"
+        history = _write_owners(self.client, ns)
+        expected = {k: {"version": v} for k, (v, _) in history.items()}
+        sizes = [len(json.dumps(dict(key_b64=base64.b64encode(k.encode()).decode(), version=v,
+                                     value_sha256=hashlib.sha256(raw).hexdigest(), fields={"/id": k}),
+                                separators=(",", ":")).encode()) for k, (v, raw) in history.items()]
+        for pooled in (False, True):
+            with MembusClient(self.client.base_url, keep_alive=pooled) as client:
+                for compact in (False, True):
+                    for cap, order in ((sum(sizes), "AB"), (max(sizes), "ABA")):
+                        args = dict(_OWNER_BUDGET, posting=_OWNER_POSTING, fields=["/id"], compact=compact,
+                                    expected=expected, max_proof_bytes=cap, cut="fresh")
+                        got = client.read_graph_owners(ns, **args)
+                        self.assertIsNone(got["gap"], got)
+                        self.assertEqual([r["key"] for r in got["records"]], list(order))
+                        self.assertEqual([r["value"] for r in got["records"]], [history[k][1] for k in order])
+                        self.assertEqual(got["reads"], got["pages"] + 3)
+                        args.update(cut=got["cut"], max_bytes=got["response_bytes"])
+                        self.assertEqual(client.read_graph_owners(ns, **args), got)
+                        args["max_bytes"] -= 1
+                        short = client.read_graph_owners(ns, **args)
+                        self.assertEqual((short["gap"], short["records"]), ("byte_limit", []))
+                        self.assertNotIn("cut", short)
+
     def test_owner_proof_boundaries_against_resident_wire(self):
         ns, key = "py_owner_numbers", "owners/A"
         request = self.client._request_full
@@ -1797,6 +1878,7 @@ _OWNER_BUDGET = dict(max_reads=12, max_pages=4, max_bytes=65536)
 _CAPS = "/v2/graph/capabilities"
 _SELECT = "/v2/graph/select"
 _GUARDED = "/v2/kv/books/owners%2FA?version=7"
+_COMPACT = _GUARDED + "&projection=records-base64%2F1"
 
 
 def _numeric_witness(key, version, raw, token):
@@ -1843,6 +1925,170 @@ class GraphOwnerWireTest(unittest.TestCase):
         self.assertEqual(result["records"], [])
         self.assertNotIn("cut", result)
         self.assertNotIn("private", repr(result))
+
+    def compact_point(self, raw=_OWNER_A):
+        return dict(projection="records-base64/1", key="b3duZXJzL0E=",
+                    value=base64.b64encode(raw).decode("ascii"), meta=self.point["meta"])
+
+    def test_compact_requires_explicit_boolean_and_exact_point_echo(self):
+        for invalid in (None, 0, 1, 1.0, "true", [], {}):
+            self.gap(self.read(compact=invalid), "invalid_request")
+        self.assertEqual(self.server.records, [])
+        for pooled in (False, True):
+            with MembusClient(self.server.endpoint, keep_alive=pooled) as client:
+                with patch.dict(self.server.routes):
+                    self.server.json_route("GET", _COMPACT, self.compact_point())
+                    for options, route in (({}, _GUARDED), (dict(compact=False), _GUARDED),
+                                           (dict(compact=True), _COMPACT)):
+                        self.server.records.clear()
+                        got = self.read(client, **options)
+                        self.assertIsNone(got["gap"], got)
+                        self.assertEqual(got["records"][0]["value"], _OWNER_A)
+                        self.assertEqual([(r["method"], r["path"]) for r in self.server.records],
+                                         [("GET", _CAPS), ("POST", _SELECT), ("GET", route)])
+                    del self.server.routes["GET", _GUARDED]
+                    self.server.json_route("GET", _COMPACT, self.point)
+                    for cap, reason in ((950, "byte_limit"), (1188, "unsupported_adapter")):
+                        self.server.records.clear()
+                        self.gap(self.read(client, compact=True, max_bytes=cap), reason)
+                        self.assertEqual([r["path"] for r in self.server.records], [_CAPS, _SELECT, _COMPACT])
+                    self.server.json_route("GET", _COMPACT, dict(self.compact_point(), projection="other"))
+                    self.gap(self.read(client, compact=True), "unsupported_adapter")
+                    for marker in (None, False, "", [], "records-base64/1"):
+                        self.server.json_route("GET", _COMPACT, dict(self.point, projection=marker))
+                        self.gap(self.read(client, compact=True), "incomplete_page")
+                        self.server.json_route("GET", _GUARDED, dict(self.point, projection=marker))
+                        self.gap(self.read(client), "incomplete_page")
+
+    def test_compact_strict_bytes_metadata_and_guard(self):
+        point = self.compact_point()
+        for member in ("key", "value"):
+            text = point[member]
+            # Both strings have one padding character. Flip only an unused bit.
+            alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            alternate = text[:-2] + alphabet[alphabet.index(text[-2]) + 1] + "="
+            self.assertEqual(base64.b64decode(alternate), base64.b64decode(text))
+            for bad in (alternate, text[:-1], text + "=", "-" + text[1:], text + "\n",
+                        self.point[member], {"base64": text}, None):
+                self.server.json_route("GET", _COMPACT, {**point, member: bad})
+                self.gap(self.read(compact=True), "incomplete_page")
+        for key, bits in (("flags", 8), ("ts_ms", 64), ("crc32", 32), ("version", 64)):
+            for bad in (True, "1", 1.0, -1, 1 << bits):
+                meta = {**point["meta"], key: bad}
+                self.server.json_route("GET", _COMPACT, dict(point, meta=meta))
+                self.gap(self.read(compact=True), "incomplete_page")
+        for reply, reason in (
+            (dict(point, key="Qg=="), "scope_restricted"),
+            (dict(point, meta=dict(point["meta"], version=8)), "stale_head"),
+            (dict(point, redacted=True), "scope_restricted"),
+            (dict(point, record=self.point), "incomplete_page"),
+            (self.compact_point(_OWNER_A + b" "), "digest_mismatch"),
+        ):
+            self.server.json_route("GET", _COMPACT, reply)
+            self.gap(self.read(compact=True), reason)
+        body = json.dumps(point).encode()
+        for status, raw in ((206, body), (200, b'{"key":"private",' + body[1:])):
+            self.server.routes["GET", _COMPACT] = (status, {}, raw)
+            self.gap(self.read(compact=True), "incomplete_page")
+        for status, error, gap in ((404, "not_found", "missing_source"), (409, "conflict", "stale_head"),
+                                   (403, "unauthorized", "scope_restricted"), (503, "busy", "incomplete_page")):
+            self.server.json_route("GET", _COMPACT, dict(error=error), status=status)
+            self.gap(self.read(compact=True), gap)
+        self.server.json_route("GET", _COMPACT, point)
+        fetch = self.client._request_full
+
+        def short_body(method, path, **kwargs):
+            status, raw, headers = fetch(method, path, **kwargs)
+            if path == _COMPACT:
+                headers["content-length"] = str(len(raw) + 1)
+            return status, raw, headers
+
+        with patch.object(self.client, "_request_full", short_body):
+            self.gap(self.read(compact=True), "incomplete_page")
+
+    def test_compact_continuations_stay_with_the_issuer(self):
+        posting = dict(kind="postings", index_id="links", node_b64="aHVi",
+                       direction="Out", relation_b64="dXNlcw==")
+        self.server.json_route("GET", _COMPACT, self.compact_point())
+        for source, options in ((self.source, {}), (posting, dict(key=None, posting=_OWNER_POSTING))):
+            self.server.json_route("POST", _SELECT, dict(self.page, scope_sha256=self.scope(source)))
+            for pooled in (False, True):
+                for initial in (False, True):
+                    for resume in (False, True):
+                        with self.subTest(source=source, pooled=pooled, initial=initial, resume=resume):
+                            self.check_owner_modes(source, options, pooled, initial, resume)
+
+    def check_owner_modes(self, source, options, pooled, initial, resume):
+        def verified(client, compact, cut="fresh"):
+            got = self.read(client, compact=compact, cut=cut, **options)
+            self.assertIsNone(got["gap"], got)
+            self.assertEqual(got["response_bytes"], 950 if compact else 1188)
+            self.assertEqual(got["cut"].wire(), self.cut)
+            self.assertEqual(got["scope_sha256"], self.scope(source))
+            self.assertEqual(got["records"], [dict(key="owners/A", value=_OWNER_A, version=7,
+                                                   value_sha256=_OWNER_SHA, fields=self.proof["fields"])])
+            selection = json.loads(self.server.records[-2]["body"])
+            self.assertEqual(selection["source"], source)
+            self.assertEqual(selection["projection"], dict(fields=_OWNER_FIELDS, filter=None))
+            if cut == "fresh":
+                self.assertNotIn("cut", selection)
+            else:
+                self.assertEqual(selection["cut"], self.cut)
+            self.assertEqual(self.server.records[-1]["path"], _COMPACT if compact else _GUARDED)
+            return got["cut"]
+
+        self.server.records.clear()
+        with ExitStack() as stack:
+            original = stack.enter_context(MembusClient(self.server.endpoint, keep_alive=pooled))
+            early = stack.enter_context(copy.copy(original))
+            self.gap(self.read(original, fields=[], compact=initial), "invalid_request")
+            failed = stack.enter_context(copy.copy(original))
+            first = verified(original, initial)
+            late = stack.enter_context(copy.copy(original))
+            other = stack.enter_context(MembusClient(self.server.endpoint, keep_alive=pooled))
+            issued = {original: first}
+            for client in (early, failed, late, other):
+                issued[client] = verified(client, initial)
+            for client, cut in issued.items():
+                verified(client, resume, cut)
+            for issuer, cut in issued.items():
+                for client in issued:
+                    if issuer is not client:
+                        self.assert_cut_refused_locally(client, cut, compact=resume, **options)
+            for client, cut in issued.items():
+                verified(client, resume, cut)
+            self.assertEqual(len(self.server.records), 45)
+            original.close()
+            verified(original, resume, first)
+            with copy.copy(late) as child:
+                self.assert_cut_refused_locally(child, first, compact=resume, **options)
+                self.assert_cut_refused_locally(child, issued[late], compact=resume, **options)
+            with patch.object(original, "token", "changed"):
+                self.assert_cut_refused_locally(original, first, compact=resume, **options)
+            self.assert_cut_refused_locally(original, first, compact=resume, **options)
+
+    def test_compact_numeric_proof_and_point_limits(self):
+        raw = b'{"n":1e-6}'
+        row = _numeric_witness("owners/A", 7, raw, b"1e-6")
+        self.numeric_page(self.source, [row])
+        self.server.json_route("GET", _COMPACT, self.compact_point(raw))
+        for pooled in (False, True):
+            with MembusClient(self.server.endpoint, keep_alive=pooled) as client:
+                self.server.records.clear()
+                args = dict(compact=True, fields=["/n"])
+                self.gap(self.read(client, max_proof_bytes=len(row) - 1, **args), "byte_limit")
+                self.assertEqual([r["path"] for r in self.server.records], [_CAPS, _SELECT])
+                got = self.read(client, max_proof_bytes=len(row), **args)
+                self.assertEqual(got["records"][0]["fields"], {"/n": 1e-6})
+                with patch.dict(self.server.routes):
+                    for compact, route in ((True, _COMPACT), (False, _GUARDED)):
+                        reply = self.compact_point(raw) if compact else dict(self.point, value=list(raw))
+                        body = json.dumps(reply).encode().ljust(2 << 20)
+                        opts = dict(fields=["/n"], compact=compact, max_bytes=3 << 20)
+                        self.server.routes["GET", route] = (200, {}, body)
+                        self.assertIsNone(self.read(client, **opts)["gap"])
+                        self.server.routes["GET", route] = (200, {}, body + b" ")
+                        self.gap(self.read(client, **opts), "byte_limit")
 
     def test_exact_wire_scope_limits_and_parallel_occurrences(self):
         self.assertEqual(len(_OWNER_A), 80)

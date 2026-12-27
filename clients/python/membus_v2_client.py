@@ -1069,6 +1069,7 @@ class MembusClient(MembusControlPlaneMixin):
         limit: int = 64,
         max_stored_bytes: int = 4 << 20,
         max_proof_bytes: int = 1 << 20,
+        compact: bool = False,
     ) -> dict[str, Any]:
         """Verify exact JSON owner bytes at one graph-plan/1 snapshot.
 
@@ -1078,6 +1079,10 @@ class MembusClient(MembusControlPlaneMixin):
         Start with cut="fresh". For a dependent hop pass the returned cut
         unchanged on this client in the same namespace. A gap invalidates the
         assembly. Only a new, independent attempt may start fresh.
+
+        compact=True requests records-base64/1 on the versioned owner GET.
+        The peer must echo the projection. There is no fallback. This option
+        may change between hops without changing the graph selection or cut.
 
         Reads count HTTP operations (including capability discovery), pages
         count selections, and max_bytes bounds their combined response bodies.
@@ -1091,7 +1096,7 @@ class MembusClient(MembusControlPlaneMixin):
         This is storage evidence only. The caller checks index coverage, native
         seals and required occurrences before using an assembly.
         """
-        attempt = _OwnerRead(self, namespace)
+        attempt = _OwnerRead(self, namespace, compact)
         try:
             return attempt.read(
                 key, posting, fields, cut, expected, limit, max_stored_bytes,
@@ -1478,7 +1483,8 @@ def _owner_error(err: MembusError, point: bool) -> str:
 class _OwnerRead:
     """Single-use selection and corroboration. Never retry a failed cut."""
 
-    def __init__(self, client: MembusClient, namespace: str) -> None:
+    def __init__(self, client: MembusClient, namespace: str, compact: bool) -> None:
+        self.compact = compact
         self.client = client
         self.namespace = namespace
         self.reads = self.pages = 0
@@ -1553,19 +1559,46 @@ class _OwnerRead:
             raise _OwnerGap("incomplete_page")
         return after
 
+    @staticmethod
+    def _base64_bytes(value: Any) -> bytes:
+        if not isinstance(value, str):
+            raise _OwnerGap("incomplete_page")
+        raw = base64.b64decode(value, validate=True)
+        # Strict decoding alone can accept nonzero unused bits or extra padding.
+        if base64.b64encode(raw).decode("ascii") != value:
+            raise _OwnerGap("incomplete_page")
+        return raw
+
     def _point(self, key: str, version: int, digest: str, fields: list[str]) -> dict:
         path = f"/v2/kv/{_quote_segment(self.namespace)}/{_quote_segment(key)}?version={version}"
+        if self.compact:
+            path += "&projection=records-base64%2F1"
         row, _ = self._fetch(path, point=True)
-        if _owner_bytes(row["key"]) != key.encode():
+        if self.compact:
+            marker = row.get("projection", "")
+            if "projection" in row and (not isinstance(marker, str) or not marker.strip()):
+                raise _OwnerGap("incomplete_page")
+            if marker != "records-base64/1":
+                raise _OwnerGap("unsupported_adapter")
+            if set(row) != {"projection", "key", "value", "meta"}:
+                raise _OwnerGap("incomplete_page")
+            decode = self._base64_bytes
+        else:
+            if "projection" in row:
+                raise _OwnerGap("incomplete_page")
+            decode = _owner_bytes
+        if decode(row["key"]) != key.encode():
             raise _OwnerGap("scope_restricted")
         actual = row["meta"]["version"]
-        if not _owner_uint(actual, 1) or actual != version:
+        if not _owner_uint(actual, 1):
+            raise _OwnerGap("incomplete_page")
+        if actual != version:
             raise _OwnerGap("stale_head")
         for name, bits in (("flags", 8), ("ts_ms", 64), ("crc32", 32)):
             value = row["meta"][name]
             if not _owner_uint(value) or value >= 1 << bits:
                 raise _OwnerGap("incomplete_page")
-        raw = _owner_bytes(row["value"])
+        raw = decode(row["value"])
         if hashlib.sha256(raw).hexdigest() != digest:
             raise _OwnerGap("digest_mismatch")
         return dict(key=key, version=version, value_sha256=digest, value=raw,
@@ -1604,6 +1637,8 @@ class _OwnerRead:
 
     def read(self, key, posting, fields, cut, expected, limit, stored, proof_bytes,
              max_reads, max_pages, max_bytes) -> dict[str, Any]:
+        if type(self.compact) is not bool:
+            raise _OwnerGap("invalid_request")
         ns = self.namespace
         if not isinstance(ns, str) or not 0 < len(ns.encode()) <= 256 or "\0" in ns or ns in (".", ".."):
             raise _OwnerGap("invalid_request")
