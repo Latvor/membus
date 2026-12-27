@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "server")]
 use super::{validate_value, MembusError};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +48,7 @@ pub struct AtomicKvResult {
     pub commit_ts_ms: Option<u64>,
 }
 
+#[cfg(feature = "server")]
 impl AtomicKvOp {
     pub(crate) fn input_size(&self, limit: usize) -> Result<usize, MembusError> {
         match self {
@@ -96,6 +98,7 @@ impl AtomicKvOp {
     }
 }
 
+#[cfg(feature = "server")]
 fn counter(bytes: Option<&[u8]>) -> Result<i128, MembusError> {
     let Some(bytes) = bytes else {
         return Ok(0);
@@ -111,6 +114,7 @@ fn counter(bytes: Option<&[u8]>) -> Result<i128, MembusError> {
         })
 }
 
+#[cfg(feature = "server")]
 fn encode_counter(next: i128, rejected: bool) -> Result<Option<Vec<u8>>, MembusError> {
     if rejected {
         return Ok(None);

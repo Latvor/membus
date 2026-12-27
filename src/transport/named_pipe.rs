@@ -8,28 +8,29 @@ use std::io;
 use std::mem::size_of;
 #[cfg(windows)]
 use std::ptr;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "server"))]
 use std::sync::Arc;
 #[cfg(windows)]
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
-use tokio::net::windows::named_pipe::{
-    ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
-};
-#[cfg(windows)]
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+#[cfg(all(windows, feature = "server"))]
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+#[cfg(all(windows, feature = "server"))]
 use tokio::sync::watch;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "server"))]
 use tokio::task::JoinSet;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "server"))]
 use crate::transport::connection::serve_connection;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "server"))]
 use crate::transport::Endpoint;
+#[cfg(feature = "server")]
 use crate::transport::{ServerContext, ServerHandle};
 use crate::types::MembusError;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "server"))]
 const PIPE_IO_BUFFER_BYTES: u32 = 64 * 1024;
 #[cfg(windows)]
 const ERROR_PIPE_BUSY: i32 = 231;
@@ -62,6 +63,7 @@ pub fn validate_local_pipe_name(pipe_name: &str) -> Result<(), MembusError> {
     Ok(())
 }
 
+#[cfg(feature = "server")]
 /// Build the resident SDDL string pinning the owner to `user_sid` and restricting DACL access to
 /// `user_sid` and LocalSystem (`SY`).
 pub fn pipe_sddl_for_user(user_sid: &str) -> String {
@@ -84,7 +86,7 @@ pub fn verify_pipe_owner_against(owner_sid: &str, allowed_sids: &[&str]) -> Resu
 
 /// Bind a Windows IOCP Named Pipe server supporting unlimited concurrent connections,
 /// protected by a current-user-SID + LocalSystem DACL and `reject_remote_clients`.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "server"))]
 pub async fn spawn_named_pipe_listener(
     pipe_name: String,
     ctx: ServerContext,
@@ -154,7 +156,7 @@ pub async fn spawn_named_pipe_listener(
     ))
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "server"))]
 async fn create_next_instance_with_retry(
     pipe_name: &str,
     dacl: &OwnedPipeDacl,
@@ -177,7 +179,7 @@ async fn create_next_instance_with_retry(
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "server"))]
 async fn sleep_or_shutdown(dur: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
     tokio::select! {
         biased;
@@ -186,7 +188,7 @@ async fn sleep_or_shutdown(dur: Duration, shutdown_rx: &mut watch::Receiver<bool
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "server"))]
 fn create_pipe_instance(
     pipe_name: &str,
     first_instance: bool,
@@ -209,7 +211,7 @@ fn create_pipe_instance(
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), feature = "server"))]
 pub async fn spawn_named_pipe_listener(
     _pipe_name: String,
     _ctx: ServerContext,
@@ -304,7 +306,7 @@ fn pipe_handle_owner_sid(handle: isize) -> Result<String, MembusError> {
     sid_ptr_to_string(owner_sid)
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "server"))]
 #[repr(C)]
 struct SecurityAttributes {
     n_length: u32,
@@ -359,21 +361,21 @@ impl Drop for LocalAllocGuard {
 
 /// RAII self-relative Windows security descriptor granting access exclusively to
 /// the resident process's user SID and LocalSystem (`SY`).
-#[cfg(windows)]
+#[cfg(all(windows, feature = "server"))]
 struct OwnedPipeDacl {
     sd: *mut c_void,
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "server"))]
 // SAFETY: A self-relative `SECURITY_DESCRIPTOR` allocated by Windows `LocalAlloc`
 // is immutable once created and safe to transfer across threads.
 unsafe impl Send for OwnedPipeDacl {}
-#[cfg(windows)]
+#[cfg(all(windows, feature = "server"))]
 // SAFETY: A self-relative `SECURITY_DESCRIPTOR` is immutable after creation and safe
 // for concurrent read-only references across threads.
 unsafe impl Sync for OwnedPipeDacl {}
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "server"))]
 impl OwnedPipeDacl {
     fn current_user_and_system() -> Result<Self, MembusError> {
         let user_sid = current_user_sid_string()?;
@@ -406,7 +408,7 @@ impl OwnedPipeDacl {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "server"))]
 impl Drop for OwnedPipeDacl {
     fn drop(&mut self) {
         if !self.sd.is_null() {
@@ -538,6 +540,7 @@ extern "system" {
         return_length: *mut u32,
     ) -> i32;
     fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+    #[cfg(feature = "server")]
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
         string_security_descriptor: *const u16,
         string_sd_revision: u32,

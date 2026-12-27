@@ -1,23 +1,33 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(feature = "server")]
 use std::time::Duration;
 
-use rustls::server::WebPkiClientVerifier;
-use rustls::{ClientConfig, RootCertStore, ServerConfig as RustlsServerConfig};
+use rustls::{ClientConfig, RootCertStore};
+#[cfg(feature = "server")]
+use rustls::{server::WebPkiClientVerifier, ServerConfig as RustlsServerConfig};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Semaphore};
-use tokio::task::JoinSet;
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio::net::TcpStream;
+#[cfg(feature = "server")]
+use tokio::{
+    net::TcpListener,
+    sync::{watch, Semaphore},
+    task::JoinSet,
+};
+#[cfg(feature = "server")]
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::TlsConnector;
 
-pub(crate) const MAX_CONCURRENT_TLS_HANDSHAKES: usize = 256;
-
-use crate::transport::connection::serve_connection;
-use crate::transport::{Endpoint, ServerContext, ServerHandle};
+#[cfg(feature = "server")]
+use crate::transport::{connection::serve_connection, Endpoint, ServerContext, ServerHandle};
 use crate::types::MembusError;
 
+#[cfg(feature = "server")]
+pub(crate) const MAX_CONCURRENT_TLS_HANDSHAKES: usize = 256;
+
+#[cfg(feature = "server")]
 /// Server-side TLS / optional mTLS configuration using explicit PEM paths.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsServerConfig {
@@ -36,6 +46,7 @@ pub struct TlsClientConfig {
     pub client_key_pem_path: Option<PathBuf>,
 }
 
+#[cfg(feature = "server")]
 fn build_rustls_server_config(
     cfg: &TlsServerConfig,
     alpn_protocols: &[&[u8]],
@@ -73,12 +84,14 @@ fn build_rustls_server_config(
 }
 
 /// Build a `tokio_rustls::TlsAcceptor` backed by the `ring` crypto provider with zero global state.
+#[cfg(feature = "server")]
 pub fn build_tls_acceptor(cfg: &TlsServerConfig) -> Result<TlsAcceptor, MembusError> {
     let server_cfg = build_rustls_server_config(cfg, &[])?;
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
 }
 
 /// Build a `tokio_rustls::TlsAcceptor` advertising HTTP/2 (`h2`) and HTTP/1.1 (`http/1.1`) ALPN.
+#[cfg(feature = "server")]
 pub fn build_http_tls_acceptor(cfg: &TlsServerConfig) -> Result<TlsAcceptor, MembusError> {
     let server_cfg = build_rustls_server_config(cfg, &[b"h2", b"http/1.1"])?;
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
@@ -117,6 +130,7 @@ pub fn build_tls_connector(cfg: &TlsClientConfig) -> Result<(TlsConnector, Serve
     Ok((TlsConnector::from(Arc::new(client_cfg)), server_name))
 }
 
+#[cfg(feature = "server")]
 /// Bind a TLS/mTLS TCP listener serving multiplexed `membus/2` binary connections.
 pub async fn spawn_tls_tcp_listener(
     addr: SocketAddr,
@@ -240,6 +254,7 @@ fn load_root_store(ca_path: &Path) -> Result<RootCertStore, MembusError> {
     Ok(store)
 }
 
+#[cfg(feature = "server")]
 async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
     while !*rx.borrow() {
         if rx.changed().await.is_err() {

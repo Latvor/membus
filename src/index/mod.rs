@@ -20,7 +20,7 @@ pub const EDGE_DIR_FORWARD: u8 = b'F';
 /// Direction tag stored in `idx_edge` keys for reverse (`dst <- src`) adjacency.
 pub const EDGE_DIR_REVERSE: u8 = b'R';
 
-/// Range or prefix filter for [`crate::StorageEngine::query_ordered_index`].
+/// Range or prefix filter for `StorageEngine::query_ordered_index`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OrderedKeyFilter {
     All,
@@ -412,6 +412,7 @@ impl ReversePostings {
         out
     }
 
+    #[cfg(feature = "server")]
     pub(crate) fn encode_with_owner_pin(&self, pin: Option<&[u8]>) -> Vec<u8> {
         let inventory = self.encode();
         let Some(pin) = pin else { return inventory };

@@ -1,14 +1,15 @@
 use std::net::SocketAddr;
+#[cfg(feature = "server")]
 use std::sync::Arc;
 use std::time::Duration;
 
 use socket2::{SockRef, TcpKeepalive};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
-use tokio::task::JoinSet;
+use tokio::net::TcpStream;
+#[cfg(feature = "server")]
+use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 
-use crate::transport::connection::serve_connection;
-use crate::transport::{Endpoint, ServerContext, ServerHandle};
+#[cfg(feature = "server")]
+use crate::transport::{connection::serve_connection, Endpoint, ServerContext, ServerHandle};
 use crate::types::MembusError;
 
 /// Default connect timeout enforced by [`connect_tcp`].
@@ -28,6 +29,7 @@ pub fn configure_tcp_stream(stream: &TcpStream) {
     let _ = sock_ref.set_tcp_keepalive(&keepalive);
 }
 
+#[cfg(feature = "server")]
 /// Bind a TCP listener and run an async accept loop with `TCP_NODELAY` and `SO_KEEPALIVE`.
 pub async fn spawn_tcp_listener(
     addr: SocketAddr,

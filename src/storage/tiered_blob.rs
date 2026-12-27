@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::storage::contract::CasReadSource;
@@ -13,17 +12,9 @@ use crate::storage::os_cache::{OsCacheGuard, OsCacheStats};
 use crate::storage::tier_config::StorageTierConfig;
 use crate::storage::tier_routing::ReadRouter;
 use crate::types::MembusError;
+pub use crate::types::TierReadStats;
 
 static STAGING_ID: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TierReadStats {
-    pub cold_hits: u64,
-    pub cold_shed: u64,
-    pub cold_failures: u64,
-    pub os_hits: u64,
-    pub hot_fallbacks: u64,
-}
 
 pub(crate) struct TieredBlobs {
     config: StorageTierConfig,

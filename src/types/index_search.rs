@@ -267,7 +267,7 @@ pub struct SearchLogPage {
     pub scanned_through_seq: u64,
 }
 
-/// Search execution mode supported by [`crate::search::SearchEngine`].
+/// Search execution mode supported by `SearchEngine`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum SearchMode {
@@ -287,7 +287,7 @@ impl SearchMode {
     }
 }
 
-/// Structured query submitted to [`crate::search::SearchEngine`].
+/// Structured query submitted to `SearchEngine`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchQuery {
     pub query: String,

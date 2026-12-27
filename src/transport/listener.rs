@@ -1,13 +1,18 @@
 //! Endpoint identity, listener bind policy, and shutdown ownership.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
 
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
-
+#[cfg(feature = "server")]
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+#[cfg(feature = "server")]
+use tokio::{sync::watch, task::JoinHandle};
+#[cfg(feature = "server")]
 use crate::types::MembusError;
 
 /// Concrete transport endpoint for serving or connecting.
@@ -20,6 +25,7 @@ pub enum Endpoint {
     NamedPipe(String),
 }
 
+#[cfg(feature = "server")]
 /// Fail-closed bind guard rejecting non-loopback TCP/HTTP listeners unless BOTH auth and TLS
 /// are configured or the explicit `allow_insecure_non_loopback` break-glass override is set.
 pub fn validate_listener_bind_security(
@@ -54,6 +60,7 @@ pub fn validate_listener_bind_security(
     )))
 }
 
+#[cfg(feature = "server")]
 /// Handle to a running TCP, TLS/mTLS TCP, HTTP/2+WS+SSE, HTTPS/mTLS, or Named Pipe listener.
 pub struct ServerHandle {
     endpoint: Endpoint,
@@ -62,6 +69,7 @@ pub struct ServerHandle {
     active_connections: Arc<AtomicUsize>,
 }
 
+#[cfg(feature = "server")]
 impl ServerHandle {
     pub(crate) fn new(
         endpoint: Endpoint,
@@ -117,6 +125,7 @@ impl ServerHandle {
     }
 }
 
+#[cfg(feature = "server")]
 impl Drop for ServerHandle {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);

@@ -11,10 +11,10 @@ pub(crate) use control_mesh::base64_bytes;
 pub use control_mesh::{
     AclGrant, ApplyOutcome, AuthMode, CollectionDescriptor, CompatibilityMode, DeltaLogPage, HealthStatus,
     IndexKind, IndexSpec, LeaseGrant, LeaseInfo, LogDeltaEntry, LogMutationDelta, LogScanPage,
-    LogWatermark, MigrationState, NamespaceParityDigest, OsCacheSamplerStatus, ParityDigestMode, Permission, Principal,
+    LogWatermark, MigrationState, NamespaceParityDigest, OsCacheSamplerStatus, OsCacheStats,
+    ParityDigestMode, Permission, Principal,
     ReplicatedApplyResult, ReplicatedDelta, ReplicatedIdempotencyReceipt, ReplicationStamp,
-    RetentionPolicy, SignalEvent,
-    SignalKind, StoreProfile,
+    RetentionPolicy, SignalEvent, SignalKind, StoreProfile, TierReadStats,
 };
 pub use core::{
     encode_sha256_hex, now_unix_ms, validate_key, validate_namespace, validate_value, Ack, ColdRef,

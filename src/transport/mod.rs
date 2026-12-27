@@ -1,43 +1,64 @@
+#[cfg(feature = "server")]
 pub mod connection;
+#[cfg(feature = "server")]
 pub(crate) mod helpers;
+#[cfg(feature = "server")]
 pub mod http;
 mod listener;
+#[cfg(feature = "server")]
 mod role_policy;
 pub mod named_pipe;
 pub mod tcp;
 pub mod tls;
+#[cfg(feature = "server")]
 pub mod write_coord;
 
 use std::io;
-use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::auth::{AuthConfig, AuthStore, LeaseManager};
-use crate::catalog::CollectionCatalog;
-use crate::protocol::DEFAULT_MAX_FRAME_BODY;
-use crate::search::SearchEngine;
-use crate::signals::SignalBroker;
-use crate::storage::cluster::pins::CutPins;
-use crate::storage::StorageEngine;
-use crate::types::{AuthMode, HealthStatus, MembusError, OsCacheSamplerStatus, SlotRole};
-
-pub use listener::{validate_listener_bind_security, Endpoint, ServerHandle};
+pub use listener::Endpoint;
 pub use named_pipe::validate_local_pipe_name;
-use role_policy::RolePolicy;
-pub use role_policy::META_KEY_SLOT_ROLE;
 pub(crate) use tls::connect_tcp_tls as connect_tls_endpoint;
-pub use tls::{TlsClientConfig, TlsServerConfig};
-pub use write_coord::CoordinatedCommit;
+pub use tls::TlsClientConfig;
+use crate::types::MembusError;
 
+#[cfg(feature = "server")]
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+#[cfg(feature = "server")]
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+#[cfg(feature = "server")]
+use crate::{
+    auth::{AuthConfig, AuthStore, LeaseManager},
+    catalog::CollectionCatalog,
+    protocol::DEFAULT_MAX_FRAME_BODY,
+    search::SearchEngine,
+    signals::SignalBroker,
+    storage::{cluster::pins::CutPins, StorageEngine},
+    types::{AuthMode, HealthStatus, OsCacheSamplerStatus, SlotRole},
+};
+#[cfg(feature = "server")]
+use role_policy::RolePolicy;
+#[cfg(feature = "server")]
+pub use self::{
+    listener::{validate_listener_bind_security, ServerHandle},
+    role_policy::META_KEY_SLOT_ROLE,
+    tls::TlsServerConfig,
+    write_coord::CoordinatedCommit,
+};
+
+#[cfg(feature = "server")]
 /// Configuration for the multiplexed async server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerConfig {
@@ -79,6 +100,7 @@ pub struct ServerConfig {
     pub sse_send_stall: Duration,
 }
 
+#[cfg(feature = "server")]
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -105,18 +127,21 @@ impl Default for ServerConfig {
     }
 }
 
+#[cfg(feature = "server")]
 /// RAII guard holding one global active stream slot (SSE, WS, or binary subscription).
 pub(crate) struct StreamGuard {
     counter: Arc<AtomicUsize>,
     _permit: OwnedSemaphorePermit,
 }
 
+#[cfg(feature = "server")]
 impl Drop for StreamGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
+#[cfg(feature = "server")]
 /// Shared runtime state owned by a running [`MembusServer`] across binary, HTTP, WS, and SSE transports.
 #[derive(Clone)]
 pub struct ServerContext {
@@ -149,6 +174,7 @@ pub struct ServerContext {
     pub(crate) next_snapshot_id: Arc<AtomicU64>,
 }
 
+#[cfg(feature = "server")]
 impl ServerContext {
     pub fn new(
         storage: Arc<dyn StorageEngine>,
@@ -314,11 +340,13 @@ impl ServerContext {
     }
 }
 
+#[cfg(feature = "server")]
 /// Entrypoint for binding multiplexed Membus v2 listeners (TCP, TLS/mTLS, Named Pipe, Axum HTTP/2+WS+SSE).
 pub struct MembusServer {
     ctx: ServerContext,
 }
 
+#[cfg(feature = "server")]
 impl MembusServer {
     pub fn new(
         storage: Arc<dyn StorageEngine>,

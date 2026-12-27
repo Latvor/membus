@@ -8,8 +8,26 @@ repository = "https://github.com/Latvor/membus"
 description = "Low-latency RocksDB-backed key/value resident, declarative indexes, embedded Tantivy search, signal ring, and multiplexed RPC/HTTP/WS/mTLS engine"
 
 [features]
-default = []
-mesh-shm = ["zenoh/shared-memory"]
+# For the binary SDK alone, disable defaults and select only "client".
+default = ["server"]
+client = []
+server = ["client", "dep:rocksdb", "dep:tantivy", "dep:zenoh"]
+mesh-shm = ["server", "zenoh?/shared-memory"]
+
+[[bin]]
+name = "membus"
+path = "src/main.rs"
+required-features = ["server"]
+
+[[bin]]
+name = "membus-ab-router"
+path = "src/bin/membus-ab-router.rs"
+required-features = ["server"]
+
+[[example]]
+name = "membus_bench"
+path = "examples/membus_bench.rs"
+required-features = ["server"]
 
 [dependencies]
 axum = { version = "0.8.8", features = ["http2", "ws"] }
@@ -22,7 +40,7 @@ hyper = { version = "1.8.1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1.20", features = ["tokio"] }
 parking_lot = "0.12.5"
 ring = "0.17.14"
-rocksdb = { version = "0.24", default-features = false, features = ["lz4", "zstd", "bindgen-runtime", "multi-threaded-cf"] }
+rocksdb = { optional = true, version = "0.24", default-features = false, features = ["lz4", "zstd", "bindgen-runtime", "multi-threaded-cf"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pki-types = { version = "1.14.0", features = ["std"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -30,13 +48,13 @@ serde_json = "1.0.154"
 sha2 = "0.10.9"
 socket2 = "0.6.5"
 subtle = "2.6.1"
-tantivy = { version = "=0.22.1", default-features = false, features = ["mmap", "stopwords", "lz4-compression"] }
+tantivy = { optional = true, version = "=0.22.1", default-features = false, features = ["mmap", "stopwords", "lz4-compression"] }
 thiserror = "2.0.21"
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12", "logging"] }
 tower = "0.5.3"
 tokio-stream = "0.1.19"
-zenoh = { version = "=1.9.0", default-features = false, features = ["transport_tcp", "transport_quic"] }
+zenoh = { optional = true, version = "=1.9.0", default-features = false, features = ["transport_tcp", "transport_quic"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

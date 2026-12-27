@@ -234,7 +234,7 @@ pub struct LeaseInfo {
     pub expires_at_ms: u64,
 }
 
-/// Declared store profile for a collection in [`crate::catalog::CollectionCatalog`].
+/// Declared store profile for a collection in `CollectionCatalog`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StoreProfile {
     Kv,
@@ -395,6 +395,27 @@ impl OsCacheSamplerStatus {
     }
 }
 
+/// Counts logical cache file dispatches and their rejection reasons. Filesystem
+/// and device-level request amplification is outside the application's control.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OsCacheStats {
+    pub admitted: u64,
+    pub busy_or_stale: u64,
+    pub rate_limited: u64,
+    pub inflight_limited: u64,
+    pub oversized: u64,
+}
+
+/// Read routing counters for tiered content-addressed storage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierReadStats {
+    pub cold_hits: u64,
+    pub cold_shed: u64,
+    pub cold_failures: u64,
+    pub os_hits: u64,
+    pub hot_fallbacks: u64,
+}
+
 /// Point-in-time server and storage health report.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthStatus {
@@ -424,10 +445,10 @@ pub struct HealthStatus {
     pub os_cache_sampler: Option<OsCacheSamplerStatus>,
     /// Logical OS cache admission counters when tiered blob storage is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub os_cache_stats: Option<crate::storage::OsCacheStats>,
+    pub os_cache_stats: Option<OsCacheStats>,
     /// Tiered CAS read routing counters when tiered blob storage is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tier_read_stats: Option<crate::storage::TierReadStats>,
+    pub tier_read_stats: Option<TierReadStats>,
     /// Cumulative lease-renewal admission refusals across HTTP and binary transports.
     #[serde(default)]
     pub lease_renewal_refusals: u64,
