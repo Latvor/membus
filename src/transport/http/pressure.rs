@@ -175,10 +175,32 @@ fn operation(method: &Method, path: &str) -> Option<(&'static str, &'static str)
         (true, "/v2/scan/prefix") => Some(("scan_prefix", "primitive")),
         (true, "/v2/leases/renew") => Some(("lease_renew", "primitive")),
         (true, "/v2/index/graph/postings") => Some(("graph_postings", "primitive")),
+        (true, "/v2/index/graph/batch-neighbors") => Some(("graph_batch_neighbors", "batch")),
         (true, "/v2/tx") => Some(("transaction", "primitive")),
         (false, path) if *method == Method::GET && path.starts_with("/v2/kv/") => {
             Some(("point_read", "primitive"))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_neighbors_is_an_exact_post_match() {
+        let path = "/v2/index/graph/batch-neighbors";
+        assert_eq!(
+            operation(&Method::POST, path),
+            Some(("graph_batch_neighbors", "batch"))
+        );
+        assert_eq!(operation(&Method::GET, path), None);
+        assert_eq!(operation(&Method::POST, &format!("{path}/")), None);
+        assert_eq!(operation(&Method::POST, "/v2/index/graph/neighbors"), None);
+        assert_eq!(
+            operation(&Method::POST, "/v2/index/graph/postings"),
+            Some(("graph_postings", "primitive"))
+        );
     }
 }

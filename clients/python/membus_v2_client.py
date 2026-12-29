@@ -3,10 +3,10 @@
 Zero third-party dependencies: built strictly on `urllib`, `http.client`,
 `json`, `base64`, and `dataclasses`.
 
-By default every request opens its own connection through `urllib`. Pass
-``keep_alive=True`` to reuse one persistent HTTP/1.1 connection per thread
-instead; close them with ``close()`` or by using the client as a context
-manager.
+By default, RPCs reuse a direct HTTP/1.1 connection per thread and ignore
+proxy environment variables. Use a context manager or call ``close()``
+to release connections. Pass ``keep_alive=False`` for a fresh connection
+per request through `urllib` with its usual proxy handling.
 """
 
 from __future__ import annotations
@@ -222,16 +222,19 @@ class MembusClient(MembusControlPlaneMixin):
         timeout: float = 15.0,
         max_response_bytes: int | None = None,
         allowed_namespaces: Sequence[str] | None = None,
-        keep_alive: bool = False,
+        keep_alive: bool = True,
     ) -> None:
         """Create a client for ``base_url``.
 
-        With ``keep_alive=True`` each thread reuses one persistent HTTP/1.1
-        connection (``http.client``) instead of opening one per request.
+        With the default ``keep_alive=True`` each thread reuses one direct
+        HTTP/1.1 connection (``http.client``). Pass ``keep_alive=False``
+        to use a per-request ``urllib`` connection with proxy support.
+
         A connection is dropped after any transport error, any error or
         redirect response, a ``Connection: close`` answer, or a response read
-        that stops at the byte budget. A request that fails on a reused idle
-        connection is resent once on a fresh connection only when it is a
+        that stops at the byte budget. A stale socket error while sending
+        a request or getting response headers on a reused connection triggers
+        one resend on a fresh connection only when the request is a
         ``GET``/``HEAD``, carries an idempotency key, or is replay-safe (CAS
         uploads and cold placement). Keep-alive connections do not consult
         proxy environment variables. Release them with ``close()`` or a

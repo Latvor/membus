@@ -117,6 +117,13 @@ impl<'a> PageBuilder<'a> {
             };
             let identity = (src_id, rel_label, dst_id, owner_key);
             let edge = Self::edge_index(&mut self.by_identity, &mut self.edges, identity, meta);
+            // The seek prefix fixes the direction and the strict suffix decoder consumed
+            // the entire key. Only this admitted view proves presence on this page.
+            if dir_tag == EDGE_DIR_FORWARD {
+                self.edges[edge].out_indexed = true;
+            } else {
+                self.edges[edge].in_indexed = true;
+            }
             self.views.push(TraversalView {
                 frontier_id: node.to_vec(),
                 direction,
@@ -356,7 +363,7 @@ impl RocksDbStorage {
         Ok(Step::Continue)
     }
 
-    /// Confirm both indexed views of every returned logical edge in the same snapshot.
+    /// Only look up directions not already seen in this snapshot's page.
     fn mark_indexed_views(
         &self,
         snapshot: &OwnedSnapshot,
@@ -364,51 +371,387 @@ impl RocksDbStorage {
         index_id: &str,
         edges: &mut [LogicalEdge],
     ) -> Result<(), MembusError> {
-        if edges.is_empty() {
+        let mut pending = Vec::new();
+        for edge in edges {
+            // Each edge was admitted through at least one direction.
+            let (tag, first, second, missing) = if !edge.out_indexed {
+                (
+                    EDGE_DIR_FORWARD,
+                    &edge.src_id,
+                    &edge.dst_id,
+                    &mut edge.out_indexed,
+                )
+            } else if !edge.in_indexed {
+                (
+                    EDGE_DIR_REVERSE,
+                    &edge.dst_id,
+                    &edge.src_id,
+                    &mut edge.in_indexed,
+                )
+            } else {
+                continue;
+            };
+            let key = encode_edge_key(
+                namespace,
+                index_id,
+                tag,
+                first,
+                &edge.rel_label,
+                second,
+                &edge.owner_key,
+            );
+            pending.push((key, missing));
+        }
+        if pending.is_empty() {
             return Ok(());
         }
         let idx_edge_cf = self.cf(CF_IDX_EDGE)?;
-        let keys: Vec<Vec<u8>> = edges
+        let keys = pending
             .iter()
-            .flat_map(|e| {
-                [
-                    encode_edge_key(
-                        namespace,
-                        index_id,
-                        EDGE_DIR_FORWARD,
-                        &e.src_id,
-                        &e.rel_label,
-                        &e.dst_id,
-                        &e.owner_key,
-                    ),
-                    encode_edge_key(
-                        namespace,
-                        index_id,
-                        EDGE_DIR_REVERSE,
-                        &e.dst_id,
-                        &e.rel_label,
-                        &e.src_id,
-                        &e.owner_key,
-                    ),
-                ]
-            })
-            .collect();
-        let mut results = snapshot
-            .inner()
-            .multi_get_cf(keys.iter().map(|k| (&idx_edge_cf, k.as_slice())))
-            .into_iter();
-        let mut present = || -> Result<bool, MembusError> {
-            match results.next() {
-                Some(res) => Ok(res.map_err(map_rocksdb_err)?.is_some()),
-                None => Err(MembusError::Storage(
-                    "multi_get returned fewer results than keys".to_owned(),
-                )),
-            }
+            .map(|(key, _)| (&idx_edge_cf, key.as_slice()));
+        #[cfg(test)]
+        let keys = tests::record_batch(keys);
+        let results = snapshot.inner().multi_get_cf(keys);
+        apply_presence(
+            pending.into_iter().map(|(_, flag)| flag),
+            results
+                .into_iter()
+                .map(|res| res.map(|v| v.is_some()).map_err(map_rocksdb_err)),
+        )
+    }
+}
+
+fn apply_presence<'a>(
+    flags: impl Iterator<Item = &'a mut bool>,
+    mut results: impl Iterator<Item = Result<bool, MembusError>>,
+) -> Result<(), MembusError> {
+    for flag in flags {
+        *flag = results.next().ok_or_else(|| {
+            MembusError::Storage("multi_get returned fewer results than keys".to_owned())
+        })??;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{NoopPublisher, StorageConfig, StorageEngine};
+    use crate::types::{Ack, ExpectedVersion, GraphEdgeEntry, IndexMutations};
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    type Batch = Vec<Vec<u8>>;
+    thread_local! {
+        static CALLS: RefCell<Vec<Batch>> = const { RefCell::new(Vec::new()) };
+    }
+
+    // Count calls even for an empty iterator, and keys as RocksDB consumes them.
+    pub(super) fn record_batch<'a, C>(
+        keys: impl Iterator<Item = (C, &'a [u8])>,
+    ) -> impl Iterator<Item = (C, &'a [u8])> {
+        CALLS.with_borrow_mut(|calls| calls.push(Vec::new()));
+        keys.inspect(|(_, k)| {
+            CALLS.with_borrow_mut(|calls| calls.last_mut().unwrap().push(k.to_vec()));
+        })
+    }
+
+    const NS: &str = "graph";
+    const IDX: &str = "links";
+
+    fn open(dir: &tempfile::TempDir) -> RocksDbStorage {
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .unwrap()
+    }
+
+    fn put(store: &RocksDbStorage, owner: &[u8], src: &[u8], rel: &[u8], dst: &[u8]) {
+        let indexes = IndexMutations {
+            ordered: vec![],
+            edges: vec![GraphEdgeEntry {
+                index_id: IDX.into(),
+                src_id: src.to_vec(),
+                rel_label: rel.to_vec(),
+                dst_id: dst.to_vec(),
+                meta: b"m".to_vec(),
+            }],
         };
-        for edge in edges.iter_mut() {
-            edge.out_indexed = present()?;
-            edge.in_indexed = present()?;
+        store
+            .put_indexed(
+                NS,
+                owner,
+                b"owner",
+                Ack::Fast,
+                ExpectedVersion::Any,
+                Some(&indexes),
+                None,
+            )
+            .unwrap();
+    }
+
+    // Independent of the production seek and key builders.
+    const PREFIX: &[u8] = b"\0\0\0\x05graph\0\0\0\x05links";
+    fn key(tag: u8, src: &[u8], rel: &[u8], dst: &[u8], owner: &[u8]) -> Vec<u8> {
+        let (a, b) = if tag == b'F' { (src, dst) } else { (dst, src) };
+        let mut raw = PREFIX.to_vec();
+        raw.push(tag);
+        for field in [a, rel, b, owner] {
+            for &byte in field {
+                raw.push(byte);
+                if byte == 0 {
+                    raw.push(255);
+                }
+            }
+            raw.extend_from_slice(&[0, 0]);
         }
-        Ok(())
+        raw
+    }
+
+    fn page(
+        store: &RocksDbStorage,
+        snap: &OwnedSnapshot,
+        nodes: &[&[u8]],
+        options: &BatchNeighborOptions,
+        visible: &dyn Fn(&[u8]) -> bool,
+        expected: &[Vec<u8>],
+    ) -> BatchNeighborPage {
+        let frontier: Vec<_> = nodes.iter().map(|node| node.to_vec()).collect();
+        let _ = CALLS.take();
+        let page = store
+            .batch_neighbors(snap, NS, IDX, &frontier, options, visible)
+            .unwrap();
+        let calls = CALLS.take();
+        if expected.is_empty() {
+            assert!(calls.is_empty(), "{calls:?}");
+        } else {
+            assert_eq!(calls, [expected.to_vec()]);
+        }
+        assert_eq!(page.snapshot_seq, snap.snapshot_seq());
+        let cf = store.cf(CF_IDX_EDGE).unwrap();
+        for edge in &page.edges {
+            let (src, rel, dst, owner) = edge.identity();
+            let exists = |tag| {
+                snap.inner()
+                    .get_cf(&cf, key(tag, src, rel, dst, owner))
+                    .unwrap()
+                    .is_some()
+            };
+            assert_eq!(
+                (edge.out_indexed, edge.in_indexed),
+                (exists(b'F'), exists(b'R'))
+            );
+        }
+        for view in &page.views {
+            let (node, tag, suffix) = decode_batch_cursor(&view.position).unwrap();
+            let (src, rel, dst, owner) = page.edges[view.edge].identity();
+            let (first, second, direction) = if tag == b'F' {
+                (src, dst, GraphDirection::Out)
+            } else {
+                (dst, src, GraphDirection::In)
+            };
+            assert_eq!(node, first);
+            assert_eq!(view.frontier_id, node);
+            assert_eq!(view.neighbor_id, second);
+            assert_eq!(view.direction, direction);
+            assert_eq!(
+                [PREFIX, &[tag], &suffix].concat(),
+                key(tag, src, rel, dst, owner)
+            );
+        }
+        page
+    }
+
+    #[test]
+    fn admitted_directions_are_local_to_the_page_and_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let (src, rel, dst, owner) = (b"z\0\xff", b"r\xff\0", b"a\0\xff", b"o\0\xff");
+        put(&store, owner, src, rel, dst);
+        put(&store, b"other", src, b"r\xff\0x", dst);
+        let f = key(b'F', src, rel, dst, owner);
+        let r = key(b'R', src, rel, dst, owner);
+        let cf = store.cf(CF_IDX_EDGE).unwrap();
+        store.db.put_cf(&cf, &r, b"R").unwrap();
+        let paired = store.open_snapshot().unwrap();
+        let nodes: &[&[u8]] = &[src, dst, src];
+        let opts = BatchNeighborOptions {
+            rel_filter: Some(rel.to_vec()),
+            ..Default::default()
+        };
+        let full = page(&store, &paired, nodes, &opts, &|_| true, &[]);
+        assert_eq!(full.duplicate_frontier, 1);
+        assert_eq!(full.edges.len(), 1);
+        assert_eq!(full.edges[0].meta, b"R");
+        assert_eq!(full.views.len(), 2);
+        assert_eq!(full.views[0].direction, GraphDirection::In);
+        assert_eq!(full.views[1].direction, GraphDirection::Out);
+        assert_eq!(full.posting_bytes, 26);
+        for (direction, missing) in [(GraphDirection::Out, &r), (GraphDirection::In, &f)] {
+            let one = BatchNeighborOptions {
+                direction,
+                ..opts.clone()
+            };
+            let single = page(
+                &store,
+                &paired,
+                nodes,
+                &one,
+                &|_| true,
+                std::slice::from_ref(missing),
+            );
+            assert_eq!(single.views.len(), 1);
+            assert_eq!(single.views[0].direction, direction);
+        }
+        let hidden = page(&store, &paired, nodes, &opts, &|_| false, &[]);
+        assert_eq!(hidden.redacted_views, 2);
+        assert!(hidden.edges.is_empty() && hidden.views.is_empty());
+        assert!(page(&store, &paired, &[], &opts, &|_| true, &[])
+            .edges
+            .is_empty());
+
+        // Keep the owner and reverse view intact. A live point read would now disagree.
+        store.db.delete_cf(&cf, &f).unwrap();
+        for (limit, max_bytes) in [(1, 1024), (8, 13)] {
+            let mut split = BatchNeighborOptions {
+                limit,
+                max_bytes,
+                ..opts.clone()
+            };
+            let first = page(
+                &store,
+                &paired,
+                nodes,
+                &split,
+                &|_| true,
+                std::slice::from_ref(&f),
+            );
+            assert_eq!(first.edges, full.edges);
+            assert_eq!(first.views, full.views[..1]);
+            assert!(first.truncated);
+            assert_eq!(first.next_cursor.as_ref(), Some(&first.views[0].position));
+            split.after_cursor = first.next_cursor;
+            let last = page(
+                &store,
+                &paired,
+                nodes,
+                &split,
+                &|_| true,
+                std::slice::from_ref(&r),
+            );
+            assert_eq!(last.views, full.views[1..]);
+            assert_eq!(last.edges[0].meta, b"m");
+            assert!(!last.truncated && last.next_cursor.is_none());
+            assert_eq!(first.posting_bytes + last.posting_bytes, full.posting_bytes);
+        }
+        let fresh = store.open_snapshot().unwrap();
+        let survivor = page(&store, &fresh, nodes, &opts, &|_| true, &[f]);
+        assert_eq!(survivor.views, full.views[..1]);
+        assert!(!survivor.edges[0].out_indexed && survivor.edges[0].in_indexed);
+    }
+
+    #[test]
+    fn one_batch_skips_paired_edges_and_preserves_result_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let cf = store.cf(CF_IDX_EDGE).unwrap();
+        put(&store, b"one", b"z", b"r", b"a");
+        put(&store, b"two", b"b", b"r", b"b");
+        put(&store, b"three", b"c", b"r", b"d");
+        let f = key(b'F', b"z", b"r", b"a", b"one");
+        let r = key(b'R', b"c", b"r", b"d", b"three");
+        store.db.put_cf(&cf, &f, b"").unwrap();
+        let old = store.open_snapshot().unwrap();
+        store.db.delete_cf(&cf, &r).unwrap();
+        let fresh = store.open_snapshot().unwrap();
+        let opts = BatchNeighborOptions::default();
+        let run = |snap, nodes: &[&[u8]], keys: &[Vec<u8>]| {
+            page(&store, snap, nodes, &opts, &|_| true, keys)
+        };
+        let both = run(&old, &[b"b"], &[]);
+        assert_eq!(both.views.len(), 2);
+        assert_eq!(both.edges.len(), 1);
+        let earlier = run(&old, &[b"c"], std::slice::from_ref(&r));
+        assert!(earlier.edges[0].in_indexed);
+        let mixed = run(&fresh, &[b"a", b"b", b"c", b"d"], &[f, r]);
+        assert_eq!(mixed.views.len(), 4);
+        let flags: Vec<_> = mixed
+            .edges
+            .iter()
+            .map(|e| (e.out_indexed, e.in_indexed))
+            .collect();
+        assert_eq!(flags, [(true, true), (true, true), (true, false)]);
+    }
+
+    #[test]
+    fn distinct_owners_labels_and_reciprocals_cannot_supply_a_missing_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let cf = store.cf(CF_IDX_EDGE).unwrap();
+        put(&store, b"one", b"a", b"r", b"b");
+        put(&store, b"two", b"a", b"r", b"b");
+        // Same owner, but a different label or orientation.
+        for &tag in b"FR" {
+            for (src, rel, dst) in [(b"a", b"s", b"b"), (b"b", b"r", b"a")] {
+                store
+                    .db
+                    .put_cf(&cf, key(tag, src, rel, dst, b"one"), b"m")
+                    .unwrap();
+            }
+        }
+        let r = key(b'R', b"a", b"r", b"b", b"one");
+        let f = key(b'F', b"a", b"r", b"b", b"two");
+        store.db.delete_cf(&cf, &r).unwrap();
+        store.db.delete_cf(&cf, &f).unwrap();
+        let snap = store.open_snapshot().unwrap();
+        let opts = BatchNeighborOptions::default();
+        let result = page(&store, &snap, &[b"a", b"b"], &opts, &|_| true, &[r, f]);
+        assert_eq!(result.edges.len(), 4);
+        assert_eq!(result.views.len(), 6);
+        assert_eq!(result.edges[0].owner_key, b"one");
+        assert!(!result.edges[0].in_indexed);
+        assert_eq!(result.edges[3].owner_key, b"two");
+        assert!(!result.edges[3].out_indexed);
+    }
+
+    #[test]
+    fn malformed_postings_still_fail_before_companion_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let cf = store.cf(CF_IDX_EDGE).unwrap();
+        let valid = key(b'F', b"a", b"r", b"b", b"one");
+        for tail in [&b"\0"[..], b"\0\x01", b"x", b"\0\0x", b"\0\0\0\0"] {
+            let mut raw = valid[..valid.len() - 2].to_vec();
+            raw.extend_from_slice(tail);
+            store.db.put_cf(&cf, &raw, b"m").unwrap();
+            let snap = store.open_snapshot().unwrap();
+            let _ = CALLS.take();
+            let result = store.batch_neighbors(
+                &snap,
+                NS,
+                IDX,
+                &[b"a".to_vec()],
+                &BatchNeighborOptions::default(),
+                &|_| true,
+            );
+            assert!(matches!(result, Err(MembusError::Corruption(_))));
+            assert!(CALLS.take().is_empty());
+            store.db.delete_cf(&cf, &raw).unwrap();
+        }
+    }
+
+    #[test]
+    fn missing_results_and_storage_errors_are_not_absence() {
+        let mut flags = [false, false];
+        let short = apply_presence(flags.iter_mut(), [Ok(true)].into_iter());
+        assert!(
+            matches!(short, Err(MembusError::Storage(msg)) if msg == "multi_get returned fewer results than keys")
+        );
+        assert_eq!(flags, [true, false]);
+        let error = MembusError::Corruption("read failed".into());
+        let failed = apply_presence(flags.iter_mut(), std::iter::once(Err(error)));
+        assert!(matches!(failed, Err(MembusError::Corruption(msg)) if msg == "read failed"));
     }
 }

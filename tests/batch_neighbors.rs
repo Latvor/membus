@@ -628,7 +628,18 @@ fn seed_expansion_is_bound_to_its_cut_and_map_epoch() {
 // HTTP: POST /v2/index/graph/batch-neighbors
 // ---------------------------------------------------------------------------------------------
 
-async fn start(dir: &TempDir, auth: Option<AuthConfig>) -> (ServerHandle, SocketAddr, Arc<RocksDbStorage>) {
+async fn start(
+    dir: &TempDir,
+    auth: Option<AuthConfig>,
+) -> (ServerHandle, SocketAddr, Arc<RocksDbStorage>) {
+    start_with_config(dir, auth, ServerConfig::default()).await
+}
+
+async fn start_with_config(
+    dir: &TempDir,
+    auth: Option<AuthConfig>,
+    config: ServerConfig,
+) -> (ServerHandle, SocketAddr, Arc<RocksDbStorage>) {
     let signal_cfg = SignalConfig::default();
     let ring = Arc::new(SignalRing::new(signal_cfg));
     let storage = Arc::new(
@@ -647,7 +658,7 @@ async fn start(dir: &TempDir, auth: Option<AuthConfig>) -> (ServerHandle, Socket
     let mut server = MembusServer::new(
         Arc::clone(&storage) as Arc<dyn StorageEngine>,
         broker,
-        ServerConfig::default(),
+        config,
     );
     if let Some(auth) = auth {
         server = server.with_auth(auth);
@@ -663,6 +674,19 @@ async fn start(dir: &TempDir, auth: Option<AuthConfig>) -> (ServerHandle, Socket
 }
 
 async fn post(addr: SocketAddr, token: Option<&str>, body: Value) -> (StatusCode, Value) {
+    let (status, page, pressure) = post_pressure(addr, token, &body, None).await;
+    assert!(pressure.is_none());
+    (status, page)
+}
+
+const PRESSURE: &str = "x-membus-rpc-pressure";
+
+async fn post_pressure(
+    addr: SocketAddr,
+    token: Option<&str>,
+    body: &Value,
+    opt_in: Option<&str>,
+) -> (StatusCode, Value, Option<Value>) {
     let stream = TcpStream::connect(addr).await.expect("connect");
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -678,13 +702,29 @@ async fn post(addr: SocketAddr, token: Option<&str>, body: Value) -> (StatusCode
     if let Some(token) = token {
         builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
     }
-    let req = builder
-        .body(Full::new(Bytes::from(body.to_string())).boxed())
-        .expect("request");
+    if let Some(value) = opt_in {
+        builder = builder.header(PRESSURE, value);
+    }
+    let payload = Bytes::from(body.to_string());
+    let request_bytes = payload.len();
+    let req = builder.body(Full::new(payload).boxed()).expect("request");
     let resp = sender.send_request(req).await.expect("send");
     let status = resp.status();
+    let pressure = resp
+        .headers()
+        .get(PRESSURE)
+        .map(|h| serde_json::from_slice::<Value>(h.as_bytes()).expect("pressure JSON"));
     let bytes = resp.into_body().collect().await.expect("body").to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    if let Some(header) = &pressure {
+        assert_eq!(header["status"], status.as_u16());
+        assert_eq!(header["request_body_bytes"], request_bytes);
+        assert_eq!(header["response_body_bytes"], bytes.len());
+    }
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        pressure,
+    )
 }
 
 fn seed_json(raw: &[&str]) -> Value {
@@ -934,4 +974,126 @@ fn uneven_view_sizes_never_skip_views_from_a_byte_truncated_group() {
         .chain((0..6).map(|i| format!("g2/y{i}").into_bytes()))
         .collect();
     assert_eq!(seen, expected);
+}
+
+#[tokio::test]
+async fn batch_pressure_is_opt_in_and_preserves_page_and_refusal() {
+    let dir = TempDir::new().unwrap();
+    let config = ServerConfig {
+        max_frame_body: 1024,
+        ..Default::default()
+    };
+    let (_handle, addr, storage) = start_with_config(&dir, None, config).await;
+    put_edges(storage.as_ref(), "e", vec![edge("a", "r", "b")]);
+    let mut body = json!({"namespace": NS, "index_id": IDX, "frontier": seed_json(&["a", "b"])});
+    for expected in [StatusCode::OK, StatusCode::BAD_REQUEST] {
+        if expected == StatusCode::BAD_REQUEST {
+            body["max_bytes"] = json!(32 * 1024 * 1024 + 1);
+        }
+        let (status, plain) = post(addr, None, body.clone()).await;
+        assert_eq!(status, expected, "{plain}");
+        if expected == StatusCode::OK {
+            assert_eq!(http_views(&plain).len(), 2);
+        } else {
+            assert_eq!(plain["error"], "invalid_argument");
+        }
+        for value in ["0", "1"] {
+            let (status, mut reply, header) = post_pressure(addr, None, &body, Some(value)).await;
+            assert_eq!(status, expected);
+            if status == StatusCode::OK {
+                assert!(reply["read_cut"]["pin"].as_u64().unwrap() > 0);
+                reply["read_cut"]["pin"] = plain["read_cut"]["pin"].clone();
+            }
+            assert_eq!(reply, plain);
+            if value == "0" {
+                assert!(header.is_none());
+                continue;
+            }
+            let header = header.expect("opted-in pressure");
+            assert_eq!(header["version"], 1);
+            assert_eq!(header["operation"], "graph_batch_neighbors");
+            assert_eq!(header["class"], "batch");
+            assert!(header["service_ns"].is_u64());
+            for field in [
+                "mode",
+                "cost",
+                "queue_ns",
+                "snapshot_ns",
+                "storage_ns",
+                "encode_ns",
+            ] {
+                assert_eq!(header.get(field), Some(&Value::Null), "{field}");
+            }
+        }
+    }
+
+    // Body buffering fails before the pressure meter starts.
+    body["frontier"] = seed_json(&[&"a".repeat(1024)]);
+    let (status, _, header) = post_pressure(addr, None, &body, Some("1")).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(header.is_none());
+}
+
+#[test]
+fn hidden_only_page_advances_to_visible_views_at_the_original_cut() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    put_edges(store.as_ref(), "hidden", vec![edge("a", "r", "b")]);
+    put_edges(store.as_ref(), "visible", vec![edge("a", "r", "b")]);
+    let snap = store.open_snapshot().unwrap();
+    let frontier = ids(&["b", "a", "a"]);
+    let mut opts = BatchNeighborOptions {
+        limit: 1,
+        ..Default::default()
+    };
+    let calls = std::cell::Cell::new(0);
+    let visible = |owner: &[u8]| {
+        calls.set(calls.get() + 1);
+        owner == b"visible"
+    };
+    let mut seen = Vec::new();
+    for i in 0..4 {
+        let page = store
+            .batch_neighbors(&snap, NS, IDX, &frontier, &opts, &visible)
+            .unwrap();
+        assert_eq!(page.frontier, ids(&["a", "b"]));
+        assert_eq!(page.duplicate_frontier, 1);
+        assert_eq!(page.snapshot_seq, snap.snapshot_seq());
+        assert_eq!(page.truncated, i < 3);
+        assert_eq!(page.next_cursor.is_some(), page.truncated);
+        assert_ne!(page.next_cursor, opts.after_cursor);
+        opts.after_cursor = page.next_cursor.clone();
+        if i % 2 == 0 {
+            assert_eq!(page.redacted_views, 1);
+            assert_eq!(page.posting_bytes, 0);
+            assert!(page.views.is_empty() && page.edges.is_empty());
+        } else {
+            assert_eq!(page.redacted_views, 0);
+            assert_eq!(page.edges.len(), 1);
+            assert_eq!(page.edges[0].owner_key, b"visible");
+            assert!(page.edges[0].out_indexed && page.edges[0].in_indexed);
+            assert_eq!(page.views.len(), 1);
+            seen.push(page.views[0].direction);
+        }
+        if i == 1 {
+            store
+                .remove_indexed(NS, b"visible", Ack::Fast, ExpectedVersion::Any, None)
+                .unwrap();
+        }
+    }
+    assert_eq!(seen, [GraphDirection::Out, GraphDirection::In]);
+    assert_eq!(calls.get(), 4);
+    let fresh = store.open_snapshot().unwrap();
+    let next = store
+        .batch_neighbors(
+            &fresh,
+            NS,
+            IDX,
+            &frontier,
+            &BatchNeighborOptions::default(),
+            &visible,
+        )
+        .unwrap();
+    assert_eq!(next.redacted_views, 2);
+    assert!(next.edges.is_empty() && next.views.is_empty());
 }

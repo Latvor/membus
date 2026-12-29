@@ -318,7 +318,13 @@ class MembusPythonTransportTest(unittest.TestCase):
         self.assertIsInstance(busy.exception.headers, dict)
 
     def test_namespace_scope_checks_all_transaction_operands(self) -> None:
-        client = MembusClient(self.endpoint, allowed_namespaces=("allowed",))
+        for options in ({}, {"keep_alive": True}, {"keep_alive": False}):
+            with self.subTest(options=options), MembusClient(
+                self.endpoint, allowed_namespaces=("allowed",), **options
+            ) as client:
+                self.check_namespace_refusals(client)
+
+    def check_namespace_refusals(self, client: MembusClient) -> None:
         mutation = {"namespace": "allowed", "key": "a", "value": "new"}
         cases = (
             lambda: client.get("outside", "a"),
@@ -337,12 +343,16 @@ class MembusPythonTransportTest(unittest.TestCase):
                                search_op={"Delete": {"namespace": "outside", "doc_id": "a"}}),
             lambda: client.search("a"),
         )
-        with patch.object(client._opener, "open") as send:
+        with (
+            patch.object(client._opener, "open") as send,
+            patch.object(client, "_pooled_connection") as connect,
+        ):
             for call in cases:
                 with self.subTest(call=call), self.assertRaises(MembusError) as error:
                     call()
                 self.assertEqual(error.exception.code, "namespace_scope")
             send.assert_not_called()
+            connect.assert_not_called()
 
     def test_prefix_scan_rejects_a_truncated_page_without_a_cursor(self) -> None:
         client = MembusClient(self.endpoint)
@@ -517,6 +527,8 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
 
     @classmethod
     def _stop_resident(cls) -> None:
+        if hasattr(cls, "client"):
+            cls.client.close()
         proc = getattr(cls, "proc", None)
         if proc is not None:
             if proc.poll() is None:
@@ -1310,6 +1322,7 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
             # Confirm sys.path was NOT mutated.
             self.assertNotIn(client_dir, sys.path)
             standalone_client = mod.MembusClient(self.client.base_url)
+            self.addCleanup(standalone_client.close)
             health = standalone_client.health()
             self.assertGreaterEqual(int(health["epoch"]), 1)
             # Verify shared MembusError class identity across client and control mixin.
@@ -1331,7 +1344,9 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
         writer = MembusClient(
             self.client.base_url, allowed_namespaces=(domain, policy), max_response_bytes=4096
         )
+        self.addCleanup(writer.close)
         reader = MembusClient(self.client.base_url)
+        self.addCleanup(reader.close)
         self.assertIsNone(reader.get(domain, "target"))
         current = writer.put(policy, "permit", b"yes", expected="Absent", ack="Flush")
         with self.assertRaises(MembusConflictError):
@@ -1361,6 +1376,7 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
     def test_10_native_lease_guard_refuses_the_superseded_generation(self) -> None:
         namespace, locks = "py_parity_data", "py_parity_locks"
         writer = MembusClient(self.client.base_url, allowed_namespaces=(namespace, locks))
+        self.addCleanup(writer.close)
         self.assertIsNone(writer.inspect_lease(locks, "owner/leader"))
         first = writer.acquire_lease(locks, "owner/leader", "worker-a", 30_000)
         current = first
@@ -1391,6 +1407,7 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
     def test_11_search_visibility_and_tombstones_follow_the_kv_commit(self) -> None:
         namespace = "py_parity_search"
         writer = MembusClient(self.client.base_url, allowed_namespaces=(namespace,))
+        self.addCleanup(writer.close)
         term = "ParityBodyUnique"
         doc = SearchDocument("note", "ParityTitleUnique", body=term)
 
@@ -1447,6 +1464,7 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
         type(self)._stop_resident()
         type(self)._start_resident()
         fresh = MembusClient(self.client.base_url)
+        self.addCleanup(fresh.close)
         stored = fresh.get(namespace, "record")
         assert stored is not None
         self.assertEqual((stored.value, stored.meta.version), (value, commit.versions[0]))
@@ -1669,10 +1687,11 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
             ]}},
         ]}), encoding="utf-8")
         type(self)._stop_resident()
+        clients = ExitStack()
         try:
             type(self)._start_resident(auth)
-            writer = MembusClient(self.client.base_url, token=writer_token)
-            reader = MembusClient(self.client.base_url, token=reader_token)
+            writer = clients.enter_context(MembusClient(self.client.base_url, token=writer_token))
+            reader = clients.enter_context(MembusClient(self.client.base_url, token=reader_token))
             permit = writer.put(policy, "permit/one", "yes", expected="Absent", ack="Flush")
             guard = {"namespace": policy, "key": "permit/one", "expected": permit.versions[0]}
             record_key = "records/atomic"
@@ -1716,6 +1735,7 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
             self.assertEqual(reader.search("RejectedAtomicBody", mode="LiteralSubstring",
                                            namespace=namespace)["hits"], [])
         finally:
+            clients.close()
             type(self)._stop_resident()
             type(self)._start_resident()
 
@@ -1728,10 +1748,11 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
             ]}} for token in ("first-writer", "other-writer")
         ]}), encoding="utf-8")
         type(self)._stop_resident()
+        clients = ExitStack()
         try:
             type(self)._start_resident(auth)
-            first = MembusClient(self.client.base_url, token="first-writer")
-            other = MembusClient(self.client.base_url, token="other-writer")
+            first = clients.enter_context(MembusClient(self.client.base_url, token="first-writer"))
+            other = clients.enter_context(MembusClient(self.client.base_url, token="other-writer"))
             args = (namespace, "leader", "worker", 30_000)
             secret = "ab" * 32
             for invalid in ("", "a" * 63, "a" * 65, "A" * 64, "g" * 64):
@@ -1750,6 +1771,7 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
             finally:
                 first.release_lease(original)
         finally:
+            clients.close()
             type(self)._stop_resident()
             type(self)._start_resident()
 
@@ -1775,6 +1797,7 @@ class MembusPythonClientEndToEndTest(unittest.TestCase):
         self.client.put(ns, "present", b"val", ack="Flush")
         sha = self.client.put_cas_blob(ns, b"blob-val", ack="Flush")
         wrong = MembusClient(f"{self.client.base_url}/not-a-membus-prefix", timeout=5.0)
+        self.addCleanup(wrong.close)
         for invoke in (
             lambda: wrong.get(ns, "present"),
             lambda: wrong.get_cas_blob_with_meta(ns, sha),
@@ -2471,7 +2494,7 @@ class MembusPythonCasTypedRoutesWireTest(unittest.TestCase):
 
     def clients(self) -> list[MembusClient]:
         made = [
-            MembusClient(self.fake.endpoint, token="wire-token", timeout=5.0),
+            MembusClient(self.fake.endpoint, token="wire-token", timeout=5.0, keep_alive=False),
             MembusClient(self.fake.endpoint, token="wire-token", timeout=5.0, keep_alive=True),
         ]
         for client in made:
@@ -2584,8 +2607,8 @@ class MembusPythonCasTypedRoutesWireTest(unittest.TestCase):
     def test_checkpoint_cold_rejects_bad_receipts_names_and_scoped_clients(self) -> None:
         for receipt in ({}, {"seq": "42"}, {"seq": -1}, {"seq": True}):
             self.fake.json_route("POST", "/v2/checkpoint/cold", receipt)
-            with self.assertRaises(MembusError) as error:
-                MembusClient(self.fake.endpoint).checkpoint_cold("x")
+            with MembusClient(self.fake.endpoint) as client, self.assertRaises(MembusError) as error:
+                client.checkpoint_cold("x")
             self.assertEqual(error.exception.code, "protocol")
         with self.assertRaises(ValueError):
             MembusClient(self.fake.endpoint).checkpoint_cold("")
@@ -2660,7 +2683,7 @@ class MembusPythonCasTypedRoutesWireTest(unittest.TestCase):
 
 
 class MembusPythonKeepAliveTransportTest(unittest.TestCase):
-    """Opt-in HTTP/1.1 keep-alive pooling: reuse, reset, resend rules and closing."""
+    """Default HTTP/1.1 pooling, opt-out, reset, resend rules and closing."""
 
     def setUp(self) -> None:
         self.fake = _RecordingMembusServer()
@@ -2672,14 +2695,154 @@ class MembusPythonKeepAliveTransportTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             MembusClient(self.fake.endpoint, keep_alive=1)  # type: ignore[arg-type]
 
-    def test_default_client_opens_a_connection_per_request(self) -> None:
-        client = MembusClient(self.fake.endpoint)
+    def test_opt_out_opens_a_connection_per_request(self) -> None:
+        client = MembusClient(self.fake.endpoint, keep_alive=False)
         self.assertFalse(client.keep_alive)
         for _ in range(3):
             self.assertEqual(client.health(), {"status": "ok"})
         self.assertEqual(len(set(self.fake.ports())), 3)
-        self.assertEqual(client.transport_stats()["connections_opened"], 0)
+        self.assertEqual(client.transport_stats(), {
+            "connections_opened": 0, "requests": 0, "reused_requests": 0, "resends": 0,
+        })
         client.close()  # a no-op without keep-alive
+
+    def test_default_and_explicit_pool_reuse_the_same_socket(self) -> None:
+        for options in ({}, {"keep_alive": True}):
+            with self.subTest(options=options), MembusClient(self.fake.endpoint, **options) as client:
+                self.fake.records.clear()
+                self.assertIs(client.keep_alive, True)
+                for _ in range(3):
+                    self.assertEqual(client.health(), {"status": "ok"})
+                self.assertEqual(len(self.fake.records), 3)
+                self.assertEqual(len(set(self.fake.ports())), 1)
+                self.assertEqual(client.transport_stats(), {
+                    "connections_opened": 1, "requests": 3, "reused_requests": 2, "resends": 0,
+                })
+                conn = client._pool_local.conn
+            self.assertIsNone(conn.sock)
+
+    def test_default_retries_only_eligible_stale_requests(self) -> None:
+        blob = f"/v2/blobs/ns/{_SHA_A}"
+        self.fake.routes["HEAD", blob] = (200, {}, b"")
+        self.fake.routes["POST", blob + "/place-cold"] = (204, {}, b"")
+        self.fake.json_route("PUT", "/v2/blobs/ns?ack=fast", {"sha256_hex": _SHA_A})
+        self.fake.json_route("PUT", "/v2/kv/ns/k", {"seq": 9, "epoch": 1, "versions": [9]})
+        with MembusClient(self.fake.endpoint) as client:
+            client.health()
+            cases = (
+                ("GET", "/v2/health", client.health),
+                ("HEAD", blob, lambda: client.has_cas_blob("ns", _SHA_A)),
+                ("PUT", "/v2/kv/ns/k", lambda: client.put("ns", "k", b"v", idempotency_key="k1")),
+                ("PUT", "/v2/blobs/ns?ack=fast", lambda: client.put_cas_blob("ns", b"v")),
+                ("POST", blob + "/place-cold", lambda: client.place_cas_blob_cold("ns", _SHA_A)),
+            )
+            for count, (method, path, invoke) in enumerate(cases, 1):
+                with self.subTest(path=path):
+                    stale = client._pool_local.conn
+                    with (
+                        patch.object(stale, "request") as send,
+                        patch.object(stale, "getresponse", side_effect=ConnectionResetError),
+                    ):
+                        invoke()
+                    send.assert_called_once()
+                    self.assertEqual(send.call_args.args, (method, path))
+                    self.assertIsNone(stale.sock)
+                    self.assertEqual(client.transport_stats()["resends"], count)
+                    self.assertEqual(len(self.fake.records), count + 1)
+                    last = self.fake.records[-1]
+                    self.assertEqual((last["method"], last["path"]), (method, path))
+                    self.assertNotEqual(last["port"], self.fake.ports()[-2])
+
+    def test_default_does_not_replay_unkeyed_posts_or_failed_body_reads(self) -> None:
+        with MembusClient(self.fake.endpoint) as client:
+            for path, invoke in (
+                ("/v2/index/graph/batch-neighbors", lambda: client.query_graph_aliases("ns", "i", "a")),
+                ("/v2/checkpoint/cold", lambda: client.checkpoint_cold("once")),
+            ):
+                client.health()
+                conn = client._pool_local.conn
+                before = len(self.fake.records)
+                with (
+                    patch.object(conn, "request", side_effect=ConnectionResetError) as send,
+                    self.assertRaises(MembusUnavailableError) as error,
+                ):
+                    invoke()
+                self.assertEqual(error.exception.code, "transport")
+                send.assert_called_once()
+                self.assertEqual(send.call_args.args, ("POST", path))
+                self.assertEqual(len(self.fake.records), before)
+                self.assertIsNone(conn.sock)
+
+            def fail_body_read(_conn, response, _budget):
+                # Consume the fixture payload before injecting the reset so the
+                # peer does not race a socket close while writing the body.
+                self.assertTrue(response.read())
+                raise ConnectionResetError
+
+            client.health()
+            conn = client._pool_local.conn
+            with (
+                patch.object(client, "_read_pooled_response", side_effect=fail_body_read) as read,
+                self.assertRaises(MembusUnavailableError) as error,
+            ):
+                client.health()
+            read.assert_called_once()
+            self.assertEqual(error.exception.code, "transport")
+            self.assertIsNone(conn.sock)
+            self.assertEqual(client.transport_stats()["resends"], 0)
+            self.assertEqual(client._pool_conns, [])
+            self.assertEqual([r["path"] for r in self.fake.records], ["/v2/health"] * 4)
+
+    def test_default_reset_on_fresh_socket_or_resend_is_final(self) -> None:
+        for reused in (False, True):
+            with self.subTest(reused=reused), MembusClient(self.fake.endpoint) as client:
+                if reused:
+                    client.health()
+                with (
+                    patch("http.client.HTTPConnection.request", side_effect=ConnectionResetError) as send,
+                    self.assertRaises(MembusUnavailableError),
+                ):
+                    client.health()
+                self.assertEqual(send.call_count, 2 if reused else 1)
+                self.assertEqual(client.transport_stats()["resends"], int(reused))
+                self.assertEqual(client._pool_conns, [])
+
+    def test_default_drops_failed_connections_without_retrying_other_errors(self) -> None:
+        with MembusClient(self.fake.endpoint, max_response_bytes=32) as client:
+            client.health()
+            conn = client._pool_local.conn
+            with patch.object(conn, "request"), patch.object(conn, "getresponse", side_effect=TimeoutError):
+                with self.assertRaises(MembusUnavailableError):
+                    client.health()
+            self.assertIsNone(conn.sock)
+            for status, headers, body, code in (
+                (302, {"Location": "/elsewhere"}, b"", "redirect"),
+                (200, {}, b"x" * 64, "response_too_large"),
+            ):
+                self.fake.routes["GET", "/v2/health"] = (status, headers, body)
+                with self.assertRaises(MembusError) as error:
+                    client.health()
+                self.assertEqual(error.exception.code, code)
+                self.assertEqual(client._pool_conns, [])
+            self.assertEqual(client.transport_stats()["resends"], 0)
+            self.assertNotIn("/elsewhere", [r["path"] for r in self.fake.records])
+
+    def test_default_copy_and_close_have_independent_lifetimes(self) -> None:
+        with MembusClient(self.fake.endpoint) as client:
+            client.health()
+            parent = client._pool_local.conn
+            with copy.copy(client) as child:
+                child.health()
+                separate = child._pool_local.conn
+                self.assertIsNot(parent, separate)
+            self.assertIsNone(separate.sock)
+            client.health()
+            client.close()
+            self.assertIsNone(parent.sock)
+            client.health()
+            a, b, again, fresh = self.fake.ports()
+            self.assertEqual(a, again)
+            self.assertEqual(len({a, b, fresh}), 3)
 
     def test_sequential_requests_reuse_one_connection(self) -> None:
         self.fake.routes[("GET", f"/v2/blobs/ns/{_SHA_A}")] = (200, {"X-Membus-CAS-Read-Source": "hot"}, b"blob")
@@ -2949,7 +3112,9 @@ class MembusPythonColdTierEndToEndTest(unittest.TestCase):
         self.assertGreaterEqual(seq, 0)
 
     def test_typed_cas_routes_per_request_connections(self) -> None:
-        self._exercise(MembusClient(self.client.base_url, timeout=10.0), "cold-default")
+        with MembusClient(self.client.base_url, timeout=10.0, keep_alive=False) as client:
+            self._exercise(client, "cold-default")
+            self.assertEqual(client.transport_stats()["connections_opened"], 0)
 
     def test_typed_cas_routes_over_keep_alive(self) -> None:
         with MembusClient(self.client.base_url, timeout=10.0, keep_alive=True) as client:
