@@ -119,7 +119,16 @@ steps:
       set -euo pipefail
       : "${FLUX_OVERLAY_KUSTOMIZATION:?set FLUX_OVERLAY_KUSTOMIZATION to the target environment overlay kustomization.yaml}"
       IMAGE_DIGEST="$(buildkite-agent meta-data get "membus-image-digest")"
-      TARGET_SLOT="${FLUX_TARGET_SLOT:-slot-b}"
+      # Supply the observed primary from the authenticated router before updating.
+      case "${FLUX_ACTIVE_SLOT:?set the observed active slot}" in
+        slot-a) TARGET_SLOT=slot-b ;;
+        slot-b) TARGET_SLOT=slot-a ;;
+        *) echo "Invalid primary slot" >&2; exit 1 ;;
+      esac
+      if [ "${FLUX_TARGET_SLOT:-$TARGET_SLOT}" != "$TARGET_SLOT" ]; then
+        echo "Refusing to update the active or an unknown slot" >&2
+        exit 1
+      fi
       PREV_DIGEST_FILE="$(mktemp)"
       trap 'rm -f "${PREV_DIGEST_FILE}"' EXIT
       python3 scripts/update_flux_digest.py \

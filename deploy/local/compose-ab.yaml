@@ -1,3 +1,0 @@
-# Compatibility entry point. A local restart has exactly one data owner.
-include:
-  - compose.yaml
