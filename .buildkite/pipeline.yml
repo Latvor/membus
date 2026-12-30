@@ -11,9 +11,8 @@
 #    rollback digest, and last N releases (dry-run by default; fails closed on missing pins).
 
 env:
-  OCI_REGISTRY_URL: "https://ghcr.io"
-  OCI_REPOSITORY: "oulipoly/membus"
-  OCI_REGISTRY_REPO: "ghcr.io/oulipoly/membus"
+  # Override at pipeline upload. Existing installations retain their image path.
+  OCI_REGISTRY_REPO: "${OCI_REGISTRY_REPO:-ghcr.io/oulipoly/membus}"
   RETAIN_RELEASES: "5"
 
 steps:
@@ -73,7 +72,15 @@ steps:
         if [[ "${EXISTING_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
           EXISTING_HASH="$(
             oras manifest fetch-config "${OCI_REGISTRY_REPO}@${EXISTING_DIGEST}" 2>/dev/null \
-              | python3 -c 'import json,sys; print(json.load(sys.stdin).get("config",{}).get("Labels",{}).get("io.oulipoly.membus.content_sha256",""))' \
+              | python3 -c '
+      import json, sys
+      labels = json.load(sys.stdin).get("config", {}).get("Labels", {})
+      current = "io.managed-ai.membus.content_sha256"
+      legacy = "io.oulipoly.membus.content_sha256"
+      digest = labels.get(current, labels.get(legacy))
+      if isinstance(digest, str) and labels.get(legacy, digest) == digest:
+          print(digest)
+      ' \
               || true
           )"
           if [ "${EXISTING_HASH}" = "${CONTENT_HASH}" ]; then
@@ -93,6 +100,8 @@ steps:
           --tag "${OCI_REGISTRY_REPO}:${CONTENT_TAG}" \
           --tag "${OCI_REGISTRY_REPO}:sha-${BUILDKITE_COMMIT:0:12}" \
           --label "org.opencontainers.image.revision=${BUILDKITE_COMMIT}" \
+          --label "io.managed-ai.membus.content_sha256=${CONTENT_HASH}" \
+          --label "io.managed-ai.membus.supports_versions=1,2" \
           --label "io.oulipoly.membus.content_sha256=${CONTENT_HASH}" \
           --label "io.oulipoly.membus.supports_versions=1,2" \
           --iidfile "${TMPDIR_BUILD}/image.iid" \
@@ -179,7 +188,11 @@ steps:
       if [ -n "${REGISTRY_INVENTORY_JSON:-}" ]; then
         GC_FLAGS+=(--inventory-json "${REGISTRY_INVENTORY_JSON}")
       else
-        GC_FLAGS+=(--registry-url "${OCI_REGISTRY_URL}" --repository "${OCI_REPOSITORY}")
+        # GC must follow the same registry and repository as the publisher.
+        GC_FLAGS+=(
+          --registry-url "https://${OCI_REGISTRY_REPO%%/*}"
+          --repository "${OCI_REGISTRY_REPO#*/}"
+        )
       fi
       # Dry-run by default; set REGISTRY_GC_EXECUTE=true explicitly to delete unreferenced digests.
       if [ "${REGISTRY_GC_EXECUTE:-false}" = "true" ]; then
