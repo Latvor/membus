@@ -7,10 +7,8 @@ engine built on multi-threaded RocksDB (`OptimisticTransactionDB`), embedded
 commit-log catch-up, and an Axum HTTP/2 + REST + WebSocket + SSE service plane
 (with optional TLS/mTLS).
 
-Consistency guarantees (single-node ACID/leases vs. multi-node HLC LWW mesh),
-fail-closed transport security, global admission limits, and `CF_LOG` search recovery
-are maintained natively in Membus (`repo-membus`; historical `docs/ARCHITECTURE_AND_TRUST_BOUNDARIES.md`
-was retired into Membus).
+Single-node transactions and leases use local storage. Mesh peers replicate
+with hybrid logical clocks and last-writer-wins conflict resolution.
 
 ## Prerequisites
 
@@ -32,28 +30,120 @@ Verify CLI usage at any time with:
 ./target/release/membus --help
 ```
 
-## Container & Source-Build Deployment
+## Headless installation
 
-The repository ships a digest-pinned multi-stage [`Containerfile`](Containerfile) that compiles both
-`membus` and `membus-ab-router` directly from source with zero external registry credentials required:
+The MIT-licensed image contains `membus`, `membus-ab-router` and `membus-cli`.
+Build on the host that will run the resident. Use Docker Compose v2.20 or later
+and Python 3.11+ for the invitation helper. Keep credentials outside the checkout.
 
-```bash
-# Build locally from source (no private registry access required)
+```sh
 docker build -f Containerfile -t membus:local .
-
-# Or launch the hardened local Compose stack (builds from source automatically)
-docker compose -f deploy/local/compose.yaml up --build
-
-# Or launch the dual-slot A/B local Compose stack
-docker compose -f deploy/local/compose-ab.yaml up --build
+python3 scripts/membus_invite.py bootstrap "$HOME/.membus-demo" demo
+export MEMBUS_AUTH_FILE="$HOME/.membus-demo/auth.json"
+export MEMBUS_PORT=8080
+docker compose -f deploy/local/compose.yaml up -d --no-build --pull never --wait
 ```
 
-Published container images are built and pushed from `main` and `v*` release tags via
-[`.github/workflows/container.yml`](.github/workflows/container.yml) to
-`ghcr.io/<owner>/membus`. The manifests under `gitops/` are Kustomize base templates whose
-placeholder image names are overridden with your registry image and immutable `@sha256:` digest
-in environment overlays (or pointed to a locally built `membus:local` image for air-gapped or
-source-built deployments).
+Bootstrap creates a new directory and refuses to overwrite an existing one.
+The resident reads `auth.json`. Deliver only `invite.json` through a secure channel.
+It contains a reusable bearer grant for read and write access to the literal
+namespace `demo`. Protect it like a password. To revoke it, replace the matching
+server binding with a new one or remove it and restart the resident. For an
+existing installation, keep the other bindings in its enforced configuration.
+The host directory must be private and the mounted auth file readable by UID 10001.
+
+### macOS client and invite
+
+Install Apple's command line tools with `xcode-select --install` if needed.
+Use a current stable Rust toolchain and Python 3.11+. From this source checkout,
+build just the client without compiling RocksDB, search or mesh dependencies.
+
+```sh
+cargo install --locked --path . --no-default-features --features client --bin membus-cli
+export PATH="$HOME/.cargo/bin:$PATH"
+membus-cli --help
+```
+
+The CLI speaks HTTP. For a remote host, use an authenticated tunnel, for example
+`ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 user@host` in a separate terminal.
+Choose the local port yourself. The invite cannot select a host. Keep the following
+commands on the client, using the port and namespace supplied by the operator.
+
+```sh
+invite="$HOME/.membus-demo/invite.json"
+chmod 600 "$invite"
+guest() { python3 scripts/membus_invite.py use "$invite" 8080 "$@"; }
+guest
+guest health
+echo '{"value_utf8":"hello","expected":"Absent","ack":"Flush"}' | guest put demo greeting
+echo '{"point":{"namespace":"demo","key":"greeting"}}' | guest get
+echo '{"namespace":"demo","index_id":"links","node_id_utf8":"A"}' | guest neighbors
+```
+
+The first command checks an authorized point read, including a valid missing key.
+Health alone is public. The example creates `greeting` once and reads back
+`aGVsbG8=` in the base64 projection. A second create conflicts. Check the
+key before retrying an uncertain write. For a disposable test that also creates
+a graph edge, checks rejected requests and exercises a restart, run
+`sh scripts/smoke_headless.sh membus:local` with the CLI on PATH.
+
+### Single-node restart
+
+The [local stack](deploy/local/compose.yaml) publishes only the facade's loopback
+data port. Its admin listener is private to the facade container. One resident
+owns the Compose project's data volume. Keep the same Compose project, directory
+and environment for upgrades. Preload the replacement image before pausing.
+
+```sh
+export MEMBUS_IMAGE=membus:next  # already built or pulled
+sh deploy/local/restart.sh
+```
+
+The script pauses admission, drains dispatches, stops the old resident and
+recreates only that service on the same volume. Resume requires active health,
+the same node and storage epoch, and no sequence regression. A failed replacement
+leaves the facade paused. Restore a compatible image and the original volume,
+then run the following after identifying the cause.
+
+```sh
+docker compose -f deploy/local/compose.yaml up -d --no-deps --no-build --wait membus
+docker compose -f deploy/local/compose.yaml exec -T facade curl -fsS -X POST http://127.0.0.1:8081/admin/resume
+```
+
+Set `MEMBUS_FACADE_IMAGE` separately at startup. Keep the facade running through
+a resident restart. Its hold is in memory. New requests wait up to the caller's
+deadline or `MEMBUS_HOLD_MS` (60000), subject to `MEMBUS_HOLD_OPS` (256) and
+`MEMBUS_HOLD_BYTES` (16777216). Excess or expired requests fail. Existing
+event streams must reconnect. Stop the stack with
+`docker compose -f deploy/local/compose.yaml down` to keep the volume.
+
+### Rolling upgrades on Kubernetes
+
+Use [gitops/cluster](gitops/cluster) in a dedicated namespace on a cluster
+with encrypted pod networking, enforced NetworkPolicy and a default storage
+class. The mesh uses plaintext TCP inside that protected network. Restrict who
+can create or label pods in the namespace. Only peers can enter port 7447.
+Label client pods `membus-client=true` for HTTPS on port 8443. Provide Secrets
+`membus-tls` (keys `tls.crt`, `tls.key` valid for the service) and
+`membus-auth` (key `auth.json` with enforced grants).
+
+Set the registry and immutable image digest, replica count and cluster prefix
+in the Kustomization or a site overlay. Replace the example registry and tag
+before applying. Set claim size and storage class before creating the StatefulSet.
+Each ordinal has a stable node name and its own claim. The mesh uses eventual
+last-writer-wins replication. Check replication convergence separately from
+HTTP readiness, especially before directing writes to a returning node.
+
+```sh
+kubectl kustomize gitops/cluster
+kubectl -n "$NAMESPACE" apply -k gitops/cluster
+kubectl -n "$NAMESPACE" rollout status statefulset/membus
+```
+
+Change the image digest to roll from the highest ordinal down, one ready pod
+at a time. For a canary, set `rollingUpdate.partition` to the highest ordinal
+and lower it after checking data. Restore the previous compatible digest to
+roll back. The cluster runs directly behind its Service and uses no slot swap.
 
 ## 2-Minute Verified Quickstart
 
@@ -869,5 +959,3 @@ Rewriting a factored owner with the flag off restores the inline layout. Logical
 replication carries full inline images, so existing replicas can still consume
 them. A store written with the flag on needs a reader that supports the format,
 including its physical backups and checkpoints.
-
-Architecture, contracts, and module relationships for this repository are maintained natively in Membus (`repo-membus`).

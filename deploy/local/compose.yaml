@@ -1,28 +1,20 @@
-# Local container runtime topology for Membus v2.
-#
-# - Isolates container traffic onto a dedicated bridge network (`membus_local_net`).
-# - Publishes a single explicit loopback control surface on the host (`127.0.0.1:8080`).
-# - Persists RocksDB + Tantivy state in an isolated named volume (`membus_data`).
-# - Delivers SIGTERM with a 30s grace period exceeding the resident's 25s drain budget.
-#
-# NOTE: `--allow-insecure-non-loopback` is used strictly because container interface binding
-# (`0.0.0.0:8080`) is isolated behind `127.0.0.1:8080` host publishing for local development.
-# Production/networked deployments MUST mount TLS certificates + auth config instead.
+x-runtime: &runtime
+  user: "10001:10001"
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  tmpfs: ["/tmp:size=64m,noexec,nosuid"]
+  stop_signal: SIGTERM
+  stop_grace_period: 35s
+  restart: unless-stopped
 
 services:
   membus:
+    <<: *runtime
+    image: ${MEMBUS_IMAGE:-membus:local}
     build:
       context: ../..
       dockerfile: Containerfile
-    image: membus:local
-    user: "10001:10001"
-    read_only: true
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    tmpfs:
-      - /tmp:size=64m,noexec,nosuid
     command:
       - serve
       - --data-dir
@@ -31,26 +23,58 @@ services:
       - /var/lib/membus/checkpoints
       - --http-listen
       - 0.0.0.0:8080
+      - --auth-config
+      - /run/secrets/auth.json
+      - --public-health-probe
       - --allow-insecure-non-loopback
-    ports:
-      - "127.0.0.1:8080:8080"
+    secrets:
+      - source: auth
+        target: auth.json
     volumes:
       - membus_data:/var/lib/membus
-    networks:
-      - membus_local_net
-    stop_signal: SIGTERM
-    stop_grace_period: 30s
+    networks: [backend]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/v2/health"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 5s
-    restart: unless-stopped
+      interval: 2s
+      timeout: 2s
+      retries: 15
+  facade:
+    <<: *runtime
+    image: ${MEMBUS_FACADE_IMAGE:-membus:local}
+    entrypoint: ["/usr/local/bin/membus-ab-router"]
+    command:
+      - --single-node
+      - --slot-a-url
+      - http://membus:8080
+      - --shadow-disabled
+      - --cutover-hold-max-ops
+      - "${MEMBUS_HOLD_OPS:-256}"
+      - --cutover-hold-max-bytes
+      - "${MEMBUS_HOLD_BYTES:-16777216}"
+      - --cutover-hold-timeout-ms
+      - "${MEMBUS_HOLD_MS:-60000}"
+      - --data-listen
+      - 0.0.0.0:8080
+      - --allow-insecure-data-non-loopback
+      - --admin-listen
+      - 127.0.0.1:8081
+    depends_on:
+      membus:
+        condition: service_healthy
+    ports: ["127.0.0.1:${MEMBUS_PORT:-8080}:8080"]
+    networks: [backend, ingress]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/admin/health"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
 
 networks:
-  membus_local_net:
-    driver: bridge
-
+  backend:
+    internal: true
+  ingress: {}
 volumes:
-  membus_data:
+  membus_data: {}
+secrets:
+  auth:
+    file: ${MEMBUS_AUTH_FILE:?Set MEMBUS_AUTH_FILE to the absolute path of auth.json}

@@ -25,7 +25,7 @@ RUN mkdir -p src/bin \
 
 COPY src ./src
 RUN touch src/lib.rs src/main.rs src/bin/membus-ab-router.rs \
-    && cargo build --release --locked --bin membus --bin membus-ab-router
+    && cargo build --release --locked --bin membus --bin membus-ab-router --bin membus-cli
 
 # Runtime: official debian:bookworm-slim
 FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
@@ -43,6 +43,8 @@ RUN apt-get update \
 
 COPY --from=builder /src/target/release/membus /usr/local/bin/membus
 COPY --from=builder /src/target/release/membus-ab-router /usr/local/bin/membus-ab-router
+
+COPY --from=builder /src/target/release/membus-cli /usr/local/bin/membus-cli
 
 USER 10001:10001
 WORKDIR /var/lib/membus

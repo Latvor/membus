@@ -36,6 +36,12 @@ const PRE_FENCE_DISPATCH_DRAIN_MAX_MS: u64 = 250;
 #[derive(Clone)]
 struct AdminState {
     runtime: Arc<RouterRuntime>,
+    pause: Arc<tokio::sync::Mutex<Option<RestartHold>>>,
+}
+
+struct RestartHold {
+    _guard: super::cutover_hold::CutoverHoldGuard,
+    before: crate::types::HealthStatus,
 }
 
 #[derive(Serialize)]
@@ -166,16 +172,107 @@ struct RollbackResp {
 
 /// Build the admin control-plane Axum router bound to `--admin-listen`.
 pub fn build_admin_router(runtime: Arc<RouterRuntime>) -> Router {
-    let state = AdminState { runtime };
-    Router::new()
+    let routes = Router::new()
         .route("/admin/health", get(handle_admin_health))
-        .route("/admin/status", get(handle_admin_status))
-        .route("/admin/parity", post(handle_admin_parity))
-        .route("/admin/catchup", post(handle_admin_catchup))
-        .route("/admin/cutover", post(handle_admin_cutover))
-        .route("/admin/rollback", post(handle_admin_rollback))
+        .route("/admin/status", get(handle_admin_status));
+    let routes = if runtime.single_node {
+        routes
+            .route("/admin/pause", post(handle_pause))
+            .route("/admin/resume", post(handle_resume))
+    } else {
+        routes
+            .route("/admin/parity", post(handle_admin_parity))
+            .route("/admin/catchup", post(handle_admin_catchup))
+            .route("/admin/cutover", post(handle_admin_cutover))
+            .route("/admin/rollback", post(handle_admin_rollback))
+    };
+    routes
         .layer(DefaultBodyLimit::max(MAX_ADMIN_BODY_BYTES))
-        .with_state(state)
+        .with_state(AdminState {
+            runtime,
+            pause: Arc::default(),
+        })
+}
+
+async fn active_resident(rt: &RouterRuntime) -> Result<crate::types::HealthStatus, AdminError> {
+    let health = rt
+        .client_for(SlotId::SlotA)
+        .health(rt.primary_timeout())
+        .await
+        .map_err(map_membus_error)?;
+    if health.slot_role != SlotRole::Active {
+        return Err(admin_error(
+            StatusCode::CONFLICT,
+            "inactive",
+            "resident is not active".to_owned(),
+        ));
+    }
+    Ok(health)
+}
+
+async fn handle_pause(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<Response, AdminError> {
+    let rt = &state.runtime;
+    authorize_admin(rt, &headers)?;
+    let mut paused = state.pause.lock().await;
+    if paused.is_some() {
+        return Err(admin_error(
+            StatusCode::CONFLICT,
+            "paused",
+            "restart already in progress".to_owned(),
+        ));
+    }
+    // An error or cancellation before we acknowledge the pause releases the guard.
+    let guard = rt.begin_cutover_hold();
+    if !rt
+        .wait_in_flight_dispatches_drain(rt.primary_timeout())
+        .await
+    {
+        return Err(admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "dispatch drain timed out".to_owned(),
+        ));
+    }
+    let before = active_resident(rt).await?;
+    *paused = Some(RestartHold {
+        _guard: guard,
+        before,
+    });
+    Ok(Json(rt.metrics_snapshot()).into_response())
+}
+
+async fn handle_resume(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<Response, AdminError> {
+    let rt = &state.runtime;
+    authorize_admin(rt, &headers)?;
+    let mut paused = state.pause.lock().await;
+    let hold = paused.as_ref().ok_or_else(|| {
+        admin_error(
+            StatusCode::CONFLICT,
+            "running",
+            "no restart in progress".to_owned(),
+        )
+    })?;
+    // Keep the gate closed on probe failure, volume replacement or sequence regression.
+    let after = active_resident(rt).await?;
+    if after.epoch != hold.before.epoch
+        || after.node_id != hold.before.node_id
+        || after.latest_seq < hold.before.latest_seq
+    {
+        return Err(admin_error(
+            StatusCode::CONFLICT,
+            "wrong_resident",
+            "check the resident volume and node".to_owned(),
+        ));
+    }
+    rt.update_role_epochs(after.role_epoch, 0);
+    *paused = None;
+    Ok(Json(rt.metrics_snapshot()).into_response())
 }
 
 async fn handle_admin_health(State(state): State<AdminState>) -> Json<AdminHealthResp> {

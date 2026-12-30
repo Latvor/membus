@@ -46,6 +46,7 @@ struct ServeOptions {
     public_health_probe: bool,
     slot_role: Option<SlotRole>,
     node_id: Option<String>,
+    allow_plaintext_mesh: bool,
     mesh_node_id: Option<String>,
     mesh_cluster: Option<String>,
     mesh_listen: Vec<String>,
@@ -99,6 +100,7 @@ impl ServeOptions {
             "--public-health-probe" => self.public_health_probe = true,
             "--slot-role" => self.slot_role = Some(SlotRole::parse(value()?)?),
             "--node-id" => self.node_id = Some(value()?.to_owned()),
+            "--allow-plaintext-mesh" => self.allow_plaintext_mesh = true,
             "--mesh-node-id" => self.mesh_node_id = Some(value()?.to_owned()),
             "--mesh-cluster" => self.mesh_cluster = Some(value()?.to_owned()),
             "--mesh-listen" => self.mesh_listen.push(value()?.to_owned()),
@@ -118,12 +120,13 @@ impl ServeOptions {
         })?;
         self.listeners.validate()?;
         if self.mesh_node_id.is_none()
-            && (!self.mesh_listen.is_empty()
+            && (self.allow_plaintext_mesh
+                || !self.mesh_listen.is_empty()
                 || !self.mesh_connect.is_empty()
                 || self.mesh_cluster.is_some())
         {
             return Err(MembusError::InvalidArgument(
-                "--mesh-listen, --mesh-connect, and --mesh-cluster require --mesh-node-id <ID>"
+                "--allow-plaintext-mesh, --mesh-listen, --mesh-connect, and --mesh-cluster require --mesh-node-id <ID>"
                     .to_owned(),
             ));
         }
@@ -188,6 +191,7 @@ impl ServeOptions {
             public_health_probe: self.public_health_probe,
             slot_role: self.slot_role.unwrap_or(SlotRole::Active),
             node_id: self.node_id,
+            allow_plaintext_mesh: self.allow_plaintext_mesh,
             mesh_node_id: self.mesh_node_id,
             mesh_cluster: self.mesh_cluster,
             mesh_listen: self.mesh_listen,

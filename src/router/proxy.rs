@@ -355,6 +355,19 @@ async fn forward_read(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let _dispatch = if runtime.single_node {
+        let charge = body.len().saturating_add(path_and_query.len()).max(1);
+        match runtime
+            .cutover_hold()
+            .acquire_dispatch_or_wait(charge, parse_deadline_ms_header(&headers))
+            .await
+        {
+            Ok(guard) => Some(guard),
+            Err(err) => return cutover_hold_error_response(err),
+        }
+    } else {
+        None
+    };
     let client = runtime.client_for(primary_slot);
     match client
         .forward_client_raw(
@@ -429,6 +442,20 @@ async fn forward_signal_stream(state: &ProxyState, req: Request, path_and_query:
         return err_resp;
     }
 
+    // Gate new stream opens. Established streams reconnect after the resident exits.
+    let _dispatch = if state.runtime.single_node {
+        match state
+            .runtime
+            .cutover_hold()
+            .acquire_dispatch_or_wait(path_and_query.len(), parse_deadline_ms_header(&headers))
+            .await
+        {
+            Ok(guard) => Some(guard),
+            Err(err) => return cutover_hold_error_response(err),
+        }
+    } else {
+        None
+    };
     let mut stop = state.stream_stop.clone();
     if stream::is_stopped(&stop) {
         return proxy_error(

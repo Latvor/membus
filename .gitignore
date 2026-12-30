@@ -8,3 +8,5 @@ __pycache__/
 *.bin
 /.test-output/
 /.scratch/
+auth.json
+invite.json

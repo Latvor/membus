@@ -86,6 +86,7 @@ pub struct RouterConfig {
     /// When `true`, startup MUST discover the single `Active` slot from `/v2/health`
     /// on both slots (failing closed if 0 or 2 slots report `Active`).
     pub primary_auto: bool,
+    pub single_node: bool,
     pub shadow_enabled: bool,
     pub admin_token_file: Option<PathBuf>,
     pub admin_inline_token: Option<String>,
@@ -120,6 +121,7 @@ impl Default for RouterConfig {
             slot_b: SlotEndpointConfig::new("http://127.0.0.1:18081"),
             initial_primary: SlotId::SlotA,
             primary_auto: false,
+            single_node: false,
             shadow_enabled: true,
             admin_token_file: None,
             admin_inline_token: None,
@@ -169,6 +171,7 @@ OPTIONS:
     --admin-listen <ADDR>               Admin control-plane listen address (default: 127.0.0.1:8081)
     --slot-a-url <URL>                  Upstream Slot A base URL (http:// or https://)
     --slot-b-url <URL>                  Upstream Slot B base URL (http:// or https://)
+    --single-node                       Hold for in-place restarts of slot A (omit slot B)
     --primary <auto|slot-a|slot-b>      Initial active primary slot or 'auto' discovery (default: slot-a)
     --shadow-enabled[=<true|false>]     Enable asynchronous shadow write-teeing (default: true)
     --shadow-disabled                   Disable asynchronous shadow write-teeing
@@ -234,6 +237,7 @@ where
             continue;
         }
         match arg {
+            "--single-node" => cfg.single_node = true,
             "--data-listen" => {
                 idx += 1;
                 cfg.data_listen =
@@ -443,7 +447,12 @@ where
             "missing required --slot-a-url <URL> (or AB_SLOT_A_URL)".to_owned(),
         ));
     }
-    if !slot_b_set {
+    if cfg.single_node && slot_b_set {
+        return Err(MembusError::InvalidArgument(
+            "--single-node does not accept a second upstream".to_owned(),
+        ));
+    }
+    if !cfg.single_node && !slot_b_set {
         return Err(MembusError::InvalidArgument(
             "missing required --slot-b-url <URL> (or AB_SLOT_B_URL)".to_owned(),
         ));
@@ -455,6 +464,18 @@ where
 
 /// Validate structural configuration invariants and fail-closed bind security rules.
 pub fn validate_router_config(cfg: &RouterConfig) -> Result<(), MembusError> {
+    if cfg.single_node
+        && (cfg.shadow_enabled
+            || cfg.primary_auto
+            || cfg.initial_primary != SlotId::SlotA
+            || !cfg.cutover_hold.enabled
+            || cfg.cutover_hold.max_ops == 0)
+    {
+        return Err(MembusError::InvalidArgument(
+            "--single-node requires slot-a, --shadow-disabled and positive --cutover-hold-max-ops"
+                .to_owned(),
+        ));
+    }
     if cfg.data_listen.port() != 0 && cfg.data_listen == cfg.admin_listen {
         return Err(MembusError::InvalidArgument(format!(
             "--data-listen and --admin-listen must use distinct addresses (both set to {})",
@@ -498,7 +519,10 @@ pub fn validate_router_config(cfg: &RouterConfig) -> Result<(), MembusError> {
     }
     validate_base_url_syntax("slot-a", &cfg.slot_a.url)?;
     validate_base_url_syntax("slot-b", &cfg.slot_b.url)?;
-    if normalize_url_for_equality(&cfg.slot_a.url) == normalize_url_for_equality(&cfg.slot_b.url) {
+    if !cfg.single_node
+        && normalize_url_for_equality(&cfg.slot_a.url)
+            == normalize_url_for_equality(&cfg.slot_b.url)
+    {
         return Err(MembusError::InvalidArgument(format!(
             "--slot-a-url and --slot-b-url must target distinct endpoints (both set to '{}')",
             cfg.slot_a.url
@@ -516,7 +540,8 @@ pub fn validate_router_config(cfg: &RouterConfig) -> Result<(), MembusError> {
 ///   or `--allow-insecure-data-non-loopback` (or deprecated `--allow-insecure-non-loopback`).
 pub fn validate_router_bind_security(cfg: &RouterConfig) -> Result<(), MembusError> {
     let admin_auth = cfg.has_admin_auth_configured();
-    let slots_auth = cfg.slot_a.has_auth_configured() && cfg.slot_b.has_auth_configured();
+    let slots_auth =
+        cfg.slot_a.has_auth_configured() && (cfg.single_node || cfg.slot_b.has_auth_configured());
     let allow_data_insecure =
         cfg.allow_insecure_data_non_loopback || cfg.allow_insecure_non_loopback;
 
@@ -813,5 +838,35 @@ fn parse_bool_flag(raw: &str, flag: &str) -> Result<bool, MembusError> {
         Err(MembusError::InvalidArgument(format!(
             "invalid boolean value '{raw}' for {flag} (expected true or false)"
         )))
+    }
+}
+
+#[cfg(test)]
+mod single_node_tests {
+    use super::*;
+
+    #[test]
+    fn one_active_upstream_with_a_bounded_hold() {
+        let options = [
+            "--single-node",
+            "--slot-a-url",
+            "http://127.0.0.1:8088",
+            "--shadow-disabled",
+            "--cutover-hold-max-ops",
+            "16",
+        ];
+        let RouterCliCommand::Run(cfg) = parse_router_args(options).unwrap() else {
+            panic!("expected a running configuration");
+        };
+        assert!(cfg.single_node && cfg.cutover_hold.enabled && !cfg.shadow_enabled);
+        for pair in [
+            ["--slot-b-url", "http://127.0.0.1:8089"],
+            ["--primary", "auto"],
+            ["--primary", "slot-b"],
+            ["--shadow-enabled", "true"],
+            ["--cutover-hold-max-ops", "0"],
+        ] {
+            assert!(parse_router_args(options.into_iter().chain(pair)).is_err());
+        }
     }
 }

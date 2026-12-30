@@ -10,3 +10,7 @@ scripts/
 tests/
 *.log
 *.bak
+auth.json
+invite.json
+**/auth.json
+**/invite.json

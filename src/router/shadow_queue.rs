@@ -468,6 +468,7 @@ pub struct RouterRuntime {
     shadow_errors_total: AtomicU64,
     shadow_unapplied_total: AtomicU64,
     request_counter: AtomicU64,
+    pub(crate) single_node: bool,
     cutover_lock: tokio::sync::Mutex<()>,
     cutover_hold: Arc<CutoverHoldGate>,
     admin_swaps: Mutex<AdminSwapTracker>,
@@ -530,6 +531,7 @@ impl RouterRuntime {
             shadow_errors_total: AtomicU64::new(0),
             shadow_unapplied_total: AtomicU64::new(0),
             request_counter: AtomicU64::new(1),
+            single_node: cfg.single_node,
             cutover_lock: tokio::sync::Mutex::new(()),
             cutover_hold: Arc::new(CutoverHoldGate::new(cfg.cutover_hold)),
             admin_swaps: Mutex::new(AdminSwapTracker::new()),
@@ -737,6 +739,16 @@ impl RouterRuntime {
     ///   and marks `parity_dirty = true` if both slots are reachable with divergent `latest_seq`.
     pub async fn reconcile_startup_slots(&self, auto_discover: bool) -> Result<(), MembusError> {
         let probe_timeout = Duration::from_millis(self.shadow_cfg.timeout_ms.min(2000));
+        if self.single_node {
+            let health = self.slot_health(SlotId::SlotA, probe_timeout).await?;
+            if health.slot_role != SlotRole::Active {
+                return Err(MembusError::InvalidArgument(
+                    "single resident must be active".to_owned(),
+                ));
+            }
+            self.update_role_epochs(health.role_epoch, 0);
+            return Ok(());
+        }
         let (res_a, res_b) = tokio::join!(
             self.slot_a.health(probe_timeout),
             self.slot_b.health(probe_timeout),
