@@ -339,11 +339,11 @@ impl RocksDbStorage {
             resume_suffix,
         );
         let idx_edge_cf = self.cf(CF_IDX_EDGE)?;
-        let mut read_opts = ReadOptions::default();
-        read_opts.fill_cache(false);
+        // Repeated frontier seeks can reuse the same SST blocks across snapshots.
+        // Only RocksDB's bounded block cache is shared, never decoded views or ACLs.
         let iter = scope.snapshot.inner().iterator_cf_opt(
             &idx_edge_cf,
-            read_opts,
+            ReadOptions::default(),
             IteratorMode::From(&seek_key, Direction::Forward),
         );
         for (step, item) in iter.enumerate() {
@@ -753,5 +753,474 @@ mod tests {
         let error = MembusError::Corruption("read failed".into());
         let failed = apply_presence(flags.iter_mut(), std::iter::once(Err(error)));
         assert!(matches!(failed, Err(MembusError::Corruption(msg)) if msg == "read failed"));
+    }
+
+    fn flush_indexes(store: &RocksDbStorage) {
+        for name in [CF_IDX_EDGE, crate::storage::constants::CF_IDX_REV] {
+            let cf = store.cf(name).unwrap();
+            store.db.flush_cf(&cf).unwrap();
+            let size = store
+                .db
+                .property_int_value_cf(&cf, "rocksdb.total-sst-files-size")
+                .unwrap()
+                .unwrap();
+            assert!(size > 0);
+            println!("flushed {name} SST bytes={size}");
+        }
+    }
+
+    #[test]
+    fn flushed_reads_recheck_visibility_inventory_and_cut() {
+        use crate::storage::{codec::encode_kv_key, constants::CF_IDX_REV};
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let edges = store.cf(CF_IDX_EDGE).unwrap();
+        let rev = store.cf(CF_IDX_REV).unwrap();
+        for owner in [b"a", b"b"] {
+            put(&store, owner, b"x", b"r", b"y");
+            store
+                .db
+                .put_cf(&edges, key(b'F', b"x", b"r", b"y", owner), b"")
+                .unwrap();
+        }
+        flush_indexes(&store);
+        let old = store.open_snapshot().unwrap();
+        let opts = BatchNeighborOptions {
+            direction: GraphDirection::Out,
+            max_bytes: 4,
+            ..Default::default()
+        };
+        let trace = RefCell::new(Vec::new());
+        let read = |snap, hide: bool| {
+            trace.borrow_mut().clear();
+            let result = store.batch_neighbors(snap, NS, IDX, &[b"x".to_vec()], &opts, &|owner| {
+                trace.borrow_mut().push(owner.to_vec());
+                !hide || owner != b"a"
+            });
+            println!("inventory {:?} {result:?}", trace.borrow());
+            result
+        };
+        let first = read(&old, false).unwrap();
+        assert!(first.truncated && first.edges[0].meta.is_empty());
+        assert_eq!(*trace.borrow(), [b"a", b"b"]);
+        let manifest = encode_kv_key(NS, b"a");
+        store.db.delete_cf(&rev, &manifest).unwrap();
+        let missing = store.open_snapshot().unwrap();
+        store.db.put_cf(&rev, &manifest, [0xff; 5]).unwrap();
+        flush_indexes(&store);
+        let corrupt = store.open_snapshot().unwrap();
+        for snap in [&missing, &corrupt] {
+            let hidden = read(snap, true).unwrap();
+            assert_eq!(hidden.redacted_views, 1);
+            assert_eq!(hidden.edges[0].owner_key, b"b");
+            assert!(matches!(read(snap, false), Err(MembusError::Corruption(_))));
+            assert_eq!(*trace.borrow(), [b"a"]);
+            let short = BatchNeighborOptions {
+                max_bytes: 3,
+                ..opts.clone()
+            };
+            assert!(matches!(
+                store.batch_neighbors(snap, NS, IDX, &[b"x".to_vec()], &short, &|_| true),
+                Err(MembusError::Corruption(_))
+            ));
+        }
+        assert_eq!(read(&old, false).unwrap(), first);
+    }
+
+    #[test]
+    fn flushed_page_boundaries_and_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let foreign = open(&elsewhere);
+        put(&store, b"a", b"x", b"r", b"y");
+        put(&store, b"b", b"x", b"r", b"z");
+        let cf = store.cf(CF_IDX_EDGE).unwrap();
+        let mut bad = key(b'F', b"x", b"r", b"z", b"c");
+        bad.push(1);
+        store.db.put_cf(&cf, bad, b"m").unwrap();
+        flush_indexes(&store);
+        let snap = store.open_snapshot().unwrap();
+        let nodes = [b"x".to_vec(), b"x".to_vec()];
+        let opts = BatchNeighborOptions {
+            limit: 1,
+            ..Default::default()
+        };
+        let read = |s, ns, idx, frontier: &[Vec<u8>], options: &BatchNeighborOptions| {
+            let result = store.batch_neighbors(s, ns, idx, frontier, options, &|_| true);
+            println!("boundary {result:?}");
+            result
+        };
+        let first = read(&snap, NS, IDX, &nodes, &opts).unwrap();
+        let second = read(
+            &snap,
+            NS,
+            IDX,
+            &nodes,
+            &BatchNeighborOptions {
+                after_cursor: first.next_cursor.clone(),
+                ..opts.clone()
+            },
+        )
+        .unwrap();
+        assert!(second.truncated);
+        let mut resume = BatchNeighborOptions {
+            after_cursor: second.next_cursor,
+            ..opts.clone()
+        };
+        assert!(matches!(
+            read(&snap, NS, IDX, &nodes, &resume),
+            Err(MembusError::Corruption(_))
+        ));
+        resume.direction = GraphDirection::In;
+        let invalid = |result| assert!(matches!(result, Err(MembusError::InvalidArgument(_))));
+        invalid(read(&snap, NS, IDX, &nodes, &resume));
+        let foreign_snap = foreign.open_snapshot().unwrap();
+        invalid(read(&foreign_snap, "", "", &[], &opts));
+        invalid(read(&snap, "", IDX, &nodes, &opts));
+        invalid(read(&snap, NS, "", &nodes, &opts));
+        invalid(read(&snap, NS, IDX, &[vec![]], &opts));
+        invalid(read(
+            &snap,
+            NS,
+            IDX,
+            &vec![vec![1]; MAX_BATCH_FRONTIER + 1],
+            &opts,
+        ));
+        for invalid_opts in [
+            BatchNeighborOptions {
+                rel_filter: Some(vec![]),
+                ..opts.clone()
+            },
+            BatchNeighborOptions {
+                limit: 0,
+                ..opts.clone()
+            },
+            BatchNeighborOptions {
+                limit: store.config.max_scan_limit + 1,
+                ..opts.clone()
+            },
+            BatchNeighborOptions {
+                max_bytes: 0,
+                ..opts.clone()
+            },
+            BatchNeighborOptions {
+                max_bytes: MAX_BATCH_BYTES + 1,
+                ..opts.clone()
+            },
+            BatchNeighborOptions {
+                after_cursor: Some(vec![0; MAX_BATCH_CURSOR_BYTES + 1]),
+                ..opts.clone()
+            },
+        ] {
+            invalid(read(&snap, NS, IDX, &nodes, &invalid_opts));
+        }
+        assert!(read(
+            &snap,
+            NS,
+            IDX,
+            &nodes,
+            &BatchNeighborOptions {
+                after_cursor: Some(vec![1]),
+                ..opts.clone()
+            }
+        )
+        .is_err());
+        assert!(matches!(
+            read(
+                &snap,
+                NS,
+                IDX,
+                &nodes,
+                &BatchNeighborOptions {
+                    max_bytes: 4,
+                    ..opts
+                }
+            ),
+            Err(MembusError::SizeBudgetTooSmall {
+                required_bytes: 5,
+                max_bytes: 4,
+                ..
+            })
+        ));
+    }
+
+    // Run the same ignored test on the parent and candidate with --release --nocapture.
+    // Each case reopens the flushed database with a new shared cache. Point oracles run last.
+    #[cfg(any(windows, target_os = "linux"))]
+    mod bench {
+        use super::*;
+        use rocksdb::{perf::set_perf_stats, PerfContext, PerfMetric, PerfStatsLevel};
+        use sha2::{Digest, Sha256};
+
+        #[cfg(windows)]
+        fn cpu_ns() -> u64 {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetCurrentThread() -> *mut std::ffi::c_void;
+                fn GetThreadTimes(
+                    thread: *mut std::ffi::c_void,
+                    start: *mut u64,
+                    end: *mut u64,
+                    kernel: *mut u64,
+                    user: *mut u64,
+                ) -> i32;
+            }
+            let (mut start, mut end, mut kernel, mut user) = (0, 0, 0, 0);
+            // SAFETY: the current thread handle is valid and each distinct output has
+            // space and alignment for a FILETIME (two little-endian DWORDs).
+            unsafe {
+                assert_ne!(
+                    GetThreadTimes(
+                        GetCurrentThread(),
+                        &mut start,
+                        &mut end,
+                        &mut kernel,
+                        &mut user
+                    ),
+                    0
+                );
+            }
+            (kernel + user) * 100
+        }
+
+        #[cfg(target_os = "linux")]
+        fn cpu_ns() -> u64 {
+            let mut time = std::mem::MaybeUninit::uninit();
+            // SAFETY: clock_gettime initializes the timespec on success.
+            unsafe {
+                assert_eq!(
+                    libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, time.as_mut_ptr()),
+                    0
+                );
+                let time = time.assume_init();
+                time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+            }
+        }
+
+        const WIDTH: usize = 64;
+        const STREAM: usize = 32768;
+        const REPEATS: usize = 512;
+
+        fn node(group: &str, i: usize) -> Vec<u8> {
+            format!("{group}/{i:05}").into_bytes()
+        }
+
+        fn seed(dir: &tempfile::TempDir) {
+            let store = RocksDbStorage::open(
+                dir.path(),
+                StorageConfig {
+                    graph_owner_factoring: true,
+                    ..Default::default()
+                },
+                Arc::new(NoopPublisher),
+            )
+            .unwrap();
+            let cf = store.cf(CF_IDX_EDGE).unwrap();
+            // Separate the sought keys with inline data so a miss lands inside an SST.
+            for group in ["miss", "paired", "single", "shared", "distinct", "stream"] {
+                let count = if group == "stream" { STREAM } else { WIDTH };
+                for i in 0..count {
+                    let mut filler = node(group, i);
+                    filler.push(b'x');
+                    for &tag in b"FR" {
+                        store
+                            .db
+                            .put_cf(
+                                &cf,
+                                key(tag, &filler, b"r", &filler, b"pad"),
+                                [i as u8; 1024],
+                            )
+                            .unwrap();
+                    }
+                }
+            }
+            for i in 0..WIDTH {
+                put(
+                    &store,
+                    &node("solo", i),
+                    &node("single", i),
+                    b"r",
+                    &node("other", i),
+                );
+            }
+            let entry = |group, i| GraphEdgeEntry {
+                index_id: IDX.into(),
+                src_id: node(group, 2 * i),
+                rel_label: b"r".to_vec(),
+                dst_id: node(group, 2 * i + 1),
+                meta: b"pin".to_vec(),
+            };
+            let write = |owner: &[u8], edges| {
+                let indexes = IndexMutations {
+                    ordered: vec![],
+                    edges,
+                };
+                store
+                    .put_indexed(
+                        NS,
+                        owner,
+                        b"owner",
+                        Ack::Fast,
+                        ExpectedVersion::Any,
+                        Some(&indexes),
+                        None,
+                    )
+                    .unwrap();
+            };
+            let pairs = 0..WIDTH / 2;
+            for i in pairs.clone() {
+                put(
+                    &store,
+                    &node("inline", i),
+                    &node("paired", 2 * i),
+                    b"r",
+                    &node("paired", 2 * i + 1),
+                );
+                // A second pair outside the frontier makes this a genuine factored owner.
+                write(
+                    &node("owner", i),
+                    vec![entry("distinct", i), entry("otherpair", i)],
+                );
+            }
+            write(b"shared", pairs.map(|i| entry("shared", i)).collect());
+            flush_indexes(&store);
+        }
+
+        fn measure(ctx: &mut PerfContext, label: &str, count: usize, mut query: impl FnMut(usize)) {
+            ctx.reset();
+            let start = cpu_ns();
+            for i in 0..count {
+                query(i);
+            }
+            let cpu = cpu_ns() - start;
+            use PerfMetric::*;
+            let counters = [
+                BlockReadCount,
+                BlockReadByte,
+                BlockCacheHitCount,
+                GetReadBytes,
+                MultigetReadBytes,
+                IterReadBytes,
+                GetFromMemtableCount,
+                SeekChildSeekCount,
+            ]
+            .map(|m| ctx.metric(m));
+            println!("sample {label} {count} {cpu} {counters:?}");
+        }
+
+        #[test]
+        #[ignore = "paired release benchmark on disposable SSTs"]
+        fn repeated_frontiers() {
+            let dir = tempfile::tempdir().unwrap();
+            seed(&dir);
+            let opts = BatchNeighborOptions::default();
+            let mut ctx = PerfContext::default();
+            set_perf_stats(PerfStatsLevel::EnableCount);
+            println!(
+                "cache={} width={WIDTH} warmup=8",
+                StorageConfig::default().block_cache_bytes
+            );
+            for (group, views, companions, owners) in [
+                ("miss", 0, 0, 0),
+                ("paired", 64, 0, 0),
+                ("single", 64, 64, 0),
+                ("shared", 64, 0, 1),
+                ("distinct", 64, 0, 32),
+            ] {
+                let store = open(&dir);
+                let snap = store.open_snapshot().unwrap();
+                let nodes: Vec<_> = (0..WIDTH).map(|i| node(group, i)).collect();
+                let query = || {
+                    store
+                        .batch_neighbors(&snap, NS, IDX, &nodes, &opts, &|_| true)
+                        .unwrap()
+                };
+                let _ = CALLS.take();
+                let mut cold = None;
+                measure(&mut ctx, &format!("{group} cold"), 1, |_| {
+                    cold = Some(query())
+                });
+                let reference = cold.unwrap();
+                let calls = CALLS.take();
+                assert_eq!(calls.iter().map(Vec::len).sum::<usize>(), companions);
+                assert_eq!(reference.views.len(), views);
+                assert!(!reference.truncated);
+                for _ in 0..8 {
+                    assert_eq!(query(), reference);
+                    assert_eq!(CALLS.take(), calls);
+                }
+                for trial in 0..5 {
+                    measure(&mut ctx, &format!("{group} {trial}"), REPEATS, |_| {
+                        std::hint::black_box(query());
+                        drop(CALLS.take());
+                    });
+                }
+                let refs: Vec<_> = nodes.iter().map(Vec::as_slice).collect();
+                let checked = page(
+                    &store,
+                    &snap,
+                    &refs,
+                    &opts,
+                    &|_| true,
+                    calls.first().map_or(&[], Vec::as_slice),
+                );
+                assert_eq!(checked, reference);
+                let cf = store.cf(CF_IDX_EDGE).unwrap();
+                let mut pins = std::collections::HashSet::new();
+                for edge in &checked.edges {
+                    let (a, r, b, o) = edge.identity();
+                    if snap
+                        .inner()
+                        .get_cf(&cf, key(b'F', a, r, b, o))
+                        .unwrap()
+                        .unwrap()
+                        .is_empty()
+                    {
+                        pins.insert(o);
+                        assert_eq!(edge.meta, b"pin");
+                    }
+                }
+                assert_eq!(pins.len(), owners);
+                let digest = Sha256::digest(format!("{checked:?}{calls:?}"));
+                println!("work {group} seeks={} views={views} edges={} bytes={} companions={companions} owners={owners} digest={digest:x}",2*WIDTH,checked.edges.len(),checked.posting_bytes);
+            }
+            let nodes: Vec<_> = (0..STREAM).map(|i| node("stream", i)).collect();
+            for trial in 0..5 {
+                let store = open(&dir);
+                let snap = store.open_snapshot().unwrap();
+                let cf = store.cf(CF_IDX_EDGE).unwrap();
+                let hot: Vec<_> = (0..WIDTH)
+                    .map(|i| {
+                        key(
+                            b'F',
+                            &node("single", i),
+                            b"r",
+                            &node("other", i),
+                            &node("solo", i),
+                        )
+                    })
+                    .collect();
+                let probe =
+                    |i: usize| assert!(snap.inner().get_cf(&cf, &hot[i]).unwrap().is_some());
+                (0..WIDTH).for_each(probe);
+                measure(&mut ctx, &format!("before {trial}"), WIDTH, probe);
+                measure(&mut ctx, &format!("stream {trial}"), STREAM / WIDTH, |i| {
+                    let result = store
+                        .batch_neighbors(
+                            &snap,
+                            NS,
+                            IDX,
+                            &nodes[i * WIDTH..(i + 1) * WIDTH],
+                            &opts,
+                            &|_| true,
+                        )
+                        .unwrap();
+                    assert!(result.views.is_empty() && !result.truncated);
+                });
+                measure(&mut ctx, &format!("after {trial}"), WIDTH, probe);
+            }
+            set_perf_stats(PerfStatsLevel::Disable);
+        }
     }
 }
