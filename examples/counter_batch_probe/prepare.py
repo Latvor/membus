@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import os
 from io import BytesIO
 from pathlib import Path
 import re
@@ -146,10 +147,24 @@ def apply_once(text, source, replacement, *, after=None, label="<text>"):
     return head + tail.replace(source, replacement)
 
 
+def _write_staged(path, expected, updated):
+    """Update a file in the private build directory only against its audited bytes."""
+    with path.open("r+b") as handle:
+        if handle.read() != expected or not os.path.samestat(os.fstat(handle.fileno()), path.stat()):
+            raise ValueError(f"staged input changed during preparation: {path.name}")
+        handle.seek(0)
+        handle.write(updated.encode("utf-8"))
+        handle.truncate()
+
+
+def _stage_text(raw):
+    return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def replace_once(path, source, replacement, *, after=None):
-    text = path.read_text(encoding="utf-8")
-    updated = apply_once(text, source, replacement, after=after, label=path.name)
-    path.write_text(updated, encoding="utf-8", newline="\n")
+    original = path.read_bytes()
+    updated = apply_once(_stage_text(original), source, replacement, after=after, label=path.name)
+    _write_staged(path, original, updated)
 
 
 def instrumentation_digest(blobs):
@@ -231,37 +246,41 @@ def check_native_files(files):
     return apply_anchor_rows_in_memory(files, NATIVE_ANCHORS)
 
 
-def check_archive(revision, crate=None, *, repo=REPOSITORY):
-    archive = subprocess.run(
+def _source_archive(repo, revision):
+    return subprocess.run(
         ["git", "archive", "--format=tar", revision],
         cwd=repo,
         capture_output=True,
         check=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     ).stdout
+
+
+def _selected_files(archive, wanted):
+    """Read regular members from the archive without extracting unselected files."""
+    result = {}
+    with tarfile.open(fileobj=BytesIO(archive)) as source:
+        for member in source:
+            name = member.name.lstrip("./")
+            if member.isfile() and name in wanted:
+                extracted = source.extractfile(member)
+                if extracted is not None:
+                    result[name] = extracted.read()
+    return result
+
+
+def check_archive(revision, crate=None, *, repo=REPOSITORY):
+    archive = _source_archive(repo, revision)
     wanted_rust = (
         {relpath for relpath, _, _, _ in RUST_ANCHORS}
         | {relpath for relpath, _, _ in STRIPE_LOCK_CHECKS}
         | {"Cargo.lock"}
     )
     probe_prefix = "examples/counter_batch_probe/"
-    rust_files = {}
-    probe_blobs = {}
-    with tarfile.open(fileobj=BytesIO(archive)) as source:
-        for member in source.getmembers():
-            if not member.isfile():
-                continue
-            name = member.name.lstrip("./")
-            if name in wanted_rust:
-                extracted = source.extractfile(member)
-                if extracted is not None:
-                    rust_files[name] = extracted.read().decode("utf-8")
-            elif name.startswith(probe_prefix):
-                short = name[len(probe_prefix):]
-                if short in PROBE_FILES:
-                    extracted = source.extractfile(member)
-                    if extracted is not None:
-                        probe_blobs[short] = extracted.read()
+    wanted_probes = {probe_prefix + name for name in PROBE_FILES}
+    files = _selected_files(archive, wanted_rust | wanted_probes)
+    rust_files = {name: raw.decode("utf-8") for name, raw in files.items() if name in wanted_rust}
+    probe_blobs = {name[len(probe_prefix):]: raw for name, raw in files.items() if name in wanted_probes}
     locked = check_rust_files(rust_files)
     inst_digest = instrumentation_digest(probe_blobs)
     native_checked = False
@@ -271,19 +290,8 @@ def check_archive(revision, crate=None, *, repo=REPOSITORY):
             raise ValueError("native crate checksum differs from the archived lockfile")
         prefix = f'librocksdb-sys-{locked["version"]}/rocksdb/'
         wanted_native = {relpath for relpath, _, _, _ in NATIVE_ANCHORS}
-        native_files = {}
-        with tarfile.open(fileobj=BytesIO(raw_bytes)) as native:
-            for member in native.getmembers():
-                if not member.isfile():
-                    continue
-                name = member.name.lstrip("./")
-                if name.startswith(prefix):
-                    rel = name[len(prefix):]
-                    if rel in wanted_native:
-                        extracted = native.extractfile(member)
-                        if extracted is not None:
-                            native_files[rel] = extracted.read().decode("utf-8")
-        check_native_files(native_files)
+        selected = _selected_files(raw_bytes, {prefix + name for name in wanted_native})
+        check_native_files({name[len(prefix):]: raw.decode("utf-8") for name, raw in selected.items()})
         native_checked = True
     return {
         "revision": revision,
@@ -311,13 +319,7 @@ def stage_native(rocksdb, probe):
 
 
 def prepare(directory, revision, crate, *, repo=REPOSITORY, here=HERE):
-    archive = subprocess.run(
-        ["git", "archive", "--format=tar", revision],
-        cwd=repo,
-        capture_output=True,
-        check=True,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    ).stdout
+    archive = _source_archive(repo, revision)
     directory.mkdir()
     with tarfile.open(fileobj=BytesIO(archive)) as source:
         source.extractall(directory, filter="data")
@@ -335,7 +337,10 @@ def prepare(directory, revision, crate, *, repo=REPOSITORY, here=HERE):
         probe_blobs[name] = item.read_bytes()
     inst_digest = instrumentation_digest(probe_blobs)
     lock = directory / "Cargo.lock"
-    locked = locked_rocksdb_package(lock.read_text(encoding="utf-8"))
+    original_lock = lock.read_bytes()
+    lock_text = _stage_text(original_lock)
+    locked = locked_rocksdb_package(lock_text)
+    updated_lock = rewrite_lock_text(lock_text, locked)
     with crate.open("rb") as raw:
         if hashlib.file_digest(raw, "sha256").hexdigest() != locked["checksum"]:
             raise ValueError("native crate checksum differs from the archived lockfile")
@@ -353,7 +358,7 @@ def prepare(directory, revision, crate, *, repo=REPOSITORY, here=HERE):
             f'MEMBUS_COUNTER_INSTRUMENTATION = "{inst_digest}"\n'
             '\n[patch.crates-io]\nlibrocksdb-sys = { path = ".rocksdb" }\n'
         )
-    lock.write_text(rewrite_lock_text(lock.read_text(encoding="utf-8"), locked), encoding="utf-8", newline="\n")
+    _write_staged(lock, original_lock, updated_lock)
     return inst_digest
 
 

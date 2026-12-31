@@ -6,32 +6,16 @@
 //! leaves a record with relations and no postings. This counter makes that visible on
 //! `/v2/health` without refusing, delaying or changing any write.
 
-use std::collections::BTreeMap;
-
-use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::de::from_slice;
 use serde_json::value::RawValue;
 
+use crate::transport::observations::PostingGapWrites;
 use crate::types::{IndexedMutation, MutationOp};
 
 const RELATIONS_KEY: &[u8] = b"\"relations\"";
 const MAX_SCANNED_VALUE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_NAMESPACES: usize = 64;
-const OVERFLOW_KEY: &str = "<overflow>";
 const LOG_EVERY: u64 = 1000;
-
-#[derive(Default)]
-struct GapCounts {
-    total: u64,
-    by_namespace: BTreeMap<String, u64>,
-}
-
-/// Possible missing postings per namespace (bounded).
-#[derive(Default)]
-pub(crate) struct PostingGapWrites {
-    counts: Mutex<GapCounts>,
-}
 
 #[derive(Deserialize)]
 struct RelationsProbe<'a> {
@@ -82,20 +66,7 @@ impl PostingGapWrites {
         let Some(relations) = expected_relations(value).filter(|n| *n > 0) else {
             return;
         };
-        let (first_for_namespace, namespace_count) = {
-            let mut guard = self.counts.lock();
-            guard.total += 1;
-            let bucket = if guard.by_namespace.contains_key(namespace)
-                || guard.by_namespace.len() < MAX_NAMESPACES
-            {
-                namespace
-            } else {
-                OVERFLOW_KEY
-            };
-            let count = guard.by_namespace.entry(bucket.to_owned()).or_insert(0);
-            *count += 1;
-            (*count == 1, *count)
-        };
+        let (first_for_namespace, namespace_count) = self.record(namespace);
         if first_for_namespace || namespace_count % LOG_EVERY == 0 {
             eprintln!(
                 "membus posting-gap: namespace={namespace} key={} relations={relations} edges=0 count={namespace_count}",
@@ -103,17 +74,13 @@ impl PostingGapWrites {
             );
         }
     }
-
-    /// The total and the per-namespace counts.
-    pub(crate) fn snapshot(&self) -> (u64, BTreeMap<String, u64>) {
-        let guard = self.counts.lock();
-        (guard.total, guard.by_namespace.clone())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::observations::{MAX_NAMESPACES, OVERFLOW_KEY};
+    use std::collections::BTreeMap;
 
     #[test]
     fn expected_relations_counts_top_level_array_only() {

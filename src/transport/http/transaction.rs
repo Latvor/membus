@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use axum::extract::{MatchedPath, State};
 use axum::http::HeaderMap;
 use axum::response::Response as AxumResponse;
@@ -9,21 +7,15 @@ use sha2::{Digest, Sha256};
 
 use super::graph_write::{normalize_mutations, HttpIndexedMutation, GRAPH_OWNERS_ROUTE};
 use super::pressure::{Meter, Mode};
-use super::state::{
-    attach_idempotency_receipt_header, attach_node_id_header, authenticate_http,
-    coordinated_commit_response_with_ts, default_ack, parse_idempotency_key_header,
-    parse_role_epoch_header, wants_idempotency_receipt, HttpError, HttpState,
-};
-use crate::transport::write_coord::{
-    coordinated_commit_indexed_tx_idempotent_with_guards, lookup_commit_ts_ms,
-};
+use super::state::{authenticate_http, default_ack, HttpError, HttpState};
+use crate::transport::write_coord::coordinated_commit_indexed_tx_idempotent_with_guards;
 use crate::types::{
-    encode_sha256_hex, Ack, AuthMode, IdempotencyContext, IndexedMutation, LeaseGuard, MembusError,
+    encode_sha256_hex, Ack, IdempotencyContext, IndexedMutation, LeaseGuard, MembusError,
     OrderedIndexVersionGuard, Permission, VersionGuard,
 };
 
 use super::request_fields::RequestFields;
-use super::write_dispatch::dispatch_write;
+use super::write_dispatch::WriteHeaders;
 
 fn tx_namespace_scope(
     guards: &[VersionGuard],
@@ -168,17 +160,9 @@ pub(super) async fn handle_tx(
         }
         state.ctx.posting_gap_writes.observe_mutation(m);
     }
-    let role_epoch = parse_role_epoch_header(&headers)?;
-    state.ctx.check_client_write_allowed(role_epoch)?;
-    let idem_key = parse_idempotency_key_header(&headers)?;
-    let include_receipt = wants_idempotency_receipt(&headers);
-    let principal_id = if state.ctx.auth.mode() == AuthMode::Enforced {
-        principal.as_ref().map(|p| p.id.clone())
-    } else {
-        None
-    };
-    let idempotency = match idem_key {
-        Some(k) => Some(IdempotencyContext {
+    let write = WriteHeaders::parse(&state, &headers)?;
+    let write = write.prepare(&state, principal, |k, principal_id| {
+        Ok(IdempotencyContext {
             scope_namespace: tx_namespace_scope(
                 &req.guards,
                 &req.lease_guards,
@@ -194,40 +178,22 @@ pub(super) async fn handle_tx(
                 &req.ordered_index_guards,
                 &mutations,
             )?,
-        }),
-        None => None,
-    };
-    let receipt_idem = if include_receipt {
-        idempotency.clone()
-    } else {
-        None
-    };
-    let ctx = state.ctx.clone();
-    let storage = Arc::clone(&state.ctx.storage);
-    let search = state.ctx.search.clone();
+        })
+    })?;
     let meter = meter.map(|Extension(meter)| meter).unwrap_or_default();
     meter.mode(Mode::Full);
-    let (coord, commit_ts_ms) = dispatch_write(&state.ctx.http_write_sem, "tx", meter, move || {
-        let _fence = ctx.acquire_client_write_fence(role_epoch)?;
-        let coord = coordinated_commit_indexed_tx_idempotent_with_guards(
-            &storage,
-            search.as_ref(),
-            &req.guards,
-            &req.lease_guards,
-            &req.ordered_index_guards,
-            mutations,
-            req.ack,
-            idempotency.as_ref(),
-        )?;
-        let ts_ms = lookup_commit_ts_ms(storage.as_ref(), coord.commit.seq);
-        Ok::<_, MembusError>((coord, ts_ms))
-    })
-    .await?;
-    let commit_copy = coord.commit.clone();
-    let mut resp = coordinated_commit_response_with_ts(coord, commit_ts_ms);
-    attach_node_id_header(&mut resp, state.ctx.node_id());
-    if include_receipt {
-        attach_idempotency_receipt_header(&mut resp, receipt_idem.as_ref(), &commit_copy, None);
-    }
-    Ok(resp)
+    write
+        .commit(&state, "tx", meter, move |ctx, idempotency| {
+            coordinated_commit_indexed_tx_idempotent_with_guards(
+                &ctx.storage,
+                ctx.search.as_ref(),
+                &req.guards,
+                &req.lease_guards,
+                &req.ordered_index_guards,
+                mutations,
+                req.ack,
+                idempotency,
+            )
+        })
+        .await
 }

@@ -24,7 +24,7 @@ use crate::types::{
     ScanPage, StoredRecord,
 };
 
-use super::index_apply::GraphMetadata;
+use super::graph_metadata::GraphMetadata;
 
 const KEY_SCAN_ROW_OVERHEAD: usize = 16;
 

@@ -136,6 +136,10 @@ pub(crate) fn map_rocksdb_err(err: rocksdb::Error) -> MembusError {
     }
 }
 
+pub(super) fn bad_inventory() -> MembusError {
+    MembusError::Corruption("invalid graph posting inventory for owner".to_owned())
+}
+
 pub(crate) fn map_tx_err(err: rocksdb::Error) -> MembusError {
     match err.kind() {
         ErrorKind::Busy | ErrorKind::TryAgain => MembusError::TxConflict(err.into_string()),

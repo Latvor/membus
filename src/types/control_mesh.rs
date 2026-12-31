@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::atomic_kv::AtomicKvResult;
-use super::core::{MembusError, MutationOp, SlotRole};
+use super::core::{LeaseGuard, MembusError, MutationOp, SlotRole};
 use super::index_search::{IndexMutations, SearchLogOp};
 
 /// Single mutation delta recorded durably in `CF_LOG` (`LOG_FORMAT_V4`) for
@@ -222,6 +222,18 @@ pub struct LeaseGrant {
     pub generation: u64,
     pub token: String,
     pub expires_at_ms: u64,
+}
+
+impl LeaseGuard {
+    pub fn from_grant(grant: &LeaseGrant) -> Self {
+        Self {
+            namespace: grant.namespace.clone(),
+            resource: grant.resource.clone(),
+            holder: grant.holder.clone(),
+            generation: grant.generation,
+            token: grant.token.clone(),
+        }
+    }
 }
 
 /// Public inspection view of an active resource lease (deliberately omits secret `token`).

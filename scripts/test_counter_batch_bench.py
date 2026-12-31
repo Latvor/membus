@@ -90,6 +90,23 @@ def _synthetic_native_crate(version="0.17.3+10.4.2", *, omit_flush=False):
 
 
 class CounterQualificationTest(unittest.TestCase):
+    def test_probe_rejects_a_changed_staged_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "source.rs"
+            path.write_bytes(b"before\r\n")
+            apply = probe_prepare.apply_once
+
+            def concurrent_change(*args, **kwargs):
+                path.write_bytes(b"another edit\n")
+                return apply(*args, **kwargs)
+
+            with mock.patch.object(probe_prepare, "apply_once", side_effect=concurrent_change):
+                with self.assertRaisesRegex(ValueError, "staged input changed"):
+                    probe_prepare.replace_once(path, "before", "after")
+            self.assertEqual(path.read_bytes(), b"another edit\n")
+            probe_prepare.replace_once(path, "another edit", "ok")
+            self.assertEqual(path.read_bytes(), b"ok\n")
+
     def test_schedule_contains_randomized_matched_width_pairs(self):
         plan = list(schedule(3))
         self.assertEqual(plan, list(schedule(3)))

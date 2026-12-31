@@ -11,16 +11,18 @@ use base64::Engine as _;
 use serde::Serialize;
 use tokio::sync::watch;
 
-use super::write_dispatch::{WRITE_LIMIT_REASON, WRITE_START_TIMEOUT_REASON};
 use crate::signals::{EachChangeSubscription, LiveCoalescedSubscription};
 use crate::storage::admission::{STORAGE_BYTE_LIMIT, STORAGE_OP_LIMIT};
+use crate::transport::leases::LEASE_RENEWAL_LIMIT_REASON;
 use crate::transport::ServerContext;
 use crate::types::{
     Ack, CommitResult, CoordinatedCommit, ExpectedVersion, MembusError, Principal,
     SearchSyncStatus, SignalEvent, SlotRole, MAX_IDEMPOTENCY_KEY_BYTES,
 };
 
-pub(crate) const LEASE_RENEWAL_LIMIT_REASON: &str = "lease renewal request limit reached";
+pub(super) const WRITE_LIMIT_REASON: &str = "HTTP write dispatch limit reached";
+pub(super) const WRITE_START_TIMEOUT_REASON: &str =
+    "HTTP write dispatch deadline elapsed before execution";
 pub(super) const HEADER_SEARCH_SYNC: HeaderName = HeaderName::from_static("x-membus-search-sync");
 pub(super) const HEADER_ROLE_EPOCH: HeaderName = HeaderName::from_static("x-membus-role-epoch");
 pub(super) const HEADER_IDEMPOTENCY_KEY: HeaderName =

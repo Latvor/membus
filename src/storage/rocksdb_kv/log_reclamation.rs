@@ -1,9 +1,11 @@
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Instant;
 
 use rocksdb::properties::{CUR_SIZE_ALL_MEM_TABLES, LIVE_SST_FILES_SIZE};
 use rocksdb::{
-    BottommostLevelCompaction, CompactOptions, FlushOptions, IteratorMode, WriteOptions,
+    BottommostLevelCompaction, BoundColumnFamily, CompactOptions, FlushOptions, IteratorMode,
+    WriteOptions,
 };
 
 use crate::storage::codec::encode_log_seq;
@@ -55,22 +57,44 @@ impl RocksDbStorage {
         }
         drop(trim_guard);
 
+        let flush = self.flush_trimmed_log(&cf)?;
+        let compaction = self.compact_trimmed_log(&cf, begin, end)?;
+        Ok(LogReclamationReceipt {
+            keep_from_seq,
+            horizon_seq,
+            repaired_legacy_trim,
+            flush,
+            compaction,
+        })
+    }
+
+    fn flush_trimmed_log(
+        &self,
+        cf: &Arc<BoundColumnFamily<'_>>,
+    ) -> Result<LogFlushReceipt, MembusError> {
         let memtable_bytes_before = self
             .db
-            .property_int_value_cf(&cf, CUR_SIZE_ALL_MEM_TABLES)
+            .property_int_value_cf(cf, CUR_SIZE_ALL_MEM_TABLES)
             .map_err(map_rocksdb_err)?
             .ok_or_else(|| MembusError::Storage("missing CF_LOG memtable byte counter".into()))?;
         let mut flush_options = FlushOptions::default();
         flush_options.set_wait(true);
         let started = Instant::now();
         self.db
-            .flush_cf_opt(&cf, &flush_options)
+            .flush_cf_opt(cf, &flush_options)
             .map_err(map_rocksdb_err)?;
-        let flush = LogFlushReceipt {
+        Ok(LogFlushReceipt {
             memtable_bytes_before,
             elapsed: started.elapsed(),
-        };
+        })
+    }
 
+    fn compact_trimmed_log(
+        &self,
+        cf: &Arc<BoundColumnFamily<'_>>,
+        begin: [u8; 8],
+        end: [u8; 8],
+    ) -> Result<LogCompactionReceipt, MembusError> {
         let live_files = self.db.live_files().map_err(map_rocksdb_err)?;
         let mut live_sst_bytes_before = 0;
         let mut overlapping_sst_bytes = 0;
@@ -94,25 +118,19 @@ impl RocksDbStorage {
             // The Rust binding returns no status. Report observed bytes, with
             // no guarantee that a snapshot or an engine error allowed reclamation.
             self.db
-                .compact_range_cf_opt(&cf, Some(begin), Some(end), &options);
+                .compact_range_cf_opt(cf, Some(begin), Some(end), &options);
         }
         let elapsed = started.elapsed();
         let live_sst_bytes_after = self
             .db
-            .property_int_value_cf(&cf, LIVE_SST_FILES_SIZE)
+            .property_int_value_cf(cf, LIVE_SST_FILES_SIZE)
             .map_err(map_rocksdb_err)?
             .ok_or_else(|| MembusError::Storage("missing CF_LOG live SST byte counter".into()))?;
-        Ok(LogReclamationReceipt {
-            keep_from_seq,
-            horizon_seq,
-            repaired_legacy_trim,
-            flush,
-            compaction: LogCompactionReceipt {
-                overlapping_sst_bytes,
-                live_sst_bytes_before,
-                live_sst_bytes_after,
-                elapsed,
-            },
+        Ok(LogCompactionReceipt {
+            overlapping_sst_bytes,
+            live_sst_bytes_before,
+            live_sst_bytes_after,
+            elapsed,
         })
     }
 }

@@ -16,24 +16,21 @@ use super::pressure::{elapsed_ns, Meter, Mode, ReadCost};
 use crate::storage::{OwnedSnapshot, StorageEngine};
 use crate::transport::helpers::run_blocking_query;
 use crate::transport::http::state::{
-    attach_idempotency_receipt_header, attach_node_id_header, authenticate_http,
-    coordinated_commit_response_with_ts, decode_bytes_field, decode_opt_bytes_field, default_ack,
-    default_expected, parse_idempotency_key_header, parse_role_epoch_header,
-    wants_idempotency_receipt, HttpError, HttpState,
+    authenticate_http, decode_bytes_field, decode_opt_bytes_field, default_ack, default_expected,
+    HttpError, HttpState,
 };
 use crate::transport::write_coord::{
-    coordinated_put_indexed, coordinated_remove_indexed, lookup_commit_ts_ms, CoordinatedPutArgs,
-    CoordinatedRemoveArgs,
+    coordinated_put_indexed, coordinated_remove_indexed, CoordinatedPutArgs, CoordinatedRemoveArgs,
 };
 use crate::types::{
-    Ack, AuthMode, ExpectedVersion, IdempotencyContext, IndexMutations, LeaseGuard, MembusError,
-    Permission, RecordMeta, ScanOptions, ScanPage, SearchLogOp, StoredRecord,
+    Ack, ExpectedVersion, IdempotencyContext, IndexMutations, LeaseGuard, MembusError, Permission,
+    RecordMeta, ScanOptions, ScanPage, SearchLogOp, StoredRecord,
 };
 
 use super::graph_write::{normalize_indexes, HttpIndexes, GRAPH_OWNER_ROUTE};
 use super::request_fields::{accepted_fields, struct_fields, RequestFields};
 use super::scan_pin::{ScanPinRequest, ScanSnapshot};
-use super::write_dispatch::dispatch_write;
+use super::write_dispatch::WriteHeaders;
 
 fn fingerprint_kv_put(
     ns: &str,
@@ -238,10 +235,7 @@ pub(super) async fn handle_kv_put(
             Permission::Write,
         )?;
     }
-    let role_epoch = parse_role_epoch_header(&headers)?;
-    state.ctx.check_client_write_allowed(role_epoch)?;
-    let idem_key = parse_idempotency_key_header(&headers)?;
-    let include_receipt = wants_idempotency_receipt(&headers);
+    let write = WriteHeaders::parse(&state, &headers)?;
     if req.value_utf8.is_none() && req.value_b64.is_none() {
         return Ok(HttpError::missing_value(accepted_fields::<HttpKvPutReq>()));
     }
@@ -252,13 +246,8 @@ pub(super) async fn handle_kv_put(
         &value,
         indexes.as_ref().is_some_and(|idx| !idx.edges.is_empty()),
     );
-    let principal_id = if state.ctx.auth.mode() == AuthMode::Enforced {
-        principal.as_ref().map(|p| p.id.clone())
-    } else {
-        None
-    };
-    let idempotency = match idem_key {
-        Some(k) => Some(IdempotencyContext {
+    let write = write.prepare(&state, principal, |k, principal_id| {
+        Ok(IdempotencyContext {
             scope_namespace: ns.clone(),
             principal_id,
             is_tx: false,
@@ -272,51 +261,33 @@ pub(super) async fn handle_kv_put(
                 req.search_op.as_ref(),
                 req.lease_guard.as_ref(),
             )?,
-        }),
-        None => None,
-    };
-    let receipt_idem = if include_receipt {
-        idempotency.clone()
-    } else {
-        None
-    };
+        })
+    })?;
     let lease_guard = req.lease_guard;
-    let ctx = state.ctx.clone();
-    let storage = Arc::clone(&state.ctx.storage);
-    let search = state.ctx.search.clone();
-    let (coord, commit_ts_ms) = dispatch_write(
-        &state.ctx.http_write_sem,
-        "kv put",
-        Meter::default(),
-        move || {
-            let _fence = ctx.acquire_client_write_fence(role_epoch)?;
-            let coord = coordinated_put_indexed(
-                &storage,
-                search.as_ref(),
-                CoordinatedPutArgs {
-                    namespace: &ns,
-                    key: key.as_bytes(),
-                    value: &value,
-                    ack: req.ack,
-                    expected: req.expected,
-                    indexes: indexes.as_ref(),
-                    search_op: req.search_op,
-                    idempotency: idempotency.as_ref(),
-                    lease_guard: lease_guard.as_ref(),
-                },
-            )?;
-            let ts_ms = lookup_commit_ts_ms(storage.as_ref(), coord.commit.seq);
-            Ok::<_, MembusError>((coord, ts_ms))
-        },
-    )
-    .await?;
-    let commit_copy = coord.commit.clone();
-    let mut resp = coordinated_commit_response_with_ts(coord, commit_ts_ms);
-    attach_node_id_header(&mut resp, state.ctx.node_id());
-    if include_receipt {
-        attach_idempotency_receipt_header(&mut resp, receipt_idem.as_ref(), &commit_copy, None);
-    }
-    Ok(resp)
+    write
+        .commit(
+            &state,
+            "kv put",
+            Meter::default(),
+            move |ctx, idempotency| {
+                coordinated_put_indexed(
+                    &ctx.storage,
+                    ctx.search.as_ref(),
+                    CoordinatedPutArgs {
+                        namespace: &ns,
+                        key: key.as_bytes(),
+                        value: &value,
+                        ack: req.ack,
+                        expected: req.expected,
+                        indexes: indexes.as_ref(),
+                        search_op: req.search_op,
+                        idempotency,
+                        lease_guard: lease_guard.as_ref(),
+                    },
+                )
+            },
+        )
+        .await
 }
 
 #[derive(Deserialize)]
@@ -378,17 +349,9 @@ pub(super) async fn handle_kv_delete(
             Permission::Write,
         )?;
     }
-    let role_epoch = parse_role_epoch_header(&headers)?;
-    state.ctx.check_client_write_allowed(role_epoch)?;
-    let idem_key = parse_idempotency_key_header(&headers)?;
-    let include_receipt = wants_idempotency_receipt(&headers);
-    let principal_id = if state.ctx.auth.mode() == AuthMode::Enforced {
-        principal.as_ref().map(|p| p.id.clone())
-    } else {
-        None
-    };
-    let idempotency = match idem_key {
-        Some(k) => Some(IdempotencyContext {
+    let write = WriteHeaders::parse(&state, &headers)?;
+    let write = write.prepare(&state, principal, |k, principal_id| {
+        Ok(IdempotencyContext {
             scope_namespace: ns.clone(),
             principal_id,
             is_tx: false,
@@ -400,49 +363,31 @@ pub(super) async fn handle_kv_delete(
                 req.search_op.as_ref(),
                 req.lease_guard.as_ref(),
             )?,
-        }),
-        None => None,
-    };
-    let receipt_idem = if include_receipt {
-        idempotency.clone()
-    } else {
-        None
-    };
+        })
+    })?;
     let lease_guard = req.lease_guard;
-    let ctx = state.ctx.clone();
-    let storage = Arc::clone(&state.ctx.storage);
-    let search = state.ctx.search.clone();
-    let (coord, commit_ts_ms) = dispatch_write(
-        &state.ctx.http_write_sem,
-        "kv delete",
-        Meter::default(),
-        move || {
-            let _fence = ctx.acquire_client_write_fence(role_epoch)?;
-            let coord = coordinated_remove_indexed(
-                &storage,
-                search.as_ref(),
-                CoordinatedRemoveArgs {
-                    namespace: &ns,
-                    key: key.as_bytes(),
-                    ack: req.ack,
-                    expected: req.expected,
-                    search_op: req.search_op,
-                    idempotency: idempotency.as_ref(),
-                    lease_guard: lease_guard.as_ref(),
-                },
-            )?;
-            let ts_ms = lookup_commit_ts_ms(storage.as_ref(), coord.commit.seq);
-            Ok::<_, MembusError>((coord, ts_ms))
-        },
-    )
-    .await?;
-    let commit_copy = coord.commit.clone();
-    let mut resp = coordinated_commit_response_with_ts(coord, commit_ts_ms);
-    attach_node_id_header(&mut resp, state.ctx.node_id());
-    if include_receipt {
-        attach_idempotency_receipt_header(&mut resp, receipt_idem.as_ref(), &commit_copy, None);
-    }
-    Ok(resp)
+    write
+        .commit(
+            &state,
+            "kv delete",
+            Meter::default(),
+            move |ctx, idempotency| {
+                coordinated_remove_indexed(
+                    &ctx.storage,
+                    ctx.search.as_ref(),
+                    CoordinatedRemoveArgs {
+                        namespace: &ns,
+                        key: key.as_bytes(),
+                        ack: req.ack,
+                        expected: req.expected,
+                        search_op: req.search_op,
+                        idempotency,
+                        lease_guard: lease_guard.as_ref(),
+                    },
+                )
+            },
+        )
+        .await
 }
 
 #[derive(Deserialize)]

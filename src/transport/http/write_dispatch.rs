@@ -2,20 +2,111 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::{http::HeaderMap, response::Response};
 use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
 use tokio::time::{timeout_at, Instant};
 
 use super::pressure::Meter;
-use crate::types::MembusError;
+use super::state::{
+    attach_idempotency_receipt_header, attach_node_id_header, coordinated_commit_response_with_ts,
+    parse_idempotency_key_header, parse_role_epoch_header, wants_idempotency_receipt, HttpError,
+    HttpState, WRITE_LIMIT_REASON, WRITE_START_TIMEOUT_REASON,
+};
+use crate::transport::context::ServerContext;
+use crate::transport::write_coord::lookup_commit_ts_ms;
+use crate::types::{AuthMode, CoordinatedCommit, IdempotencyContext, MembusError, Principal};
 
-pub(super) const WRITE_LIMIT_REASON: &str = "HTTP write dispatch limit reached";
-pub(super) const WRITE_START_TIMEOUT_REASON: &str =
-    "HTTP write dispatch deadline elapsed before execution";
 const START_TIMEOUT: Duration = Duration::from_millis(100);
 const QUEUED: u8 = 0;
 const STARTED: u8 = 1;
 const CANCELLED: u8 = 2;
+
+/// Preflight the request before decoding large values. Admission is checked
+/// again in the worker because the slot can change while the write is queued.
+pub(super) struct WriteHeaders {
+    role_epoch: Option<u64>,
+    key: Option<String>,
+    include_receipt: bool,
+}
+
+impl WriteHeaders {
+    pub(super) fn parse(state: &HttpState, headers: &HeaderMap) -> Result<Self, MembusError> {
+        let role_epoch = parse_role_epoch_header(headers)?;
+        state.ctx.check_client_write_allowed(role_epoch)?;
+        Ok(Self {
+            role_epoch,
+            key: parse_idempotency_key_header(headers)?,
+            include_receipt: wants_idempotency_receipt(headers),
+        })
+    }
+
+    /// Only fingerprint requests carrying an idempotency key.
+    pub(super) fn prepare(
+        self,
+        state: &HttpState,
+        principal: Option<Principal>,
+        identity: impl FnOnce(String, Option<String>) -> Result<IdempotencyContext, MembusError>,
+    ) -> Result<PreparedWrite, MembusError> {
+        let idempotency = self
+            .key
+            .map(|key| {
+                let principal_id = if state.ctx.auth.mode() == AuthMode::Enforced {
+                    principal.map(|p| p.id)
+                } else {
+                    None
+                };
+                identity(key, principal_id)
+            })
+            .transpose()?;
+        Ok(PreparedWrite {
+            role_epoch: self.role_epoch,
+            include_receipt: self.include_receipt,
+            idempotency,
+        })
+    }
+}
+
+pub(super) struct PreparedWrite {
+    role_epoch: Option<u64>,
+    include_receipt: bool,
+    idempotency: Option<IdempotencyContext>,
+}
+
+impl PreparedWrite {
+    pub(super) async fn commit(
+        self,
+        state: &HttpState,
+        operation: &'static str,
+        meter: Meter,
+        write: impl FnOnce(
+                &ServerContext,
+                Option<&IdempotencyContext>,
+            ) -> Result<CoordinatedCommit, MembusError>
+            + Send
+            + 'static,
+    ) -> Result<Response, HttpError> {
+        let ctx = state.ctx.clone();
+        let (coord, ts, receipt) =
+            dispatch_write(&state.ctx.http_write_sem, operation, meter, move || {
+                let _fence = ctx.acquire_client_write_fence(self.role_epoch)?;
+                let coord = write(&ctx, self.idempotency.as_ref())?;
+                let ts = lookup_commit_ts_ms(ctx.storage.as_ref(), coord.commit.seq);
+                let receipt = self
+                    .idempotency
+                    .filter(|_| self.include_receipt)
+                    .map(|identity| (identity, coord.commit.clone()));
+                Ok((coord, ts, receipt))
+            })
+            .await?;
+        let mut response = coordinated_commit_response_with_ts(coord, ts);
+        attach_node_id_header(&mut response, state.ctx.node_id());
+        if let Some((identity, commit)) = receipt {
+            attach_idempotency_receipt_header(&mut response, Some(&identity), &commit, None);
+        }
+        Ok(response)
+    }
+}
 
 pub(super) async fn dispatch_write<T: Send + 'static>(
     slots: &Arc<Semaphore>,

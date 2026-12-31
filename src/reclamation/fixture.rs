@@ -131,6 +131,48 @@ fn storage_at(dir: &Path) -> RocksDbStorage {
     .unwrap()
 }
 
+fn verify_file_accounting(dir: &Path, source: PathBuf, backup: PathBuf) {
+    let checkpoint = backup.join("checkpoint");
+    let shared_files = account_files(&[source.clone(), checkpoint.clone()]).unwrap();
+    // On filesystems where RocksDB falls back to copying, exercise a known hard link too.
+    let link_root = dir.join("links");
+    fs::create_dir(&link_root).unwrap();
+    let large_file = fs::read_dir(&checkpoint)
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|file| file.path().extension().is_some_and(|ext| ext == "blob"))
+        .unwrap()
+        .path();
+    fs::hard_link(large_file, link_root.join("shared.blob")).unwrap();
+    let combined = account_files(&[source, checkpoint, link_root.clone()]).unwrap();
+    let single = account_files(&[link_root]).unwrap();
+    assert_eq!(
+        combined.total.allocated_bytes,
+        shared_files.total.allocated_bytes
+    );
+    assert_eq!(
+        combined.duplicate_file_names,
+        shared_files.duplicate_file_names + 1
+    );
+    assert_eq!(
+        combined.duplicate_allocated_bytes,
+        shared_files.duplicate_allocated_bytes + single.total.allocated_bytes
+    );
+    assert_eq!(
+        combined
+            .by_class
+            .values()
+            .map(|x| x.allocated_bytes)
+            .sum::<u64>(),
+        combined.total.allocated_bytes
+    );
+    fs::write(
+        dir.join("identity-totals.json"),
+        serde_json::to_vec(&combined).unwrap(),
+    )
+    .unwrap();
+}
+
 fn prepare(dir: &Path) -> Cohort {
     let source = dir.join("source");
     let storage = Arc::new(storage_at(&source));
@@ -209,45 +251,7 @@ fn prepare(dir: &Path) -> Cohort {
     drop(blob);
     drop(search);
     drop(storage);
-    let checkpoint = backup.join("checkpoint");
-    let shared_files = account_files(&[source.clone(), checkpoint.clone()]).unwrap();
-    // On filesystems where RocksDB falls back to copying, exercise a known hard link too.
-    let link_root = dir.join("links");
-    fs::create_dir(&link_root).unwrap();
-    let large_file = fs::read_dir(&checkpoint)
-        .unwrap()
-        .filter_map(Result::ok)
-        .find(|file| file.path().extension().is_some_and(|ext| ext == "blob"))
-        .unwrap()
-        .path();
-    fs::hard_link(large_file, link_root.join("shared.blob")).unwrap();
-    let combined = account_files(&[source, checkpoint, link_root.clone()]).unwrap();
-    let single = account_files(&[link_root]).unwrap();
-    assert_eq!(
-        combined.total.allocated_bytes,
-        shared_files.total.allocated_bytes
-    );
-    assert_eq!(
-        combined.duplicate_file_names,
-        shared_files.duplicate_file_names + 1
-    );
-    assert_eq!(
-        combined.duplicate_allocated_bytes,
-        shared_files.duplicate_allocated_bytes + single.total.allocated_bytes
-    );
-    assert_eq!(
-        combined
-            .by_class
-            .values()
-            .map(|x| x.allocated_bytes)
-            .sum::<u64>(),
-        combined.total.allocated_bytes
-    );
-    fs::write(
-        dir.join("identity-totals.json"),
-        serde_json::to_vec(&combined).unwrap(),
-    )
-    .unwrap();
+    verify_file_accounting(dir, source, backup);
     Cohort {
         shared,
         pinned,

@@ -19,8 +19,8 @@ use crate::protocol::{
     decode_request, read_frame, run_batched_frame_writer, Frame, FrameKind, Request, Response,
     WriteOptions,
 };
+use crate::transport::context::ServerContext;
 use crate::transport::helpers::ConnectionGuard;
-use crate::transport::ServerContext;
 use crate::types::{AuthMode, MembusError, Principal};
 
 /// Maximum binary frame body accepted from an unauthenticated connection when auth is enforced (64 KiB).

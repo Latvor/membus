@@ -816,11 +816,7 @@ struct PostFenceContext<'a> {
     timeout: Duration,
 }
 
-async fn drain_and_verify_post_fence_parity(
-    ctx: &PostFenceContext<'_>,
-    namespaces: &[String],
-    mode: ParityDigestMode,
-) -> Result<usize, AdminError> {
+async fn drain_fenced_primary(ctx: &PostFenceContext<'_>) -> Result<(), AdminError> {
     // Allow any write that passed the outgoing primary's role check microseconds before fencing
     // to finish committing to `CF_LOG`, and let already-queued shadow deliveries finish draining.
     let in_flight_deadline =
@@ -845,6 +841,10 @@ async fn drain_and_verify_post_fence_parity(
         return Err(compensate_restore_primary(ctx, err).await);
     }
 
+    Ok(())
+}
+
+async fn replay_fenced_tail(ctx: &PostFenceContext<'_>) -> Result<BTreeSet<String>, AdminError> {
     let topo = ctx.runtime.topology_snapshot();
     let rewound = topo
         .catchup_start_seq()
@@ -854,7 +854,7 @@ async fn drain_and_verify_post_fence_parity(
     } else {
         rewound
     };
-    let (_, _, cursor, touched_tail, saw_standalone_search) = match ctx
+    let replay = match ctx
         .runtime
         .replay_updates_until_caught_up(
             ctx.old_primary,
@@ -871,7 +871,7 @@ async fn drain_and_verify_post_fence_parity(
         }
     };
 
-    if saw_standalone_search {
+    if replay.saw_standalone_search {
         ctx.runtime.mark_parity_dirty();
         let err = admin_error(
             StatusCode::CONFLICT,
@@ -888,6 +888,7 @@ async fn drain_and_verify_post_fence_parity(
             return Err(compensate_restore_primary(ctx, map_membus_error(err)).await);
         }
     };
+    let cursor = replay.cursor;
     if cursor < fenced_health.latest_seq {
         ctx.runtime.mark_parity_dirty();
         let err = admin_error(
@@ -901,6 +902,16 @@ async fn drain_and_verify_post_fence_parity(
         return Err(compensate_restore_primary(ctx, err).await);
     }
 
+    Ok(replay.touched_namespaces)
+}
+
+async fn drain_and_verify_post_fence_parity(
+    ctx: &PostFenceContext<'_>,
+    namespaces: &[String],
+    mode: ParityDigestMode,
+) -> Result<usize, AdminError> {
+    drain_fenced_primary(ctx).await?;
+    let touched_tail = replay_fenced_tail(ctx).await?;
     let all_namespaces = match ctx
         .runtime
         .discover_namespaces(namespaces, &touched_tail)

@@ -9,7 +9,11 @@ use tokio::net::TcpStream;
 use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 
 #[cfg(feature = "server")]
-use crate::transport::{connection::serve_connection, Endpoint, ServerContext, ServerHandle};
+use super::{
+    connection::serve_connection,
+    context::ServerContext,
+    listener::{Endpoint, ServerHandle},
+};
 use crate::types::MembusError;
 
 /// Default connect timeout enforced by [`connect_tcp`].

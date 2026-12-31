@@ -21,7 +21,11 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::TlsConnector;
 
 #[cfg(feature = "server")]
-use crate::transport::{connection::serve_connection, Endpoint, ServerContext, ServerHandle};
+use super::{
+    connection::serve_connection,
+    context::ServerContext,
+    listener::{Endpoint, ServerHandle},
+};
 use crate::types::MembusError;
 
 #[cfg(feature = "server")]

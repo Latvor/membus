@@ -293,6 +293,71 @@ impl RouteTopologyState {
     }
 }
 
+struct CatchupPlan {
+    dirty_generation: u64,
+    start_seq: u64,
+    skipping_gap: bool,
+    verify_mode: ParityDigestMode,
+}
+
+pub(crate) struct ReplayProgress {
+    entries: u64,
+    mutations: u64,
+    pub(crate) cursor: u64,
+    pub(crate) touched_namespaces: BTreeSet<String>,
+    pub(crate) saw_standalone_search: bool,
+}
+
+struct CatchupCheck {
+    caught_up: bool,
+    parity_verified: bool,
+    cas_clean: bool,
+    cas_inventory_verified: bool,
+    empty_scope: bool,
+    declared_complete: bool,
+    in_flight_ops: bool,
+}
+
+impl RouteTopologyState {
+    fn catchup_plan(
+        &self,
+        log_horizon_seq: u64,
+        mode: ParityDigestMode,
+        from_seq: Option<u64>,
+        full_verify: bool,
+    ) -> Result<CatchupPlan, MembusError> {
+        let default_start = self.catchup_start_seq();
+        let skipping_gap = from_seq.is_some_and(|seq| {
+            seq > default_start
+                && (self.dirty_reason == Some(DirtyReason::Gap) || default_start < log_horizon_seq)
+        });
+        if skipping_gap && !full_verify {
+            return Err(MembusError::InvalidArgument(
+                "skipping past a trimmed log gap via from_seq requires full_verify=true".to_owned(),
+            ));
+        }
+        let start_seq = if skipping_gap {
+            from_seq.unwrap_or(default_start)
+        } else {
+            from_seq
+                .filter(|seq| self.min_failed_seq.is_none_or(|failed| *seq < failed))
+                .unwrap_or(default_start)
+        };
+        let verify_mode = if full_verify || self.dirty_reason == Some(DirtyReason::Startup) {
+            ParityDigestMode::Full
+        } else {
+            mode
+        };
+
+        Ok(CatchupPlan {
+            dirty_generation: self.dirty_generation,
+            start_seq,
+            skipping_gap,
+            verify_mode,
+        })
+    }
+}
+
 struct BoundedShadowQueue {
     items: VecDeque<ShadowItem>,
     queued_bytes: usize,
@@ -314,7 +379,7 @@ impl BoundedShadowQueue {
 }
 
 /// Outcome summary collected while draining admitted admin swap tasks during shutdown.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AdminSwapDrainReport {
     pub(crate) remaining: usize,
     pub(crate) panics: usize,
@@ -328,33 +393,10 @@ enum SwapCompletion {
     UnresolvedFencing(String),
 }
 
+#[derive(Default)]
 struct AdminSwapTracker {
     closing: bool,
-    active: usize,
-    panics: usize,
-    aborted: usize,
-    unresolved_fencing: Option<String>,
-}
-
-impl AdminSwapTracker {
-    fn new() -> Self {
-        Self {
-            closing: false,
-            active: 0,
-            panics: 0,
-            aborted: 0,
-            unresolved_fencing: None,
-        }
-    }
-
-    fn snapshot(&self) -> AdminSwapDrainReport {
-        AdminSwapDrainReport {
-            remaining: self.active,
-            panics: self.panics,
-            aborted: self.aborted,
-            unresolved_fencing: self.unresolved_fencing.clone(),
-        }
-    }
+    report: AdminSwapDrainReport,
 }
 
 /// Router-owned RAII guard tracking an admitted cutover or rollback task (including lock waiters)
@@ -385,15 +427,15 @@ impl AdminSwapGuard {
         let mut st = self.runtime.admin_swaps.lock();
         match completion {
             SwapCompletion::Success => {
-                st.unresolved_fencing = None;
+                st.report.unresolved_fencing = None;
             }
             SwapCompletion::CleanFailure => {}
             SwapCompletion::UnresolvedFencing(detail) => {
-                st.unresolved_fencing = Some(detail);
+                st.report.unresolved_fencing = Some(detail);
             }
         }
-        st.active = st.active.saturating_sub(1);
-        let done = st.active == 0;
+        st.report.remaining = st.report.remaining.saturating_sub(1);
+        let done = st.report.remaining == 0;
         drop(st);
         if done {
             self.runtime.swap_drain_notify.notify_waiters();
@@ -409,12 +451,12 @@ impl Drop for AdminSwapGuard {
         self.finished = true;
         let mut st = self.runtime.admin_swaps.lock();
         if std::thread::panicking() {
-            st.panics = st.panics.saturating_add(1);
+            st.report.panics = st.report.panics.saturating_add(1);
         } else {
-            st.aborted = st.aborted.saturating_add(1);
+            st.report.aborted = st.report.aborted.saturating_add(1);
         }
-        st.active = st.active.saturating_sub(1);
-        let done = st.active == 0;
+        st.report.remaining = st.report.remaining.saturating_sub(1);
+        let done = st.report.remaining == 0;
         drop(st);
         if done {
             self.runtime.swap_drain_notify.notify_waiters();
@@ -532,7 +574,7 @@ impl RouterRuntime {
             single_node: cfg.single_node,
             cutover_lock: tokio::sync::Mutex::new(()),
             cutover_hold: Arc::new(CutoverHoldGate::new(cfg.cutover_hold)),
-            admin_swaps: Mutex::new(AdminSwapTracker::new()),
+            admin_swaps: Mutex::new(AdminSwapTracker::default()),
             swap_drain_notify: Notify::new(),
         })
     }
@@ -1005,7 +1047,7 @@ impl RouterRuntime {
 
     /// Current number of admitted admin swap tasks (running or waiting on `cutover_lock`).
     pub fn active_admin_swaps(&self) -> usize {
-        self.admin_swaps.lock().active
+        self.admin_swaps.lock().report.remaining
     }
 
     /// Atomically admit a new admin cutover/rollback task unless shutdown has closed admission.
@@ -1014,7 +1056,7 @@ impl RouterRuntime {
         if st.closing {
             return Err("router is shutting down; refusing new admin swap".to_owned());
         }
-        st.active = st.active.saturating_add(1);
+        st.report.remaining = st.report.remaining.saturating_add(1);
         Ok(AdminSwapGuard {
             runtime: Arc::clone(self),
             finished: false,
@@ -1042,13 +1084,13 @@ impl RouterRuntime {
             notified.as_mut().enable();
             {
                 let st = self.admin_swaps.lock();
-                if st.active == 0 {
-                    return st.snapshot();
+                if st.report.remaining == 0 {
+                    return st.report.clone();
                 }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return self.admin_swaps.lock().snapshot();
+                return self.admin_swaps.lock().report.clone();
             }
             let _ = tokio::time::timeout(remaining, notified).await;
         }
@@ -1351,6 +1393,66 @@ impl RouterRuntime {
             .await
     }
 
+    fn record_replay_progress(&self, primary_slot: SlotId, replay: &ReplayProgress) {
+        // Always persist forward cursor progress so large (>8,192 entry) backlogs never livelock.
+        {
+            let mut t = self.topology.write();
+            if t.primary_slot == primary_slot && replay.cursor > t.last_shadowed_seq {
+                t.last_shadowed_seq = replay.cursor;
+            }
+            for ns in &replay.touched_namespaces {
+                if t.touched_namespaces.len() < MAX_TOUCHED_NAMESPACES
+                    || t.touched_namespaces.contains(ns)
+                {
+                    t.touched_namespaces.insert(ns.clone());
+                } else {
+                    t.touched_overflow = true;
+                }
+            }
+        }
+    }
+
+    // A new failed write may race the verification. Decide and publish the
+    // outcome under one lock, with no network calls in the critical section.
+    fn finish_catchup(&self, plan: &CatchupPlan, replay: &ReplayProgress, check: CatchupCheck) {
+        let mut current = self.topology.write();
+        let no_concurrent_dirty = current.dirty_generation == plan.dirty_generation;
+        // After a lost response a Primary write can still be running. Hold the rewind until
+        // the Primary has settled so that a late commit can be included on the next pass.
+        let primary_settled = current.min_failed_seq.is_none() || !check.in_flight_ops;
+        let declared_complete = check.declared_complete;
+        let scope_complete = !current.touched_overflow || declared_complete;
+        let full_verify_ok = !plan.skipping_gap
+            || (check.parity_verified && (check.cas_inventory_verified || check.empty_scope));
+        if check.caught_up
+            && check.parity_verified
+            && check.cas_clean
+            && scope_complete
+            && full_verify_ok
+            && no_concurrent_dirty
+            && primary_settled
+        {
+            current.min_failed_seq = None;
+            current.dirty_reason = None;
+            if declared_complete {
+                current.touched_overflow = false;
+            }
+            self.shadow_lag_ops.store(0, Ordering::Release);
+            self.cas_dirty.store(false, Ordering::Release);
+            self.parity_dirty.store(false, Ordering::Release);
+        } else {
+            if no_concurrent_dirty
+                && primary_settled
+                && current
+                    .min_failed_seq
+                    .is_some_and(|failed| plan.start_seq < failed && replay.cursor >= failed)
+            {
+                current.min_failed_seq = None;
+            }
+            self.parity_dirty.store(true, Ordering::Release);
+        }
+    }
+
     pub(crate) async fn run_catchup_locked(
         &self,
         requested_namespaces: &[String],
@@ -1376,78 +1478,29 @@ impl RouterRuntime {
             .wait_shadow_queue_drain(Duration::from_millis(self.shadow_cfg.timeout_ms))
             .await;
 
-        let default_start = topo.catchup_start_seq();
-        let skipping_gap = from_seq.is_some_and(|seq| {
-            seq > default_start
-                && (topo.dirty_reason == Some(DirtyReason::Gap)
-                    || default_start < primary_health.log_horizon_seq)
-        });
-        if skipping_gap && !full_verify {
-            return Err(MembusError::InvalidArgument(
-                "skipping past a trimmed log gap via from_seq requires full_verify=true".to_owned(),
-            ));
-        }
-        let start_seq = if skipping_gap {
-            from_seq.unwrap_or(default_start)
-        } else {
-            from_seq
-                .filter(|seq| topo.min_failed_seq.is_none_or(|failed| *seq < failed))
-                .unwrap_or(default_start)
-        };
-        let verify_mode = if full_verify || topo.dirty_reason == Some(DirtyReason::Startup) {
-            ParityDigestMode::Full
-        } else {
-            mode
-        };
-
-        let (
-            replayed_entries,
-            replayed_mutations,
-            cursor,
-            touched_namespaces,
-            saw_standalone_search,
-        ) = match self
+        let plan =
+            topo.catchup_plan(primary_health.log_horizon_seq, mode, from_seq, full_verify)?;
+        let replay = match self
             .replay_updates_until_caught_up(
                 primary_slot,
                 shadow_health.role_epoch,
-                start_seq,
+                plan.start_seq,
                 timeout,
             )
             .await
         {
             Ok(res) => res,
-            Err(MembusError::Gap {
-                earliest_available_seq,
-                current_epoch,
-            }) => {
+            Err(err @ MembusError::Gap { .. }) => {
                 self.set_dirty_reason(DirtyReason::Gap);
                 self.mark_parity_dirty();
-                return Err(MembusError::Gap {
-                    earliest_available_seq,
-                    current_epoch,
-                });
+                return Err(err);
             }
             Err(err) => return Err(err),
         };
 
-        // Always persist forward cursor progress so large (>8,192 entry) backlogs never livelock.
-        {
-            let mut t = self.topology.write();
-            if t.primary_slot == primary_slot && cursor > t.last_shadowed_seq {
-                t.last_shadowed_seq = cursor;
-            }
-            for ns in &touched_namespaces {
-                if t.touched_namespaces.len() < MAX_TOUCHED_NAMESPACES
-                    || t.touched_namespaces.contains(ns)
-                {
-                    t.touched_namespaces.insert(ns.clone());
-                } else {
-                    t.touched_overflow = true;
-                }
-            }
-        }
-
-        if saw_standalone_search {
+        self.record_replay_progress(primary_slot, &replay);
+        let cursor = replay.cursor;
+        if replay.saw_standalone_search {
             self.mark_parity_dirty();
             return Err(MembusError::InvalidArgument(
                 "CF_LOG contains standalone search_ops not replicable via /v2/replication/apply; manual search sync required before clearing parity_dirty"
@@ -1456,7 +1509,7 @@ impl RouterRuntime {
         }
 
         let verify_list = self
-            .discover_namespaces(requested_namespaces, &touched_namespaces)
+            .discover_namespaces(requested_namespaces, &replay.touched_namespaces)
             .await?;
 
         // Replicate monotonic `CF_LEASE` grants/generations so active leases survive cutover.
@@ -1479,7 +1532,9 @@ impl RouterRuntime {
         let (parity_verified, cas_inventory_verified) = if verify_list.is_empty() {
             (primary.health(timeout).await?.latest_seq <= cursor, false)
         } else {
-            let report = self.verify_parity(&verify_list, verify_mode, None).await?;
+            let report = self
+                .verify_parity(&verify_list, plan.verify_mode, None)
+                .await?;
             let cas_verified = report.namespaces.iter().all(|n| {
                 n.cas
                     .as_ref()
@@ -1492,49 +1547,25 @@ impl RouterRuntime {
         let post_primary = primary.health(timeout).await?;
         let queue_empty = self.shadow_queue_depth() == 0;
         let caught_up = post_primary.latest_seq <= cursor && queue_empty;
-        let mut current = self.topology.write();
-        let no_concurrent_dirty = current.dirty_generation == topo.dirty_generation;
-        // After a lost response a Primary write can still be running. Hold the rewind until
-        // the Primary has settled so that a late commit can be included on the next pass.
-        let primary_settled = current.min_failed_seq.is_none() || post_primary.in_flight_ops == 0;
-        let declared_complete =
-            scope == VerificationScope::DeclaredComplete && !requested_namespaces.is_empty();
-        let scope_complete = !current.touched_overflow || declared_complete;
-        let full_verify_ok = !skipping_gap
-            || (parity_verified && (cas_inventory_verified || verify_list.is_empty()));
-        if caught_up
-            && parity_verified
-            && cas_clean
-            && scope_complete
-            && full_verify_ok
-            && no_concurrent_dirty
-            && primary_settled
-        {
-            current.min_failed_seq = None;
-            current.dirty_reason = None;
-            if declared_complete {
-                current.touched_overflow = false;
-            }
-            self.shadow_lag_ops.store(0, Ordering::Release);
-            self.cas_dirty.store(false, Ordering::Release);
-            self.parity_dirty.store(false, Ordering::Release);
-        } else {
-            if no_concurrent_dirty
-                && primary_settled
-                && current
-                    .min_failed_seq
-                    .is_some_and(|failed| start_seq < failed && cursor >= failed)
-            {
-                current.min_failed_seq = None;
-            }
-            self.parity_dirty.store(true, Ordering::Release);
-        }
-        drop(current);
+        self.finish_catchup(
+            &plan,
+            &replay,
+            CatchupCheck {
+                caught_up,
+                parity_verified,
+                cas_clean,
+                cas_inventory_verified,
+                empty_scope: verify_list.is_empty(),
+                declared_complete: scope == VerificationScope::DeclaredComplete
+                    && !requested_namespaces.is_empty(),
+                in_flight_ops: post_primary.in_flight_ops != 0,
+            },
+        );
 
         Ok(CatchupReport {
             caught_up,
-            replayed_entries,
-            replayed_mutations,
+            replayed_entries: replay.entries,
+            replayed_mutations: replay.mutations,
             scanned_through_seq: cursor,
             parity_verified,
             parity_dirty: self.is_parity_dirty(),
@@ -1656,7 +1687,7 @@ impl RouterRuntime {
         shadow_role_epoch: u64,
         start_seq: u64,
         timeout: Duration,
-    ) -> Result<(u64, u64, u64, BTreeSet<String>, bool), MembusError> {
+    ) -> Result<ReplayProgress, MembusError> {
         let primary = self.client_for(primary_slot);
         let shadow = self.client_for(primary_slot.other());
         let mut cursor = start_seq;
@@ -1837,13 +1868,13 @@ impl RouterRuntime {
             }
         }
 
-        Ok((
-            total_entries,
-            total_mutations,
+        Ok(ReplayProgress {
+            entries: total_entries,
+            mutations: total_mutations,
             cursor,
             touched_namespaces,
             saw_standalone_search,
-        ))
+        })
     }
 
     fn pop_next_item(&self) -> Option<ShadowItem> {

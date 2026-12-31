@@ -343,7 +343,7 @@ pub async fn shutdown_resident(
     }
 }
 
-async fn run_serve(args: ServeArgs) -> Result<(), MembusError> {
+fn server_settings(args: &ServeArgs) -> Result<(StorageConfig, ServerConfig), MembusError> {
     let mut storage_cfg = StorageConfig::default();
     if let Some(ops) = args.max_in_flight_ops {
         storage_cfg.admission.max_in_flight_ops = ops;
@@ -383,7 +383,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), MembusError> {
     if let Some(ref root) = args.checkpoint_root {
         std::fs::create_dir_all(root)?;
     }
-    server_cfg.checkpoint_root = args.checkpoint_root;
+    server_cfg.checkpoint_root = args.checkpoint_root.clone();
     server_cfg.allow_insecure_non_loopback = args.allow_insecure_non_loopback;
     server_cfg.public_health_probe = args.public_health_probe;
     server_cfg.strict_request_fields = args.strict_request_fields
@@ -391,82 +391,158 @@ async fn run_serve(args: ServeArgs) -> Result<(), MembusError> {
     server_cfg.initial_slot_role = args.slot_role;
     server_cfg.node_id = args.node_id.clone().or_else(|| args.mesh_node_id.clone());
 
-    let auth_cfg = if let Some(path) = &args.auth_config {
-        let raw = std::fs::read(path)?;
-        let parsed = serde_json::from_slice::<AuthConfig>(&raw).map_err(|err| {
-            MembusError::InvalidArgument(format!(
-                "invalid auth config JSON '{}': {err}",
-                path.display()
-            ))
-        })?;
-        parsed.validate()?;
-        parsed
-    } else {
-        AuthConfig::disabled()
-    };
+    Ok((storage_cfg, server_cfg))
+}
 
-    let tcp_tls_cfg = match (&args.tls_cert, &args.tls_key) {
-        (Some(cert), Some(key)) => Some(TlsServerConfig {
-            cert_pem_path: cert.clone(),
-            key_pem_path: key.clone(),
-            client_ca_pem_path: args.tls_client_ca.clone(),
-        }),
-        (None, None) => None,
-        _ => {
-            return Err(MembusError::InvalidArgument(
-                "--tls-cert and --tls-key must both be provided together".to_owned(),
-            ));
+/// Validate all requested endpoints before acquiring the storage lock.
+struct ListenerPlan {
+    tcp: Option<SocketAddr>,
+    tcp_tls: Option<TlsServerConfig>,
+    http: Option<SocketAddr>,
+    http_tls: Option<TlsServerConfig>,
+    pipe: Option<String>,
+}
+
+impl ListenerPlan {
+    fn preflight(args: &ServeArgs) -> Result<(Self, AuthConfig), MembusError> {
+        let auth_cfg = if let Some(path) = &args.auth_config {
+            let raw = std::fs::read(path)?;
+            let parsed = serde_json::from_slice::<AuthConfig>(&raw).map_err(|err| {
+                MembusError::InvalidArgument(format!(
+                    "invalid auth config JSON '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            parsed.validate()?;
+            parsed
+        } else {
+            AuthConfig::disabled()
+        };
+
+        let tcp_tls_cfg = match (&args.tls_cert, &args.tls_key) {
+            (Some(cert), Some(key)) => Some(TlsServerConfig {
+                cert_pem_path: cert.clone(),
+                key_pem_path: key.clone(),
+                client_ca_pem_path: args.tls_client_ca.clone(),
+            }),
+            (None, None) => None,
+            _ => {
+                return Err(MembusError::InvalidArgument(
+                    "--tls-cert and --tls-key must both be provided together".to_owned(),
+                ));
+            }
+        };
+
+        let http_tls_cfg = match (&args.http_tls_cert, &args.http_tls_key) {
+            (Some(cert), Some(key)) => Some(TlsServerConfig {
+                cert_pem_path: cert.clone(),
+                key_pem_path: key.clone(),
+                client_ca_pem_path: args.http_tls_client_ca.clone(),
+            }),
+            (None, None) => None,
+            _ => {
+                return Err(MembusError::InvalidArgument(
+                    "--http-tls-cert and --http-tls-key must both be provided together".to_owned(),
+                ));
+            }
+        };
+
+        // Fail-closed pre-flight security check before opening/locking storage.
+        let auth_enabled = auth_cfg.mode() == AuthMode::Enforced;
+        if let Some(tcp_addr) = args.tcp {
+            validate_listener_bind_security(
+                if tcp_tls_cfg.is_some() {
+                    "binary TCP/TLS"
+                } else {
+                    "binary TCP"
+                },
+                tcp_addr,
+                auth_enabled,
+                tcp_tls_cfg.is_some(),
+                args.allow_insecure_non_loopback,
+            )?;
         }
-    };
-
-    let http_tls_cfg = match (&args.http_tls_cert, &args.http_tls_key) {
-        (Some(cert), Some(key)) => Some(TlsServerConfig {
-            cert_pem_path: cert.clone(),
-            key_pem_path: key.clone(),
-            client_ca_pem_path: args.http_tls_client_ca.clone(),
-        }),
-        (None, None) => None,
-        _ => {
-            return Err(MembusError::InvalidArgument(
-                "--http-tls-cert and --http-tls-key must both be provided together".to_owned(),
-            ));
+        if let Some(http_addr) = args.http_listen {
+            validate_listener_bind_security(
+                if http_tls_cfg.is_some() {
+                    "HTTPS"
+                } else {
+                    "HTTP"
+                },
+                http_addr,
+                auth_enabled,
+                http_tls_cfg.is_some(),
+                args.allow_insecure_non_loopback,
+            )?;
         }
-    };
+        if args.mesh_node_id.is_some() {
+            validate_mesh_listen_endpoints(
+                &args.mesh_listen,
+                args.allow_insecure_non_loopback || args.allow_plaintext_mesh,
+            )?;
+        }
 
-    // Fail-closed pre-flight security check before opening/locking storage.
-    let auth_enabled = auth_cfg.mode() == AuthMode::Enforced;
-    if let Some(tcp_addr) = args.tcp {
-        validate_listener_bind_security(
-            if tcp_tls_cfg.is_some() {
-                "binary TCP/TLS"
-            } else {
-                "binary TCP"
+        Ok((
+            Self {
+                tcp: args.tcp,
+                tcp_tls: tcp_tls_cfg,
+                http: args.http_listen,
+                http_tls: http_tls_cfg,
+                pipe: args.pipe.clone(),
             },
-            tcp_addr,
-            auth_enabled,
-            tcp_tls_cfg.is_some(),
-            args.allow_insecure_non_loopback,
-        )?;
+            auth_cfg,
+        ))
     }
-    if let Some(http_addr) = args.http_listen {
-        validate_listener_bind_security(
-            if http_tls_cfg.is_some() {
-                "HTTPS"
+
+    async fn bind(self, server: &MembusServer) -> Result<Vec<ServerHandle>, MembusError> {
+        let mut handles: Vec<ServerHandle> = Vec::new();
+        if let Some(tcp_addr) = self.tcp {
+            let handle = if let Some(tls) = &self.tcp_tls {
+                let h = server.bind_tcp_tls(tcp_addr, tls).await?;
+                if let Endpoint::TcpTls(bound) = h.endpoint() {
+                    println!("listening tcp_tls={bound}");
+                }
+                h
             } else {
-                "HTTP"
-            },
-            http_addr,
-            auth_enabled,
-            http_tls_cfg.is_some(),
-            args.allow_insecure_non_loopback,
-        )?;
+                let h = server.bind_tcp(tcp_addr).await?;
+                if let Endpoint::Tcp(bound) = h.endpoint() {
+                    println!("listening tcp={bound}");
+                }
+                h
+            };
+            handles.push(handle);
+        }
+        if let Some(pipe_name) = self.pipe {
+            let handle = server.bind_named_pipe(&pipe_name).await?;
+            if let Endpoint::NamedPipe(name) = handle.endpoint() {
+                println!("listening pipe={name}");
+            }
+            handles.push(handle);
+        }
+        if let Some(http_addr) = self.http {
+            let handle = if let Some(http_tls) = &self.http_tls {
+                let h = server.bind_http_tls(http_addr, http_tls).await?;
+                if let Endpoint::HttpTls(bound) = h.endpoint() {
+                    println!("listening https={bound}");
+                }
+                h
+            } else {
+                let h = server.bind_http(http_addr).await?;
+                if let Endpoint::Http(bound) = h.endpoint() {
+                    println!("listening http={bound}");
+                }
+                h
+            };
+            handles.push(handle);
+        }
+
+        Ok(handles)
     }
-    if args.mesh_node_id.is_some() {
-        validate_mesh_listen_endpoints(
-            &args.mesh_listen,
-            args.allow_insecure_non_loopback || args.allow_plaintext_mesh,
-        )?;
-    }
+}
+
+async fn run_serve(args: ServeArgs) -> Result<(), MembusError> {
+    let (storage_cfg, server_cfg) = server_settings(&args)?;
+    let (listeners, auth_cfg) = ListenerPlan::preflight(&args)?;
 
     let signal_cfg = SignalConfig::default();
     let ring = Arc::new(SignalRing::new(signal_cfg));
@@ -510,46 +586,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), MembusError> {
         server = server.with_os_cache_sampler(sampler.status_handle());
     }
 
-    let mut handles: Vec<ServerHandle> = Vec::new();
-    if let Some(tcp_addr) = args.tcp {
-        let handle = if let Some(tls) = &tcp_tls_cfg {
-            let h = server.bind_tcp_tls(tcp_addr, tls).await?;
-            if let Endpoint::TcpTls(bound) = h.endpoint() {
-                println!("listening tcp_tls={bound}");
-            }
-            h
-        } else {
-            let h = server.bind_tcp(tcp_addr).await?;
-            if let Endpoint::Tcp(bound) = h.endpoint() {
-                println!("listening tcp={bound}");
-            }
-            h
-        };
-        handles.push(handle);
-    }
-    if let Some(pipe_name) = args.pipe {
-        let handle = server.bind_named_pipe(&pipe_name).await?;
-        if let Endpoint::NamedPipe(name) = handle.endpoint() {
-            println!("listening pipe={name}");
-        }
-        handles.push(handle);
-    }
-    if let Some(http_addr) = args.http_listen {
-        let handle = if let Some(http_tls) = &http_tls_cfg {
-            let h = server.bind_http_tls(http_addr, http_tls).await?;
-            if let Endpoint::HttpTls(bound) = h.endpoint() {
-                println!("listening https={bound}");
-            }
-            h
-        } else {
-            let h = server.bind_http(http_addr).await?;
-            if let Endpoint::Http(bound) = h.endpoint() {
-                println!("listening http={bound}");
-            }
-            h
-        };
-        handles.push(handle);
-    }
+    let handles = listeners.bind(&server).await?;
 
     let mesh_node = if let Some(node_id) = args.mesh_node_id {
         let mut mesh_cfg = MeshConfig {

@@ -1,25 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
-use rocksdb::{BoundColumnFamily, ErrorKind, OptimisticTransactionDB, ReadOptions, Transaction};
+use rocksdb::{BoundColumnFamily, OptimisticTransactionDB, ReadOptions, Transaction};
 
 use crate::index::{
     decode_edge_suffix, encode_edge_key, encode_ordered_key, validate_index_mutations,
     ReversePostings, EDGE_DIR_FORWARD, EDGE_DIR_REVERSE,
 };
 use crate::storage::rocksdb_kv::helpers::{
-    decode_ordered_index_version, extract_ordered_index_id, ordered_index_version_key,
+    bad_inventory, decode_ordered_index_version, extract_ordered_index_id, map_tx_err,
+    ordered_index_version_key,
 };
 use crate::types::{IndexMutations, MembusError};
-
-fn map_tx_err(err: rocksdb::Error) -> MembusError {
-    match err.kind() {
-        ErrorKind::Busy | ErrorKind::TryAgain => MembusError::TxConflict(err.into_string()),
-        ErrorKind::Corruption => MembusError::Corruption(err.into_string()),
-        ErrorKind::InvalidArgument => MembusError::InvalidArgument(err.into_string()),
-        _ => MembusError::Storage(err.into_string()),
-    }
-}
 
 /// Column-family handles for applying secondary index mutations inside a RocksDB transaction.
 pub(crate) struct IndexCfHandles<'a> {
@@ -89,10 +81,6 @@ fn desired_postings<'a>(target: &IndexTarget<'_>, indexes: &'a IndexMutations) -
         pairs.insert(forward, (reverse, edge.meta.as_slice()));
     }
     pairs
-}
-
-fn bad_inventory() -> MembusError {
-    MembusError::Corruption("invalid graph posting inventory for owner".to_owned())
 }
 
 fn reverse_key(target: &IndexTarget<'_>, forward: &[u8]) -> Result<Vec<u8>, MembusError> {
@@ -306,52 +294,6 @@ pub(crate) fn apply_index_mutations_in_tx(
         }
     }
     Ok(())
-}
-
-/// Resolve factored metadata against the same snapshot and cache one header per visible owner.
-pub(super) struct GraphMetadata<'a> {
-    snapshot: &'a crate::storage::OwnedSnapshot,
-    manifests: Arc<BoundColumnFamily<'a>>,
-    namespace: &'a str,
-    pins: HashMap<Vec<u8>, Option<Vec<u8>>>,
-}
-
-impl<'a> GraphMetadata<'a> {
-    pub(super) fn new(
-        storage: &'a super::state::RocksDbStorage,
-        snapshot: &'a crate::storage::OwnedSnapshot,
-        namespace: &'a str,
-    ) -> Result<Self, MembusError> {
-        use crate::storage::constants::CF_IDX_REV;
-        Ok(Self {
-            snapshot,
-            manifests: storage.cf(CF_IDX_REV)?,
-            namespace,
-            pins: HashMap::new(),
-        })
-    }
-
-    pub(super) fn resolve<'b>(
-        &'b mut self,
-        owner: &[u8],
-        inline: &'b [u8],
-    ) -> Result<&'b [u8], MembusError> {
-        if !inline.is_empty() {
-            return Ok(inline);
-        }
-        if !self.pins.contains_key(owner) {
-            let key = crate::storage::codec::encode_kv_key(self.namespace, owner);
-            let manifest = self
-                .snapshot
-                .inner()
-                .get_pinned_cf(&self.manifests, key)
-                .map_err(map_tx_err)?
-                .ok_or_else(bad_inventory)?;
-            let (pin, _) = ReversePostings::split_owner_pin(&manifest)?;
-            self.pins.insert(owner.to_vec(), pin.map(<[u8]>::to_vec));
-        }
-        Ok(self.pins[owner].as_deref().unwrap_or(inline))
-    }
 }
 
 #[cfg(test)]

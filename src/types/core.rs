@@ -111,18 +111,6 @@ pub struct LeaseGuard {
     pub token: String,
 }
 
-impl LeaseGuard {
-    pub fn from_grant(grant: &crate::types::LeaseGrant) -> Self {
-        Self {
-            namespace: grant.namespace.clone(),
-            resource: grant.resource.clone(),
-            holder: grant.holder.clone(),
-            generation: grant.generation,
-            token: grant.token.clone(),
-        }
-    }
-}
-
 /// An optimistic precondition on a server-maintained per-`(namespace, index_id)`
 /// monotonic ordered-index version counter checked inside a scoped transaction.
 ///

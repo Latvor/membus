@@ -944,14 +944,40 @@ fn classify_copy_io_error(err: io::Error) -> CopySearchError {
     }
 }
 
-fn copy_search_dir_with_hook(
-    src_root: &Path,
-    dst_root: &Path,
-    attempt: usize,
-    before_copy_file: &mut impl FnMut(&Path, usize),
-) -> Result<(), CopySearchError> {
-    fs::create_dir_all(dst_root).map_err(|err| CopySearchError::Fatal(err.into()))?;
-    copy_search_recursive_with_hook(src_root, dst_root, attempt, before_copy_file)
+/// A partial copy belongs to exactly one attempt. Only a validated copy survives.
+struct SearchCopy<'a> {
+    destination: &'a Path,
+    complete: bool,
+}
+
+impl<'a> SearchCopy<'a> {
+    fn begin(destination: &'a Path) -> Result<Self, MembusError> {
+        if destination.exists() {
+            fs::remove_dir_all(destination)?;
+        }
+        Ok(Self {
+            destination,
+            complete: false,
+        })
+    }
+
+    fn populate(
+        &self,
+        source: &Path,
+        attempt: usize,
+        before_copy_file: &mut impl FnMut(&Path, usize),
+    ) -> Result<(), CopySearchError> {
+        fs::create_dir_all(self.destination).map_err(|err| CopySearchError::Fatal(err.into()))?;
+        copy_search_recursive_with_hook(source, self.destination, attempt, before_copy_file)
+    }
+}
+
+impl Drop for SearchCopy<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            let _ = fs::remove_dir_all(self.destination);
+        }
+    }
 }
 
 /// Copy `search/` and retry if `meta.json` changed or a source segment/temp file vanished
@@ -969,66 +995,59 @@ fn copy_search_dir_stable_with_hook(
     let meta_path = src_root.join("meta.json");
     for attempt in 0..COPY_SEARCH_MAX_ATTEMPTS {
         let before = fs::read(&meta_path).ok();
-        if dst_root.exists() {
-            fs::remove_dir_all(dst_root)?;
-        }
-        match copy_search_dir_with_hook(src_root, dst_root, attempt, &mut before_copy_file) {
-            Ok(()) => {}
+        let mut copy = SearchCopy::begin(dst_root)?;
+        let last = attempt + 1 == COPY_SEARCH_MAX_ATTEMPTS;
+        match copy.populate(src_root, attempt, &mut before_copy_file) {
+            Ok(()) => {
+                let after = fs::read(&meta_path).ok();
+                if before == after && (before.is_some() || !dst_root.join("meta.json").exists()) {
+                    copy.complete = true;
+                    return Ok(());
+                }
+                if last {
+                    return Err(MembusError::Corruption(
+                        "source search meta.json changed concurrently during backup copy"
+                            .to_owned(),
+                    ));
+                }
+            }
             Err(CopySearchError::Transient(err)) => {
                 if !src_root.exists() {
-                    let _ = fs::remove_dir_all(dst_root);
                     return Err(err.into());
                 }
-                if attempt + 1 == COPY_SEARCH_MAX_ATTEMPTS {
-                    let _ = fs::remove_dir_all(dst_root);
+                if last {
                     return Err(MembusError::Corruption(format!(
                         "source search directory changed concurrently during backup copy: {err}"
                     )));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5 * (attempt as u64 + 1)));
-                continue;
             }
             Err(CopySearchError::Fatal(err)) => {
-                // On Windows, a concurrently unlinked segment can surface as PermissionDenied
-                // (STATUS_DELETE_PENDING) while meta.json also advances. Retry if meta.json
-                // demonstrably changed and src_root still exists.
-                let after = fs::read(&meta_path).ok();
-                if matches!(err, MembusError::Io(_))
-                    && before != after
-                    && src_root.exists()
-                    && attempt + 1 < COPY_SEARCH_MAX_ATTEMPTS
+                // A pending Windows unlink may look like a permission failure.
+                // Retry IO errors only with evidence of a concurrent metadata change.
+                if last
+                    || !matches!(err, MembusError::Io(_))
+                    || before == fs::read(&meta_path).ok()
+                    || !src_root.exists()
                 {
-                    std::thread::sleep(std::time::Duration::from_millis(5 * (attempt as u64 + 1)));
-                    continue;
+                    return Err(err);
                 }
-                let _ = fs::remove_dir_all(dst_root);
-                return Err(err);
             }
         }
-        let after = fs::read(&meta_path).ok();
-        let meta_stable =
-            before == after && (before.is_some() || !dst_root.join("meta.json").exists());
-        if meta_stable {
-            return Ok(());
-        }
-        if attempt + 1 == COPY_SEARCH_MAX_ATTEMPTS {
-            let _ = fs::remove_dir_all(dst_root);
-            return Err(MembusError::Corruption(
-                "source search meta.json changed concurrently during backup copy".to_owned(),
-            ));
-        }
+        drop(copy);
         std::thread::sleep(std::time::Duration::from_millis(5 * (attempt as u64 + 1)));
     }
     Ok(())
 }
 
-/// Read `(search:checkpoint, search:index_id)` from the offline checkpoint directory and verify
-/// that the copied Tantivy `search/` directory opens cleanly and matches them.
-fn verify_copied_search_stamp(
-    dst_search: &Path,
+struct CheckpointSearchMetadata {
+    checkpoint: Option<Vec<u8>>,
+    index_id: Option<Vec<u8>>,
+}
+
+/// Release the read-only database and its column family before opening the copied index.
+fn read_checkpoint_search_metadata(
     checkpoint_dir: &Path,
-    expected_epoch: u64,
-) -> Result<(), MembusError> {
+) -> Result<CheckpointSearchMetadata, MembusError> {
     let mut db_opts = Options::default();
     db_opts.create_if_missing(false);
     let mut cf_names = vec![DEFAULT_COLUMN_FAMILY_NAME];
@@ -1050,9 +1069,23 @@ fn verify_copied_search_stamp(
         .map_err(|err| {
             MembusError::Corruption(format!("read checkpoint search:index_id failed: {err}"))
         })?;
-    drop(meta_cf);
-    drop(db);
+    Ok(CheckpointSearchMetadata {
+        checkpoint: cp_raw,
+        index_id: id_raw,
+    })
+}
 
+/// Read `(search:checkpoint, search:index_id)` from the offline checkpoint directory and verify
+/// that the copied Tantivy `search/` directory opens cleanly and matches them.
+fn verify_copied_search_stamp(
+    dst_search: &Path,
+    checkpoint_dir: &Path,
+    expected_epoch: u64,
+) -> Result<(), MembusError> {
+    let CheckpointSearchMetadata {
+        checkpoint: cp_raw,
+        index_id: id_raw,
+    } = read_checkpoint_search_metadata(checkpoint_dir)?;
     let mmap_dir = MmapDirectory::open(dst_search)
         .map_err(|err| MembusError::Corruption(format!("open copied search dir failed: {err}")))?;
     let index = Index::open(mmap_dir).map_err(|err| {

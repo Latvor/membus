@@ -316,16 +316,20 @@ async fn retained_terminal_matrix() {
     }
 }
 
-#[tokio::test]
-async fn ordered_retries_reservation_and_lost_ack() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (router, control) = receiver(&tmp, OpenMode::Initialize);
+struct Winner {
+    token: &'static str,
+    attempt: Value,
+    first: Value,
+    previous: Value,
+}
+
+async fn race_and_retry(router: &Router, control: &Control) -> Winner {
     let opened = event(0, Value::Null, b"initial");
     let mut competitor = opened.clone();
     competitor["attempt"] = json!(STANDARD.encode(b"competing"));
     let (winner, loser) = tokio::join!(
-        post(&router, "open", WRITE, &opened),
-        post(&router, "open", "test-writer-competing", &competitor),
+        post(router, "open", WRITE, &opened),
+        post(router, "open", "test-writer-competing", &competitor),
     );
     assert!(
         (winner.0 == StatusCode::OK && loser.0 == StatusCode::CONFLICT)
@@ -342,8 +346,8 @@ async fn ordered_retries_reservation_and_lost_ack() {
     let mut rival = step.clone();
     rival["payload"] = json!(STANDARD.encode(b"different successor"));
     let (a, b) = tokio::join!(
-        post(&router, "append", token, &step),
-        post(&router, "append", token, &rival)
+        post(router, "append", token, &step),
+        post(router, "append", token, &rival)
     );
     let (previous, won) = match (a.0, b.0) {
         (StatusCode::OK, StatusCode::CONFLICT) => {
@@ -355,8 +359,8 @@ async fn ordered_retries_reservation_and_lost_ack() {
         pair => panic!("unexpected successor outcomes: {pair:?}"),
     };
     let (a, b) = tokio::join!(
-        ok(&router, "append", token, &won),
-        ok(&router, "append", token, &won)
+        ok(router, "append", token, &won),
+        ok(router, "append", token, &won)
     );
     assert_eq!(a, previous);
     assert_eq!(b, previous);
@@ -367,12 +371,31 @@ async fn ordered_retries_reservation_and_lost_ack() {
         .fault
         .set(Some(Fault::Barrier));
     assert_eq!(
-        post(&router, "append", token, &won).await.0,
+        post(router, "append", token, &won).await.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
 
+    Winner {
+        token,
+        attempt: open_request["attempt"].clone(),
+        first,
+        previous,
+    }
+}
+
+#[tokio::test]
+async fn ordered_retries_reservation_and_lost_ack() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (router, control) = receiver(&tmp, OpenMode::Initialize);
+    let Winner {
+        token,
+        attempt,
+        first,
+        previous,
+    } = race_and_retry(&router, &control).await;
+
     let mut bound = event(2, previous.clone(), &[0, 255]);
-    bound["attempt"] = open_request["attempt"].clone();
+    bound["attempt"] = attempt.clone();
     bound["reservation"] = json!(STANDARD.encode(b"reservation"));
     let mut skipped = bound.clone();
     skipped["sequence"] = json!(3);
@@ -423,7 +446,7 @@ async fn ordered_retries_reservation_and_lost_ack() {
     );
 
     let mut close = event(3, tip, b"end");
-    close["attempt"] = open_request["attempt"].clone();
+    close["attempt"] = attempt.clone();
     close["count"] = json!(4);
     assert_eq!(
         post(&router, "close", token, &close).await.0,
@@ -432,7 +455,7 @@ async fn ordered_retries_reservation_and_lost_ack() {
     close["reservation"] = bound["reservation"].clone();
     let terminal = ok(&router, "close", token, &close).await;
     let mut extend = event(4, terminal, b"too late");
-    extend["attempt"] = open_request["attempt"].clone();
+    extend["attempt"] = attempt;
     extend["reservation"] = bound["reservation"].clone();
     assert_eq!(
         post(&router, "append", token, &extend).await.0,

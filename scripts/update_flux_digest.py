@@ -178,9 +178,11 @@ def update_overlay_digest(kustomization_path: pathlib.Path, slot: str, digest: s
         )
     _check_no_symlink_components(kustomization_path)
 
-    orig_stat = kustomization_path.stat()
+    with kustomization_path.open("rb") as source:
+        orig_stat = os.fstat(source.fileno())
+        original = source.read()
     target_image = SLOT_IMAGE_NAMES[slot]
-    lines = kustomization_path.read_bytes().decode("utf-8").splitlines(keepends=True)
+    lines = original.decode("utf-8").splitlines(keepends=True)
 
     # Locate the top-level `images:` section boundaries.
     images_start: int | None = None
@@ -209,6 +211,13 @@ def update_overlay_digest(kustomization_path: pathlib.Path, slot: str, digest: s
 
     out = lines[:images_start] + [header_line] + rewritten_block + lines[images_end:]
 
+    _publish_overlay(kustomization_path, orig_stat, original, out)
+    return previous_digest
+
+
+def _publish_overlay(
+    kustomization_path: pathlib.Path, orig_stat: os.stat_result, original: bytes, out: list[str]
+) -> None:
     fd, tmp_name = tempfile.mkstemp(
         prefix=".kustomize_pin_",
         dir=str(kustomization_path.parent),
@@ -224,14 +233,27 @@ def update_overlay_digest(kustomization_path: pathlib.Path, slot: str, digest: s
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp_path, stat.S_IMODE(orig_stat.st_mode))
-        os.replace(tmp_path, kustomization_path)
-        replaced = True
+        # Serialize the compare and replace across pin writers. A late writer
+        # built from the old overlay must never undo a different slot's update.
+        guard = kustomization_path.with_name(f".{kustomization_path.name}.lock")
+        guard.touch(exist_ok=False)
+        try:
+            _check_no_symlink_components(kustomization_path)
+            with kustomization_path.open("rb") as current:
+                observed = os.fstat(current.fileno())
+                if (not os.path.samestat(orig_stat, observed)
+                        or observed.st_mode != orig_stat.st_mode
+                        or current.read() != original):
+                    raise ValueError(f"overlay changed during update: {kustomization_path}")
+            os.replace(tmp_path, kustomization_path)
+            replaced = True
+        finally:
+            guard.unlink()
     finally:
         if fd_owned:
             os.close(fd)
         if not replaced:
             tmp_path.unlink(missing_ok=True)
-    return previous_digest
 
 
 def main(argv: Iterable[str] | None = None) -> int:

@@ -3,7 +3,7 @@
 //! Request types opt in with `RequestFields`. Each observed route shares its field counters
 //! with all listeners of the same server and reports the counts through `/v2/health`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
@@ -15,10 +15,12 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::RequestExt;
 use http_body_util::LengthLimitError;
-use parking_lot::Mutex;
 use serde::de::{self, DeserializeOwned, Deserializer, IgnoredAny, MapAccess, Visitor};
 
 use super::state::HttpError;
+use crate::transport::observations::{
+    UnknownRequestFields, MAX_FIELD_NAME_BYTES, MAX_OBSERVED_FIELDS_PER_REQUEST,
+};
 
 /// Response header naming the unknown top-level request fields.
 pub(super) const HEADER_UNKNOWN_FIELDS: HeaderName =
@@ -27,83 +29,10 @@ const HEADER_STRICT_FIELDS: HeaderName = HeaderName::from_static("x-membus-stric
 
 /// Most field names echoed in one response header; the remainder is summarized as `+N`.
 const MAX_REPORTED_FIELDS: usize = 16;
-const MAX_FIELD_NAME_BYTES: usize = 64;
-const MAX_COUNTERS_PER_ROUTE: usize = 32;
-const MAX_OBSERVED_FIELDS_PER_REQUEST: usize = 256;
-const OVERFLOW_KEY: &str = "<overflow>";
-
 #[derive(Clone)]
 pub(super) struct RequestFieldPolicy {
     pub(super) counters: Arc<UnknownRequestFields>,
     pub(super) strict: bool,
-}
-
-#[derive(Default)]
-struct FieldCounts {
-    total: u64,
-    overflow: u64,
-    by_route: BTreeMap<String, BTreeMap<String, u64>>,
-    admitted_by_route: BTreeMap<String, u64>,
-}
-
-/// Unknown top-level fields for the router's fixed set of observed method/path pairs.
-#[derive(Default)]
-pub(crate) struct UnknownRequestFields {
-    counts: Mutex<FieldCounts>,
-}
-
-impl UnknownRequestFields {
-    fn record(&self, route: String, fields: &[String]) {
-        let mut guard = self.counts.lock();
-        let FieldCounts {
-            total,
-            overflow,
-            by_route,
-            admitted_by_route: _,
-        } = &mut *guard;
-        let by_field = by_route.entry(route).or_default();
-        *total += fields.len() as u64;
-        *overflow += fields.len().saturating_sub(MAX_OBSERVED_FIELDS_PER_REQUEST) as u64;
-        for field in fields.iter().take(MAX_OBSERVED_FIELDS_PER_REQUEST) {
-            if field.len() > MAX_FIELD_NAME_BYTES {
-                *overflow += 1;
-            } else if let Some(count) = by_field.get_mut(field) {
-                *count += 1;
-            } else if by_field.len() < MAX_COUNTERS_PER_ROUTE {
-                by_field.insert(field.clone(), 1);
-            } else if let Some((evict_key, min_count)) = by_field
-                .iter()
-                .min_by(|(ka, ca), (kb, cb)| ca.cmp(cb).then_with(|| ka.cmp(kb)))
-                .map(|(k, &c)| (k.clone(), c))
-            {
-                by_field.remove(&evict_key);
-                by_field.insert(field.clone(), min_count.saturating_add(1));
-            }
-        }
-    }
-
-    fn record_admitted(&self, route: String) {
-        let mut guard = self.counts.lock();
-        *guard.admitted_by_route.entry(route).or_insert(0) += 1;
-    }
-
-    /// The total observation count, per `METHOD route field` counters, and admitted opt-out counts.
-    pub(crate) fn snapshot(&self) -> (u64, BTreeMap<String, u64>, BTreeMap<String, u64>) {
-        let guard = self.counts.lock();
-        let mut counts: BTreeMap<_, _> = guard
-            .by_route
-            .iter()
-            .flat_map(|(route, fields)| {
-                fields
-                    .iter()
-                    .map(move |(field, count)| (format!("{route} {field}"), *count))
-            })
-            .collect();
-        if guard.overflow > 0 {
-            counts.insert(OVERFLOW_KEY.to_owned(), guard.overflow);
-        }
-        (guard.total, counts, guard.admitted_by_route.clone())
-    }
 }
 
 /// A JSON request body type whose top-level fields are observed for unknown names.
@@ -428,6 +357,7 @@ impl<'de> Deserializer<'de> for FieldProbe<'_> {
 
 #[cfg(test)]
 mod tests {
+    use crate::transport::observations::{MAX_COUNTERS_PER_ROUTE, OVERFLOW_KEY};
     use serde::Deserialize;
 
     use super::*;

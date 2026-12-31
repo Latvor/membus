@@ -608,6 +608,30 @@ images:
         self.assertIn("HTTP 500", report["error"])
         self.assertIn("HTTP 500", stderr.getvalue())
 
+    def test_digest_publication_refuses_a_concurrent_slot_update(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "kustomization.yaml"
+            contents = f"images:\n  - name: membus-slot-a\n    digest: {_digest('a')}\n"
+            path.write_bytes(contents.encode())
+            concurrent = contents.replace(_digest("a"), _digest("b")).encode()
+            with mock.patch.object(update_flux_digest.os, "fsync", side_effect=lambda _: path.write_bytes(concurrent)):
+                with self.assertRaisesRegex(ValueError, "overlay changed"):
+                    update_flux_digest.update_overlay_digest(path, "slot-a", _digest("c"))
+            self.assertEqual(path.read_bytes(), concurrent)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_digest_writer_never_removes_another_writers_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "kustomization.yaml"
+            original = b"images:\n  - name: membus-slot-a\n"
+            path.write_bytes(original)
+            guard = path.with_name(f".{path.name}.lock")
+            guard.touch()
+            with self.assertRaises(FileExistsError):
+                update_flux_digest.update_overlay_digest(path, "slot-a", _digest("c"))
+            self.assertEqual(path.read_bytes(), original)
+            self.assertCountEqual(path.parent.iterdir(), [path, guard])
+
     def test_update_flux_digest_matches_only_the_exact_slot_name(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             kust = pathlib.Path(tmp) / "kustomization.yaml"

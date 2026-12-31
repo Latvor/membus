@@ -6,8 +6,6 @@ use parking_lot::{Condvar, Mutex};
 use crate::storage::{MetaCasGuard, StorageEngine};
 use crate::types::{ExpectedVersion, MembusError, SlotRole, SlotRoleState};
 
-use super::ServerContext;
-
 /// `CF_META` key persisting the resident's [`SlotRoleState`] (`role` + monotonic `role_epoch`).
 pub const META_KEY_SLOT_ROLE: &[u8] = b"sys:slot_role";
 
@@ -133,58 +131,39 @@ impl RolePolicy {
     }
 }
 
-impl ServerContext {
-    pub fn slot_role_state(&self) -> SlotRoleState {
-        unpack_slot_role(self.role_policy.packed.load(Ordering::Acquire))
+/// Each write class shares the same epoch check and drain fence.
+pub(super) enum WriteKind {
+    Client,
+    Replication,
+    Catalog,
+}
+
+impl RolePolicy {
+    pub(super) fn state(&self) -> SlotRoleState {
+        unpack_slot_role(self.packed.load(Ordering::Acquire))
     }
 
-    pub fn slot_role_flag_ignored(&self) -> bool {
-        self.role_policy.flag_ignored
+    pub(super) fn flag_ignored(&self) -> bool {
+        self.flag_ignored
     }
 
-    /// CAS-transition the resident's [`SlotRole`], monotonically incrementing `role_epoch`
-    /// and persisting atomically to `CF_META` (`sys:slot_role`).
-    ///
-    /// Closes write admission and waits for all in-flight mutations to complete
-    /// before the transition commits and returns, preventing post-fence writes.
-    pub fn transition_slot_role(
+    pub(super) fn transition(
         &self,
-        expected_role: SlotRole,
-        expected_role_epoch: u64,
-        new_role: SlotRole,
-    ) -> Result<SlotRoleState, MembusError> {
-        self.transition_slot_role_until(
-            expected_role,
-            expected_role_epoch,
-            new_role,
-            Instant::now() + DEFAULT_ROLE_DRAIN_TIMEOUT,
-        )
-    }
-
-    /// Bounded CAS-transition of the resident's [`SlotRole`] with an explicit drain `deadline`.
-    ///
-    /// Either drains in-flight writes before `deadline` and commits atomically to `CF_META`, or
-    /// aborts without committing, restores write admission, and returns [`MembusError::Busy`].
-    /// Health-advertised state is authoritative for CAS comparison: when memory holds the
-    /// fail-closed startup sentinel (`role_epoch == 0`), `expected` is compared against the
-    /// sentinel while guarding the CAS on raw disk bytes and advancing `role_epoch` monotonically
-    /// past any valid persisted epoch.
-    pub fn transition_slot_role_until(
-        &self,
+        storage: &dyn StorageEngine,
         expected_role: SlotRole,
         expected_role_epoch: u64,
         new_role: SlotRole,
         deadline: Instant,
     ) -> Result<SlotRoleState, MembusError> {
-        let _write_gate = self.role_policy.fence.drain_until(deadline)?;
-        let prev_raw = self.storage.meta_get(META_KEY_SLOT_ROLE)?;
+        let _write_gate = self.fence.drain_until(deadline)?;
+        let prev_raw = storage.meta_get(META_KEY_SLOT_ROLE)?;
         let disk_state = match &prev_raw {
             Some(bytes) => Some(decode_persisted_slot_role(bytes).map_err(|err| {
                 MembusError::Corruption(format!("corrupt sys:slot_role metadata: {err}"))
             })?),
             None => None,
         };
-        let mem_state = self.slot_role_state();
+        let mem_state = self.state();
         let (comparable, epoch_base) = if mem_state.role_epoch == 0 {
             // Fail-closed sentinel: compare expected against the health-advertised sentinel,
             // guard CAS on raw disk bytes, and advance monotonically past any valid disk epoch.
@@ -194,9 +173,7 @@ impl ServerContext {
             let current = match disk_state {
                 Some(disk) => {
                     if disk != mem_state {
-                        self.role_policy
-                            .packed
-                            .store(pack_slot_role(disk), Ordering::Release);
+                        self.packed.store(pack_slot_role(disk), Ordering::Release);
                     }
                     disk
                 }
@@ -247,7 +224,7 @@ impl ServerContext {
         };
         let encoded = serde_json::to_vec(&next)
             .map_err(|err| MembusError::Storage(format!("encode sys:slot_role failed: {err}")))?;
-        if let Err(err) = self.storage.meta_cas_batch(
+        if let Err(err) = storage.meta_cas_batch(
             &[MetaCasGuard {
                 key: META_KEY_SLOT_ROLE.to_vec(),
                 expected: prev_raw,
@@ -256,34 +233,41 @@ impl ServerContext {
             &[],
             true,
         ) {
-            if let Ok(Some(re_read)) = self.storage.meta_get(META_KEY_SLOT_ROLE) {
+            if let Ok(Some(re_read)) = storage.meta_get(META_KEY_SLOT_ROLE) {
                 if decode_persisted_slot_role(&re_read).ok() == Some(next) {
-                    self.role_policy
-                        .packed
-                        .store(pack_slot_role(next), Ordering::Release);
+                    self.packed.store(pack_slot_role(next), Ordering::Release);
                     return Ok(next);
                 }
             }
             return Err(err);
         }
-        self.role_policy
-            .packed
-            .store(pack_slot_role(next), Ordering::Release);
+        self.packed.store(pack_slot_role(next), Ordering::Release);
         Ok(next)
     }
 
-    /// Enforce slot-role write fencing for normal client data-plane mutations.
-    pub fn check_client_write_allowed(
+    pub(super) fn check(
         &self,
+        kind: WriteKind,
         supplied_role_epoch: Option<u64>,
     ) -> Result<SlotRoleState, MembusError> {
-        let state = self.slot_role_state();
-        if state.role != SlotRole::Active {
+        let state = self.state();
+        let allowed = match kind {
+            WriteKind::Client => state.role == SlotRole::Active,
+            WriteKind::Replication | WriteKind::Catalog => {
+                matches!(state.role, SlotRole::Active | SlotRole::Shadow)
+            }
+        };
+        if !allowed {
+            let operation = match kind {
+                WriteKind::Client => "client writes are",
+                WriteKind::Replication => "replicated apply is",
+                WriteKind::Catalog => "catalog writes are",
+            };
             return Err(MembusError::RoleFenced {
                 role: state.role,
                 role_epoch: state.role_epoch,
                 reason: format!(
-                    "client writes are rejected while slot role is '{}'",
+                    "{operation} rejected while slot role is '{}'",
                     state.role.as_str()
                 ),
             });
@@ -308,106 +292,13 @@ impl ServerContext {
         Ok(state)
     }
 
-    /// Admit a client write under the current role until its storage commit completes.
-    pub(crate) fn acquire_client_write_fence(
+    pub(super) fn acquire(
         &self,
+        kind: WriteKind,
         supplied_role_epoch: Option<u64>,
     ) -> Result<WritePermit<'_>, MembusError> {
-        let guard = self.role_policy.fence.enter();
-        self.check_client_write_allowed(supplied_role_epoch)?;
-        Ok(guard)
-    }
-
-    /// Enforce slot-role fencing for authenticated replicated delta application.
-    pub fn check_replicated_apply_allowed(
-        &self,
-        supplied_role_epoch: Option<u64>,
-    ) -> Result<SlotRoleState, MembusError> {
-        let state = self.slot_role_state();
-        if !matches!(state.role, SlotRole::Active | SlotRole::Shadow) {
-            return Err(MembusError::RoleFenced {
-                role: state.role,
-                role_epoch: state.role_epoch,
-                reason: format!(
-                    "replicated apply is rejected while slot role is '{}'",
-                    state.role.as_str()
-                ),
-            });
-        }
-        if let Some(req_epoch) = supplied_role_epoch {
-            if req_epoch != state.role_epoch {
-                let kind = if req_epoch < state.role_epoch {
-                    "stale"
-                } else {
-                    "mismatched future"
-                };
-                return Err(MembusError::RoleFenced {
-                    role: state.role,
-                    role_epoch: state.role_epoch,
-                    reason: format!(
-                        "{kind} X-Membus-Role-Epoch {req_epoch} != current role_epoch {}",
-                        state.role_epoch
-                    ),
-                });
-            }
-        }
-        Ok(state)
-    }
-
-    /// Admit replicated apply under the current role until its commit completes.
-    pub(crate) fn acquire_replicated_apply_fence(
-        &self,
-        supplied_role_epoch: Option<u64>,
-    ) -> Result<WritePermit<'_>, MembusError> {
-        let guard = self.role_policy.fence.enter();
-        self.check_replicated_apply_allowed(supplied_role_epoch)?;
-        Ok(guard)
-    }
-
-    /// Enforce slot-role fencing for catalog registration and migration metadata writes.
-    /// Permits `Active` and `Shadow`; rejects `ReadOnly` (409), `Draining` (503), and stale epochs.
-    pub fn check_catalog_write_allowed(
-        &self,
-        supplied_role_epoch: Option<u64>,
-    ) -> Result<SlotRoleState, MembusError> {
-        let state = self.slot_role_state();
-        if !matches!(state.role, SlotRole::Active | SlotRole::Shadow) {
-            return Err(MembusError::RoleFenced {
-                role: state.role,
-                role_epoch: state.role_epoch,
-                reason: format!(
-                    "catalog writes are rejected while slot role is '{}'",
-                    state.role.as_str()
-                ),
-            });
-        }
-        if let Some(req_epoch) = supplied_role_epoch {
-            if req_epoch != state.role_epoch {
-                let kind = if req_epoch < state.role_epoch {
-                    "stale"
-                } else {
-                    "mismatched future"
-                };
-                return Err(MembusError::RoleFenced {
-                    role: state.role,
-                    role_epoch: state.role_epoch,
-                    reason: format!(
-                        "{kind} X-Membus-Role-Epoch {req_epoch} != current role_epoch {}",
-                        state.role_epoch
-                    ),
-                });
-            }
-        }
-        Ok(state)
-    }
-
-    /// Admit a catalog write under the current role until its commit completes.
-    pub(crate) fn acquire_catalog_write_fence(
-        &self,
-        supplied_role_epoch: Option<u64>,
-    ) -> Result<WritePermit<'_>, MembusError> {
-        let guard = self.role_policy.fence.enter();
-        self.check_catalog_write_allowed(supplied_role_epoch)?;
+        let guard = self.fence.enter();
+        self.check(kind, supplied_role_epoch)?;
         Ok(guard)
     }
 }
@@ -522,7 +413,7 @@ mod tests {
     use super::*;
     use crate::signals::{SignalBroker, SignalConfig, SignalRing};
     use crate::storage::{NoopPublisher, RocksDbStorage, StorageConfig};
-    use crate::transport::ServerConfig;
+    use crate::transport::context::{ServerConfig, ServerContext};
 
     fn make_ctx(storage: Arc<dyn StorageEngine>, initial_role: SlotRole) -> Arc<ServerContext> {
         let cfg = SignalConfig::default();

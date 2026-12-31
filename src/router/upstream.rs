@@ -14,8 +14,7 @@ use std::time::{Duration, Instant};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode, Version};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper::client::conn::http1::SendRequest;
+use http_body_util::Full;
 use hyper_util::rt::TokioIo;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -42,15 +41,9 @@ const IDLE_CONN_TTL: Duration = Duration::from_secs(10);
 /// How long a pooled connection may take to report itself ready before it is discarded.
 const IDLE_READY_PROBE: Duration = Duration::from_millis(100);
 
-type UpstreamSender = SendRequest<Full<Bytes>>;
-
-/// A streamed upstream response. Dropping it closes its dedicated connection.
-pub struct ClientStream {
-    pub status: StatusCode,
-    pub headers: HeaderMap,
-    pub(crate) body: hyper::body::Incoming,
-    _connection: UpstreamSender,
-}
+mod response;
+use response::UpstreamSender;
+pub use response::{ClientStream, UpstreamResponse};
 
 struct IdleConn {
     sender: UpstreamSender,
@@ -236,14 +229,6 @@ impl AsyncWrite for UpstreamStream {
     }
 }
 
-/// Raw buffered response returned from an upstream Membus slot.
-#[derive(Clone, Debug)]
-pub struct UpstreamResponse {
-    pub status: StatusCode,
-    pub headers: HeaderMap,
-    pub body: Bytes,
-}
-
 /// HTTP/1.1 + optional TLS/mTLS client targeting one Membus slot.
 pub struct UpstreamClient {
     slot: SlotId,
@@ -379,13 +364,7 @@ impl UpstreamClient {
             ))
         })?;
         let (sender, resp) = opened?;
-        let (parts, body) = resp.into_parts();
-        Ok(ClientStream {
-            status: parts.status,
-            headers: strip_hop_by_hop_headers(&parts.headers),
-            body,
-            _connection: sender,
-        })
+        Ok(ClientStream::new(sender, resp))
     }
 
     /// Send an authenticated internal control-plane JSON request using `control_bearer_token`.
@@ -623,18 +602,11 @@ impl UpstreamClient {
                         .map(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")))
                         .unwrap_or(true)
                 });
-            let status = resp.status();
-            let resp_headers = strip_hop_by_hop_headers(resp.headers());
-            let body = read_bounded_body(resp.into_body(), self.max_body_bytes).await?;
+            let response = UpstreamResponse::read(resp, self.max_body_bytes).await?;
             if keep_alive {
                 self.put_idle(sender);
             }
-
-            return Ok(UpstreamResponse {
-                status,
-                headers: resp_headers,
-                body,
-            });
+            return Ok(response);
         }
     }
 
@@ -1183,28 +1155,6 @@ fn decode_json_response<T: DeserializeOwned>(
     serde_json::from_slice(&resp.body).map_err(|err| {
         MembusError::Protocol(format!("failed to decode JSON from {slot} {op}: {err}"))
     })
-}
-
-async fn read_bounded_body(
-    mut body: hyper::body::Incoming,
-    max_bytes: usize,
-) -> Result<Bytes, MembusError> {
-    let mut buf = Vec::new();
-    while let Some(frame_res) = body.frame().await {
-        let frame = frame_res.map_err(|err| {
-            MembusError::Io(format!("failed to read upstream response body: {err}"))
-        })?;
-        if let Some(data) = frame.data_ref() {
-            if buf.len().saturating_add(data.len()) > max_bytes {
-                return Err(MembusError::FrameTooLarge {
-                    len: buf.len().saturating_add(data.len()),
-                    max_len: max_bytes,
-                });
-            }
-            buf.extend_from_slice(data);
-        }
-    }
-    Ok(Bytes::from(buf))
 }
 
 fn percent_encode_segment(raw: &str) -> String {

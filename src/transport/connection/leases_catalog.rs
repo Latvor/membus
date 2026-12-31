@@ -5,7 +5,7 @@ use tokio::sync::{oneshot, OwnedSemaphorePermit};
 use crate::catalog::CollectionCatalog;
 use crate::protocol::{Request, Response, WriteOptions};
 use crate::transport::connection::state::ConnectionState;
-use crate::transport::http::leases::recovery_digest;
+use crate::transport::leases::recovery_digest;
 use crate::types::{AuthMode, CollectionDescriptor, MembusError, Permission, Principal};
 
 pub(super) async fn dispatch_lease(

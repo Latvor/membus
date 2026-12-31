@@ -234,10 +234,52 @@ fn run_batch(
     Ok((guard, page))
 }
 
+impl HttpBatchNeighborsReq {
+    /// Bind the cursor to the exact authorized frontier used for traversal.
+    fn into_job(self, allowed: Vec<Vec<u8>>) -> Result<BatchJob, HttpError> {
+        let rel_filter =
+            decode_opt_bytes_field(self.rel_filter_utf8, self.rel_filter_b64, "rel_filter")?;
+        let defaults = BatchNeighborOptions::default();
+        let limit = self.limit.unwrap_or(defaults.limit);
+        let max_bytes = self.max_bytes.unwrap_or(defaults.max_bytes);
+        if max_bytes > MAX_BATCH_BYTES {
+            return Err(MembusError::InvalidArgument(format!(
+                "batch neighbor max_bytes exceeds {MAX_BATCH_BYTES}"
+            ))
+            .into());
+        }
+        let scope = BatchScope {
+            namespace: &self.namespace,
+            index_id: &self.index_id,
+            frontier: &allowed,
+            direction: self.direction,
+            rel_filter: rel_filter.as_deref(),
+        };
+        let scope_bytes = serde_json::to_vec(&scope)
+            .map_err(|err| MembusError::Protocol(format!("encode batch scope: {err}")))?;
+        Ok(BatchJob {
+            digest: Sha256::digest(scope_bytes).to_vec(),
+            namespace: self.namespace,
+            index_id: self.index_id,
+            allowed,
+            options: BatchNeighborOptions {
+                direction: self.direction,
+                rel_filter,
+                after_cursor: None,
+                limit,
+                max_bytes,
+            },
+            cursor: self.after_cursor,
+            retain_ms: self.retain_ms.unwrap_or(DEFAULT_RETAIN_MS),
+            floor: self.min_position,
+        })
+    }
+}
+
 pub(super) async fn handle_batch_neighbors(
     State(state): State<HttpState>,
     headers: HeaderMap,
-    Json(req): Json<HttpBatchNeighborsReq>,
+    Json(mut req): Json<HttpBatchNeighborsReq>,
 ) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
     state.ctx.auth.require_authenticated(principal.as_ref())?;
@@ -258,8 +300,7 @@ pub(super) async fn handle_batch_neighbors(
             }
         }
     }
-    let mut unique = req
-        .frontier
+    let mut unique = std::mem::take(&mut req.frontier)
         .into_iter()
         .map(|id| decode_bytes_field(id.utf8, id.b64, "frontier"))
         .collect::<Result<Vec<_>, _>>()?;
@@ -277,42 +318,8 @@ pub(super) async fn handle_batch_neighbors(
     let (allowed, denied_frontier): (Vec<_>, Vec<_>) =
         unique.into_iter().partition(|id| can_read(id));
 
-    let rel_filter = decode_opt_bytes_field(req.rel_filter_utf8, req.rel_filter_b64, "rel_filter")?;
-    let defaults = BatchNeighborOptions::default();
-    let limit = req.limit.unwrap_or(defaults.limit);
-    let max_bytes = req.max_bytes.unwrap_or(defaults.max_bytes);
-    if max_bytes > MAX_BATCH_BYTES {
-        return Err(MembusError::InvalidArgument(format!(
-            "batch neighbor max_bytes exceeds {MAX_BATCH_BYTES}"
-        ))
-        .into());
-    }
-    let scope = BatchScope {
-        namespace: &req.namespace,
-        index_id: &req.index_id,
-        frontier: &allowed,
-        direction: req.direction,
-        rel_filter: rel_filter.as_deref(),
-    };
-    let scope_bytes = serde_json::to_vec(&scope)
-        .map_err(|err| MembusError::Protocol(format!("encode batch scope: {err}")))?;
-    let job = BatchJob {
-        digest: Sha256::digest(scope_bytes).to_vec(),
-        namespace: req.namespace,
-        index_id: req.index_id,
-        allowed,
-        options: BatchNeighborOptions {
-            direction: req.direction,
-            rel_filter,
-            after_cursor: None,
-            limit,
-            max_bytes,
-        },
-        cursor: req.after_cursor,
-        retain_ms: req.retain_ms.unwrap_or(DEFAULT_RETAIN_MS),
-        floor: req.min_position,
-    };
-
+    let job = req.into_job(allowed)?;
+    let (limit, max_bytes) = (job.options.limit, job.options.max_bytes);
     let storage = Arc::clone(&state.ctx.storage);
     let pins = Arc::clone(&state.ctx.cut_pins);
     let digest = job.digest.clone();

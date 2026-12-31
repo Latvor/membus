@@ -1,4 +1,5 @@
 mod batch_neighbors;
+mod graph_metadata;
 pub(crate) mod helpers;
 mod index_apply;
 pub(crate) mod key_directory;

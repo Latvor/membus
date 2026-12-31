@@ -8,7 +8,6 @@
 
 use axum::body::Body;
 use bytes::Bytes;
-use http_body_util::BodyExt;
 use tokio::sync::watch;
 
 use crate::router::shadow_queue::{wait_shutdown_ref, PrimaryMark};
@@ -92,7 +91,7 @@ async fn next_chunk(mut relay: Relay) -> Option<(Result<Bytes, std::io::Error>, 
             biased;
             () = wait_stopped(&mut relay.stop) => Step::End,
             () = wait_primary_changed(&mut relay.primary_rx, relay.opened) => Step::End,
-            frame = relay.upstream.body.frame() => match frame {
+            frame = relay.upstream.frame() => match frame {
                 Some(Ok(frame)) => {
                     // Re-check turnover and shutdown after receiving a frame so a race in the
                     // same poll tick never emits post-cutover frames from a demoted slot.

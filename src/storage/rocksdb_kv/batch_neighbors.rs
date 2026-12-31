@@ -20,7 +20,7 @@ use crate::types::{
     TraversalView,
 };
 
-use super::index_apply::GraphMetadata;
+use super::graph_metadata::GraphMetadata;
 
 const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
