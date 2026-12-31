@@ -32,10 +32,12 @@ Supply one JSON document on stdin except for health. Examples:
   publish          {"guards":[],"mutations":[{"mutation":{"namespace":"demo","key":[97],"op":{"Put":{"value":[0]}}}}]}
 
 Point version is an optional current-version guard. Reads default to records-base64/1.
-  get       [--decode-json] [--select PATH]
-  get-batch [--decode-json] [--select PATH]
-Decode each value as UTF-8 JSON in result.value or result.records[].value
-(records-json/1). Keys and cursors stay base64. --select implies --decode-json
+  get       [--decode-keys] [--decode-json] [--select PATH]
+  get-batch [--decode-keys] [--decode-json] [--select PATH]
+--decode-keys (alias --utf8-keys) adds key_utf8 beside each base64 key on
+point hits and scan records. Non-UTF-8 keys get null. Cursors stay base64.
+--decode-json decodes each value in result.value or result.records[].value
+as UTF-8 JSON (records-json/1). --select implies --decode-json
 and selects a dotted path (items.0.name) or JSON Pointer (/items/0/name).
 Invalid UTF-8, invalid JSON or a missing path fails that read, including a
 whole scan page. A selected null succeeds. Other batch reads still run.
@@ -91,7 +93,7 @@ async fn run(args: &[String]) -> Result<Value> {
     }
     let projection = match cmd.as_str() {
         "get" | "get-batch" => Projection::parse(rest)?,
-        _ if cmd == "put" || rest.is_empty() => Projection::Base64,
+        _ if cmd == "put" || rest.is_empty() => Projection::default(),
         _ => return Err(Failure::input("usage")),
     };
     let mut client = Client::new(origin, variable("MEMBUS_TOKEN")?)?;

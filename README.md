@@ -73,6 +73,20 @@ confirm access. The create requires write access and fails if the key exists.
 Read the key before retrying an uncertain write. To revoke a token, remove
 its binding from the enforced server configuration and restart the resident.
 
+### Read text keys
+
+Add `--decode-keys` (alias `--utf8-keys`) to `get` or `get-batch` to include
+`key_utf8` on point hits and each scan record. The field is `null` for keys
+that are not valid UTF-8. The original `key` and `next_cursor` stay base64.
+Copy `next_cursor` to `after_key_b64` to resume a scan.
+
+```sh
+echo '{"prefix":{"namespace":"demo","prefix_utf8":"orders/"}}' | membus-cli --origin "$origin" get --decode-keys
+```
+
+Use `get-batch` for related reads to reuse one HTTP connection when the
+server allows it. Either key flag works with `--decode-json` and `--select`.
+
 ### Read JSON values
 
 For values stored as UTF-8 JSON, add `--decode-json` to `get` or `get-batch`.
@@ -91,7 +105,7 @@ Pointer for literal dots, empty keys or escaped characters (`~1` for `/`,
 `~0` for `~`). The client labels decoded results `records-json/1` and replaces
 `result.value` for a point or each `result.records[].value` for a prefix or
 range. Keys and cursors stay base64. Metadata still describes the stored bytes.
-Without either option, reads return the original `records-base64/1` projection.
+Without value decoding, reads retain the `records-base64/1` projection.
 
 A selected `null` succeeds. Invalid UTF-8, invalid JSON or a missing path fails
 the read with `failure.kind` set to `projection` and `failure.error` set to

@@ -196,6 +196,8 @@ fn help_and_health() {
     for term in [
         "--origin",
         "get-batch",
+        "--decode-keys",
+        "--utf8-keys",
         "--decode-json",
         "--select",
         "stdin",
@@ -308,6 +310,55 @@ fn with_value(mut row: Value, bytes: &[u8]) -> Value {
 }
 
 #[test]
+fn key_aliases_are_local_and_preserve_binary_values() {
+    let mut reply = hit();
+    reply["key_utf8"] = "untrusted".into();
+    let plain = invoke(&["get"], point(), vec![ok(&reply)], true);
+    assert_eq!(plain.output["result"], hit());
+
+    let mut expected = hit();
+    expected["key_utf8"] = "a".into();
+    for flag in ["--decode-keys", "--utf8-keys"] {
+        let run = invoke(&["get", flag], point(), vec![ok(&reply)], true);
+        assert_eq!(run.requests[0].line, plain.requests[0].line);
+        assert_eq!(run.output["result"], expected);
+    }
+}
+
+#[test]
+fn decoded_keys_are_lossless_across_mixed_pages_and_misses() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let text = "a/雪\0\n";
+    let key = STANDARD.encode(text);
+    let mut scan = page();
+    scan["records"] = json!([record(&key), record("/w==")]);
+    scan["next_cursor"] = "/w==".into();
+    scan["truncated"] = true.into();
+    scan["snapshot_pin"] = MAX.into();
+    let mut end = page();
+    end["records"] = json!([record(&key)]);
+    let run = invoke(
+        &["get-batch", "--utf8-keys"],
+        json!([
+            {"prefix":{"namespace":"n","prefix_utf8":"","pin":true}},
+            point(),
+            {"range":{"namespace":"n","start_key_utf8":"a","end_key_utf8":"b"}}
+        ]),
+        vec![ok(&scan), refusal(404, "not_found"), ok(&end)],
+        true,
+    );
+    assert_eq!(run.accepts, 1);
+    let rows = &run.output["results"];
+    scan["records"][0]["key_utf8"] = text.into();
+    scan["records"][1]["key_utf8"] = Value::Null;
+    end["records"][0]["key_utf8"] = text.into();
+    assert_eq!(rows[0]["result"], scan);
+    assert_eq!(rows[1]["miss"], true);
+    assert!(rows[1].get("result").is_none());
+    assert_eq!(rows[2]["result"], end);
+}
+
+#[test]
 fn json_point_is_local_and_preserves_metadata() {
     let data = json!({"list":[{"name":"café"}],"value":MAX});
     let reply = with_value(hit(), &serde_json::to_vec(&data).unwrap());
@@ -415,6 +466,17 @@ fn json_scans_keep_cursor_and_fail_the_whole_page_on_missing_path() {
     assert_eq!(rows[0]["result"]["truncated"], true);
     assert_eq!(rows[2]["result"]["records"], json!([]));
 
+    let keys = invoke(
+        &["get", "--select", "n", "--decode-keys"],
+        range.clone(),
+        vec![ok(&end)],
+        true,
+    );
+    let mut expected = rows[1]["result"].clone();
+    expected["records"][0]["key_utf8"] = "a".into();
+    expected["records"][1]["key_utf8"] = Value::Null;
+    assert_eq!(keys.output["result"], expected);
+
     end["records"][1] = with_value(record("/w=="), b"{}");
     let bad = invoke(&["get", "--select", "n"], range, vec![ok(&end)], false);
     assert_eq!(bad.output["failure"]["error"], "missing_select");
@@ -427,6 +489,9 @@ fn json_options_are_read_only_and_cannot_hide_protocol_errors() {
         &["get", "--select"][..],
         &["get-batch", "--select", "a..b"],
         &["get", "--decode-json", "--unknown"],
+        &["get", "--decode-keys", "--utf8-keys"],
+        &["neighbors", "--utf8-keys"],
+        &["publish", "--decode-keys"],
         &["health", "--decode-json"],
         &["neighbors", "--select", "field"],
         &["publish", "--decode-json"],
@@ -442,8 +507,10 @@ fn json_options_are_read_only_and_cannot_hide_protocol_errors() {
     ] {
         let mut bad = hit();
         bad[field] = value.into();
-        let run = invoke(&["get", "--decode-json"], point(), vec![ok(&bad)], false);
-        assert_eq!(run.output["failure"]["kind"], "protocol");
+        for flag in ["--decode-json", "--decode-keys"] {
+            let run = invoke(&["get", flag], point(), vec![ok(&bad)], false);
+            assert_eq!(run.output["failure"]["kind"], "protocol");
+        }
     }
 }
 

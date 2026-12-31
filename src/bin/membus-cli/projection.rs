@@ -5,19 +5,21 @@ use crate::{
 };
 use serde_json::Value;
 
-#[derive(Debug)]
-pub enum Projection {
-    Base64,
-    Json { pointer: String },
+#[derive(Debug, Default)]
+pub struct Projection {
+    pub decode_keys: bool,
+    pointer: Option<String>,
 }
 
 impl Projection {
     pub fn parse(args: &[String]) -> Result<Self> {
         let mut args = args.iter().map(String::as_str);
+        let mut decode_keys = false;
         let mut decode_json = false;
         let mut select = None;
         while let Some(arg) = args.next() {
             match arg {
+                "--decode-keys" | "--utf8-keys" if !decode_keys => decode_keys = true,
                 "--decode-json" if !decode_json => decode_json = true,
                 "--select" if select.is_none() => {
                     let path = args
@@ -28,12 +30,9 @@ impl Projection {
                 _ => return Err(Failure::input("usage")),
             }
         }
-        Ok(match select {
-            Some(pointer) => Self::Json { pointer },
-            None if decode_json => Self::Json {
-                pointer: String::new(),
-            },
-            None => Self::Base64,
+        Ok(Self {
+            decode_keys,
+            pointer: select.or_else(|| decode_json.then(String::new)),
         })
     }
 
@@ -47,7 +46,7 @@ impl Projection {
         } else {
             self.render_value(&mut result["value"])?;
         }
-        if matches!(self, Self::Json { .. }) {
+        if self.pointer.is_some() {
             result["projection"] = "records-json/1".into();
         }
         Ok(result)
@@ -56,7 +55,7 @@ impl Projection {
     fn render_value(&self, value: &mut Value) -> Result<()> {
         let encoded = value.as_str().ok_or_else(Failure::protocol)?;
         let bytes = decode(encoded).map_err(|_| Failure::protocol())?;
-        if let Self::Json { pointer } = self {
+        if let Some(pointer) = &self.pointer {
             let text = std::str::from_utf8(&bytes).map_err(|_| failure("invalid_utf8"))?;
             let mut document: Value =
                 serde_json::from_str(text).map_err(|_| failure("invalid_json"))?;
@@ -164,6 +163,8 @@ mod tests {
             &["--select", "/a~"],
             &["--select", "/a~2b"],
             &["--select", "--decode-json"],
+            &["--decode-keys", "--decode-keys"],
+            &["--utf8-keys", "--decode-keys"],
             &["--decode-json", "--decode-json"],
             &["--select", "a", "--select", "b"],
             &["--unknown"],

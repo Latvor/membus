@@ -1242,6 +1242,69 @@ impl RequestGate {
     }
 }
 
+#[tokio::test]
+async fn downstream_close_reuses_primary_connections_across_scan_bursts() {
+    use axum::extract::ConnectInfo;
+    use std::collections::HashSet;
+    use tokio::task::JoinSet;
+
+    async fn echo_peer(ConnectInfo(peer): ConnectInfo<SocketAddr>, body: Bytes) -> String {
+        assert!(!body.is_empty());
+        peer.to_string()
+    }
+    async fn scan(router: AxumRouter) -> SocketAddr {
+        let request = AxumRequest::post("/v2/scan/prefix")
+            .header("connection", "close")
+            .header(CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                r#"{"namespace":"n","prefix_utf8":""}"#,
+            ))
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 128).await.unwrap();
+        std::str::from_utf8(&body).unwrap().parse().unwrap()
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = SlotEndpointConfig::new(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move {
+        let app = AxumRouter::new().route("/v2/scan/prefix", axum::routing::post(echo_peer));
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let cfg = RouterConfig::default();
+    let client = |slot| Arc::new(UpstreamClient::new(slot, &endpoint, cfg.max_body_bytes).unwrap());
+    let runtime =
+        RouterRuntime::new(client(SlotId::SlotA), client(SlotId::SlotB), &cfg, None).unwrap();
+    let router = membus::router::proxy::build_data_router(Arc::new(runtime), cfg.max_body_bytes);
+
+    // Each request represents a separate client. Only the upstream TCP peers should persist.
+    let first = scan(router.clone()).await;
+    assert_eq!(scan(router.clone()).await, first);
+    let mut peers = HashSet::from([first]);
+    const WIDTH: usize = 90;
+    for _ in 0..3 {
+        let mut burst = JoinSet::new();
+        for _ in 0..WIDTH {
+            burst.spawn(scan(router.clone()));
+        }
+        while let Some(peer) = burst.join_next().await {
+            peers.insert(peer.unwrap());
+        }
+    }
+    server.abort();
+    assert!(
+        peers.len() <= WIDTH,
+        "opened {} upstream sockets",
+        peers.len()
+    );
+}
+
 const PARITY_TEST_BODY_LIMIT: usize = 64 * 1024;
 
 async fn parity_test_runtime(primary: SocketAddr, shadow: SocketAddr) -> Arc<RouterRuntime> {

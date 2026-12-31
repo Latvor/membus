@@ -62,11 +62,18 @@ struct Record {
     key: String,
     value: String,
     meta: RecordMeta,
+    // Absent by default, explicitly null for binary keys when requested.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    key_utf8: Option<Option<String>>,
 }
 
 impl Record {
-    fn decoded_key(&self) -> Result<Vec<u8>> {
-        decode(&self.key).map_err(|_| Failure::protocol())
+    fn decoded_key(&mut self, projection: &Projection) -> Result<Vec<u8>> {
+        let bytes = decode(&self.key).map_err(|_| Failure::protocol())?;
+        if projection.decode_keys {
+            self.key_utf8 = Some(std::str::from_utf8(&bytes).ok().map(str::to_owned));
+        }
+        Ok(bytes)
     }
 }
 
@@ -193,12 +200,12 @@ impl Read {
 }
 
 impl Expected {
-    fn check(self, reply: Reply) -> Result<Value> {
+    fn check(self, reply: Reply, projection: &Projection) -> Result<Value> {
         match self {
             Self::Point(key, version) => {
-                let hit: Hit = reply.json()?;
+                let mut hit: Hit = reply.json()?;
                 if hit.projection != PROJECTION
-                    || hit.record.decoded_key()? != key.as_bytes()
+                    || hit.record.decoded_key(projection)? != key.as_bytes()
                     || version.is_some_and(|v| v != hit.record.meta.version)
                 {
                     return Err(Failure::protocol());
@@ -213,7 +220,7 @@ impl Expected {
                 seq,
                 pin,
             } => {
-                let page: Page = reply.json()?;
+                let mut page: Page = reply.json()?;
                 if page.projection != PROJECTION
                     || page.records.len() > limit
                     || seq.is_some_and(|s| s != page.snapshot_seq)
@@ -226,8 +233,8 @@ impl Expected {
                 {
                     return Err(Failure::protocol());
                 }
-                for record in &page.records {
-                    let key = record.decoded_key()?;
+                for record in &mut page.records {
+                    let key = record.decoded_key(projection)?;
                     let inside = match &bounds {
                         Bounds::Prefix(prefix) => key.starts_with(prefix),
                         Bounds::Range(start, end) => {
@@ -259,7 +266,7 @@ impl Prepared {
             Ok(reply) => {
                 let result = self
                     .expected
-                    .check(reply)
+                    .check(reply, projection)
                     .and_then(|result| projection.render(result))
                     .inspect_err(|err| {
                         if err.kind == "protocol" {
