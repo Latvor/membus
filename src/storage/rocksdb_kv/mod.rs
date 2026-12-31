@@ -32,25 +32,25 @@ use crate::storage::snapshot::OwnedSnapshot;
 use crate::storage::snapshot_admission::SnapshotAdmissionGate;
 use crate::storage::wal_sync::BackgroundWalSync;
 use crate::types::{
-    Ack, BatchNeighborPage, BfsResult, CommitResult, DeltaLogPage, ExpectedVersion, GraphPostingPage,
-    IdempotencyContext, IndexMutations, IndexedMutation, LeaseGuard, LogScanPage, LogWatermark,
-    MembusError, MutationOp, NeighborPage, OrderedIndexPage, OrderedIndexVersionGuard,
-    ReplicatedApplyResult,
-    ReplicatedDelta, ReplicationStamp, ScanOptions, ScanPage, SearchLogOp, SearchLogPage,
-    StoredRecord, VersionGuard, WalBatch, WriteMutation,
+    Ack, BatchNeighborPage, BfsResult, CommitResult, DeltaLogPage, ExpectedVersion,
+    GraphPostingPage, IdempotencyContext, IndexMutations, IndexedMutation, LeaseGuard, LogScanPage,
+    LogWatermark, MembusError, MutationOp, NeighborPage, OrderedIndexPage,
+    OrderedIndexVersionGuard, ReplicatedApplyResult, ReplicatedDelta, ReplicationStamp,
+    ScanOptions, ScanPage, SearchLogOp, SearchLogPage, StoredRecord, VersionGuard, WalBatch,
+    WriteMutation,
 };
 use parking_lot::{Mutex as FastMutex, RwLock};
 
+pub use helpers::META_KEY_RESTORE_LINEAGE;
 pub use key_directory::KeyDirectoryOpen;
 pub use log_reclamation::{
     LogCompactionReceipt, LogFlushReceipt, LogReclamationReceipt, LogTrimReceipt,
 };
-pub use helpers::META_KEY_RESTORE_LINEAGE;
-pub(crate) use opening::{generate_unique_epoch, rotate_restored_incarnation};
-pub(crate) use tier_placement::placement_key;
 pub use opening::{accepted_lineage_epochs, decode_restore_lineage, RestoreLineageEntry};
+pub(crate) use opening::{generate_unique_epoch, rotate_restored_incarnation};
 pub use state::RocksDbStorage;
 use state::LEASE_LOCK_STRIPES;
+pub(crate) use tier_placement::placement_key;
 
 impl RocksDbStorage {
     pub fn open(
@@ -156,7 +156,12 @@ impl RocksDbStorage {
         let mut options = rocksdb::WriteOptions::default();
         options.set_sync(sync);
         self.db
-            .put_cf_opt(&meta_cf, helpers::META_KEY_HLC_FLOOR, floor.to_be_bytes(), &options)
+            .put_cf_opt(
+                &meta_cf,
+                helpers::META_KEY_HLC_FLOOR,
+                floor.to_be_bytes(),
+                &options,
+            )
             .map_err(helpers::map_rocksdb_err)
     }
 
@@ -740,7 +745,14 @@ impl StorageEngine for RocksDbStorage {
         options: &BatchNeighborOptions,
         owner_visible: &dyn Fn(&[u8]) -> bool,
     ) -> Result<BatchNeighborPage, MembusError> {
-        self.batch_neighbors_impl(snapshot, namespace, index_id, frontier, options, owner_visible)
+        self.batch_neighbors_impl(
+            snapshot,
+            namespace,
+            index_id,
+            frontier,
+            options,
+            owner_visible,
+        )
     }
 
     fn bfs_traverse(
@@ -899,11 +911,7 @@ impl StorageEngine for RocksDbStorage {
         self.lease_scan_after_impl(after_key, limit)
     }
 
-    fn merge_replicated_lease(
-        &self,
-        key: &[u8],
-        raw_record: &[u8],
-    ) -> Result<bool, MembusError> {
+    fn merge_replicated_lease(&self, key: &[u8], raw_record: &[u8]) -> Result<bool, MembusError> {
         self.merge_replicated_lease_impl(key, raw_record)
     }
 

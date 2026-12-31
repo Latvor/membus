@@ -31,10 +31,9 @@ pub(super) fn authorize_request(
         | Request::CommitIndexedTxWithGuards { .. } => {
             authorize_kv_tx_request(auth, principal, req)
         }
-        Request::OpenSnapshot
-        | Request::Health
-        | Request::HealthV2
-        | Request::ListCollections => auth.require_authenticated(principal),
+        Request::OpenSnapshot | Request::Health | Request::HealthV2 | Request::ListCollections => {
+            auth.require_authenticated(principal)
+        }
         Request::ScanPrefix {
             namespace, prefix, ..
         } => auth.authorize(principal, namespace, prefix, Permission::Read),

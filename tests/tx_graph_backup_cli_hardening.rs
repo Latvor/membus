@@ -101,10 +101,12 @@ fn atomic_kv_preserves_graph_and_ordered_indexes_locally_and_on_replica() {
         search_op: init_m.search_op.clone(),
         idempotency_receipt: None,
     };
-    assert!(replica
-        .apply_replicated_delta("replica", &init_delta, Ack::Flush)
-        .unwrap()
-        .applied);
+    assert!(
+        replica
+            .apply_replicated_delta("replica", &init_delta, Ack::Flush)
+            .unwrap()
+            .applied
+    );
 
     // Perform an atomic KV swap on the same indexed key.
     let (swap, replayed) = primary
@@ -165,10 +167,12 @@ fn atomic_kv_preserves_graph_and_ordered_indexes_locally_and_on_replica() {
         search_op: swap_m.search_op.clone(),
         idempotency_receipt: None,
     };
-    assert!(replica
-        .apply_replicated_delta("replica", &swap_delta, Ack::Flush)
-        .unwrap()
-        .applied);
+    assert!(
+        replica
+            .apply_replicated_delta("replica", &swap_delta, Ack::Flush)
+            .unwrap()
+            .applied
+    );
 
     let rep_snap = replica.open_snapshot().unwrap();
     let rep_rec = replica.get("ns", b"node-a").unwrap().unwrap();
@@ -198,14 +202,26 @@ fn local_put_clears_superseded_mesh_tombstone() {
     for i in 0..5u32 {
         let key = format!("churn/{i}");
         storage
-            .put("ns", key.as_bytes(), b"v1", Ack::Flush, ExpectedVersion::Any)
+            .put(
+                "ns",
+                key.as_bytes(),
+                b"v1",
+                Ack::Flush,
+                ExpectedVersion::Any,
+            )
             .unwrap();
         storage
             .remove("ns", key.as_bytes(), Ack::Flush, ExpectedVersion::Any)
             .unwrap();
         // Re-creating the key locally must clear the superseded mesh:tomb:<enc_key> row.
         storage
-            .put("ns", key.as_bytes(), b"v2", Ack::Flush, ExpectedVersion::Any)
+            .put(
+                "ns",
+                key.as_bytes(),
+                b"v2",
+                Ack::Flush,
+                ExpectedVersion::Any,
+            )
             .unwrap();
     }
 
@@ -463,7 +479,10 @@ async fn http_neighbors_honors_max_bytes_and_pages_to_completion() {
         after_cursor_b64 = Some(base64::engine::general_purpose::STANDARD.encode(next_bytes));
         assert!(pages < 20, "pagination failed to converge");
     }
-    assert!(pages > 1, "expected max_bytes=500 to split into multiple pages");
+    assert!(
+        pages > 1,
+        "expected max_bytes=500 to split into multiple pages"
+    );
     assert_eq!(collected.len(), 6);
 
     handle.shutdown().await;
@@ -622,7 +641,10 @@ async fn graph_read_routes_refuse_readable_locators_and_report_direction_complet
     assert_eq!(status, 200, "b64 literal should succeed: {raw}");
     let literal_page: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(literal_page["edges"].as_array().unwrap().len(), 1);
-    assert_eq!(literal_page["completed_directions"], serde_json::json!(["Out"]));
+    assert_eq!(
+        literal_page["completed_directions"],
+        serde_json::json!(["Out"])
+    );
     assert_eq!(literal_page["incomplete_directions"], serde_json::json!([]));
 
     // Both-direction pagination: page 1 (limit=1) stops in Out -> neither Out nor In is complete.
@@ -643,8 +665,14 @@ async fn graph_read_routes_refuse_readable_locators_and_report_direction_complet
     assert_eq!(p1["truncated"], true);
     assert_eq!(p1["direction"], "Both");
     assert_eq!(p1["completed_directions"], serde_json::json!([]));
-    assert_eq!(p1["incomplete_directions"], serde_json::json!(["Out", "In"]));
-    let c1 = p1["next_cursor_b64"].as_str().expect("next_cursor_b64").to_owned();
+    assert_eq!(
+        p1["incomplete_directions"],
+        serde_json::json!(["Out", "In"])
+    );
+    let c1 = p1["next_cursor_b64"]
+        .as_str()
+        .expect("next_cursor_b64")
+        .to_owned();
 
     // Page 2 (limit=2) finishes Out (out_2) and reads first In (in_1), truncating inside In:
     // Out is now complete while In remains incomplete.
@@ -666,7 +694,10 @@ async fn graph_read_routes_refuse_readable_locators_and_report_direction_complet
     assert_eq!(p2["truncated"], true);
     assert_eq!(p2["completed_directions"], serde_json::json!(["Out"]));
     assert_eq!(p2["incomplete_directions"], serde_json::json!(["In"]));
-    let c2 = p2["next_cursor_b64"].as_str().expect("next_cursor_b64").to_owned();
+    let c2 = p2["next_cursor_b64"]
+        .as_str()
+        .expect("next_cursor_b64")
+        .to_owned();
 
     // Page 3 finishes remaining In edge -> truncated=false, both directions complete.
     let (status, raw) = http_post_json(

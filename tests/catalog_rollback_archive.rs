@@ -44,12 +44,23 @@ fn make_desc(
 fn reregister_rolled_back_version_with_divergent_metadata_is_refused() {
     let dir = TempDir::new().unwrap();
     let storage = Arc::new(
-        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .unwrap(),
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .unwrap(),
     );
     let catalog = CollectionCatalog::new(storage as Arc<dyn StorageEngine>);
 
-    let v1 = make_desc("orders", 1, b"schema-v1", StoreProfile::Kv, "idx_a", Some(1000));
+    let v1 = make_desc(
+        "orders",
+        1,
+        b"schema-v1",
+        StoreProfile::Kv,
+        "idx_a",
+        Some(1000),
+    );
     catalog.register_collection(None, v1).unwrap();
 
     let v2_schema = b"schema-v2".to_vec();
@@ -60,31 +71,58 @@ fn reregister_rolled_back_version_with_divergent_metadata_is_refused() {
     catalog.enter_reverse_shadow("orders", 2, 10).unwrap();
     catalog.rollback_migration("orders", 1).unwrap();
 
-    let archived_v2_before = catalog.get_collection_version("orders", 2).unwrap().unwrap();
+    let archived_v2_before = catalog
+        .get_collection_version("orders", 2)
+        .unwrap()
+        .unwrap();
 
     // Attempting to re-register v2 with identical schema bytes but divergent declared_indexes MUST Conflict!
-    let divergent_idx = make_desc("orders", 2, &v2_schema, StoreProfile::Kv, "idx_b", Some(1000));
+    let divergent_idx = make_desc(
+        "orders",
+        2,
+        &v2_schema,
+        StoreProfile::Kv,
+        "idx_b",
+        Some(1000),
+    );
     let err = catalog
         .register_collection(Some(1), divergent_idx)
         .expect_err("divergent declared_indexes on archived version must conflict");
     assert!(matches!(err, MembusError::Conflict { .. }), "{err:?}");
 
     // Divergent retention_policy MUST also Conflict!
-    let divergent_ret = make_desc("orders", 2, &v2_schema, StoreProfile::Kv, "idx_a", Some(9999));
+    let divergent_ret = make_desc(
+        "orders",
+        2,
+        &v2_schema,
+        StoreProfile::Kv,
+        "idx_a",
+        Some(9999),
+    );
     let err = catalog
         .register_collection(Some(1), divergent_ret)
         .expect_err("divergent retention_policy on archived version must conflict");
     assert!(matches!(err, MembusError::Conflict { .. }), "{err:?}");
 
     // Divergent store_profile MUST also Conflict!
-    let divergent_prof = make_desc("orders", 2, &v2_schema, StoreProfile::Blob, "idx_a", Some(1000));
+    let divergent_prof = make_desc(
+        "orders",
+        2,
+        &v2_schema,
+        StoreProfile::Blob,
+        "idx_a",
+        Some(1000),
+    );
     let err = catalog
         .register_collection(Some(1), divergent_prof)
         .expect_err("divergent store_profile on archived version must conflict");
     assert!(matches!(err, MembusError::Conflict { .. }), "{err:?}");
 
     // Archived v2 history remains completely untouched.
-    let archived_v2_after = catalog.get_collection_version("orders", 2).unwrap().unwrap();
+    let archived_v2_after = catalog
+        .get_collection_version("orders", 2)
+        .unwrap()
+        .unwrap();
     assert_eq!(archived_v2_before, archived_v2_after);
 }
 
@@ -92,12 +130,23 @@ fn reregister_rolled_back_version_with_divergent_metadata_is_refused() {
 fn rollback_restores_the_registered_unit() {
     let dir = TempDir::new().unwrap();
     let storage = Arc::new(
-        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .unwrap(),
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .unwrap(),
     );
     let catalog = CollectionCatalog::new(storage as Arc<dyn StorageEngine>);
 
-    let v1 = make_desc("orders", 1, b"schema-v1", StoreProfile::Kv, "idx_a", Some(1000));
+    let v1 = make_desc(
+        "orders",
+        1,
+        b"schema-v1",
+        StoreProfile::Kv,
+        "idx_a",
+        Some(1000),
+    );
     catalog.register_collection(None, v1).unwrap();
 
     let v2_schema = b"schema-v2".to_vec();
@@ -109,8 +158,17 @@ fn rollback_restores_the_registered_unit() {
     catalog.rollback_migration("orders", 1).unwrap();
 
     // Re-registering v2 with the EXACT identical registered unit succeeds!
-    let v2_same = make_desc("orders", 2, &v2_schema, StoreProfile::Kv, "idx_a", Some(1000));
-    catalog.register_collection(Some(1), v2_same.clone()).unwrap();
+    let v2_same = make_desc(
+        "orders",
+        2,
+        &v2_schema,
+        StoreProfile::Kv,
+        "idx_a",
+        Some(1000),
+    );
+    catalog
+        .register_collection(Some(1), v2_same.clone())
+        .unwrap();
 
     // Advance v2 -> v3 -> reverse_shadow -> rollback to v2: restored descriptor equals v2 history on ALL unit fields.
     let v3_schema = b"schema-v3".to_vec();
@@ -121,7 +179,10 @@ fn rollback_restores_the_registered_unit() {
     catalog.enter_reverse_shadow("orders", 3, 20).unwrap();
     let restored = catalog.rollback_migration("orders", 2).unwrap();
 
-    let hist_v2 = catalog.get_collection_version("orders", 2).unwrap().unwrap();
+    let hist_v2 = catalog
+        .get_collection_version("orders", 2)
+        .unwrap()
+        .unwrap();
     assert_eq!(restored.schema_version, hist_v2.schema_version);
     assert_eq!(restored.schema_sha256, hist_v2.schema_sha256);
     assert_eq!(restored.schema_bytes, hist_v2.schema_bytes);
@@ -131,19 +192,29 @@ fn rollback_restores_the_registered_unit() {
     assert_eq!(restored.store_profile, v2_same.store_profile);
 }
 
-
 #[test]
 fn promotion_paths_refuse_divergent_metadata_against_archived_target() {
     for use_reverse_shadow in [false, true] {
         let dir = TempDir::new().unwrap();
         let storage = Arc::new(
-            RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-                .unwrap(),
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig::default(),
+                Arc::new(NoopPublisher),
+            )
+            .unwrap(),
         );
         let catalog = CollectionCatalog::new(storage as Arc<dyn StorageEngine>);
 
         // v1/A -> reverse-shadow v3/A -> rollback to v1/A (leaves archived cat:ver:3 with metadata A).
-        let v1_a = make_desc("orders", 1, b"schema-v1", StoreProfile::Kv, "idx_a", Some(1000));
+        let v1_a = make_desc(
+            "orders",
+            1,
+            b"schema-v1",
+            StoreProfile::Kv,
+            "idx_a",
+            Some(1000),
+        );
         catalog.register_collection(None, v1_a).unwrap();
 
         let v3_schema = b"schema-v3".to_vec();
@@ -155,7 +226,14 @@ fn promotion_paths_refuse_divergent_metadata_against_archived_target() {
         catalog.rollback_migration("orders", 1).unwrap();
 
         // Register fresh v2/B (divergent store_profile / indexes / retention) and attempt to migrate to v3!
-        let v2_b = make_desc("orders", 2, b"schema-v2", StoreProfile::Blob, "idx_b", Some(9999));
+        let v2_b = make_desc(
+            "orders",
+            2,
+            b"schema-v2",
+            StoreProfile::Blob,
+            "idx_b",
+            Some(9999),
+        );
         catalog.register_collection(Some(1), v2_b.clone()).unwrap();
 
         let err = catalog

@@ -277,7 +277,11 @@ pub(super) async fn send_or_shutdown(
     }
 }
 
-pub(super) fn build_response_frame(stream_id: u64, resp: &Response, max_frame_body: usize) -> Frame {
+pub(super) fn build_response_frame(
+    stream_id: u64,
+    resp: &Response,
+    max_frame_body: usize,
+) -> Frame {
     let encoded = encode_response(resp);
     if encoded.len() > max_frame_body {
         let too_large = Response::Error(MembusError::FrameTooLarge {

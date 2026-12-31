@@ -93,10 +93,7 @@ impl AuthConfig {
     }
 
     /// Require that a principal is authenticated when `AuthMode::Enforced`.
-    pub fn require_authenticated(
-        &self,
-        principal: Option<&Principal>,
-    ) -> Result<(), MembusError> {
+    pub fn require_authenticated(&self, principal: Option<&Principal>) -> Result<(), MembusError> {
         if self.mode == AuthMode::Disabled {
             return Ok(());
         }
@@ -147,16 +144,17 @@ impl AuthConfig {
     }
 
     /// Authenticate a bearer token using constant-time byte comparison across all bindings.
-    pub fn authenticate_token(&self, token: Option<&str>) -> Result<Option<Principal>, MembusError> {
+    pub fn authenticate_token(
+        &self,
+        token: Option<&str>,
+    ) -> Result<Option<Principal>, MembusError> {
         match self.mode {
             AuthMode::Disabled => Ok(None),
             AuthMode::Enforced => {
                 let candidate = token
                     .ok_or_else(|| MembusError::Unauthorized("missing bearer token".to_owned()))?;
                 if candidate.is_empty() {
-                    return Err(MembusError::Unauthorized(
-                        "empty bearer token".to_owned(),
-                    ));
+                    return Err(MembusError::Unauthorized("empty bearer token".to_owned()));
                 }
                 let candidate_hash: [u8; 32] = Sha256::digest(candidate.as_bytes()).into();
                 let mut matched: Option<Principal> = None;
@@ -186,9 +184,9 @@ impl AuthConfig {
                         matched = Some(binding.principal.clone());
                     }
                 }
-                matched
-                    .map(Some)
-                    .ok_or_else(|| MembusError::Unauthorized("revoked or unknown bearer token".to_owned()))
+                matched.map(Some).ok_or_else(|| {
+                    MembusError::Unauthorized("revoked or unknown bearer token".to_owned())
+                })
             }
         }
     }

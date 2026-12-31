@@ -60,7 +60,12 @@ fn verify_refuses_live_primary_then_verifies_closed_store() {
 
     // 1. Live primary LOCK held -> `diag verify` MUST refuse with non-zero exit and 'offline-only'.
     let mut live_verify = Command::new(bin);
-    live_verify.args(["diag", "verify", "--data-dir", data_dir.path().to_str().unwrap()]);
+    live_verify.args([
+        "diag",
+        "verify",
+        "--data-dir",
+        data_dir.path().to_str().unwrap(),
+    ]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -89,7 +94,12 @@ fn verify_refuses_live_primary_then_verifies_closed_store() {
     let _ = reader_handle.join();
 
     let mut closed_verify = Command::new(bin);
-    closed_verify.args(["diag", "verify", "--data-dir", data_dir.path().to_str().unwrap()]);
+    closed_verify.args([
+        "diag",
+        "verify",
+        "--data-dir",
+        data_dir.path().to_str().unwrap(),
+    ]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

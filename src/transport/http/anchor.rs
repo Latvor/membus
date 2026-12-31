@@ -272,22 +272,26 @@ pub(super) async fn handle_resolve(
             store = store.with_deadline(deadline);
         }
     }
-    let resp = run_blocking_query(state.ctx.config.query_timeout, "anchor resolve", move || {
-        let outcome = match (req.selector_id, req.selector) {
-            (Some(id), None) => store.resolve_id(&id, &req.revision)?,
-            (None, Some(selector)) => store.resolve(&selector, &req.revision)?,
-            _ => {
-                return Err(MembusError::InvalidArgument(
-                    "give exactly one of selector_id and selector".into(),
-                ))
-            }
-        };
-        let selector_id = outcome.selector().map(Selector::id);
-        Ok(ResolveResp {
-            outcome,
-            selector_id,
-        })
-    })
+    let resp = run_blocking_query(
+        state.ctx.config.query_timeout,
+        "anchor resolve",
+        move || {
+            let outcome = match (req.selector_id, req.selector) {
+                (Some(id), None) => store.resolve_id(&id, &req.revision)?,
+                (None, Some(selector)) => store.resolve(&selector, &req.revision)?,
+                _ => {
+                    return Err(MembusError::InvalidArgument(
+                        "give exactly one of selector_id and selector".into(),
+                    ))
+                }
+            };
+            let selector_id = outcome.selector().map(Selector::id);
+            Ok(ResolveResp {
+                outcome,
+                selector_id,
+            })
+        },
+    )
     .await?;
     Ok(Json(resp))
 }

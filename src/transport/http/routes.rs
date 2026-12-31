@@ -16,12 +16,11 @@ use super::blobs::{
 };
 use super::catalog::{
     handle_catalog_get, handle_catalog_get_version, handle_catalog_list, handle_catalog_register,
-    handle_namespaces_list,
     handle_migration_abort, handle_migration_advance, handle_migration_begin,
     handle_migration_commit, handle_migration_contract, handle_migration_reverse_shadow,
-    handle_migration_rollback, AbortMigrationReq, AdvanceMigrationReq, BeginMigrationReq,
-    CommitMigrationReq, ContractMigrationReq, RegisterCollectionReq, ReverseShadowReq,
-    RollbackMigrationReq,
+    handle_migration_rollback, handle_namespaces_list, AbortMigrationReq, AdvanceMigrationReq,
+    BeginMigrationReq, CommitMigrationReq, ContractMigrationReq, RegisterCollectionReq,
+    ReverseShadowReq, RollbackMigrationReq,
 };
 use super::graph_write::{GRAPH_OWNERS_ROUTE, GRAPH_OWNER_ROUTE};
 use super::index_search::{
@@ -41,9 +40,8 @@ use super::leases::{
 use super::replication::{
     handle_replication_apply, handle_replication_catalog_export,
     handle_replication_catalog_install, handle_replication_leases_apply,
-    handle_replication_search_ops,
-    handle_replication_leases_snapshot, handle_updates_scan, HttpReplicatedLeasesReq,
-    HttpReplicationApplyReq,
+    handle_replication_leases_snapshot, handle_replication_search_ops, handle_updates_scan,
+    HttpReplicatedLeasesReq, HttpReplicationApplyReq,
 };
 use super::request_fields::{observe, observe_query};
 use super::signals::{handle_signals_sse, SseQuery};
@@ -177,7 +175,10 @@ pub(super) fn data_routes() -> Router<HttpState> {
             "/v2/blobs/{ns}/{sha256}",
             get(handle_blob_get).head(handle_blob_head),
         )
-        .route("/v2/blobs/{ns}/{sha256}/place-cold", post(handle_blob_place))
+        .route(
+            "/v2/blobs/{ns}/{sha256}/place-cold",
+            post(handle_blob_place),
+        )
         .route(
             "/v2/leases/acquire",
             post(observed!(handle_lease_acquire, LeaseAcquireReq)),
@@ -248,8 +249,10 @@ pub(super) fn data_routes() -> Router<HttpState> {
         )
         .route(
             "/v2/replication/leases",
-            get(handle_replication_leases_snapshot)
-                .post(observed!(handle_replication_leases_apply, HttpReplicatedLeasesReq)),
+            get(handle_replication_leases_snapshot).post(observed!(
+                handle_replication_leases_apply,
+                HttpReplicatedLeasesReq
+            )),
         )
         .route(
             "/v2/replication/catalog/{ns}",

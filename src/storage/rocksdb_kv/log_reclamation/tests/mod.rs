@@ -189,7 +189,14 @@ fn same_cut_trim_retry_finishes_interrupted_range_deletion_and_accounts_bytes() 
 
     // A subsequent same-cut retry observes no live pre-cut rows and is a zero-byte no-op.
     let noop = storage.trim_log_before_with_receipt(3, false).unwrap();
-    assert_eq!((noop.previous_horizon_seq, noop.horizon_seq, noop.batch_bytes), (2, 2, 0));
+    assert_eq!(
+        (
+            noop.previous_horizon_seq,
+            noop.horizon_seq,
+            noop.batch_bytes
+        ),
+        (2, 2, 0)
+    );
 
     // Reclamation confirms the tombstone is already installed (no legacy repair needed).
     let reclaimed = storage.reclaim_trimmed_log_before(3).unwrap();

@@ -18,9 +18,7 @@ use hyper_util::rt::TokioIo;
 use membus::cli::{parse_args, Command};
 use membus::mesh::META_PREFIX_MESH_PEER;
 use membus::protocol::{FrameFlags, FrameKind, WIRE_VERSION};
-use membus::router::{
-    RouterConfig, RouterRuntime, SlotEndpointConfig, SlotId, UpstreamClient,
-};
+use membus::router::{RouterConfig, RouterRuntime, SlotEndpointConfig, SlotId, UpstreamClient};
 use membus::transport::named_pipe::{
     pipe_sddl_for_user, validate_local_pipe_name, verify_pipe_owner_against, LOCAL_SYSTEM_SID,
 };
@@ -100,7 +98,13 @@ async fn raw_http(
     let req = builder.body(Full::new(bytes::Bytes::from(body))).unwrap();
     let resp = sender.send_request(req).await.expect("send request");
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
     (status, bytes)
 }
 
@@ -117,19 +121,31 @@ fn pipe_name_validation_sddl_and_owner_sid_policy() {
         sddl.starts_with("O:S-1-5-21-100-200-300-1001D:P("),
         "SDDL must pin owner O:<user>: {sddl}"
     );
-    assert!(verify_pipe_owner_against("S-1-5-21-1-2-3-1000", &["S-1-5-21-1-2-3-1000", LOCAL_SYSTEM_SID]).is_ok());
-    assert!(verify_pipe_owner_against(LOCAL_SYSTEM_SID, &["S-1-5-21-1-2-3-1000", LOCAL_SYSTEM_SID]).is_ok());
-    let err = verify_pipe_owner_against("S-1-5-21-9-9-9-500", &["S-1-5-21-1-2-3-1000", LOCAL_SYSTEM_SID]).unwrap_err();
+    assert!(verify_pipe_owner_against(
+        "S-1-5-21-1-2-3-1000",
+        &["S-1-5-21-1-2-3-1000", LOCAL_SYSTEM_SID]
+    )
+    .is_ok());
+    assert!(verify_pipe_owner_against(
+        LOCAL_SYSTEM_SID,
+        &["S-1-5-21-1-2-3-1000", LOCAL_SYSTEM_SID]
+    )
+    .is_ok());
+    let err = verify_pipe_owner_against(
+        "S-1-5-21-9-9-9-500",
+        &["S-1-5-21-1-2-3-1000", LOCAL_SYSTEM_SID],
+    )
+    .unwrap_err();
     assert!(matches!(err, MembusError::Unauthorized(_)), "{err:?}");
 }
 
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_named_pipe_owner_accepted_and_foreign_owner_refused_before_any_write() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use membus::transport::named_pipe::{
         connect_named_pipe, connect_named_pipe_with_allowed_owners,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::windows::named_pipe::ServerOptions;
 
     let uniq = std::time::SystemTime::now()
@@ -161,13 +177,20 @@ async fn windows_named_pipe_owner_accepted_and_foreign_owner_refused_before_any_
         broker,
         ServerConfig::default(),
     );
-    let handle = server.bind_named_pipe(&pipe_ok).await.expect("bind named pipe");
-    let client = connect_named_pipe(&pipe_ok).await.expect("live owner SID accepted");
+    let handle = server
+        .bind_named_pipe(&pipe_ok)
+        .await
+        .expect("bind named pipe");
+    let client = connect_named_pipe(&pipe_ok)
+        .await
+        .expect("live owner SID accepted");
     drop(client);
     handle.shutdown().await;
 
     // 2. Remote pipe name is refused on both bind and connect.
-    let err = connect_named_pipe(&remote_pipe("192.0.2.1")).await.unwrap_err();
+    let err = connect_named_pipe(&remote_pipe("192.0.2.1"))
+        .await
+        .unwrap_err();
     assert!(matches!(err, MembusError::InvalidArgument(_)), "{err:?}");
 
     // 3. Pipe owned by an untrusted SID fails Unauthorized BEFORE writing a single byte.
@@ -217,8 +240,12 @@ async fn tcp_preauth_deadline_frame_cap_keepalive_and_cli_nonloopback_token_guar
     let ok_loopback = parse_args(["health", "--tcp", "127.0.0.1:9000", "--token", "secret"])
         .expect("loopback plaintext token allowed");
     assert!(matches!(ok_loopback, Command::Health(_)));
-    let err_remote_pipe = parse_args(["health", "--pipe", remote_pipe("evilhost").as_str()]).unwrap_err();
-    assert!(matches!(err_remote_pipe, MembusError::InvalidArgument(_)), "{err_remote_pipe:?}");
+    let err_remote_pipe =
+        parse_args(["health", "--pipe", remote_pipe("evilhost").as_str()]).unwrap_err();
+    assert!(
+        matches!(err_remote_pipe, MembusError::InvalidArgument(_)),
+        "{err_remote_pipe:?}"
+    );
 
     // 2. Accepted and dialed sockets have SO_KEEPALIVE enabled.
     let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -335,7 +362,11 @@ async fn replication_wire_base64_delivers_16mib_under_defaults_and_enforces_max_
     }))
     .unwrap();
     let (st_leg, _) = raw_http(addr_b, Method::POST, "/v2/replication/apply", legacy_body).await;
-    assert_eq!(st_leg, StatusCode::OK, "legacy delta apply must remain accepted");
+    assert_eq!(
+        st_leg,
+        StatusCode::OK,
+        "legacy delta apply must remain accepted"
+    );
     assert_eq!(
         st_b.get("repl-test", b"legacy-k").unwrap().unwrap().value,
         legacy_val
@@ -344,7 +375,13 @@ async fn replication_wire_base64_delivers_16mib_under_defaults_and_enforces_max_
     // 2. Commit a full 16 MiB value (DEFAULT_MAX_VALUE_BYTES) on Primary slot A.
     let big_val: Vec<u8> = (0..(16 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
     let commit = st_a
-        .put("big-ns", b"big-key", &big_val, Ack::Fast, ExpectedVersion::Any)
+        .put(
+            "big-ns",
+            b"big-key",
+            &big_val,
+            Ack::Fast,
+            ExpectedVersion::Any,
+        )
         .expect("commit 16 MiB value on Primary");
 
     // 3. GET /v2/updates?encoding=wire&max_bytes=128 returns 422 size_budget_too_small naming seq.
@@ -374,8 +411,10 @@ async fn replication_wire_base64_delivers_16mib_under_defaults_and_enforces_max_
         primary_timeout_ms: 15_000,
         ..RouterConfig::default()
     };
-    let slot_a = Arc::new(UpstreamClient::new(SlotId::SlotA, &cfg.slot_a, cfg.max_body_bytes).unwrap());
-    let slot_b = Arc::new(UpstreamClient::new(SlotId::SlotB, &cfg.slot_b, cfg.max_body_bytes).unwrap());
+    let slot_a =
+        Arc::new(UpstreamClient::new(SlotId::SlotA, &cfg.slot_a, cfg.max_body_bytes).unwrap());
+    let slot_b =
+        Arc::new(UpstreamClient::new(SlotId::SlotB, &cfg.slot_b, cfg.max_body_bytes).unwrap());
 
     // Direct wire fetch_updates round-trip check:
     let page = slot_a
@@ -391,7 +430,10 @@ async fn replication_wire_base64_delivers_16mib_under_defaults_and_enforces_max_
         .run_catchup(&["big-ns".to_owned()], ParityDigestMode::Full, Some(0))
         .await
         .expect("catchup must deliver 16 MiB value to shadow under defaults");
-    assert!(report.caught_up && report.parity_verified && !report.parity_dirty, "{report:?}");
+    assert!(
+        report.caught_up && report.parity_verified && !report.parity_dirty,
+        "{report:?}"
+    );
     let shadow_val = st_b.get("big-ns", b"big-key").unwrap().unwrap().value;
     assert_eq!(shadow_val.len(), big_val.len());
     assert_eq!(shadow_val, big_val);
@@ -406,8 +448,12 @@ async fn replication_wire_base64_delivers_16mib_under_defaults_and_enforces_max_
 #[test]
 fn list_log_watermarks_fences_all_four_epoch_keyed_kinds() {
     let dir = TempDir::new().unwrap();
-    let st = RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-        .unwrap();
+    let st = RocksDbStorage::open(
+        dir.path(),
+        StorageConfig::default(),
+        Arc::new(NoopPublisher),
+    )
+    .unwrap();
     let ep = st.epoch();
     let enc = |epoch: u64, seq: u64| {
         let mut buf = [0u8; 16];
@@ -415,7 +461,8 @@ fn list_log_watermarks_fences_all_four_epoch_keyed_kinds() {
         buf[8..].copy_from_slice(&seq.to_be_bytes());
         buf.to_vec()
     };
-    st.meta_put(b"search:checkpoint", &enc(ep, 10), true).unwrap();
+    st.meta_put(b"search:checkpoint", &enc(ep, 10), true)
+        .unwrap();
     st.meta_put(b"backup:last_seq", &enc(ep, 20), true).unwrap();
     st.meta_put(b"mesh:pub_seq", &enc(ep, 30), true).unwrap();
     let mut peer_key = META_PREFIX_MESH_PEER.to_vec();
@@ -433,7 +480,11 @@ fn list_log_watermarks_fences_all_four_epoch_keyed_kinds() {
 
     let wms = st.list_log_watermarks().unwrap();
     let names: std::collections::BTreeSet<&str> = wms.iter().map(|w| w.name.as_str()).collect();
-    assert_eq!(wms.len(), 4, "expected all 4 epoch-keyed watermarks: {wms:?}");
+    assert_eq!(
+        wms.len(),
+        4,
+        "expected all 4 epoch-keyed watermarks: {wms:?}"
+    );
     assert!(names.contains("search:checkpoint"));
     assert!(names.contains("backup:last_seq"));
     assert!(names.contains("mesh:pub_seq"));

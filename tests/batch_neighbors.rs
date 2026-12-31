@@ -12,11 +12,11 @@ use hyper_util::rt::TokioIo;
 use membus::{
     expand_frontier, expand_two_hops, Ack, AclGrant, AffinityRule, AuthConfig,
     BatchNeighborOptions, BatchNeighborPage, CutPins, Endpoint, ExpectedVersion, FrontierRequest,
-    GraphDirection, GraphEdgeEntry, GroupId, GroupReader, IndexMutations, LocalGroups,
-    MembusError, MembusServer, NamespaceLayout, NoopPublisher, PartitionMap, Permission,
-    Placement, Principal, RangeSplit, ReadCut, RocksDbStorage, RoutingScope, ServerConfig,
-    ServerHandle, SignalBroker, SignalConfig, SignalPublisher, SignalRing, StorageConfig,
-    StorageEngine, TokenBinding, TwoHopRequest,
+    GraphDirection, GraphEdgeEntry, GroupId, GroupReader, IndexMutations, LocalGroups, MembusError,
+    MembusServer, NamespaceLayout, NoopPublisher, PartitionMap, Permission, Placement, Principal,
+    RangeSplit, ReadCut, RocksDbStorage, RoutingScope, ServerConfig, ServerHandle, SignalBroker,
+    SignalConfig, SignalPublisher, SignalRing, StorageConfig, StorageEngine, TokenBinding,
+    TwoHopRequest,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -27,8 +27,12 @@ const IDX: &str = "links";
 
 fn open(dir: &TempDir) -> Arc<RocksDbStorage> {
     Arc::new(
-        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .expect("open"),
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .expect("open"),
     )
 }
 
@@ -116,16 +120,39 @@ fn one_logical_edge_is_listed_once_with_both_views() {
     assert_eq!(
         keys,
         vec![
-            (b"a".to_vec(), GraphDirection::Out, b"b".to_vec(), b"e1".to_vec()),
-            (b"b".to_vec(), GraphDirection::Out, b"c".to_vec(), b"e2".to_vec()),
-            (b"b".to_vec(), GraphDirection::In, b"a".to_vec(), b"e1".to_vec()),
-            (b"c".to_vec(), GraphDirection::In, b"b".to_vec(), b"e2".to_vec()),
+            (
+                b"a".to_vec(),
+                GraphDirection::Out,
+                b"b".to_vec(),
+                b"e1".to_vec()
+            ),
+            (
+                b"b".to_vec(),
+                GraphDirection::Out,
+                b"c".to_vec(),
+                b"e2".to_vec()
+            ),
+            (
+                b"b".to_vec(),
+                GraphDirection::In,
+                b"a".to_vec(),
+                b"e1".to_vec()
+            ),
+            (
+                b"c".to_vec(),
+                GraphDirection::In,
+                b"b".to_vec(),
+                b"e2".to_vec()
+            ),
         ]
     );
     // a's Out view and b's In view are the same logical edge.
     assert_eq!(page.views[0].edge, page.views[2].edge);
     let e1 = &page.edges[page.views[0].edge];
-    assert_eq!((e1.src_id.as_slice(), e1.dst_id.as_slice()), (&b"a"[..], &b"b"[..]));
+    assert_eq!(
+        (e1.src_id.as_slice(), e1.dst_id.as_slice()),
+        (&b"a"[..], &b"b"[..])
+    );
     assert_eq!(e1.meta, b"a->b");
     assert!(!page.truncated && page.next_cursor.is_none());
 
@@ -149,7 +176,10 @@ fn one_logical_edge_is_listed_once_with_both_views() {
     );
     assert_eq!(in_only.views.len(), 1);
     assert_eq!(in_only.views[0].neighbor_id, b"a");
-    assert!(in_only.edges[0].out_indexed, "the companion Out view is confirmed too");
+    assert!(
+        in_only.edges[0].out_indexed,
+        "the companion Out view is confirmed too"
+    );
 }
 
 #[test]
@@ -174,8 +204,18 @@ fn deleting_or_rewriting_the_owner_retracts_both_views() {
     assert_eq!(
         keys,
         vec![
-            (b"a".to_vec(), GraphDirection::Out, b"d".to_vec(), b"e2".to_vec()),
-            (b"d".to_vec(), GraphDirection::In, b"a".to_vec(), b"e2".to_vec()),
+            (
+                b"a".to_vec(),
+                GraphDirection::Out,
+                b"d".to_vec(),
+                b"e2".to_vec()
+            ),
+            (
+                b"d".to_vec(),
+                GraphDirection::In,
+                b"a".to_vec(),
+                b"e2".to_vec()
+            ),
         ],
         "both views of the deleted and the rewritten edge are gone"
     );
@@ -204,7 +244,10 @@ fn page_budgets_and_cursors_cover_every_view_once() {
         put_edges(
             storage.as_ref(),
             &format!("hub-e{i:02}"),
-            vec![edge("hub", "r", &format!("n{i:02}")), edge(&format!("n{i:02}"), "r", "sink")],
+            vec![
+                edge("hub", "r", &format!("n{i:02}")),
+                edge(&format!("n{i:02}"), "r", "sink"),
+            ],
         );
     }
     let frontier = ids(&["sink", "hub", "n03", "n17", "zz-missing"]);
@@ -303,8 +346,22 @@ fn owner_acl_redacts_and_requests_are_validated() {
     let run = |frontier: Vec<Vec<u8>>, options: BatchNeighborOptions| {
         storage.batch_neighbors(&snap, NS, IDX, &frontier, &options, &|_| true)
     };
-    assert!(run(ids(&["a"]), BatchNeighborOptions { limit: 0, ..Default::default() }).is_err());
-    assert!(run(ids(&["a"]), BatchNeighborOptions { max_bytes: 0, ..Default::default() }).is_err());
+    assert!(run(
+        ids(&["a"]),
+        BatchNeighborOptions {
+            limit: 0,
+            ..Default::default()
+        }
+    )
+    .is_err());
+    assert!(run(
+        ids(&["a"]),
+        BatchNeighborOptions {
+            max_bytes: 0,
+            ..Default::default()
+        }
+    )
+    .is_err());
     assert!(run(vec![Vec::new()], BatchNeighborOptions::default()).is_err());
     assert!(run(vec![b"x".to_vec(); 4_097], BatchNeighborOptions::default()).is_err());
     let in_cursor = membus::index::encode_batch_cursor(b"a", membus::index::EDGE_DIR_REVERSE, b"");
@@ -381,7 +438,10 @@ impl GraphCluster {
     }
 
     fn group_of(&self, node: &str) -> GroupId {
-        self.map.route(&scope(), node.as_bytes()).expect("route").group
+        self.map
+            .route(&scope(), node.as_bytes())
+            .expect("route")
+            .group
     }
 
     /// Write the owner into the source group and enlist the destination group's posting.
@@ -400,7 +460,12 @@ impl GraphCluster {
 
     fn cut(&self) -> ReadCut {
         let members = (0..8)
-            .map(|g| self.groups.pin_cut(GroupId(g), 60_000).expect("pin").position)
+            .map(|g| {
+                self.groups
+                    .pin_cut(GroupId(g), 60_000)
+                    .expect("pin")
+                    .position
+            })
             .collect();
         ReadCut::new(self.map.map_epoch, None, members).expect("cut")
     }
@@ -415,7 +480,11 @@ fn seed_fixture(cluster: &GraphCluster) {
         for j in 0..8 {
             let n = neighbor(i, j);
             cluster.link(&format!("e/seed/{i}/{j}"), "g0/seed", &n);
-            cluster.link(&format!("e/{i}/{j}"), &n, &format!("g{}/leaf{j}", (i + 1) % 8));
+            cluster.link(
+                &format!("e/{i}/{j}"),
+                &n,
+                &format!("g{}/leaf{j}", (i + 1) % 8),
+            );
         }
     }
 }
@@ -456,7 +525,11 @@ fn two_hops_over_64_neighbors_in_8_groups_use_9_group_calls() {
     assert_eq!(distinct_groups.len(), 8);
     assert_eq!(result.second.group_calls.len(), 8);
     assert_eq!(result.second.views.len(), 64);
-    assert!(result.second.edges.iter().all(|e| e.out_indexed && e.in_indexed));
+    assert!(result
+        .second
+        .edges
+        .iter()
+        .all(|e| e.out_indexed && e.in_indexed));
 
     let measured = cluster.groups.take_calls();
     assert_eq!(result.group_calls(), 9);
@@ -484,15 +557,25 @@ fn seed_expansion_dedups_authorizes_and_merges_views_across_groups() {
             ..BatchNeighborOptions::default()
         },
     };
-    let out = expand_frontier(&cluster.map, &cut, &cluster.groups, &request, &can_read)
-        .expect("expand");
+    let out =
+        expand_frontier(&cluster.map, &cut, &cluster.groups, &request, &can_read).expect("expand");
     assert_eq!(out.duplicate_frontier, 2);
     assert_eq!(out.frontier, ids(&["g1/n0", "g2/n0"]));
     assert_eq!(out.denied, ids(&["g3/n0"]));
-    assert_eq!(out.group_calls, vec![GroupId(1), GroupId(2)], "g3 is never contacted");
+    assert_eq!(
+        out.group_calls,
+        vec![GroupId(1), GroupId(2)],
+        "g3 is never contacted"
+    );
     assert_eq!(cluster.groups.take_calls(), vec![GroupId(1), GroupId(2)]);
-    assert_eq!(out.redacted_views, 2, "secret edge redacted from both groups");
-    assert!(out.edges.iter().all(|e| !e.owner_key.starts_with(b"secret/")));
+    assert_eq!(
+        out.redacted_views, 2,
+        "secret edge redacted from both groups"
+    );
+    assert!(out
+        .edges
+        .iter()
+        .all(|e| !e.owner_key.starts_with(b"secret/")));
 
     // The g1/n0 -> g2/n0 edge is absent, but g1/n0 -> g2/leaf0 (Out from g1/n0) and
     // g1/n0 <- g0/seed (In) are present; each logical edge appears once.
@@ -551,8 +634,14 @@ fn seed_pages_merge_deterministically_at_one_cut() {
             ..BatchNeighborOptions::default()
         },
     };
-    let all = expand_frontier(&cluster.map, &cut, &cluster.groups, &request(None, 1_000, 1 << 20), &|_| true)
-        .expect("all");
+    let all = expand_frontier(
+        &cluster.map,
+        &cut,
+        &cluster.groups,
+        &request(None, 1_000, 1 << 20),
+        &|_| true,
+    )
+    .expect("all");
     assert!(!all.truncated);
     assert_eq!(all.views.len(), 64 * 2);
     let expected: Vec<_> = all
@@ -590,7 +679,10 @@ fn seed_pages_merge_deterministically_at_one_cut() {
             }
         }
         assert_eq!(seen, expected, "limit {limit} max_bytes {max_bytes}");
-        assert!(calls > 8, "pages resume only the groups at or after the cursor");
+        assert!(
+            calls > 8,
+            "pages resume only the groups at or after the cursor"
+        );
     }
 }
 
@@ -607,7 +699,13 @@ fn seed_expansion_is_bound_to_its_cut_and_map_epoch() {
     };
     let other_epoch = ReadCut::new(2, None, cut.members.clone()).expect("cut");
     assert!(matches!(
-        expand_frontier(&cluster.map, &other_epoch, &cluster.groups, &request, &|_| true),
+        expand_frontier(
+            &cluster.map,
+            &other_epoch,
+            &cluster.groups,
+            &request,
+            &|_| true
+        ),
         Err(MembusError::StaleRoute { .. })
     ));
     for member in &cut.members {
@@ -836,12 +934,18 @@ async fn http_batch_neighbors_enforces_scope_expiry_and_session_floor() {
     let dir = TempDir::new().expect("tempdir");
     let (_handle, addr, storage) = start(&dir, None).await;
     for i in 0..4 {
-        put_edges(storage.as_ref(), &format!("o{i}"), vec![edge("a", "r", &format!("n{i}"))]);
+        put_edges(
+            storage.as_ref(),
+            &format!("o{i}"),
+            vec![edge("a", "r", &format!("n{i}"))],
+        );
     }
     let base = json!({"namespace": NS, "index_id": IDX, "frontier": seed_json(&["a"]), "limit": 1});
     let (_, first) = post(addr, None, base.clone()).await;
     let cursor = first["next_cursor"].as_str().expect("cursor").to_owned();
-    let generation = first["read_cut"]["generation"].as_u64().expect("generation");
+    let generation = first["read_cut"]["generation"]
+        .as_u64()
+        .expect("generation");
     let index = first["read_cut"]["index"].as_u64().expect("index");
 
     let mut other = base.clone();
@@ -876,7 +980,11 @@ async fn http_batch_neighbors_enforces_scope_expiry_and_session_floor() {
     let mut unknown = base.clone();
     unknown["zz_unknown"] = json!(1);
     let (status, _) = post(addr, None, unknown).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "new route is strict");
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "new route is strict"
+    );
 }
 
 #[tokio::test]
@@ -894,8 +1002,16 @@ async fn http_batch_neighbors_applies_frontier_and_owner_acls() {
         },
     }]);
     let (_handle, addr, storage) = start(&dir, Some(auth)).await;
-    put_edges(storage.as_ref(), "pub/o1", vec![edge("pub/a", "r", "pub/b")]);
-    put_edges(storage.as_ref(), "priv/o2", vec![edge("pub/a", "r", "priv/c")]);
+    put_edges(
+        storage.as_ref(),
+        "pub/o1",
+        vec![edge("pub/a", "r", "pub/b")],
+    );
+    put_edges(
+        storage.as_ref(),
+        "priv/o2",
+        vec![edge("pub/a", "r", "priv/c")],
+    );
 
     let body = json!({
         "namespace": NS,
@@ -961,8 +1077,14 @@ fn uneven_view_sizes_never_skip_views_from_a_byte_truncated_group() {
     let mut seen = Vec::new();
     let mut cursor = None;
     loop {
-        let page = expand_frontier(&cluster.map, &cut, &cluster.groups, &request(cursor), &|_| true)
-            .expect("page");
+        let page = expand_frontier(
+            &cluster.map,
+            &cut,
+            &cluster.groups,
+            &request(cursor),
+            &|_| true,
+        )
+        .expect("page");
         seen.extend(page.views.iter().map(|v| v.neighbor_id.clone()));
         cursor = page.next_cursor;
         if cursor.is_none() {

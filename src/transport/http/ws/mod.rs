@@ -37,11 +37,7 @@ pub(super) async fn handle_ws_upgrade(
         .on_upgrade(move |socket| handle_ws_socket(socket, state, initial_auth)))
 }
 
-async fn handle_ws_socket(
-    socket: WebSocket,
-    state: HttpState,
-    initial_auth: WsUpgradeAuth,
-) {
+async fn handle_ws_socket(socket: WebSocket, state: HttpState, initial_auth: WsUpgradeAuth) {
     let _conn_guard = ConnectionGuard::acquire(&state.ctx.active_connections);
     let (ws_tx, mut ws_rx) = socket.split();
     let control_cap = state
@@ -157,12 +153,19 @@ async fn handle_ws_text_frame(
     };
 
     let slot = match &env.op {
-        WsOp::SubscribeEach { .. } | WsOp::SubscribeLive { .. } => match conn.reserve_stream(env.id) {
-            Ok(slot) => Some(slot),
-            Err(err) => {
-                return send_ws_or_shutdown(&conn.control_tx, ws_err_msg(env.id, &err), shutdown_rx).await;
+        WsOp::SubscribeEach { .. } | WsOp::SubscribeLive { .. } => {
+            match conn.reserve_stream(env.id) {
+                Ok(slot) => Some(slot),
+                Err(err) => {
+                    return send_ws_or_shutdown(
+                        &conn.control_tx,
+                        ws_err_msg(env.id, &err),
+                        shutdown_rx,
+                    )
+                    .await;
+                }
             }
-        },
+        }
         _ => None,
     };
     // Bind the frame to the principal in effect when the reader admitted it (re-resolved against
@@ -424,14 +427,21 @@ async fn handle_ws_subscribe(
                 .authorize(principal, &namespace, &prefix, Permission::Read)?;
             let ep = epoch.unwrap_or(0);
             let since = since_seq.unwrap_or_else(|| conn.http.ctx.storage.latest_seq());
-            let sub = conn
-                .http
-                .ctx
-                .broker
-                .subscribe_each_change(&namespace, prefix.clone(), ep, since)?;
+            let sub = conn.http.ctx.broker.subscribe_each_change(
+                &namespace,
+                prefix.clone(),
+                ep,
+                since,
+            )?;
             let ep_out = sub.epoch();
             let seq_out = sub.cursor_seq();
-            Ok((namespace, prefix, ep_out, seq_out, StreamSub::EachChange(sub)))
+            Ok((
+                namespace,
+                prefix,
+                ep_out,
+                seq_out,
+                StreamSub::EachChange(sub),
+            ))
         })(),
         WsOp::SubscribeLive {
             namespace,
@@ -444,11 +454,11 @@ async fn handle_ws_subscribe(
                 .ctx
                 .auth
                 .authorize(principal, &namespace, &prefix, Permission::Read)?;
-            let sub = conn
-                .http
-                .ctx
-                .broker
-                .subscribe_live(&namespace, prefix.clone(), max_pending)?;
+            let sub =
+                conn.http
+                    .ctx
+                    .broker
+                    .subscribe_live(&namespace, prefix.clone(), max_pending)?;
             let ep_out = sub.epoch();
             let seq_out = conn.http.ctx.storage.latest_seq();
             Ok((namespace, prefix, ep_out, seq_out, StreamSub::Live(sub)))

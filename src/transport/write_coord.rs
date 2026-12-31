@@ -5,8 +5,7 @@ use crate::storage::StorageEngine;
 use crate::types::{
     Ack, CommitResult, ExpectedVersion, IdempotencyContext, IndexMutations, IndexedMutation,
     LeaseGuard, MembusError, OrderedIndexVersionGuard, ReplicatedApplyResult, ReplicatedDelta,
-    SearchDocument, SearchLogOp,
-    SearchSyncStatus, VersionGuard,
+    SearchDocument, SearchLogOp, SearchSyncStatus, VersionGuard,
 };
 
 pub use crate::types::CoordinatedCommit;
@@ -212,10 +211,7 @@ pub(crate) fn coordinated_apply_replicated_delta(
     delta: &ReplicatedDelta,
     ack: Ack,
 ) -> Result<CoordinatedReplicatedApply, MembusError> {
-    crate::storage::mesh_replication::validate_replication_node_id(
-        local_node_id,
-        "local_node_id",
-    )?;
+    crate::storage::mesh_replication::validate_replication_node_id(local_node_id, "local_node_id")?;
     crate::storage::mesh_replication::validate_replication_node_id(
         &delta.stamp.origin_node_id,
         "origin_node_id",

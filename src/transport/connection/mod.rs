@@ -12,7 +12,9 @@ use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit};
 
-use crate::protocol::message::{OP_AUTHENTICATE, OP_CLOSE_SNAPSHOT, OP_RENEW_LEASE, OP_SUBSCRIBE_EACH, OP_SUBSCRIBE_LIVE};
+use crate::protocol::message::{
+    OP_AUTHENTICATE, OP_CLOSE_SNAPSHOT, OP_RENEW_LEASE, OP_SUBSCRIBE_EACH, OP_SUBSCRIBE_LIVE,
+};
 use crate::protocol::{
     decode_request, read_frame, run_batched_frame_writer, Frame, FrameKind, Request, Response,
     WriteOptions,
@@ -179,8 +181,11 @@ async fn handle_inbound_frame(
                 match conn.reserve_stream(frame.stream_id) {
                     Ok(rx) => Some(rx),
                     Err(err) => {
-                        let reply =
-                            build_response_frame(frame.stream_id, &Response::Error(err), max_frame_body);
+                        let reply = build_response_frame(
+                            frame.stream_id,
+                            &Response::Error(err),
+                            max_frame_body,
+                        );
                         return send_or_shutdown(&conn.outbound_tx, reply, shutdown_rx).await;
                     }
                 }
@@ -190,12 +195,16 @@ async fn handle_inbound_frame(
 
             // Lease renewals bypass the per-connection credit window and use the shared
             // resident-wide renewal admission gate so bulk load cannot starve renewals.
-            let (credit_permit, renewal_permit) = if frame.payload.first() == Some(&OP_RENEW_LEASE) {
+            let (credit_permit, renewal_permit) = if frame.payload.first() == Some(&OP_RENEW_LEASE)
+            {
                 match conn.ctx.renewals.try_admit() {
                     Ok(permit) => (None, Some(permit)),
                     Err(err) => {
-                        let reply =
-                            build_response_frame(frame.stream_id, &Response::Error(err), max_frame_body);
+                        let reply = build_response_frame(
+                            frame.stream_id,
+                            &Response::Error(err),
+                            max_frame_body,
+                        );
                         return send_or_shutdown(&conn.outbound_tx, reply, shutdown_rx).await;
                     }
                 }
@@ -384,11 +393,15 @@ async fn dispatch_unary(
         | Request::Put { .. }
         | Request::PutIndexed { .. }
         | Request::Remove { .. }
-        | Request::RemoveIndexed { .. } => kv::dispatch_kv_rw(conn, principal, inner_req, opts).await,
+        | Request::RemoveIndexed { .. } => {
+            kv::dispatch_kv_rw(conn, principal, inner_req, opts).await
+        }
         Request::CommitTx { .. }
         | Request::CommitIndexedTx { .. }
         | Request::CommitIndexedTxWithLeases { .. }
-        | Request::CommitIndexedTxWithGuards { .. } => kv::dispatch_tx(conn, principal, inner_req, opts).await,
+        | Request::CommitIndexedTxWithGuards { .. } => {
+            kv::dispatch_tx(conn, principal, inner_req, opts).await
+        }
         Request::OpenSnapshot
         | Request::CloseSnapshot { .. }
         | Request::ScanPrefix { .. }
@@ -434,15 +447,14 @@ async fn dispatch_unary(
         | Request::HealthV2
         | Request::NamespaceDigest { .. }
         | Request::TransitionSlotRole { .. }
-        | Request::ApplyReplicatedDelta { .. } => signals_admin::dispatch_admin(conn, inner_req).await,
-        Request::SubscribeEachChange { .. } | Request::SubscribeLive { .. } => {
-            Response::Error(MembusError::Protocol(
-                "subscription request misrouted to unary dispatch".to_owned(),
-            ))
+        | Request::ApplyReplicatedDelta { .. } => {
+            signals_admin::dispatch_admin(conn, inner_req).await
         }
+        Request::SubscribeEachChange { .. } | Request::SubscribeLive { .. } => Response::Error(
+            MembusError::Protocol("subscription request misrouted to unary dispatch".to_owned()),
+        ),
     }
 }
-
 
 #[cfg(test)]
 mod writer_lifetime_tests {
@@ -577,11 +589,7 @@ mod writer_lifetime_tests {
             max_in_flight_per_conn: 1,
             ..ServerConfig::default()
         };
-        let server = MembusServer::new(
-            Arc::clone(&storage) as Arc<dyn StorageEngine>,
-            broker,
-            cfg,
-        );
+        let server = MembusServer::new(Arc::clone(&storage) as Arc<dyn StorageEngine>, broker, cfg);
         let ctx = server.context().clone();
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<Frame>(8);
         let conn = Arc::new(ConnectionState::new(ctx, outbound_tx));
@@ -605,7 +613,10 @@ mod writer_lifetime_tests {
 
         let reply = outbound_rx.recv().await.expect("inline reply frame");
         assert_eq!(reply.stream_id, 9);
-        assert!(matches!(decode_response(&reply.payload).unwrap(), Response::Unit));
+        assert!(matches!(
+            decode_response(&reply.payload).unwrap(),
+            Response::Unit
+        ));
         assert!(!conn.snapshots.lock().entries.contains_key(&77));
     }
 }

@@ -118,7 +118,11 @@ fn session_floor_tracks_read_your_writes_per_lineage() {
     let leader = replica(1, ReplicaRole::Leader, 3, 12);
     session.observe(&leader.position());
     session.observe(&replica(1, ReplicaRole::Leader, 3, 7).position());
-    assert_eq!(session.floor(GroupId(1)), Some((4, 12)), "floors never regress");
+    assert_eq!(
+        session.floor(GroupId(1)),
+        Some((4, 12)),
+        "floors never regress"
+    );
     let t = session.token(GroupId(1), 1_000, 5).expect("token");
     assert_eq!((t.min_index, t.lineage), (12, LINEAGE));
     assert!(session.token(GroupId(2), 1_000, 5).is_none());
@@ -126,7 +130,11 @@ fn session_floor_tracks_read_your_writes_per_lineage() {
     let mut moved = replica(1, ReplicaRole::Leader, 1, 3).position();
     moved.generation = 5;
     session.observe(&moved);
-    assert_eq!(session.floor(GroupId(1)), Some((5, 3)), "a new lineage restarts the floor");
+    assert_eq!(
+        session.floor(GroupId(1)),
+        Some((5, 3)),
+        "a new lineage restarts the floor"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -138,7 +146,10 @@ fn read_index_requires_quorum_and_apply_barrier() {
     let mut leader = replica(1, ReplicaRole::Leader, 6, 30);
     leader.term_start_index = 31;
     let msg = refused(leader.begin_read_index(1));
-    assert!(msg.contains("has not committed an entry in term 6"), "{msg}");
+    assert!(
+        msg.contains("has not committed an entry in term 6"),
+        "{msg}"
+    );
 
     leader.commit_index = 31;
     leader.applied_index = 31;
@@ -158,7 +169,13 @@ fn read_index_requires_quorum_and_apply_barrier() {
     let msg = refused(follower.serve_linearizable(&barrier));
     assert!(msg.contains("behind read barrier 31"), "{msg}");
     follower.applied_index = 31;
-    assert_eq!(follower.serve_linearizable(&barrier).expect("applied").index, 31);
+    assert_eq!(
+        follower
+            .serve_linearizable(&barrier)
+            .expect("applied")
+            .index,
+        31
+    );
 
     refused(replica(3, ReplicaRole::Follower, 6, 40).begin_read_index(3));
 }
@@ -180,7 +197,10 @@ fn paused_old_leader_cannot_serve_a_linearizable_read() {
 
     // Control: an unchecked local-clock test accepts the stale read.
     let local_clock_ms = 4;
-    assert!(local_clock_ms < lease.expires_at_ms, "naive check would serve");
+    assert!(
+        local_clock_ms < lease.expires_at_ms,
+        "naive check would serve"
+    );
 
     // The contract refuses to trust a clock whose uncertainty is unknown or out of bounds.
     for reading in [
@@ -336,7 +356,11 @@ fn cross_shard_cut_prevents_fractured_reads() {
     // Control: per-shard "latest applied" reads are fractured, and their scalar indexes cannot
     // reveal it because the two logs are unrelated.
     let fractured = (a.read_latest("x"), b.read_latest("y"));
-    assert_eq!(fractured, ("new", "old"), "naive reads observe half a transaction");
+    assert_eq!(
+        fractured,
+        ("new", "old"),
+        "naive reads observe half a transaction"
+    );
     assert!(a.state.position().index > b.state.position().index);
 
     // A cut at the commit timestamp is refused until every shard closes it.

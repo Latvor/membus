@@ -327,8 +327,9 @@ impl<'a> ShardReplica<'a> {
         if self.quarantined {
             return Err(MembusError::ShardRefused {
                 class: ShardRefusal::Quarantined,
-                reason: "restored shard replica is quarantined and must rejoin under a new generation"
-                    .to_owned(),
+                reason:
+                    "restored shard replica is quarantined and must rejoin under a new generation"
+                        .to_owned(),
             });
         }
         Ok(())

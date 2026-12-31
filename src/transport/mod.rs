@@ -5,9 +5,9 @@ pub(crate) mod helpers;
 #[cfg(feature = "server")]
 pub mod http;
 mod listener;
+pub mod named_pipe;
 #[cfg(feature = "server")]
 mod role_policy;
-pub mod named_pipe;
 pub mod tcp;
 pub mod tls;
 #[cfg(feature = "server")]
@@ -20,24 +20,19 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
+use crate::types::MembusError;
 pub use listener::Endpoint;
 pub use named_pipe::validate_local_pipe_name;
 pub(crate) use tls::connect_tcp_tls as connect_tls_endpoint;
 pub use tls::TlsClientConfig;
-use crate::types::MembusError;
 
 #[cfg(feature = "server")]
-use std::{
-    net::SocketAddr,
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-        Arc,
-    },
-    time::Duration,
+pub use self::{
+    listener::{validate_listener_bind_security, ServerHandle},
+    role_policy::META_KEY_SLOT_ROLE,
+    tls::TlsServerConfig,
+    write_coord::CoordinatedCommit,
 };
-#[cfg(feature = "server")]
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 #[cfg(feature = "server")]
 use crate::{
     auth::{AuthConfig, AuthStore, LeaseManager},
@@ -51,12 +46,17 @@ use crate::{
 #[cfg(feature = "server")]
 use role_policy::RolePolicy;
 #[cfg(feature = "server")]
-pub use self::{
-    listener::{validate_listener_bind_security, ServerHandle},
-    role_policy::META_KEY_SLOT_ROLE,
-    tls::TlsServerConfig,
-    write_coord::CoordinatedCommit,
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
+#[cfg(feature = "server")]
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 #[cfg(feature = "server")]
 /// Configuration for the multiplexed async server.
@@ -291,11 +291,13 @@ impl ServerContext {
     }
 
     pub fn health_status(&self) -> HealthStatus {
-        let (search_ingest_deferred_total, search_dirty, search_overlay_entries) = self
-            .search
-            .as_ref()
-            .map_or((0, false, None), |s| {
-                (s.deferred_ingest_total(), s.is_dirty(), Some(s.overlay_len()))
+        let (search_ingest_deferred_total, search_dirty, search_overlay_entries) =
+            self.search.as_ref().map_or((0, false, None), |s| {
+                (
+                    s.deferred_ingest_total(),
+                    s.is_dirty(),
+                    Some(s.overlay_len()),
+                )
             });
         let os_cache_sampler = self
             .os_cache_sampler
@@ -304,11 +306,8 @@ impl ServerContext {
         let os_cache_stats = self.storage.os_cache_stats();
         let tier_read_stats = self.storage.tier_read_stats();
         let role_state = self.slot_role_state();
-        let (
-            unknown_request_fields_total,
-            unknown_request_fields,
-            unknown_request_fields_admitted,
-        ) = self.unknown_request_fields.snapshot();
+        let (unknown_request_fields_total, unknown_request_fields, unknown_request_fields_admitted) =
+            self.unknown_request_fields.snapshot();
         let (posting_gap_writes_total, posting_gap_writes) = self.posting_gap_writes.snapshot();
         HealthStatus {
             node_id: Some(self.node_id().to_owned()),

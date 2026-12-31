@@ -207,7 +207,13 @@ impl ClientSnapshot {
         options: ScanOptions,
     ) -> Result<ScanPage, MembusError> {
         self.client
-            .scan_range(namespace, start_key, end_key, options, Some(self.snapshot_id))
+            .scan_range(
+                namespace,
+                start_key,
+                end_key,
+                options,
+                Some(self.snapshot_id),
+            )
             .await
     }
 
@@ -230,7 +236,13 @@ impl ClientSnapshot {
         options: NeighborQueryOptions,
     ) -> Result<NeighborPage, MembusError> {
         self.client
-            .query_neighbors(namespace, index_id, node_id, options, Some(self.snapshot_id))
+            .query_neighbors(
+                namespace,
+                index_id,
+                node_id,
+                options,
+                Some(self.snapshot_id),
+            )
             .await
     }
 

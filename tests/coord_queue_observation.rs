@@ -287,7 +287,11 @@ fn replay_window(
         .filter(|(_, exit)| exit.is_none_or(|end| end >= WINDOW))
         .map(|(enter, _)| WINDOW - enter.max(&0))
         .sum();
-    let residence_s = (!exits.is_empty()).then(|| lifetime as f64 / exits.len() as f64 / 1000.0);
+    let residence_s = if exits.is_empty() {
+        None
+    } else {
+        Some(lifetime as f64 / exits.len() as f64 / 1000.0)
+    };
     (
         area as f64 / WINDOW as f64,
         exits.len() as f64 / (WINDOW as f64 / 1000.0),

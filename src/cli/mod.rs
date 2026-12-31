@@ -1,6 +1,6 @@
 pub mod diag;
-mod serve;
 mod os_pressure;
+mod serve;
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -14,7 +14,9 @@ use crate::client::Client;
 use crate::mesh::{validate_mesh_listen_endpoints, MeshConfig, MeshNode};
 use crate::search::{SearchConfig, SearchEngine};
 use crate::signals::{SignalBroker, SignalConfig, SignalRing};
-use crate::storage::{RocksDbStorage, SignalPublisher, StorageConfig, StorageEngine, StorageTierConfig};
+use crate::storage::{
+    RocksDbStorage, SignalPublisher, StorageConfig, StorageEngine, StorageTierConfig,
+};
 use crate::transport::{
     validate_listener_bind_security, validate_local_pipe_name, Endpoint, MembusServer,
     ServerConfig, ServerHandle, TlsClientConfig, TlsServerConfig,
@@ -100,7 +102,9 @@ where
         "checkpoint" => parse_checkpoint(&raw[1..]),
         "diag" => {
             if raw.get(1).is_some_and(|a| a == "help")
-                || raw[1..].iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+                || raw[1..]
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "-h" | "--help"))
             {
                 return Ok(Command::Help(diag_usage_text()));
             }
@@ -168,9 +172,8 @@ async fn wait_shutdown_signal() -> Result<&'static str, MembusError> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate()).map_err(|err| {
-            MembusError::Io(format!("failed to register SIGTERM handler: {err}"))
-        })?;
+        let mut sigterm = signal(SignalKind::terminate())
+            .map_err(|err| MembusError::Io(format!("failed to register SIGTERM handler: {err}")))?;
         tokio::select! {
             res = tokio::signal::ctrl_c() => {
                 res?;
@@ -276,9 +279,7 @@ pub async fn shutdown_resident(
 
     if let Some(search_engine) = search {
         let remaining = total_deadline.saturating_duration_since(Instant::now());
-        let budget = remaining
-            .saturating_sub(min_step_floor)
-            .max(min_step_floor);
+        let budget = remaining.saturating_sub(min_step_floor).max(min_step_floor);
         let flush_res = tokio::time::timeout(
             budget,
             tokio::task::spawn_blocking(move || search_engine.flush_sync()),
@@ -555,7 +556,8 @@ async fn run_serve(args: ServeArgs) -> Result<(), MembusError> {
             node_id,
             listen_endpoints: args.mesh_listen,
             connect_endpoints: args.mesh_connect,
-            allow_insecure_non_loopback: args.allow_insecure_non_loopback || args.allow_plaintext_mesh,
+            allow_insecure_non_loopback: args.allow_insecure_non_loopback
+                || args.allow_plaintext_mesh,
             ..Default::default()
         };
         if let Some(cluster) = args.mesh_cluster {
@@ -812,9 +814,9 @@ fn parse_checkpoint(args: &[String]) -> Result<Command, MembusError> {
 }
 
 fn require_arg<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<&'a str, MembusError> {
-    args.get(idx).map(String::as_str).ok_or_else(|| {
-        MembusError::InvalidArgument(format!("missing value for option '{flag}'"))
-    })
+    args.get(idx)
+        .map(String::as_str)
+        .ok_or_else(|| MembusError::InvalidArgument(format!("missing value for option '{flag}'")))
 }
 
 fn usage_text() -> &'static str {

@@ -407,7 +407,12 @@ fn backup_drains_default_log_merge_policy_merges_and_resumes_cleanly() {
         )
         .unwrap();
     search
-        .ingest_committed_op(post_commit.seq, 0, post_commit.epoch, SearchLogOp::Index(post_doc))
+        .ingest_committed_op(
+            post_commit.seq,
+            0,
+            post_commit.epoch,
+            SearchLogOp::Index(post_doc),
+        )
         .unwrap();
     search.flush_sync().unwrap();
     let live_hits = search

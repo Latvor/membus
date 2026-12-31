@@ -204,10 +204,7 @@ fn validate_ordered_entry(
     Ok(())
 }
 
-fn validate_graph_edge(
-    edge: &GraphEdgeEntry,
-    max_value_bytes: usize,
-) -> Result<(), MembusError> {
+fn validate_graph_edge(edge: &GraphEdgeEntry, max_value_bytes: usize) -> Result<(), MembusError> {
     validate_index_id(&edge.index_id)?;
     validate_key(&edge.src_id)?;
     validate_key(&edge.rel_label)?;

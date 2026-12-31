@@ -35,12 +35,20 @@ fn catalog_state_sha256_detects_open_migration_with_unchanged_schema_version() {
     let dir_a = TempDir::new().unwrap();
     let dir_b = TempDir::new().unwrap();
     let st_a = Arc::new(
-        RocksDbStorage::open(dir_a.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .unwrap(),
+        RocksDbStorage::open(
+            dir_a.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .unwrap(),
     );
     let st_b = Arc::new(
-        RocksDbStorage::open(dir_b.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .unwrap(),
+        RocksDbStorage::open(
+            dir_b.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .unwrap(),
     );
     let cat_a = CollectionCatalog::new(Arc::clone(&st_a) as Arc<dyn StorageEngine>);
     let cat_b = CollectionCatalog::new(Arc::clone(&st_b) as Arc<dyn StorageEngine>);
@@ -119,14 +127,19 @@ fn legacy_peer_digest_without_catalog_state_still_deserializes() {
 }
 
 #[tokio::test]
-async fn router_verify_parity_detects_catalog_migration_divergence_and_propagates_discovery_error() {
+async fn router_verify_parity_detects_catalog_migration_divergence_and_propagates_discovery_error()
+{
     let dir_a = TempDir::new().unwrap();
     let dir_b = TempDir::new().unwrap();
 
     async fn start_slot(
         dir: &std::path::Path,
         role: SlotRole,
-    ) -> (Arc<RocksDbStorage>, membus::ServerHandle, std::net::SocketAddr) {
+    ) -> (
+        Arc<RocksDbStorage>,
+        membus::ServerHandle,
+        std::net::SocketAddr,
+    ) {
         let sig_cfg = SignalConfig::default();
         let ring = Arc::new(SignalRing::new(sig_cfg));
         let storage = Arc::new(
@@ -176,8 +189,10 @@ async fn router_verify_parity_detects_catalog_migration_divergence_and_propagate
         primary_timeout_ms: 2000,
         ..RouterConfig::default()
     };
-    let slot_a = Arc::new(UpstreamClient::new(SlotId::SlotA, &cfg.slot_a, cfg.max_body_bytes).unwrap());
-    let slot_b = Arc::new(UpstreamClient::new(SlotId::SlotB, &cfg.slot_b, cfg.max_body_bytes).unwrap());
+    let slot_a =
+        Arc::new(UpstreamClient::new(SlotId::SlotA, &cfg.slot_a, cfg.max_body_bytes).unwrap());
+    let slot_b =
+        Arc::new(UpstreamClient::new(SlotId::SlotB, &cfg.slot_b, cfg.max_body_bytes).unwrap());
     let runtime = RouterRuntime::new(slot_a, slot_b, &cfg, None).unwrap();
 
     let rep_eq = runtime

@@ -138,28 +138,36 @@ fn parse_diag_accounting(args: &[String]) -> Result<DiagCommand, MembusError> {
             "--data-dir" => {
                 i += 1;
                 let value = args.get(i).ok_or_else(|| {
-                    MembusError::InvalidArgument("diag accounting requires a path after --data-dir".to_owned())
+                    MembusError::InvalidArgument(
+                        "diag accounting requires a path after --data-dir".to_owned(),
+                    )
                 })?;
                 data_dir = Some(PathBuf::from(value));
             }
             "--head-prefix" => {
                 i += 1;
                 let value = args.get(i).ok_or_else(|| {
-                    MembusError::InvalidArgument("diag accounting requires a value after --head-prefix".to_owned())
+                    MembusError::InvalidArgument(
+                        "diag accounting requires a value after --head-prefix".to_owned(),
+                    )
                 })?;
                 profile.head_prefix = Some(value.as_bytes().to_vec());
             }
             "--edition-prefix" => {
                 i += 1;
                 let value = args.get(i).ok_or_else(|| {
-                    MembusError::InvalidArgument("diag accounting requires a value after --edition-prefix".to_owned())
+                    MembusError::InvalidArgument(
+                        "diag accounting requires a value after --edition-prefix".to_owned(),
+                    )
                 })?;
                 profile.edition_prefix = Some(value.as_bytes().to_vec());
             }
             "--edition-format" => {
                 i += 1;
                 let value = args.get(i).ok_or_else(|| {
-                    MembusError::InvalidArgument("diag accounting requires a value after --edition-format".to_owned())
+                    MembusError::InvalidArgument(
+                        "diag accounting requires a value after --edition-format".to_owned(),
+                    )
                 })?;
                 profile.edition_format = Some(value.clone());
             }
@@ -182,8 +190,9 @@ pub fn run_diag(cmd: DiagCommand) -> Result<(), MembusError> {
     match cmd {
         DiagCommand::Accounting { data_dir, profile } => {
             let report = account_storage_with_profile(&data_dir, &profile)?;
-            let out = serde_json::to_string_pretty(&report)
-                .map_err(|err| MembusError::Storage(format!("serialize accounting report: {err}")))?;
+            let out = serde_json::to_string_pretty(&report).map_err(|err| {
+                MembusError::Storage(format!("serialize accounting report: {err}"))
+            })?;
             println!("{out}");
             Ok(())
         }
@@ -423,7 +432,9 @@ pub fn verify_data_dir(data_dir: &Path) -> Result<DiagVerifyReport, MembusError>
             Ok((meta, val)) => {
                 if (meta.flags & RECORD_FLAG_COLD_REF) != 0 {
                     if let Err(err) = serde_json::from_slice::<ColdRef>(val) {
-                        errors.push(format!("cold-flagged kv record has corrupt ColdRef JSON: {err}"));
+                        errors.push(format!(
+                            "cold-flagged kv record has corrupt ColdRef JSON: {err}"
+                        ));
                     }
                 }
             }
@@ -588,8 +599,13 @@ fn database_column_families() -> impl Iterator<Item = &'static str> {
 fn open_offline_db(data_dir: &Path) -> Result<DB, MembusError> {
     // A closed restore can replay WAL in memory and read BlobDB using
     // RocksDB's read-only path. No secondary scratch directory is needed.
-    DB::open_cf_for_read_only(&Options::default(), data_dir, database_column_families(), false)
-        .map_err(|err| MembusError::Storage(format!("open offline RocksDB data: {err}")))
+    DB::open_cf_for_read_only(
+        &Options::default(),
+        data_dir,
+        database_column_families(),
+        false,
+    )
+    .map_err(|err| MembusError::Storage(format!("open offline RocksDB data: {err}")))
 }
 
 /// Owned secondary RocksDB reader that never takes the primary write lock and removes
@@ -601,7 +617,9 @@ struct SecondaryDbHandle {
 
 impl SecondaryDbHandle {
     fn db(&self) -> &DB {
-        self.db.as_ref().expect("SecondaryDbHandle db active until drop")
+        self.db
+            .as_ref()
+            .expect("SecondaryDbHandle db active until drop")
     }
 
     fn open(primary_dir: &Path) -> Result<Self, MembusError> {
@@ -669,7 +687,10 @@ struct RawLeaseRecord {
     released: bool,
 }
 
-fn cf<'a>(db: &'a DB, name: &str) -> Result<std::sync::Arc<rocksdb::BoundColumnFamily<'a>>, MembusError> {
+fn cf<'a>(
+    db: &'a DB,
+    name: &str,
+) -> Result<std::sync::Arc<rocksdb::BoundColumnFamily<'a>>, MembusError> {
     db.cf_handle(name)
         .ok_or_else(|| MembusError::Storage(format!("missing column family '{name}'")))
 }
@@ -728,7 +749,8 @@ fn parse_single_data_dir(args: &[String], cmd: &str) -> Result<PathBuf, MembusEr
         }
         idx += 1;
     }
-    data_dir.ok_or_else(|| MembusError::InvalidArgument(format!("{cmd} requires --data-dir <PATH>")))
+    data_dir
+        .ok_or_else(|| MembusError::InvalidArgument(format!("{cmd} requires --data-dir <PATH>")))
 }
 
 fn parse_diag_restore(args: &[String]) -> Result<DiagCommand, MembusError> {

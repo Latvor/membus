@@ -340,7 +340,9 @@ impl NamespaceLayout {
             }
             (Placement::Hashed { buckets }, None) => {
                 for group in buckets {
-                    by_group.entry(*group).or_insert_with(|| vec![range.clone()]);
+                    by_group
+                        .entry(*group)
+                        .or_insert_with(|| vec![range.clone()]);
                 }
             }
         }
@@ -410,7 +412,9 @@ impl PartitionMap {
                 )));
             }
         }
-        self.layouts.iter().try_for_each(NamespaceLayout::validate)?;
+        self.layouts
+            .iter()
+            .try_for_each(NamespaceLayout::validate)?;
         let mut owners: BTreeMap<(&str, GroupId), &str> = BTreeMap::new();
         for layout in &self.layouts {
             for group in layout.groups() {

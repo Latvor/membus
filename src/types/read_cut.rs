@@ -512,16 +512,7 @@ mod tests {
             .expect_err("two of five");
         assert!(matches!(err, MembusError::ReadRefused(_)));
         let barrier = round
-            .confirm(
-                &[1, 2, 3, 4, 5],
-                &[
-                    ack,
-                    QuorumAck {
-                        node_id: 3,
-                        ..ack
-                    },
-                ],
-            )
+            .confirm(&[1, 2, 3, 4, 5], &[ack, QuorumAck { node_id: 3, ..ack }])
             .expect("three of five");
         assert_eq!(barrier.read_index, 40);
     }

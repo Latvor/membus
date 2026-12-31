@@ -234,7 +234,9 @@ pub(super) async fn start_live_stream(
     }
 }
 
-fn end_error_for_cancel(reason: Result<StreamEndReason, oneshot::error::RecvError>) -> Option<MembusError> {
+fn end_error_for_cancel(
+    reason: Result<StreamEndReason, oneshot::error::RecvError>,
+) -> Option<MembusError> {
     match reason {
         Ok(StreamEndReason::AuthChanged) => Some(MembusError::Unauthorized(
             "connection authentication changed".to_owned(),
@@ -515,25 +517,24 @@ mod tests {
     use crate::auth::{tenant_token_binding, AuthConfig, AuthStore};
     use crate::protocol::{decode_response, decode_stream_end};
     use crate::signals::{SignalBroker, SignalConfig, SignalRing};
-    use crate::SignalPublisher;
     use crate::storage::{RocksDbStorage, StorageConfig, StorageEngine};
     use crate::transport::connection::state::apply_authenticate_inline;
     use crate::transport::{ServerConfig, ServerContext};
     use crate::types::{Ack, ExpectedVersion};
+    use crate::SignalPublisher;
     use std::time::Duration;
     use tokio::sync::mpsc;
 
-    fn test_conn_env(
-        auth_store: Arc<AuthStore>,
-        outbound_cap: usize,
-    ) -> (
+    type ConnTestEnv = (
         tempfile::TempDir,
         Arc<RocksDbStorage>,
         Arc<ConnectionState>,
         mpsc::Receiver<Frame>,
         watch::Sender<bool>,
         watch::Receiver<bool>,
-    ) {
+    );
+
+    fn test_conn_env(auth_store: Arc<AuthStore>, outbound_cap: usize) -> ConnTestEnv {
         let dir = tempfile::tempdir().expect("tempdir");
         let signal_cfg = SignalConfig::default();
         let ring = Arc::new(SignalRing::new(signal_cfg));
@@ -565,8 +566,9 @@ mod tests {
     #[tokio::test]
     async fn conn_stream_revocation_between_auth_and_launch_rejects_without_subscribed() {
         let tok = "test-connrace-aaa";
-        let binding = tenant_token_binding(tok, "tenant:connrace", "connrace", vec![Permission::Read])
-            .expect("binding");
+        let binding =
+            tenant_token_binding(tok, "tenant:connrace", "connrace", vec![Permission::Read])
+                .expect("binding");
         let auth_store = Arc::new(AuthStore::new(AuthConfig::enforced(vec![binding])));
         let (_dir, storage, conn, mut outbound_rx, _shutdown_tx, shutdown_rx) =
             test_conn_env(Arc::clone(&auth_store), 16);

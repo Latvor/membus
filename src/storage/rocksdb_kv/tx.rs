@@ -8,6 +8,7 @@ use rocksdb::{
     WriteOptions,
 };
 
+use crate::index::validate_index_id;
 use crate::storage::codec::{
     decode_record_parts, encode_kv_key, encode_log_entry_v5, encode_log_seq, encode_record,
 };
@@ -19,7 +20,6 @@ use crate::storage::metadata::{
     decode_idempotency_record, encode_idempotency_key, validate_idempotency_context,
     StoredIdempotencyRecord,
 };
-use crate::index::validate_index_id;
 use crate::storage::rocksdb_kv::helpers::{
     decode_ordered_index_version, encode_idempotency_ord_key, estimate_search_op_bytes,
     map_rocksdb_err, map_tx_err, ordered_index_version_key, stage_key_directory_delete,
@@ -540,7 +540,12 @@ impl RocksDbStorage {
                     let lease_now_ms = self.monotonic_now_ms_impl();
                     for (lg, enc_lease_key) in lease_guards.iter().zip(encoded_lease_keys.iter()) {
                         let current_lease = tx
-                            .get_pinned_for_update_cf_opt(&lease_cf, enc_lease_key, true, &read_opts)
+                            .get_pinned_for_update_cf_opt(
+                                &lease_cf,
+                                enc_lease_key,
+                                true,
+                                &read_opts,
+                            )
                             .map_err(map_tx_err)?;
                         verify_lease_guard_bytes(current_lease.as_deref(), lg, lease_now_ms)?;
                     }
@@ -826,8 +831,9 @@ impl RocksDbStorage {
             committed_versions: versions,
             retention_ord_seq: None,
         };
-        let rec_bytes = serde_json::to_vec(&rec)
-            .map_err(|err| MembusError::Storage(format!("encode idempotency record failed: {err}")))?;
+        let rec_bytes = serde_json::to_vec(&rec).map_err(|err| {
+            MembusError::Storage(format!("encode idempotency record failed: {err}"))
+        })?;
         tx.put_cf(meta_cf, ik, &rec_bytes).map_err(map_tx_err)?;
         tx.put_cf(meta_cf, encode_idempotency_ord_key(seq), ik)
             .map_err(map_tx_err)?;

@@ -13,11 +13,11 @@ use crate::auth::AuthStore;
 use crate::transport::helpers::ConnectionGuard;
 use sha2::{Digest, Sha256};
 
+use super::request_fields::{struct_fields, RequestFields};
 use crate::transport::http::state::{
     authenticate_http, decode_bytes_field, extract_bearer_token, wait_shutdown_ref, HttpError,
     HttpState, StreamSub,
 };
-use super::request_fields::{struct_fields, RequestFields};
 use crate::types::{MembusError, Permission};
 
 #[derive(Deserialize)]
@@ -33,7 +33,8 @@ pub(super) struct SseQuery {
 
 impl RequestFields for SseQuery {
     fn is_known(field: &str) -> bool {
-        field == "prefix_utf8" || struct_fields::<Self>().is_none_or(|fields| fields.contains(&field))
+        field == "prefix_utf8"
+            || struct_fields::<Self>().is_none_or(|fields| fields.contains(&field))
     }
 }
 
@@ -432,10 +433,10 @@ mod tests {
     use super::*;
     use crate::auth::{tenant_token_binding, AuthConfig};
     use crate::signals::{SignalBroker, SignalConfig, SignalRing};
-    use crate::SignalPublisher;
     use crate::storage::{RocksDbStorage, StorageConfig, StorageEngine};
     use crate::transport::{ServerConfig, ServerContext};
     use crate::types::{Ack, ExpectedVersion};
+    use crate::SignalPublisher;
     use axum::http::{header, HeaderValue};
 
     fn test_http_state(
@@ -495,8 +496,9 @@ mod tests {
     #[tokio::test]
     async fn sse_revocation_between_auth_and_spawn_rejects_stream() {
         let tok = "test-sserace-aaaa";
-        let binding = tenant_token_binding(tok, "tenant:sserace", "sserace", vec![Permission::Read])
-            .expect("binding");
+        let binding =
+            tenant_token_binding(tok, "tenant:sserace", "sserace", vec![Permission::Read])
+                .expect("binding");
         let auth_store = Arc::new(AuthStore::new(AuthConfig::enforced(vec![binding])));
         let (_dir, _storage, _shutdown_tx, state) = test_http_state(Arc::clone(&auth_store));
         let headers = bearer_headers(tok);
@@ -545,8 +547,13 @@ mod tests {
                 .expect("open sub");
 
         // Narrow token to Write-only between auth and spawn.
-        let narrowed = tenant_token_binding(tok, "tenant:ssenarrow", "ssenarrow", vec![Permission::Write])
-            .expect("narrow");
+        let narrowed = tenant_token_binding(
+            tok,
+            "tenant:ssenarrow",
+            "ssenarrow",
+            vec![Permission::Write],
+        )
+        .expect("narrow");
         auth_store.upsert_token(narrowed).expect("upsert");
 
         let err = match spawn_sse_stream(&state, prepared, sub, epoch, start_seq) {

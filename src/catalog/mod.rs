@@ -368,9 +368,10 @@ impl CollectionCatalog {
 
         let cur_key = current_key(namespace);
         let mig_key = migration_key(namespace);
-        let prev_raw = self.storage.meta_get(&cur_key)?.ok_or_else(|| {
-            MembusError::NotFound(format!("collection '{namespace}' not found"))
-        })?;
+        let prev_raw = self
+            .storage
+            .meta_get(&cur_key)?
+            .ok_or_else(|| MembusError::NotFound(format!("collection '{namespace}' not found")))?;
         let mut current = decode_descriptor(&prev_raw)?;
 
         if current.schema_version != expected_version {
@@ -467,9 +468,10 @@ impl CollectionCatalog {
     ) -> Result<CollectionDescriptor, MembusError> {
         validate_namespace(namespace)?;
         let cur_key = current_key(namespace);
-        let prev_raw = self.storage.meta_get(&cur_key)?.ok_or_else(|| {
-            MembusError::NotFound(format!("collection '{namespace}' not found"))
-        })?;
+        let prev_raw = self
+            .storage
+            .meta_get(&cur_key)?
+            .ok_or_else(|| MembusError::NotFound(format!("collection '{namespace}' not found")))?;
         let mut current = decode_descriptor(&prev_raw)?;
 
         match current.migration_state {
@@ -546,9 +548,10 @@ impl CollectionCatalog {
         let cur_key = current_key(namespace);
         let mig_key = migration_key(namespace);
         let ver_wm_key = verified_key(namespace);
-        let prev_raw = self.storage.meta_get(&cur_key)?.ok_or_else(|| {
-            MembusError::NotFound(format!("collection '{namespace}' not found"))
-        })?;
+        let prev_raw = self
+            .storage
+            .meta_get(&cur_key)?
+            .ok_or_else(|| MembusError::NotFound(format!("collection '{namespace}' not found")))?;
         let mut current = decode_descriptor(&prev_raw)?;
 
         match current.migration_state {
@@ -657,9 +660,10 @@ impl CollectionCatalog {
     ) -> Result<CollectionDescriptor, MembusError> {
         validate_namespace(namespace)?;
         let cur_key = current_key(namespace);
-        let prev_raw = self.storage.meta_get(&cur_key)?.ok_or_else(|| {
-            MembusError::NotFound(format!("collection '{namespace}' not found"))
-        })?;
+        let prev_raw = self
+            .storage
+            .meta_get(&cur_key)?
+            .ok_or_else(|| MembusError::NotFound(format!("collection '{namespace}' not found")))?;
         let mut current = decode_descriptor(&prev_raw)?;
 
         match current.migration_state {
@@ -727,9 +731,10 @@ impl CollectionCatalog {
         validate_namespace(namespace)?;
         let cur_key = current_key(namespace);
         let ver_wm_key = verified_key(namespace);
-        let prev_raw = self.storage.meta_get(&cur_key)?.ok_or_else(|| {
-            MembusError::NotFound(format!("collection '{namespace}' not found"))
-        })?;
+        let prev_raw = self
+            .storage
+            .meta_get(&cur_key)?
+            .ok_or_else(|| MembusError::NotFound(format!("collection '{namespace}' not found")))?;
         let mut current = decode_descriptor(&prev_raw)?;
 
         if current.schema_version != expected_version {
@@ -795,9 +800,10 @@ impl CollectionCatalog {
         let cur_key = current_key(namespace);
         let mig_key = migration_key(namespace);
         let ver_wm_key = verified_key(namespace);
-        let prev_raw = self.storage.meta_get(&cur_key)?.ok_or_else(|| {
-            MembusError::NotFound(format!("collection '{namespace}' not found"))
-        })?;
+        let prev_raw = self
+            .storage
+            .meta_get(&cur_key)?
+            .ok_or_else(|| MembusError::NotFound(format!("collection '{namespace}' not found")))?;
         let mut current = decode_descriptor(&prev_raw)?;
 
         match current.migration_state {
@@ -912,9 +918,10 @@ impl CollectionCatalog {
         validate_namespace(namespace)?;
         let cur_key = current_key(namespace);
         let mig_key = migration_key(namespace);
-        let prev_raw = self.storage.meta_get(&cur_key)?.ok_or_else(|| {
-            MembusError::NotFound(format!("collection '{namespace}' not found"))
-        })?;
+        let prev_raw = self
+            .storage
+            .meta_get(&cur_key)?
+            .ok_or_else(|| MembusError::NotFound(format!("collection '{namespace}' not found")))?;
         let mut current = decode_descriptor(&prev_raw)?;
 
         match current.migration_state {
@@ -967,7 +974,9 @@ fn sorted_dedup_versions(mut versions: Vec<u32>) -> Vec<u32> {
     versions
 }
 
-fn normalize_registration_compatibility(desc: &mut CollectionDescriptor) -> Result<(), MembusError> {
+fn normalize_registration_compatibility(
+    desc: &mut CollectionDescriptor,
+) -> Result<(), MembusError> {
     if desc.compatible_versions.contains(&0) {
         return Err(MembusError::InvalidArgument(
             "compatible_versions entries must be >= 1".to_owned(),

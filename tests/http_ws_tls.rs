@@ -27,7 +27,10 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-fn build_full_server(dir: &TempDir, ckpt_root: Option<&TempDir>) -> (Arc<RocksDbStorage>, MembusServer) {
+fn build_full_server(
+    dir: &TempDir,
+    ckpt_root: Option<&TempDir>,
+) -> (Arc<RocksDbStorage>, MembusServer) {
     let signal_cfg = SignalConfig::default();
     let ring = Arc::new(SignalRing::new(signal_cfg));
     let storage = Arc::new(
@@ -144,7 +147,12 @@ async fn http1_raw(
         .expect("req");
     let resp = sender.send_request(req).await.expect("send");
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.expect("collect").to_bytes();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
     (status, bytes)
 }
 
@@ -217,7 +225,10 @@ async fn prefix_scan_projection_preserves_pages_and_legacy_wire() {
             let parsed: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(parsed["error"], "invalid_argument");
             let msg = parsed["message"].as_str().unwrap_or("");
-            assert!(msg.contains("keys-base64/1") && msg.contains("records-base64/1"), "{msg}");
+            assert!(
+                msg.contains("keys-base64/1") && msg.contains("records-base64/1"),
+                "{msg}"
+            );
         }
         for projection in ["keys-base64/1", "records-base64/1"] {
             query["projection"] = json!(projection);
@@ -252,12 +263,16 @@ async fn keys_only_prefix_scan_budgets_keys_and_preserves_order() {
     let dir = TempDir::new().unwrap();
     let (storage, server) = build_full_server(&dir, None);
     let value = vec![42; 7_500];
-    let expected_keys: Vec<_> = (0..4_500)
-        .map(|i| format!("scope/{i:026}"))
-        .collect();
+    let expected_keys: Vec<_> = (0..4_500).map(|i| format!("scope/{i:026}")).collect();
     for key in &expected_keys {
         storage
-            .put("pages", key.as_bytes(), &value, Ack::Fast, ExpectedVersion::Absent)
+            .put(
+                "pages",
+                key.as_bytes(),
+                &value,
+                Ack::Fast,
+                ExpectedVersion::Absent,
+            )
             .unwrap();
     }
     let handle = server
@@ -327,7 +342,10 @@ async fn keys_only_prefix_scan_budgets_keys_and_preserves_order() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let page: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(page["records"], json!([{"key": STANDARD.encode(&expected_keys[0])}]));
+    assert_eq!(
+        page["records"],
+        json!([{"key": STANDARD.encode(&expected_keys[0])}])
+    );
     assert_eq!(page["next_cursor"], STANDARD.encode(&expected_keys[0]));
     assert_eq!(page["truncated"], true);
 }
@@ -514,14 +532,27 @@ async fn http_rest_end_to_end_kv_indexes_blobs_leases_catalog_search_and_checkpo
 
     // CAS Blob PUT / HEAD / GET
     let blob_data = Bytes::from_static(b"binary-cas-artifact-payload");
-    let (st, body) = http1_raw(addr, Method::PUT, "/v2/blobs/art?ack=flush", blob_data.clone()).await;
+    let (st, body) = http1_raw(
+        addr,
+        Method::PUT,
+        "/v2/blobs/art?ack=flush",
+        blob_data.clone(),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let blob_resp: serde_json::Value = serde_json::from_slice(&body).expect("blob json");
     let hex_sha = blob_resp["sha256_hex"].as_str().expect("sha256_hex");
 
-    let (st, _) = http1_json(addr, Method::HEAD, &format!("/v2/blobs/art/{hex_sha}"), None).await;
+    let (st, _) = http1_json(
+        addr,
+        Method::HEAD,
+        &format!("/v2/blobs/art/{hex_sha}"),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, fetched) = http1_json(addr, Method::GET, &format!("/v2/blobs/art/{hex_sha}"), None).await;
+    let (st, fetched) =
+        http1_json(addr, Method::GET, &format!("/v2/blobs/art/{hex_sha}"), None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(fetched, blob_data);
 
@@ -613,7 +644,13 @@ async fn http_rest_end_to_end_kv_indexes_blobs_leases_catalog_search_and_checkpo
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (st, body) = http1_json(addr, Method::GET, "/v2/catalog/collections/orders/versions/1", None).await;
+    let (st, body) = http1_json(
+        addr,
+        Method::GET,
+        "/v2/catalog/collections/orders/versions/1",
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let hist: membus::CollectionDescriptor = serde_json::from_slice(&body).expect("v1");
     assert_eq!(hist.schema_version, 1);
@@ -637,7 +674,13 @@ async fn http2_prior_knowledge_h2c_multiplexed_requests() {
     let dir = TempDir::new().expect("tempdir");
     let (storage, server) = build_full_server(&dir, None);
     storage
-        .put("h2", b"hello", b"http2-world", Ack::Fast, membus::ExpectedVersion::Any)
+        .put(
+            "h2",
+            b"hello",
+            b"http2-world",
+            Ack::Fast,
+            membus::ExpectedVersion::Any,
+        )
         .expect("seed");
 
     let handle = server
@@ -727,7 +770,13 @@ async fn http_sse_live_signal_stream_delivers_events_and_cancels_cleanly() {
 
     // Publish an event and verify live SSE frame delivery.
     storage
-        .put("events", b"k/sse1", b"hello-sse", Ack::Fast, membus::ExpectedVersion::Any)
+        .put(
+            "events",
+            b"k/sse1",
+            b"hello-sse",
+            Ack::Fast,
+            membus::ExpectedVersion::Any,
+        )
         .expect("put");
 
     while !accumulated.contains("event: signal") {
@@ -858,16 +907,22 @@ async fn mtls_tcp_roundtrip_and_rejects_unauthenticated_client_cert() {
     let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
     let ca_issuer = Issuer::new(ca_params, ca_key);
 
-    let mut srv_params = CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-        .expect("srv params");
+    let mut srv_params =
+        CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+            .expect("srv params");
     srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let srv_key = KeyPair::generate().expect("srv key");
-    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).expect("srv cert");
+    let srv_cert = srv_params
+        .signed_by(&srv_key, &ca_issuer)
+        .expect("srv cert");
 
-    let mut cli_params = CertificateParams::new(vec!["client.local".to_owned()]).expect("cli params");
+    let mut cli_params =
+        CertificateParams::new(vec!["client.local".to_owned()]).expect("cli params");
     cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
     let cli_key = KeyPair::generate().expect("cli key");
-    let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).expect("cli cert");
+    let cli_cert = cli_params
+        .signed_by(&cli_key, &ca_issuer)
+        .expect("cli cert");
 
     // Rogue CA & client cert not trusted by server.
     let mut rogue_ca_params = CertificateParams::new(Vec::<String>::new()).expect("rogue ca");
@@ -905,7 +960,10 @@ async fn mtls_tcp_roundtrip_and_rejects_unauthenticated_client_cert() {
         client_ca_pem_path: Some(ca_pem.clone()),
     };
     let handle = server
-        .bind_tcp_tls("127.0.0.1:0".parse::<SocketAddr>().unwrap(), &tls_server_cfg)
+        .bind_tcp_tls(
+            "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            &tls_server_cfg,
+        )
         .await
         .expect("bind tcp tls");
     let Endpoint::TcpTls(addr) = *handle.endpoint() else {
@@ -951,7 +1009,10 @@ async fn mtls_tcp_roundtrip_and_rejects_unauthenticated_client_cert() {
         Err(_) => {}
         Ok(c) => {
             // TLS 1.3 post-handshake certificate alert surfaces on first RPC read/write.
-            assert!(c.health().await.is_err(), "no-cert mTLS client must be rejected");
+            assert!(
+                c.health().await.is_err(),
+                "no-cert mTLS client must be rejected"
+            );
         }
     }
 
@@ -969,7 +1030,10 @@ async fn mtls_tcp_roundtrip_and_rejects_unauthenticated_client_cert() {
     match rogue_res {
         Err(_) => {}
         Ok(c) => {
-            assert!(c.health().await.is_err(), "rogue mTLS client must be rejected");
+            assert!(
+                c.health().await.is_err(),
+                "rogue mTLS client must be rejected"
+            );
         }
     }
 
@@ -1012,7 +1076,14 @@ fn cli_parses_step2_http_tls_and_auth_flags() {
     }
 
     // HTTP-only serve is valid.
-    assert!(parse_args(["serve", "--data-dir", "state", "--http-listen", "127.0.0.1:8080"]).is_ok());
+    assert!(parse_args([
+        "serve",
+        "--data-dir",
+        "state",
+        "--http-listen",
+        "127.0.0.1:8080"
+    ])
+    .is_ok());
 
     // Mismatched TLS flags rejected.
     assert!(parse_args([
@@ -1296,7 +1367,6 @@ async fn prefix_scan_pressure_splits_snapshot_storage_and_encode_clocks() {
     }
 }
 
-
 #[tokio::test]
 async fn ws_reused_id_survives_stale_cleanup() {
     let dir = TempDir::new().expect("tempdir");
@@ -1317,7 +1387,8 @@ async fn ws_reused_id_survives_stale_cleanup() {
     for round in 0..40u64 {
         ws_tx
             .send(WsMessage::Text(
-                r#"{"id":100,"op":"subscribe_each","namespace":"reuse_ns","prefix_utf8":""}"#.into(),
+                r#"{"id":100,"op":"subscribe_each","namespace":"reuse_ns","prefix_utf8":""}"#
+                    .into(),
             ))
             .await
             .expect("send sub1");
@@ -1574,19 +1645,13 @@ async fn ws_put_before_reauth_uses_prior_principal() {
             .unwrap();
         ws_tx
             .send(WsMessage::Text(
-                format!(
-                    r#"{{"id":{narrow_id},"op":"authenticate","token":"tok-narrow"}}"#
-                )
-                .into(),
+                format!(r#"{{"id":{narrow_id},"op":"authenticate","token":"tok-narrow"}}"#).into(),
             ))
             .await
             .unwrap();
         ws_tx
             .send(WsMessage::Text(
-                format!(
-                    r#"{{"id":{wide_id},"op":"authenticate","token":"tok-wide"}}"#
-                )
-                .into(),
+                format!(r#"{{"id":{wide_id},"op":"authenticate","token":"tok-wide"}}"#).into(),
             ))
             .await
             .unwrap();
@@ -1604,7 +1669,10 @@ async fn ws_put_before_reauth_uses_prior_principal() {
                 .expect("text");
             let v: serde_json::Value = serde_json::from_str(&txt).expect("json");
             if v["id"] == put_id {
-                assert_eq!(v["ok"], true, "pipelined put before narrow auth failed on iter {i}: {v}");
+                assert_eq!(
+                    v["ok"], true,
+                    "pipelined put before narrow auth failed on iter {i}: {v}"
+                );
                 assert_eq!(v["kind"], "commit");
                 got_put = true;
             } else if v["id"] == narrow_id {

@@ -11,9 +11,8 @@ use super::graph_write::{normalize_mutations, HttpIndexedMutation, GRAPH_OWNERS_
 use super::pressure::{Meter, Mode};
 use super::state::{
     attach_idempotency_receipt_header, attach_node_id_header, authenticate_http,
-    coordinated_commit_response_with_ts,
-    default_ack, parse_idempotency_key_header, parse_role_epoch_header, wants_idempotency_receipt,
-    HttpError, HttpState,
+    coordinated_commit_response_with_ts, default_ack, parse_idempotency_key_header,
+    parse_role_epoch_header, wants_idempotency_receipt, HttpError, HttpState,
 };
 use crate::transport::write_coord::{
     coordinated_commit_indexed_tx_idempotent_with_guards, lookup_commit_ts_ms,
@@ -95,7 +94,9 @@ fn fingerprint_tx(
     if !ordered_index_guards.is_empty() {
         h.update(b"membus:idem:tx_ordered_index_guards:v1\0");
         let ord_bytes = serde_json::to_vec(ordered_index_guards).map_err(|err| {
-            MembusError::Storage(format!("ordered_index_guards fingerprint encode failed: {err}"))
+            MembusError::Storage(format!(
+                "ordered_index_guards fingerprint encode failed: {err}"
+            ))
         })?;
         h.update((ord_bytes.len() as u32).to_be_bytes());
         h.update(&ord_bytes);

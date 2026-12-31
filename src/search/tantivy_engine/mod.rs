@@ -30,13 +30,13 @@ pub use worker_state::SearchConfig;
 use error::map_tantivy_err;
 use schema::{build_schema, SearchSchemaFields};
 use worker_state::WorkerState;
-pub(crate) use writer::{
-    commit_stamped, parse_search_commit_stamp, persist_search_index_id, read_search_index_id,
-    SEARCH_INDEX_ID_META_KEY,
-};
 use writer::{
     apply_op_to_writer, persist_search_checkpoint, read_search_checkpoint, spawn_commit_worker,
     CommitWorkerContext, OpStamp, OpWriteContext, StagedDoc, LOG_REPLAY_PAGE_LIMIT,
+};
+pub(crate) use writer::{
+    commit_stamped, parse_search_commit_stamp, persist_search_index_id, read_search_index_id,
+    SEARCH_INDEX_ID_META_KEY,
 };
 
 impl SearchEngine {

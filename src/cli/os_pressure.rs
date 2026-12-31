@@ -32,11 +32,7 @@ impl SamplerUnavailable {
 
 impl fmt::Display for SamplerUnavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "OS cache pressure sampler unavailable: {}",
-            self.reason
-        )
+        write!(f, "OS cache pressure sampler unavailable: {}", self.reason)
     }
 }
 
@@ -167,7 +163,9 @@ mod platform {
     }
 
     impl Sampler {
-        pub(super) fn start(storage: &Arc<RocksDbStorage>) -> Result<Option<Self>, SamplerUnavailable> {
+        pub(super) fn start(
+            storage: &Arc<RocksDbStorage>,
+        ) -> Result<Option<Self>, SamplerUnavailable> {
             let Some(root) = storage
                 .storage_tiers()
                 .and_then(|tiers| tiers.os_cache_root.as_ref())
@@ -351,7 +349,9 @@ mod platform {
     }
 
     impl Sampler {
-        pub(super) fn start(storage: &Arc<RocksDbStorage>) -> Result<Option<Self>, SamplerUnavailable> {
+        pub(super) fn start(
+            storage: &Arc<RocksDbStorage>,
+        ) -> Result<Option<Self>, SamplerUnavailable> {
             if storage
                 .storage_tiers()
                 .and_then(|tiers| tiers.os_cache_root.as_ref())
@@ -422,12 +422,8 @@ mod tests {
         let mut tiers = StorageTierConfig::new(&hot);
         tiers.os_cache_root = Some(cache);
         let storage = Arc::new(
-            RocksDbStorage::open_tiered(
-                tiers,
-                StorageConfig::default(),
-                Arc::new(NoopPublisher),
-            )
-            .expect("open tiered"),
+            RocksDbStorage::open_tiered(tiers, StorageConfig::default(), Arc::new(NoopPublisher))
+                .expect("open tiered"),
         );
 
         let sampler = start(&storage)
@@ -444,13 +440,10 @@ mod tests {
         assert!(platform::drive_letter(std::path::Path::new(&remote_share)).is_none());
 
         // Normal-join control exits well below join budget.
-        let fast = Sampler::spawn_with_worker(
-            "C:".to_owned(),
-            Duration::from_millis(150),
-            |stop| {
+        let fast =
+            Sampler::spawn_with_worker("C:".to_owned(), Duration::from_millis(150), |stop| {
                 let _ = stop.recv_timeout(Duration::from_secs(5));
-            },
-        );
+            });
         let fast_handle = fast.status_handle();
         let t0 = Instant::now();
         drop(fast);
@@ -458,13 +451,10 @@ mod tests {
         assert_eq!(fast_handle.read().reason.as_deref(), Some("shutdown"));
 
         // Stalled PDH call is detached after bounded join budget instead of stalling drain.
-        let stalled = Sampler::spawn_with_worker(
-            "C:".to_owned(),
-            Duration::from_millis(80),
-            |_stop| {
+        let stalled =
+            Sampler::spawn_with_worker("C:".to_owned(), Duration::from_millis(80), |_stop| {
                 std::thread::sleep(Duration::from_millis(400));
-            },
-        );
+            });
         let stalled_handle = stalled.status_handle();
         let t1 = Instant::now();
         drop(stalled);

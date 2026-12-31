@@ -366,17 +366,53 @@ fn router_cli_parses_previously_unreachable_validated_config_fields() {
     assert_eq!(cfg.shadow.max_backoff_ms, 12_000);
     assert_eq!(cfg.max_body_bytes, 67_108_864);
     assert_eq!(cfg.shutdown_drain_timeout, Duration::from_millis(45_000));
-    assert_eq!(cfg.slot_a.tls_server_name.as_deref(), Some("slot-a.internal"));
-    assert_eq!(cfg.slot_b.tls_server_name.as_deref(), Some("slot-b.internal"));
+    assert_eq!(
+        cfg.slot_a.tls_server_name.as_deref(),
+        Some("slot-a.internal")
+    );
+    assert_eq!(
+        cfg.slot_b.tls_server_name.as_deref(),
+        Some("slot-b.internal")
+    );
 }
 
 #[test]
 fn router_refuses_tls_options_on_http_slot_and_https_slot_without_ca() {
     let cases: &[&[&str]] = &[
-        &["--slot-a-url", "http://127.0.0.1:18421", "--slot-b-url", "http://127.0.0.1:18422", "--slot-a-tls-ca", "ca.pem"],
-        &["--slot-a-url", "http://127.0.0.1:18421", "--slot-b-url", "http://127.0.0.1:18422", "--slot-a-tls-server-name", "slot-a.internal"],
-        &["--slot-a-url", "http://127.0.0.1:18421", "--slot-b-url", "http://127.0.0.1:18422", "--slot-a-tls-cert", "c.pem", "--slot-a-tls-key", "k.pem"],
-        &["--slot-a-url", "http://127.0.0.1:18421", "--slot-b-url", "http://127.0.0.1:18422", "--slot-b-tls-ca", "ca.pem"],
+        &[
+            "--slot-a-url",
+            "http://127.0.0.1:18421",
+            "--slot-b-url",
+            "http://127.0.0.1:18422",
+            "--slot-a-tls-ca",
+            "ca.pem",
+        ],
+        &[
+            "--slot-a-url",
+            "http://127.0.0.1:18421",
+            "--slot-b-url",
+            "http://127.0.0.1:18422",
+            "--slot-a-tls-server-name",
+            "slot-a.internal",
+        ],
+        &[
+            "--slot-a-url",
+            "http://127.0.0.1:18421",
+            "--slot-b-url",
+            "http://127.0.0.1:18422",
+            "--slot-a-tls-cert",
+            "c.pem",
+            "--slot-a-tls-key",
+            "k.pem",
+        ],
+        &[
+            "--slot-a-url",
+            "http://127.0.0.1:18421",
+            "--slot-b-url",
+            "http://127.0.0.1:18422",
+            "--slot-b-tls-ca",
+            "ca.pem",
+        ],
     ];
     for args in cases {
         let err = parse_router_args(args.iter().copied()).unwrap_err();

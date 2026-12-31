@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::index::MAX_BATCH_FRONTIER;
 use crate::protocol::{Request, Response};
 use crate::transport::connection::state::ConnectionState;
 use crate::transport::helpers::run_blocking_query;
@@ -7,7 +8,6 @@ use crate::transport::write_coord::{
     coordinated_delete_search_document, coordinated_index_document,
     coordinated_revoke_search_prefix,
 };
-use crate::index::MAX_BATCH_FRONTIER;
 use crate::types::{MembusError, Permission, Principal, SearchPage};
 
 /// Conservative raw byte page budget ensuring JSON-encoded binary replies (where `Vec<u8>`
@@ -138,18 +138,15 @@ pub(super) async fn dispatch_index_query(
                 Ok(s) => s,
                 Err(e) => return Response::Error(e),
             };
-            let result = run_blocking_query(
-                conn.ctx.config.query_timeout,
-                "bfs_traverse",
-                move || {
+            let result =
+                run_blocking_query(conn.ctx.config.query_timeout, "bfs_traverse", move || {
                     let snap = match pinned_snap {
                         Some(s) => s,
                         None => Arc::new(storage.open_snapshot()?),
                     };
                     storage.bfs_traverse(&snap, &namespace, &index_id, &seed_node, &options)
-                },
-            )
-            .await;
+                })
+                .await;
             match result {
                 Ok(res) => Response::Bfs(res),
                 Err(e) => Response::Error(e),
@@ -196,12 +193,7 @@ pub(super) async fn dispatch_index_query(
                         None => Arc::new(storage.open_snapshot()?),
                     };
                     let mut page = storage.batch_neighbors(
-                        &snap,
-                        &namespace,
-                        &index_id,
-                        &allowed,
-                        &options,
-                        &can_read,
+                        &snap, &namespace, &index_id, &allowed, &options, &can_read,
                     )?;
                     page.duplicate_frontier = duplicate_frontier;
                     Ok(page)
@@ -297,11 +289,9 @@ pub(super) async fn dispatch_search(conn: &Arc<ConnectionState>, req: Request) -
                     "search engine is not enabled on this server".to_owned(),
                 ));
             };
-            let result = run_blocking_query(
-                conn.ctx.config.query_timeout,
-                "search",
-                move || search.search(&query),
-            )
+            let result = run_blocking_query(conn.ctx.config.query_timeout, "search", move || {
+                search.search(&query)
+            })
             .await;
             let max_frame_body = conn.ctx.config.max_frame_body;
             match result.and_then(|page| clamp_search_page_to_frame(page, max_frame_body)) {

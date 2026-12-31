@@ -3,6 +3,8 @@
 use std::net::SocketAddr;
 
 #[cfg(feature = "server")]
+use crate::types::MembusError;
+#[cfg(feature = "server")]
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -12,8 +14,6 @@ use std::{
 };
 #[cfg(feature = "server")]
 use tokio::{sync::watch, task::JoinHandle};
-#[cfg(feature = "server")]
-use crate::types::MembusError;
 
 /// Concrete transport endpoint for serving or connecting.
 #[derive(Clone, Debug, PartialEq, Eq)]

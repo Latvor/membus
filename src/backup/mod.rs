@@ -22,8 +22,8 @@ use crate::search::{SearchConfig, SearchEngine};
 use crate::storage::codec::RECORD_FLAG_COLD_REF;
 use crate::storage::rocksdb_kv::{generate_unique_epoch, rotate_restored_incarnation};
 use crate::storage::{
-    MetaCasGuard, NoopPublisher, RocksDbStorage, StorageConfig, StorageEngine,
-    ALL_COLUMN_FAMILIES, CF_BLOB, CF_KV, CF_LEASE, CF_LOG, CF_META,
+    MetaCasGuard, NoopPublisher, RocksDbStorage, StorageConfig, StorageEngine, ALL_COLUMN_FAMILIES,
+    CF_BLOB, CF_KV, CF_LEASE, CF_LOG, CF_META,
 };
 use crate::types::{
     now_unix_ms, Ack, ColdRef, ExpectedVersion, IndexedMutation, LogDeltaEntry, MembusError,
@@ -154,10 +154,17 @@ pub(crate) fn create_cold_backup_with_watermark_hook<F>(
 where
     F: FnOnce(&dyn StorageEngine, u64, u64) -> Result<(), MembusError>,
 {
-    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-        return Err(MembusError::InvalidArgument("invalid cold backup name".into()));
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(MembusError::InvalidArgument(
+            "invalid cold backup name".into(),
+        ));
     }
-    let cold = storage.cold_backup_root()
+    let cold = storage
+        .cold_backup_root()
         .ok_or_else(|| MembusError::InvalidArgument("cold tier is not configured".into()))?;
     let root = cold.join("checkpoints");
     crate::storage::ensure_cold_dirs(cold, &root)?;
@@ -165,8 +172,9 @@ where
     if dest.try_exists()? {
         if let Ok(existing) = verify_backup_dir(&dest) {
             if existing.db_epoch == storage.epoch() {
-                let already_covered = read_backup_watermark(storage)?
-                    .is_some_and(|(ep, seq)| ep == existing.db_epoch && seq >= existing.checkpoint_seq);
+                let already_covered = read_backup_watermark(storage)?.is_some_and(|(ep, seq)| {
+                    ep == existing.db_epoch && seq >= existing.checkpoint_seq
+                });
                 if !already_covered {
                     sync_dir_best_effort(&root)?;
                     advance_watermark(storage, existing.db_epoch, existing.checkpoint_seq)?;
@@ -174,21 +182,27 @@ where
                 }
             }
         }
-        return Err(MembusError::InvalidArgument("cold backup already exists".into()));
+        return Err(MembusError::InvalidArgument(
+            "cold backup already exists".into(),
+        ));
     }
     let seq = BACKUP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let stage = root.join(format!(".staging-{}-{seq}", std::process::id()));
     fs::create_dir(&stage)?;
     let manifest = capture_full_backup(storage, search, &stage)?;
     if verify_backup_dir(&stage)? != manifest {
-        return Err(MembusError::Corruption("cold backup verification differs".into()));
+        return Err(MembusError::Corruption(
+            "cold backup verification differs".into(),
+        ));
     }
     // Keep failed staging and all source material. Only publish completed
     // manifests; an interrupted operation never advances the watermark.
     fs::rename(&stage, &dest)?;
     sync_dir_best_effort(&root)?;
     if verify_backup_dir(&dest)? != manifest {
-        return Err(MembusError::Corruption("published cold backup verification differs".into()));
+        return Err(MembusError::Corruption(
+            "published cold backup verification differs".into(),
+        ));
     }
     advance_watermark(storage, manifest.db_epoch, manifest.checkpoint_seq)?;
     Ok(manifest)
@@ -350,9 +364,8 @@ pub fn verify_backup_dir(backup_dir: &Path) -> Result<BackupManifest, MembusErro
             manifest_path.display()
         ))
     })?;
-    let manifest: BackupManifest = serde_json::from_slice(&raw).map_err(|err| {
-        MembusError::Corruption(format!("corrupt backup manifest JSON: {err}"))
-    })?;
+    let manifest: BackupManifest = serde_json::from_slice(&raw)
+        .map_err(|err| MembusError::Corruption(format!("corrupt backup manifest JSON: {err}")))?;
     if manifest.format_version != BACKUP_FORMAT_VERSION {
         return Err(MembusError::Corruption(format!(
             "unsupported backup manifest format_version {}",
@@ -734,7 +747,10 @@ fn restore_staged_database(
 const RESTORE_REPLAY_NODE_ID: &str = "__membus_restore_replay__";
 const RESTORE_REPLAY_NODE_ID_ALT: &str = "__membus_restore_replay_alt__";
 
-fn replay_delta_entry(storage: &dyn StorageEngine, entry: &LogDeltaEntry) -> Result<(), MembusError> {
+fn replay_delta_entry(
+    storage: &dyn StorageEngine,
+    entry: &LogDeltaEntry,
+) -> Result<(), MembusError> {
     if entry.mutations.is_empty() {
         if let Some(stamp) = &entry.standalone_origin {
             if !entry.search_ops.is_empty() {
@@ -1017,23 +1033,28 @@ fn verify_copied_search_stamp(
     db_opts.create_if_missing(false);
     let mut cf_names = vec![DEFAULT_COLUMN_FAMILY_NAME];
     cf_names.extend_from_slice(&ALL_COLUMN_FAMILIES);
-    let db = DB::open_cf_for_read_only(&db_opts, checkpoint_dir, &cf_names, false)
-        .map_err(|err| MembusError::Corruption(format!("open checkpoint for search verify failed: {err}")))?;
+    let db =
+        DB::open_cf_for_read_only(&db_opts, checkpoint_dir, &cf_names, false).map_err(|err| {
+            MembusError::Corruption(format!("open checkpoint for search verify failed: {err}"))
+        })?;
     let meta_cf = db
         .cf_handle(CF_META)
         .ok_or_else(|| MembusError::Corruption("checkpoint missing CF_META".to_owned()))?;
     let cp_raw = db
         .get_cf(&meta_cf, META_KEY_SEARCH_CHECKPOINT)
-        .map_err(|err| MembusError::Corruption(format!("read checkpoint search:checkpoint failed: {err}")))?;
+        .map_err(|err| {
+            MembusError::Corruption(format!("read checkpoint search:checkpoint failed: {err}"))
+        })?;
     let id_raw = db
         .get_cf(&meta_cf, SEARCH_INDEX_ID_META_KEY)
-        .map_err(|err| MembusError::Corruption(format!("read checkpoint search:index_id failed: {err}")))?;
+        .map_err(|err| {
+            MembusError::Corruption(format!("read checkpoint search:index_id failed: {err}"))
+        })?;
     drop(meta_cf);
     drop(db);
 
-    let mmap_dir = MmapDirectory::open(dst_search).map_err(|err| {
-        MembusError::Corruption(format!("open copied search dir failed: {err}"))
-    })?;
+    let mmap_dir = MmapDirectory::open(dst_search)
+        .map_err(|err| MembusError::Corruption(format!("open copied search dir failed: {err}")))?;
     let index = Index::open(mmap_dir).map_err(|err| {
         MembusError::Corruption(format!("open copied tantivy index failed: {err}"))
     })?;
@@ -1058,7 +1079,9 @@ fn verify_copied_search_stamp(
         )));
     }
     let expected_id = match id_raw {
-        Some(bytes) if bytes.len() == 8 => Some(u64::from_be_bytes(bytes[0..8].try_into().unwrap())),
+        Some(bytes) if bytes.len() == 8 => {
+            Some(u64::from_be_bytes(bytes[0..8].try_into().unwrap()))
+        }
         Some(bytes) => {
             return Err(MembusError::Corruption(format!(
                 "corrupt checkpoint search:index_id length: {}",
@@ -1149,7 +1172,9 @@ fn reconcile_restored_search_dir(
     }
 
     let mut writer: tantivy::IndexWriter = index.writer(15 * 1024 * 1024).map_err(|err| {
-        MembusError::Storage(format!("open restored tantivy writer for reconcile failed: {err}"))
+        MembusError::Storage(format!(
+            "open restored tantivy writer for reconcile failed: {err}"
+        ))
     })?;
     let upper_query = RangeQuery::new_u64_bounds(
         "doc_seq".to_owned(),
@@ -1157,7 +1182,9 @@ fn reconcile_restored_search_dir(
         Bound::Unbounded,
     );
     writer.delete_query(Box::new(upper_query)).map_err(|err| {
-        MembusError::Storage(format!("reconcile delete_query above checkpoint failed: {err}"))
+        MembusError::Storage(format!(
+            "reconcile delete_query above checkpoint failed: {err}"
+        ))
     })?;
     let reconciled_id = stored_id.unwrap_or_else(generate_unique_epoch);
     commit_stamped(&mut writer, reconciled_id, target_seq)?;
@@ -1274,11 +1301,7 @@ fn collect_dir_checksums(root: &Path) -> Result<Vec<FileChecksum>, MembusError> 
     Ok(out)
 }
 
-fn walk_checksums(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<FileChecksum>,
-) -> Result<(), MembusError> {
+fn walk_checksums(root: &Path, dir: &Path, out: &mut Vec<FileChecksum>) -> Result<(), MembusError> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
@@ -1421,10 +1444,8 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), MembusError> {
     let mut attempt = 0u32;
     let (tmp_path, mut f) = loop {
         let seq = BACKUP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = path.with_file_name(format!(
-            ".{file_name}.tmp.{}.{seq}",
-            std::process::id()
-        ));
+        let candidate =
+            path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1532,11 +1553,20 @@ mod search_copy_tests {
                 fs::write(src.join("meta.json"), br#"{"gen":2}"#).unwrap();
             }
         });
-        assert!(res.is_ok(), "transient segment deletion must retry and succeed: {res:?}");
+        assert!(
+            res.is_ok(),
+            "transient segment deletion must retry and succeed: {res:?}"
+        );
         assert_eq!(attempts_seen.load(Ordering::Relaxed), 2);
         assert_eq!(fs::read(dst.join("meta.json")).unwrap(), br#"{"gen":2}"#);
-        assert_eq!(fs::read(dst.join("keep_seg.store")).unwrap(), b"keep-segment");
-        assert_eq!(fs::read(dst.join("merged_seg.store")).unwrap(), b"merged-segment");
+        assert_eq!(
+            fs::read(dst.join("keep_seg.store")).unwrap(),
+            b"keep-segment"
+        );
+        assert_eq!(
+            fs::read(dst.join("merged_seg.store")).unwrap(),
+            b"merged-segment"
+        );
         assert!(!dst.join("old_seg.store").exists());
     }
 
@@ -1561,7 +1591,10 @@ mod search_copy_tests {
                 fs::remove_file(path).unwrap();
             }
         });
-        assert!(res.is_ok(), "GC deletion after meta.json update must retry cleanly: {res:?}");
+        assert!(
+            res.is_ok(),
+            "GC deletion after meta.json update must retry cleanly: {res:?}"
+        );
         assert!(deleted_once);
         assert_eq!(fs::read(dst.join("meta.json")).unwrap(), br#"{"gen":2}"#);
         assert_eq!(fs::read(dst.join("live.store")).unwrap(), b"live-segment");
@@ -1592,7 +1625,10 @@ mod search_copy_tests {
             matches!(res, Err(MembusError::Corruption(_))),
             "persistent transient churn must fail closed with Corruption, got: {res:?}"
         );
-        assert!(!dst.exists(), "partial destination dir must be cleaned up on failure");
+        assert!(
+            !dst.exists(),
+            "partial destination dir must be cleaned up on failure"
+        );
     }
 
     #[test]

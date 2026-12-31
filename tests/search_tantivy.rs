@@ -33,8 +33,12 @@ fn make_doc(
 fn tier0_ram_overlay_provides_zero_ms_search_before_tantivy_commit() {
     let dir = TempDir::new().expect("tempdir");
     let storage = Arc::new(
-        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .expect("open"),
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .expect("open"),
     );
     // Very long commit interval so background Tantivy commit will NOT run during Tier-0 checks.
     let engine = SearchEngine::open(
@@ -124,7 +128,9 @@ fn tier0_ram_overlay_provides_zero_ms_search_before_tantivy_commit() {
             Ack::Fast,
         )
         .expect("update d1");
-    engine.delete_document("kb", "d2", Ack::Fast).expect("del d2");
+    engine
+        .delete_document("kb", "d2", Ack::Fast)
+        .expect("del d2");
 
     let page_after = engine
         .search(&SearchQuery {
@@ -160,8 +166,12 @@ fn tier0_ram_overlay_provides_zero_ms_search_before_tantivy_commit() {
 fn literal_substring_case_sensitive_unicode_and_short_queries() {
     let dir = TempDir::new().expect("tempdir");
     let storage = Arc::new(
-        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .expect("open"),
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .expect("open"),
     );
     let engine = SearchEngine::open(
         dir.path(),
@@ -247,8 +257,16 @@ fn literal_substring_case_sensitive_unicode_and_short_queries() {
                 .collect::<Vec<_>>()
         };
 
-        assert_eq!(q("Beta_Gam"), vec!["upper"], "{stage}: case-sensitive upper");
-        assert_eq!(q("beta_gam"), vec!["lower"], "{stage}: case-sensitive lower");
+        assert_eq!(
+            q("Beta_Gam"),
+            vec!["upper"],
+            "{stage}: case-sensitive upper"
+        );
+        assert_eq!(
+            q("beta_gam"),
+            vec!["lower"],
+            "{stage}: case-sensitive lower"
+        );
         assert_eq!(q("テスト"), vec!["jp"], "{stage}: unicode trigram");
         assert_eq!(q("xy"), vec!["tiny"], "{stage}: <3 char short query");
         assert!(q("Beta_XYZ").is_empty(), "{stage}: false positive check");
@@ -267,8 +285,12 @@ fn literal_substring_case_sensitive_unicode_and_short_queries() {
 fn visibility_isolation_sealed_and_metadata_only() {
     let dir = TempDir::new().expect("tempdir");
     let storage = Arc::new(
-        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .expect("open"),
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .expect("open"),
     );
     let engine = SearchEngine::open(
         dir.path(),
@@ -349,7 +371,10 @@ fn visibility_isolation_sealed_and_metadata_only() {
                     limit: 10,
                 })
                 .expect("search");
-            assert!(sealed_hits.hits.is_empty(), "{stage}/{mode:?}: sealed leaked");
+            assert!(
+                sealed_hits.hits.is_empty(),
+                "{stage}/{mode:?}: sealed leaked"
+            );
         }
 
         // MetadataOnly title & tags MUST match.
@@ -414,8 +439,12 @@ fn restart_replay_from_cf_log_and_epoch_fenced_prefix_revocation() {
     // into CF_LOG simulating an abrupt crash after WAL commit before Tantivy flushed.
     {
         let storage = Arc::new(
-            RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-                .expect("open 1"),
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig::default(),
+                Arc::new(NoopPublisher),
+            )
+            .expect("open 1"),
         );
         let engine = SearchEngine::open(
             dir.path(),
@@ -490,8 +519,12 @@ fn restart_replay_from_cf_log_and_epoch_fenced_prefix_revocation() {
     // Phase 2: Reopen -> SearchEngine MUST deterministically replay `tenant/a/3` from CF_LOG.
     {
         let storage = Arc::new(
-            RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-                .expect("open 2"),
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig::default(),
+                Arc::new(NoopPublisher),
+            )
+            .expect("open 2"),
         );
         let engine = SearchEngine::open(
             dir.path(),
@@ -568,8 +601,12 @@ fn restart_replay_from_cf_log_and_epoch_fenced_prefix_revocation() {
 
     // Phase 3: Reopen again and verify revoked docs stayed scrubbed on disk.
     let storage = Arc::new(
-        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .expect("open 3"),
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .expect("open 3"),
     );
     let engine = SearchEngine::open(
         dir.path(),
@@ -677,8 +714,12 @@ async fn put_indexed_with_search_op_is_immediately_searchable_via_client() {
 fn visibility_sanitization_keeps_sealed_and_metadata_only_body_out_of_cf_log() {
     let dir = TempDir::new().expect("tempdir");
     let storage = Arc::new(
-        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .expect("open"),
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .expect("open"),
     );
 
     // Invalid search_op rejected at the storage boundary.
@@ -758,8 +799,12 @@ fn visibility_sanitization_keeps_sealed_and_metadata_only_body_out_of_cf_log() {
 fn out_of_order_ingest_and_same_seq_tx_revoke_prefix_determinism() {
     let dir = TempDir::new().expect("tempdir");
     let storage = Arc::new(
-        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .expect("open"),
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .expect("open"),
     );
     let engine = SearchEngine::open(
         dir.path(),
@@ -923,8 +968,12 @@ fn bm25_recall_survives_mass_prefix_revocation_and_open_fails_closed_on_trimmed_
     let dir = TempDir::new().expect("tempdir");
     {
         let storage = Arc::new(
-            RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-                .expect("open"),
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig::default(),
+                Arc::new(NoopPublisher),
+            )
+            .expect("open"),
         );
         let engine = SearchEngine::open(
             dir.path(),
@@ -1018,8 +1067,12 @@ fn bm25_recall_survives_mass_prefix_revocation_and_open_fails_closed_on_trimmed_
 
     // B3: Reopening SearchEngine when CF_LOG was trimmed past search checkpoint MUST fail closed with Gap!
     let storage = Arc::new(
-        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .expect("reopen"),
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .expect("reopen"),
     );
     let err = SearchEngine::open(
         dir.path(),
@@ -1033,8 +1086,12 @@ fn bm25_recall_survives_mass_prefix_revocation_and_open_fails_closed_on_trimmed_
 fn commit_worker_yields_cleanly_when_pending_hint_exceeds_settled_seq() {
     let dir = TempDir::new().expect("tempdir");
     let storage = Arc::new(
-        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .expect("open"),
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .expect("open"),
     );
     let engine = SearchEngine::open(
         dir.path(),
@@ -1095,13 +1152,16 @@ fn commit_worker_yields_cleanly_when_pending_hint_exceeds_settled_seq() {
     drop(engine);
 }
 
-
 #[test]
 fn tier0_query_negation_parity() {
     let dir = TempDir::new().unwrap();
     let storage = Arc::new(
-        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .unwrap(),
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .unwrap(),
     );
     let engine = SearchEngine::open(
         dir.path(),
@@ -1114,7 +1174,15 @@ fn tier0_query_negation_parity() {
     .unwrap();
     engine
         .index_document(
-            make_doc("t0", "neg1", "doc", "foo bar", &[], "foo bar", SearchVisibility::Public),
+            make_doc(
+                "t0",
+                "neg1",
+                "doc",
+                "foo bar",
+                &[],
+                "foo bar",
+                SearchVisibility::Public,
+            ),
             Ack::Flush,
         )
         .unwrap();
@@ -1126,7 +1194,11 @@ fn tier0_query_negation_parity() {
         limit: 10,
     };
     let before = engine.search(&q).unwrap();
-    assert_eq!(before.hits.len(), 0, "unflushed 'foo bar' must not match 'foo -bar'");
+    assert_eq!(
+        before.hits.len(),
+        0,
+        "unflushed 'foo bar' must not match 'foo -bar'"
+    );
     engine.flush_sync().unwrap();
     let after = engine.search(&q).unwrap();
     assert_eq!(after.hits.len(), 0);
@@ -1136,8 +1208,12 @@ fn tier0_query_negation_parity() {
 fn tier0_long_token_parity() {
     let dir = TempDir::new().unwrap();
     let storage = Arc::new(
-        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .unwrap(),
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .unwrap(),
     );
     let engine = SearchEngine::open(
         dir.path(),
@@ -1151,7 +1227,15 @@ fn tier0_long_token_parity() {
     let long_tok = "a".repeat(41);
     engine
         .index_document(
-            make_doc("t0", "long1", "doc", &long_tok, &[], &long_tok, SearchVisibility::Public),
+            make_doc(
+                "t0",
+                "long1",
+                "doc",
+                &long_tok,
+                &[],
+                &long_tok,
+                SearchVisibility::Public,
+            ),
             Ack::Flush,
         )
         .unwrap();
@@ -1173,8 +1257,12 @@ fn tier0_long_token_parity() {
 fn tier0_fresh_doc_reaches_page() {
     let dir = TempDir::new().unwrap();
     let storage = Arc::new(
-        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .unwrap(),
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .unwrap(),
     );
     let engine = SearchEngine::open(
         dir.path(),
@@ -1236,8 +1324,12 @@ fn tier0_fresh_doc_reaches_page() {
 fn tier0_and_keyword_parity() {
     let dir = TempDir::new().unwrap();
     let storage = Arc::new(
-        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .unwrap(),
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .unwrap(),
     );
     let engine = SearchEngine::open(
         dir.path(),
@@ -1250,7 +1342,15 @@ fn tier0_and_keyword_parity() {
     .unwrap();
     engine
         .index_document(
-            make_doc("t0", "and1", "doc", "and", &[], "only and here", SearchVisibility::Public),
+            make_doc(
+                "t0",
+                "and1",
+                "doc",
+                "and",
+                &[],
+                "only and here",
+                SearchVisibility::Public,
+            ),
             Ack::Flush,
         )
         .unwrap();
@@ -1268,15 +1368,21 @@ fn tier0_and_keyword_parity() {
     assert_eq!(after.hits.len(), 0);
 }
 
-
 fn open_engine_with(dir: &TempDir, config: SearchConfig) -> (Arc<RocksDbStorage>, SearchEngine) {
     let storage = Arc::new(
-        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .expect("open"),
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .expect("open"),
     );
-    let engine =
-        SearchEngine::open(dir.path(), Arc::clone(&storage) as Arc<dyn StorageEngine>, config)
-            .expect("open search");
+    let engine = SearchEngine::open(
+        dir.path(),
+        Arc::clone(&storage) as Arc<dyn StorageEngine>,
+        config,
+    )
+    .expect("open search");
     (storage, engine)
 }
 
@@ -1494,8 +1600,12 @@ fn concurrent_flush_sync_waiters_all_observe_same_commit_failure() {
 fn fresh_open_after_log_trim_fails_closed_without_writing_zero_checkpoint() {
     let dir = TempDir::new().expect("tempdir");
     let storage = Arc::new(
-        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .expect("open storage"),
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .expect("open storage"),
     );
     let c1 = storage
         .put("kv", b"k1", b"v1", Ack::Flush, ExpectedVersion::Any)

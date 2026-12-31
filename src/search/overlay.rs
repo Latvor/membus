@@ -279,14 +279,9 @@ impl Tier0Overlay {
                     Some(sanitized) => OverlayEntryState::Live(Arc::new(sanitized)),
                     None => OverlayEntryState::Tombstone,
                 };
-                guard.entries.insert(
-                    doc_key,
-                    OverlayEntry {
-                        seq,
-                        op_idx,
-                        state,
-                    },
-                );
+                guard
+                    .entries
+                    .insert(doc_key, OverlayEntry { seq, op_idx, state });
             }
             SearchLogOp::Delete { namespace, doc_id } => {
                 let doc_key = make_doc_key(namespace, doc_id);

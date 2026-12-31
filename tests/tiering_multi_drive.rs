@@ -509,7 +509,6 @@ fn interrupted_placement_reopens_at_every_publication_boundary() {
     }
 }
 
-
 #[test]
 fn reclaimed_blob_is_absent_despite_cold_file_and_legacy_orphan_marker() {
     use membus::reclamation::{ReclamationRestore, ReclamationRoots};
@@ -546,7 +545,10 @@ fn reclaimed_blob_is_absent_despite_cold_file_and_legacy_orphan_marker() {
     )
     .unwrap();
     let roots = ReclamationRoots::default();
-    assert_eq!(rec.mark(&[digest], &roots, |_, _, _| Ok(vec![])).unwrap(), 1);
+    assert_eq!(
+        rec.mark(&[digest], &roots, |_, _, _| Ok(vec![])).unwrap(),
+        1
+    );
     std::thread::sleep(std::time::Duration::from_millis(15));
     assert_eq!(rec.remark(&roots, |_, _, _| Ok(vec![])).unwrap(), 1);
     assert_eq!(rec.sweep(&roots).unwrap(), 1);

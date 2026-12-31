@@ -18,10 +18,16 @@ use tokio::net::TcpStream;
 fn open_test_storage() -> (tempfile::TempDir, Arc<RocksDbStorage>, Arc<LeaseManager>) {
     let dir = tempfile::tempdir().expect("tempdir");
     let storage = Arc::new(
-        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .expect("open storage"),
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .expect("open storage"),
     );
-    let leases = Arc::new(LeaseManager::new(Arc::clone(&storage) as Arc<dyn StorageEngine>));
+    let leases = Arc::new(LeaseManager::new(
+        Arc::clone(&storage) as Arc<dyn StorageEngine>
+    ));
     (dir, storage, leases)
 }
 
@@ -64,11 +70,7 @@ fn lease_guarded_tx_commits_when_active_and_rejects_released_expired_and_mismatc
     assert!(!replayed);
     assert_eq!(commit.versions.len(), 1);
     assert_eq!(
-        storage
-            .get("slots", b"slot/alpha")
-            .unwrap()
-            .unwrap()
-            .value,
+        storage.get("slots", b"slot/alpha").unwrap().unwrap().value,
         b"waking:g1"
     );
 
@@ -88,11 +90,7 @@ fn lease_guarded_tx_commits_when_active_and_rejects_released_expired_and_mismatc
     assert!(!err.to_string().contains(&grant.token));
     assert!(!err.to_string().contains("forged-secret-token-xyz"));
     assert_eq!(
-        storage
-            .get("slots", b"slot/alpha")
-            .unwrap()
-            .unwrap()
-            .value,
+        storage.get("slots", b"slot/alpha").unwrap().unwrap().value,
         b"waking:g1"
     );
 
@@ -117,11 +115,7 @@ fn lease_guarded_tx_commits_when_active_and_rejects_released_expired_and_mismatc
         .expect_err("released lease without successor must fail");
     assert!(matches!(err, MembusError::NotFound(_)));
     assert_eq!(
-        storage
-            .get("slots", b"slot/alpha")
-            .unwrap()
-            .unwrap()
-            .value,
+        storage.get("slots", b"slot/alpha").unwrap().unwrap().value,
         b"waking:g1"
     );
 
@@ -139,10 +133,7 @@ fn lease_guarded_tx_commits_when_active_and_rejects_released_expired_and_mismatc
             None,
         )
         .expect_err("stale generation must fail");
-    assert!(matches!(
-        err,
-        MembusError::LeaseHeld { generation: 2, .. }
-    ));
+    assert!(matches!(err, MembusError::LeaseHeld { generation: 2, .. }));
 
     // 5. Expired lease with NO successor fails with NotFound and mutates nothing.
     let short_grant = leases
@@ -185,7 +176,10 @@ fn lease_guarded_tx_commits_when_active_and_rejects_released_expired_and_mismatc
         )
         .expect_err("mismatched duplicate guard must abort");
     assert!(matches!(dup_err, MembusError::LeaseHeld { .. }));
-    assert_eq!(storage.get("slots", b"slot/alpha").unwrap().unwrap().value, b"dup-ok");
+    assert_eq!(
+        storage.get("slots", b"slot/alpha").unwrap().unwrap().value,
+        b"dup-ok"
+    );
 
     // 7. Invalid LeaseGuard fields (generation == 0, empty token, empty resource) fail with InvalidArgument.
     let mut zero_gen = g2.clone();
@@ -241,7 +235,13 @@ fn multi_lease_tx_locks_canonically_and_rejects_if_any_lease_invalid() {
 
     // Release only res/b; multi-lease tx must abort completely without touching k/a.
     leases
-        .release_lease(&g_b.namespace, &g_b.resource, &g_b.holder, g_b.generation, &g_b.token)
+        .release_lease(
+            &g_b.namespace,
+            &g_b.resource,
+            &g_b.holder,
+            g_b.generation,
+            &g_b.token,
+        )
         .expect("release b");
     let err = storage
         .commit_indexed_tx_idempotent_with_leases(
@@ -253,7 +253,10 @@ fn multi_lease_tx_locks_canonically_and_rejects_if_any_lease_invalid() {
         )
         .expect_err("one released lease must abort entire tx");
     assert!(matches!(err, MembusError::NotFound(_)));
-    assert_eq!(storage.get("slots", b"k/a").unwrap().unwrap().value, b"ok-a");
+    assert_eq!(
+        storage.get("slots", b"k/a").unwrap().unwrap().value,
+        b"ok-a"
+    );
 }
 
 #[test]
@@ -348,7 +351,12 @@ async fn send_http_json(
         .get("x-membus-idempotent-replay")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let bytes = resp.into_body().collect().await.expect("collect").to_bytes();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
     (status, replayed, bytes)
 }
 
@@ -619,7 +627,11 @@ async fn http_v2_tx_lease_guards_idempotency_and_rejection() {
     assert_eq!(status, StatusCode::OK);
     assert_ne!(replayed.as_deref(), Some("true"));
     assert_eq!(
-        storage.get("slots", b"slot/http-alpha").unwrap().unwrap().value,
+        storage
+            .get("slots", b"slot/http-alpha")
+            .unwrap()
+            .unwrap()
+            .value,
         b"awake"
     );
 
@@ -667,14 +679,8 @@ async fn http_v2_tx_lease_guards_idempotency_and_rejection() {
     // 5. Forged token returns 409 Conflict and NEVER leaks either secret token.
     bad_idem_body["lease_guards"][0]["generation"] = grant["generation"].clone();
     bad_idem_body["lease_guards"][0]["token"] = serde_json::json!("forged-http-secret");
-    let (status, _, err_body) = send_http_json(
-        addr,
-        Method::POST,
-        "/v2/tx",
-        None,
-        bad_idem_body,
-    )
-    .await;
+    let (status, _, err_body) =
+        send_http_json(addr, Method::POST, "/v2/tx", None, bad_idem_body).await;
     assert_eq!(status, StatusCode::CONFLICT);
     let err_str = String::from_utf8_lossy(&err_body);
     assert!(!err_str.contains(grant["token"].as_str().unwrap()));
@@ -724,7 +730,11 @@ async fn http_v2_tx_lease_guards_idempotency_and_rejection() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(
-        storage.get("slots", b"slot/http-alpha").unwrap().unwrap().value,
+        storage
+            .get("slots", b"slot/http-alpha")
+            .unwrap()
+            .unwrap()
+            .value,
         b"awake"
     );
 

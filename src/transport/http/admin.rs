@@ -10,11 +10,11 @@ use serde::{Deserialize, Serialize};
 use crate::auth::{AuthConfig, TokenBinding};
 use crate::storage::compute_namespace_parity_digest_with_timeout;
 use crate::transport::helpers::{resolve_checkpoint_path, run_blocking_query};
-use crate::transport::role_policy::DEFAULT_ROLE_DRAIN_TIMEOUT;
 use crate::transport::http::state::{
-    authenticate_http, decode_bytes_field, parse_role_epoch_header, try_acquire_http_control_permit,
-    HttpError, HttpState,
+    authenticate_http, decode_bytes_field, parse_role_epoch_header,
+    try_acquire_http_control_permit, HttpError, HttpState,
 };
+use crate::transport::role_policy::DEFAULT_ROLE_DRAIN_TIMEOUT;
 use crate::types::{
     HealthStatus, MembusError, NamespaceParityDigest, ParityDigestMode, Permission, SlotRole,
     SlotRoleState,
@@ -52,10 +52,8 @@ pub(super) async fn handle_checkpoint(
 ) -> Result<Json<CheckpointResp>, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
     state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
-    let safe_dest = resolve_checkpoint_path(
-        state.ctx.config.checkpoint_root.as_deref(),
-        &req.dest_dir,
-    )?;
+    let safe_dest =
+        resolve_checkpoint_path(state.ctx.config.checkpoint_root.as_deref(), &req.dest_dir)?;
     let storage = Arc::clone(&state.ctx.storage);
     let seq = tokio::task::spawn_blocking(move || storage.create_checkpoint(&safe_dest))
         .await

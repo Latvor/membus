@@ -127,7 +127,9 @@ fn fp_tx(
     if !ordered_index_guards.is_empty() {
         h.update(b"membus:idem:tx_ordered_index_guards:v1\0");
         let ord_bytes = serde_json::to_vec(ordered_index_guards).map_err(|err| {
-            MembusError::Storage(format!("ordered_index_guards fingerprint encode failed: {err}"))
+            MembusError::Storage(format!(
+                "ordered_index_guards fingerprint encode failed: {err}"
+            ))
         })?;
         h.update((ord_bytes.len() as u32).to_be_bytes());
         h.update(&ord_bytes);
@@ -560,7 +562,13 @@ pub(super) async fn dispatch_tx(
                         Some(idem_ctx),
                     )
                 } else {
-                    coordinated_commit_indexed_tx(&storage, search.as_ref(), &guards, mutations, ack)
+                    coordinated_commit_indexed_tx(
+                        &storage,
+                        search.as_ref(),
+                        &guards,
+                        mutations,
+                        ack,
+                    )
                 }
             })
             .await
@@ -725,18 +733,15 @@ pub(super) async fn dispatch_snapshot_scan(conn: &Arc<ConnectionState>, req: Req
                 Ok(s) => s,
                 Err(e) => return Response::Error(e),
             };
-            let result = run_blocking_query(
-                conn.ctx.config.query_timeout,
-                "scan_prefix",
-                move || {
+            let result =
+                run_blocking_query(conn.ctx.config.query_timeout, "scan_prefix", move || {
                     let snap = match pinned_snap {
                         Some(s) => s,
                         None => Arc::new(storage.open_snapshot()?),
                     };
                     storage.scan_prefix(&snap, &namespace, &prefix, &options)
-                },
-            )
-            .await;
+                })
+                .await;
             match result {
                 Ok(page) => Response::Scan(page),
                 Err(e) => Response::Error(e),
@@ -753,18 +758,15 @@ pub(super) async fn dispatch_snapshot_scan(conn: &Arc<ConnectionState>, req: Req
                 Ok(s) => s,
                 Err(e) => return Response::Error(e),
             };
-            let result = run_blocking_query(
-                conn.ctx.config.query_timeout,
-                "scan_range",
-                move || {
+            let result =
+                run_blocking_query(conn.ctx.config.query_timeout, "scan_range", move || {
                     let snap = match pinned_snap {
                         Some(s) => s,
                         None => Arc::new(storage.open_snapshot()?),
                     };
                     storage.scan_range(&snap, &namespace, &start_key, &end_key, &options)
-                },
-            )
-            .await;
+                })
+                .await;
             match result {
                 Ok(page) => Response::Scan(page),
                 Err(e) => Response::Error(e),

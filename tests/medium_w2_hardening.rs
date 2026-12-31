@@ -41,9 +41,7 @@ async fn http_raw(
     body: Option<&[u8]>,
 ) -> (u16, std::collections::BTreeMap<String, String>, Vec<u8>) {
     let body = body.unwrap_or(&[]);
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n"
-    );
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
     if !body.is_empty() {
         req.push_str(&format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
@@ -114,7 +112,12 @@ async fn binary_snapshot_ids_are_resident_unique_and_do_not_alias_across_connect
 
     // Using connection 1's snapshot_id on connection 2 MUST fail with NotFound instead of aliasing.
     let err = c2
-        .scan_prefix("ns", b"", membus::ScanOptions::default(), Some(snap1.snapshot_id()))
+        .scan_prefix(
+            "ns",
+            b"",
+            membus::ScanOptions::default(),
+            Some(snap1.snapshot_id()),
+        )
         .await
         .expect_err("foreign snapshot id must fail");
     assert!(matches!(err, MembusError::NotFound(_)), "{err:?}");
@@ -261,14 +264,8 @@ async fn http_renewal_not_starved_by_stalled_bodies_and_binary_renewal_bypasses_
         "ttl_ms": 15_000,
     }))
     .unwrap();
-    let (status, _hdrs, body) = http_raw(
-        addr,
-        "POST",
-        "/v2/leases/renew",
-        &[],
-        Some(&renew_body),
-    )
-    .await;
+    let (status, _hdrs, body) =
+        http_raw(addr, "POST", "/v2/leases/renew", &[], Some(&renew_body)).await;
     assert_eq!(status, 200, "body={}", String::from_utf8_lossy(&body));
 
     // Binary RenewLease also succeeds via isolated renewal workers.
@@ -295,18 +292,20 @@ async fn scan_range_refuses_unknown_projection_and_sse_enforces_query_fields_and
     let dir = tempfile::tempdir().expect("tempdir");
     let (storage, broker) = open_env(dir.path());
     storage
-        .put("ns", b"k/1", b"v1", Ack::Flush, membus::ExpectedVersion::Any)
+        .put(
+            "ns",
+            b"k/1",
+            b"v1",
+            Ack::Flush,
+            membus::ExpectedVersion::Any,
+        )
         .expect("put");
 
     let cfg = ServerConfig {
         sse_send_stall: Duration::from_millis(120),
         ..ServerConfig::default()
     };
-    let server = MembusServer::new(
-        Arc::clone(&storage) as Arc<dyn StorageEngine>,
-        broker,
-        cfg,
-    );
+    let server = MembusServer::new(Arc::clone(&storage) as Arc<dyn StorageEngine>, broker, cfg);
     let bound = server
         .bind_http("127.0.0.1:0".parse().expect("addr"))
         .await
@@ -341,14 +340,25 @@ async fn scan_range_refuses_unknown_projection_and_sse_enforces_query_fields_and
         None,
     )
     .await;
-    assert_eq!(st_strict, 400, "body={}", String::from_utf8_lossy(&raw_strict));
+    assert_eq!(
+        st_strict,
+        400,
+        "body={}",
+        String::from_utf8_lossy(&raw_strict)
+    );
     let strict_err: serde_json::Value = serde_json::from_slice(&raw_strict).unwrap();
     assert_eq!(strict_err["error"], "invalid_argument");
     assert_eq!(
         strict_err["detail"]["unknown_fields"],
         serde_json::json!(["bogus_param"])
     );
-    assert!(server.context().health_status().unknown_request_fields_total >= 1);
+    assert!(
+        server
+            .context()
+            .health_status()
+            .unknown_request_fields_total
+            >= 1
+    );
 
     // 3. Valid `prefix_utf8` alias on SSE is NOT counted as unknown; stalled reader releases permit.
     let mut stalled_sse = tokio::net::TcpStream::connect(addr)

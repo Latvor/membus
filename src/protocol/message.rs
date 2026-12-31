@@ -6,21 +6,22 @@ pub use reply::{
     decode_response, decode_signal_event, decode_stream_end, encode_response, encode_signal_event,
     encode_stream_end,
 };
-#[cfg(feature = "server")]
-pub(crate) use request::{OP_AUTHENTICATE, OP_CLOSE_SNAPSHOT, OP_RENEW_LEASE, OP_SUBSCRIBE_EACH, OP_SUBSCRIBE_LIVE};
 pub use request::{decode_request, encode_request};
+#[cfg(feature = "server")]
+pub(crate) use request::{
+    OP_AUTHENTICATE, OP_CLOSE_SNAPSHOT, OP_RENEW_LEASE, OP_SUBSCRIBE_EACH, OP_SUBSCRIBE_LIVE,
+};
 
 use crate::index::{
     BatchNeighborOptions, BfsOptions, NeighborQueryOptions, OrderedKeyFilter, OrderedQueryOptions,
 };
 use crate::types::{
     Ack, BatchNeighborPage, BfsResult, CollectionDescriptor, CommitResult, ExpectedVersion,
-    HealthStatus,
-    IndexMutations, IndexedMutation, LeaseGrant, LeaseGuard, LeaseInfo, MembusError,
+    HealthStatus, IndexMutations, IndexedMutation, LeaseGrant, LeaseGuard, LeaseInfo, MembusError,
     NamespaceParityDigest, NeighborPage, OrderedIndexPage, OrderedIndexVersionGuard,
-    ParityDigestMode, ReplicatedApplyResult,
-    ReplicatedDelta, ScanOptions, ScanPage, SearchDocument, SearchLogOp, SearchPage, SearchQuery,
-    SlotRole, SlotRoleState, StoredRecord, VersionGuard, WriteMutation,
+    ParityDigestMode, ReplicatedApplyResult, ReplicatedDelta, ScanOptions, ScanPage,
+    SearchDocument, SearchLogOp, SearchPage, SearchQuery, SlotRole, SlotRoleState, StoredRecord,
+    VersionGuard, WriteMutation,
 };
 
 /// Optional write-outcome envelope carried by `Request::WithWriteOptions`.

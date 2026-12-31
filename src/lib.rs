@@ -50,18 +50,19 @@ pub use auth::{
 };
 #[cfg(feature = "server")]
 pub use backup::{
-    create_cold_backup, create_full_backup, create_full_backup_with_search, export_incremental_delta,
-    restore_clean_room, verify_backup_dir, verify_delta_bundle, BackupCounts, BackupManifest,
-    DeltaBundle, FileChecksum, RestoreReport,
+    create_cold_backup, create_full_backup, create_full_backup_with_search,
+    export_incremental_delta, restore_clean_room, verify_backup_dir, verify_delta_bundle,
+    BackupCounts, BackupManifest, DeltaBundle, FileChecksum, RestoreReport,
 };
 #[cfg(feature = "server")]
 pub use catalog::CollectionCatalog;
 #[cfg(feature = "client")]
-pub use client::{generate_recovery_secret, CallOutcome, Client, ClientSnapshot, ClientSubscription};
-pub use protocol::WriteOptions;
+pub use client::{
+    generate_recovery_secret, CallOutcome, Client, ClientSnapshot, ClientSubscription,
+};
 pub use index::{
-    BatchNeighborOptions, BfsOptions, GraphPostingQueryOptions, NeighborQueryOptions, OrderedKeyFilter,
-    OrderedQueryOptions,
+    BatchNeighborOptions, BfsOptions, GraphPostingQueryOptions, NeighborQueryOptions,
+    OrderedKeyFilter, OrderedQueryOptions,
 };
 #[cfg(feature = "server")]
 pub use mesh::{
@@ -69,19 +70,13 @@ pub use mesh::{
     MeshConfig, MeshDeltaEnvelope, MeshNode, MeshPeerWatermark, PublisherWakeStats,
     ReconcileReport,
 };
+pub use protocol::WriteOptions;
 #[cfg(feature = "server")]
 pub use search::{SearchConfig, SearchEngine};
 #[cfg(feature = "server")]
 pub use signals::{
     EachChangeSubscription, LiveCoalescedSubscription, SignalBroker, SignalConfig, SignalRing,
     WILDCARD_NAMESPACE,
-};
-#[cfg(feature = "server")]
-pub use storage::{
-    compute_namespace_parity_digest, compute_namespace_parity_digest_with_timeout,
-    compute_namespace_xor_digest, compute_namespace_xor_digest_with_mode, AdmissionConfig,
-    AdmissionGate, MetaCasGuard, NoopPublisher, OwnedSnapshot, RestoreLineageEntry, RocksDbStorage, META_KEY_RESTORE_LINEAGE,
-    SignalPublisher, StorageConfig, StorageEngine, StorageTierConfig, OS_CACHE_MAX_REQUEST_BYTES,
 };
 #[cfg(feature = "server")]
 pub use storage::cluster::local::LocalGroups;
@@ -100,36 +95,43 @@ pub use storage::cluster::traversal::{
     TwoHopRequest,
 };
 #[cfg(feature = "server")]
+pub use storage::{
+    compute_namespace_parity_digest, compute_namespace_parity_digest_with_timeout,
+    compute_namespace_xor_digest, compute_namespace_xor_digest_with_mode, AdmissionConfig,
+    AdmissionGate, MetaCasGuard, NoopPublisher, OwnedSnapshot, RestoreLineageEntry, RocksDbStorage,
+    SignalPublisher, StorageConfig, StorageEngine, StorageTierConfig, META_KEY_RESTORE_LINEAGE,
+    OS_CACHE_MAX_REQUEST_BYTES,
+};
+#[cfg(feature = "server")]
 pub use tiering::{ArchiveReport, ColdStore, FileColdStore, TieringManager, TieringPolicy};
-#[cfg(feature = "client")]
-pub use transport::{Endpoint, TlsClientConfig};
 #[cfg(feature = "server")]
 pub use transport::{
     validate_listener_bind_security, CoordinatedCommit, MembusServer, ServerConfig, ServerHandle,
     TlsServerConfig, META_KEY_SLOT_ROLE,
 };
+#[cfg(feature = "client")]
+pub use transport::{Endpoint, TlsClientConfig};
 pub use types::{
     read_cut_at_timestamp, AffinityRule, BatchNeighborPage, BoundedRead, ClockReading, GroupId,
     GroupTarget, KeyRange, LeaderLease, LeaseContract, LeaseReadDecision, LogicalEdge,
     NamespaceLayout, PartitionMap, PartitionMapHistory, Placement, PrefixCursor, PrefixPlan,
     QuorumAck, RangeSplit, ReadBarrier, ReadCut, ReadIndexRound, ReplicaRole, ReplicaState,
-    RouteStamp, RoutingScope, SessionFloor, ShardLineage, ShardPosition, ShardRefusal, StalenessToken,
-    TraversalView, READ_CUT_CONTRACT_VERSION, ROUTING_CONTRACT_VERSION,
+    RouteStamp, RoutingScope, SessionFloor, ShardLineage, ShardPosition, ShardRefusal,
+    StalenessToken, TraversalView, READ_CUT_CONTRACT_VERSION, ROUTING_CONTRACT_VERSION,
 };
 pub use types::{
-    sanitize_search_log_op, Ack, AclGrant, ApplyOutcome, AtomicKvOp, AtomicKvResult, AuthMode, BfsResult,
-    CasExpected, ColdRef, CollectionDescriptor, CommitResult, CompatibilityMode, DeltaLogPage,
-    ExpectedVersion, GraphDirection, GraphEdgeEntry, GraphEdgeRecord, GraphPosting,
+    sanitize_search_log_op, Ack, AclGrant, ApplyOutcome, AtomicKvOp, AtomicKvResult, AuthMode,
+    BfsResult, CasExpected, ColdRef, CollectionDescriptor, CommitResult, CompatibilityMode,
+    DeltaLogPage, ExpectedVersion, GraphDirection, GraphEdgeEntry, GraphEdgeRecord, GraphPosting,
     GraphPostingPage, HealthStatus, IdempotencyContext, IndexKind, IndexMutations, IndexSpec,
     IndexedMutation, LeaseGrant, LeaseGuard, LeaseInfo, LogDeltaEntry, LogMutationDelta,
     LogScanPage, LogWatermark, MembusError, MigrationState, MutationOp, NamespaceParityDigest,
     NeighborPage, OrderedIndexEntry, OrderedIndexHit, OrderedIndexPage, OrderedIndexVersionGuard,
-    OsCacheSamplerStatus, OsCacheStats, ParityDigestMode,
-    Permission, Principal, ReadMode, RecordBudgetReport, RecordMeta, ReplicatedApplyResult,
-    ReplicatedDelta, ReplicatedIdempotencyReceipt, ReplicationStamp, RetentionPolicy, ScanOptions,
-    ScanPage, SearchDocument,
-    SearchHit, SearchLogOp, SearchLogPage, SearchLogRecord, SearchMode, SearchPage, SearchQuery,
-    SearchSyncStatus, SearchVisibility, SignalEvent, SignalKind, SlotRole, SlotRoleState,
-    StoreProfile, StoredRecord, TierReadStats, VersionGuard, WalBatch, WriteMutation,
-    DEFAULT_MAX_IDEMPOTENCY_ENTRIES, MAX_IDEMPOTENCY_KEY_BYTES,
+    OsCacheSamplerStatus, OsCacheStats, ParityDigestMode, Permission, Principal, ReadMode,
+    RecordBudgetReport, RecordMeta, ReplicatedApplyResult, ReplicatedDelta,
+    ReplicatedIdempotencyReceipt, ReplicationStamp, RetentionPolicy, ScanOptions, ScanPage,
+    SearchDocument, SearchHit, SearchLogOp, SearchLogPage, SearchLogRecord, SearchMode, SearchPage,
+    SearchQuery, SearchSyncStatus, SearchVisibility, SignalEvent, SignalKind, SlotRole,
+    SlotRoleState, StoreProfile, StoredRecord, TierReadStats, VersionGuard, WalBatch,
+    WriteMutation, DEFAULT_MAX_IDEMPOTENCY_ENTRIES, MAX_IDEMPOTENCY_KEY_BYTES,
 };

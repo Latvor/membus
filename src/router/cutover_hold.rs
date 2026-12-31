@@ -502,12 +502,18 @@ mod tests {
 
         let hold_guard = gate.begin();
         // While dispatch_guard is held, pre-fence drain does not complete early.
-        assert!(!gate.wait_in_flight_dispatches_drain(Duration::from_millis(20)).await);
+        assert!(
+            !gate
+                .wait_in_flight_dispatches_drain(Duration::from_millis(20))
+                .await
+        );
 
         // Dropping dispatch_guard wakes drain immediately.
         let g = Arc::clone(&gate);
-        let drain_task =
-            tokio::spawn(async move { g.wait_in_flight_dispatches_drain(Duration::from_secs(1)).await });
+        let drain_task = tokio::spawn(async move {
+            g.wait_in_flight_dispatches_drain(Duration::from_secs(1))
+                .await
+        });
         tokio::time::sleep(Duration::from_millis(10)).await;
         drop(dispatch_guard);
         assert!(drain_task.await.unwrap());

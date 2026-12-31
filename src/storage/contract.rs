@@ -9,12 +9,11 @@ use crate::storage::metadata::{
 };
 use crate::storage::snapshot::OwnedSnapshot;
 use crate::types::{
-    Ack, BatchNeighborPage, BfsResult, CommitResult, DeltaLogPage, ExpectedVersion, GraphPostingPage,
-    IdempotencyContext, IndexMutations, IndexedMutation, LeaseGuard, LogScanPage, LogWatermark,
-    MembusError, NeighborPage, OrderedIndexPage, OrderedIndexVersionGuard, ReplicatedApplyResult,
-    ReplicatedDelta,
-    ReplicationStamp, ScanOptions, ScanPage, SearchLogOp, SearchLogPage, StoredRecord,
-    VersionGuard, WalBatch, WriteMutation,
+    Ack, BatchNeighborPage, BfsResult, CommitResult, DeltaLogPage, ExpectedVersion,
+    GraphPostingPage, IdempotencyContext, IndexMutations, IndexedMutation, LeaseGuard, LogScanPage,
+    LogWatermark, MembusError, NeighborPage, OrderedIndexPage, OrderedIndexVersionGuard,
+    ReplicatedApplyResult, ReplicatedDelta, ReplicationStamp, ScanOptions, ScanPage, SearchLogOp,
+    SearchLogPage, StoredRecord, VersionGuard, WalBatch, WriteMutation,
 };
 
 pub use crate::storage::config::StorageConfig;
@@ -35,11 +34,17 @@ pub enum CasReadSource {
 pub trait StorageEngine: Send + Sync {
     fn data_dir(&self) -> Option<&Path>;
     /// Root for explicit verified historical backups, if configured.
-    fn cold_backup_root(&self) -> Option<&Path> { None }
+    fn cold_backup_root(&self) -> Option<&Path> {
+        None
+    }
     /// OS cache admission stats when storage tiers are configured.
-    fn os_cache_stats(&self) -> Option<crate::storage::OsCacheStats> { None }
+    fn os_cache_stats(&self) -> Option<crate::storage::OsCacheStats> {
+        None
+    }
     /// Tiered CAS read routing stats when storage tiers are configured.
-    fn tier_read_stats(&self) -> Option<crate::storage::TierReadStats> { None }
+    fn tier_read_stats(&self) -> Option<crate::storage::TierReadStats> {
+        None
+    }
     fn epoch(&self) -> u64;
     fn latest_seq(&self) -> u64;
     /// Subscribe to monotonic updates of [`Self::latest_seq`] whenever a contiguous
@@ -408,8 +413,7 @@ pub trait StorageEngine: Send + Sync {
     ) -> Result<(CommitResult, bool), MembusError> {
         if !ordered_index_guards.is_empty() {
             return Err(MembusError::InvalidArgument(
-                "ordered-index version guards are not supported by this storage backend"
-                    .to_owned(),
+                "ordered-index version guards are not supported by this storage backend".to_owned(),
             ));
         }
         self.commit_indexed_tx_idempotent_with_leases(
@@ -558,7 +562,9 @@ pub trait StorageEngine: Send + Sync {
 
     /// Explicitly publish a verified replica of a read-mostly CAS blob.
     fn place_cas_blob(&self, _namespace: &str, _sha256: &[u8; 32]) -> Result<bool, MembusError> {
-        Err(MembusError::InvalidArgument("storage tiers are disabled".into()))
+        Err(MembusError::InvalidArgument(
+            "storage tiers are disabled".into(),
+        ))
     }
 
     fn scan_log_after(&self, after_seq: u64, limit: usize) -> Result<LogScanPage, MembusError>;
@@ -627,11 +633,7 @@ pub trait StorageEngine: Send + Sync {
     }
     /// Monotonically merge a replicated `CF_LEASE` record (never regressing `generation` or
     /// resurrecting a released lease at the same generation). Returns `true` if updated.
-    fn merge_replicated_lease(
-        &self,
-        _key: &[u8],
-        _raw_record: &[u8],
-    ) -> Result<bool, MembusError> {
+    fn merge_replicated_lease(&self, _key: &[u8], _raw_record: &[u8]) -> Result<bool, MembusError> {
         Err(MembusError::InvalidArgument(
             "replicated lease merge is not supported by this storage backend".to_owned(),
         ))

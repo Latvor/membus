@@ -31,8 +31,7 @@ use crate::transport::http::graph_write::{
     normalize_indexes, normalize_mutations, HttpIndexedMutation, HttpIndexes, GRAPH_OWNER_PREFIX,
 };
 use crate::types::{
-    MutationOp, ReplicatedDelta, ReplicatedIdempotencyReceipt, ReplicationStamp,
-    SearchLogOp,
+    MutationOp, ReplicatedDelta, ReplicatedIdempotencyReceipt, ReplicationStamp, SearchLogOp,
 };
 
 const HEADER_ROUTE_PRIMARY: HeaderName = HeaderName::from_static("x-route-primary");
@@ -96,7 +95,8 @@ fn data_router(
 }
 
 async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> Response {
-    let Ok(_in_flight_permit) = Arc::clone(state.runtime.data_concurrency_sem()).try_acquire_owned()
+    let Ok(_in_flight_permit) =
+        Arc::clone(state.runtime.data_concurrency_sem()).try_acquire_owned()
     else {
         return proxy_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -144,7 +144,8 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
     let class = route_effect::effect_class(&method, &normalized_path, &body);
 
     // Strict echo-loop validation across ALL `X-Membus-Route-Origin` header occurrences.
-    if let Some(err_resp) = validate_and_strip_route_origin(&mut headers, class != EffectClass::Read)
+    if let Some(err_resp) =
+        validate_and_strip_route_origin(&mut headers, class != EffectClass::Read)
     {
         return err_resp;
     }
@@ -407,7 +408,15 @@ async fn route_unproxied(
             }
             let primary_slot = state.runtime.primary_slot();
             let (method, body) = (Method::GET, Bytes::new());
-            forward_read(&state.runtime, primary_slot, method, path_and_query, headers, body).await
+            forward_read(
+                &state.runtime,
+                primary_slot,
+                method,
+                path_and_query,
+                headers,
+                body,
+            )
+            .await
         }
         Disposition::BlockedControlPlane | Disposition::UpdatesRead => proxy_error(
             StatusCode::FORBIDDEN,
@@ -657,11 +666,7 @@ fn handle_primary_write_shadow(
             }
         }
     } else {
-        (
-            ctx.req_body,
-            ctx.class,
-            parse_commit_seq(ctx.resp_body),
-        )
+        (ctx.req_body, ctx.class, parse_commit_seq(ctx.resp_body))
     };
 
     if replayed {
@@ -702,7 +707,8 @@ fn handle_primary_write_shadow(
             };
             runtime.mark_primary_write_unmirrored(ctx.primary_slot, rewind_seq, false);
             if !stored.blobs.is_empty() {
-                let _ = runtime.enqueue_shadow(blob_item(ctx, origin_node_id.clone(), stored.blobs));
+                let _ =
+                    runtime.enqueue_shadow(blob_item(ctx, origin_node_id.clone(), stored.blobs));
             }
             return Some(ShadowEnqueueStatus::Deferred);
         }
@@ -733,7 +739,8 @@ fn handle_primary_write_shadow(
             };
             runtime.mark_primary_write_unmirrored(ctx.primary_slot, rewind_seq, false);
             if !stored.blobs.is_empty() {
-                let _ = runtime.enqueue_shadow(blob_item(ctx, origin_node_id.clone(), stored.blobs));
+                let _ =
+                    runtime.enqueue_shadow(blob_item(ctx, origin_node_id.clone(), stored.blobs));
             }
             return Some(ShadowEnqueueStatus::Deferred);
         }
@@ -1232,11 +1239,8 @@ fn parse_node_id_header(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Busy gates the Primary raises before a handler executes any storage effect.
-const PRE_EXECUTION_BUSY_GATES: [&str; 3] = [
-    "http_requests",
-    "write_dispatch",
-    "write_start_timeout",
-];
+const PRE_EXECUTION_BUSY_GATES: [&str; 3] =
+    ["http_requests", "write_dispatch", "write_start_timeout"];
 
 fn is_pre_execution_refusal(resp: &crate::router::UpstreamResponse) -> bool {
     resp.status == StatusCode::SERVICE_UNAVAILABLE

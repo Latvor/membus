@@ -53,7 +53,11 @@ async fn http1_call(
             .expect("req")
     } else {
         builder
-            .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
+            .body(
+                Empty::<Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
             .expect("req")
     };
 
@@ -153,7 +157,9 @@ async fn acl_enforced_across_binary_socket_and_http() {
     };
 
     // --- Binary socket enforcement ---
-    let unauth = Client::connect(tcp_handle.endpoint()).await.expect("connect");
+    let unauth = Client::connect(tcp_handle.endpoint())
+        .await
+        .expect("connect");
     assert!(matches!(
         unauth.health().await,
         Err(MembusError::Unauthorized(_))
@@ -168,8 +174,13 @@ async fn acl_enforced_across_binary_socket_and_http() {
     ));
 
     // Authenticate writer and populate data.
-    let writer = Client::connect(tcp_handle.endpoint()).await.expect("writer");
-    assert_eq!(writer.authenticate("tok-writer").await.expect("auth"), "writer");
+    let writer = Client::connect(tcp_handle.endpoint())
+        .await
+        .expect("writer");
+    assert_eq!(
+        writer.authenticate("tok-writer").await.expect("auth"),
+        "writer"
+    );
     writer
         .put("app:orders", b"pub/1", b"visible", Ack::Fast)
         .await
@@ -212,13 +223,20 @@ async fn acl_enforced_across_binary_socket_and_http() {
         Err(MembusError::Unauthorized(_))
     ));
     assert!(matches!(
-        writer.revoke_search_prefix("app:orders", "pub/", Ack::Fast).await,
+        writer
+            .revoke_search_prefix("app:orders", "pub/", Ack::Fast)
+            .await,
         Err(MembusError::Unauthorized(_))
     ));
 
     // Reader with prefix `pub/` on `app:*` can read `pub/1`, denied `priv/1`, denied writes.
-    let reader = Client::connect(tcp_handle.endpoint()).await.expect("reader");
-    assert_eq!(reader.authenticate("tok-reader").await.expect("auth"), "reader");
+    let reader = Client::connect(tcp_handle.endpoint())
+        .await
+        .expect("reader");
+    assert_eq!(
+        reader.authenticate("tok-reader").await.expect("auth"),
+        "reader"
+    );
     assert_eq!(
         reader
             .get("app:orders", b"pub/1")
@@ -237,13 +255,18 @@ async fn acl_enforced_across_binary_socket_and_http() {
         Err(MembusError::Unauthorized(_))
     ));
     assert!(matches!(
-        reader.subscribe_each_change("app:orders", b"priv/", 0, 0).await,
+        reader
+            .subscribe_each_change("app:orders", b"priv/", 0, 0)
+            .await,
         Err(MembusError::Unauthorized(_))
     ));
 
     // Admin can checkpoint and search globally.
     let admin = Client::connect(tcp_handle.endpoint()).await.expect("admin");
-    assert_eq!(admin.authenticate("tok-admin").await.expect("auth"), "admin");
+    assert_eq!(
+        admin.authenticate("tok-admin").await.expect("auth"),
+        "admin"
+    );
     let seq = admin.checkpoint("admin_snap").await.expect("admin ckpt");
     assert!(seq > 0);
     let _ = admin
@@ -261,7 +284,14 @@ async fn acl_enforced_across_binary_socket_and_http() {
     let (st, _) = http1_call(http_addr, Method::GET, "/v2/health", None, None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-    let (st, _) = http1_call(http_addr, Method::GET, "/v2/kv/app:orders/pub/1", Some("bad"), None).await;
+    let (st, _) = http1_call(
+        http_addr,
+        Method::GET,
+        "/v2/kv/app:orders/pub/1",
+        Some("bad"),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     let (st, _) = http1_call(
@@ -421,7 +451,14 @@ async fn fenced_leases_acquire_conflict_renew_release_and_expiry_reclaim() {
         "expected NotFound for double release, got {second_release:?}"
     );
     let renew_released = client
-        .renew_lease("jobs", "shard-0", "worker-a", g1.generation, &g1.token, 5_000)
+        .renew_lease(
+            "jobs",
+            "shard-0",
+            "worker-a",
+            g1.generation,
+            &g1.token,
+            5_000,
+        )
         .await;
     assert!(
         matches!(renew_released, Err(MembusError::NotFound(ref msg)) if msg.contains("already released")),
@@ -429,14 +466,27 @@ async fn fenced_leases_acquire_conflict_renew_release_and_expiry_reclaim() {
     );
     // Foreign holder on an already-released lease also gets NotFound (never LeaseHeld or leaking prior holder).
     let foreign_release_inactive = client
-        .release_lease("jobs", "shard-0", "worker-intruder", g1.generation, "bad-tok")
+        .release_lease(
+            "jobs",
+            "shard-0",
+            "worker-intruder",
+            g1.generation,
+            "bad-tok",
+        )
         .await;
     assert!(
         matches!(foreign_release_inactive, Err(MembusError::NotFound(ref msg)) if msg.contains("already released") && !msg.contains("worker-a")),
         "expected NotFound without prior holder leak for foreign release on released lease, got {foreign_release_inactive:?}"
     );
     let foreign_renew_inactive = client
-        .renew_lease("jobs", "shard-0", "worker-intruder", g1.generation, "bad-tok", 5_000)
+        .renew_lease(
+            "jobs",
+            "shard-0",
+            "worker-intruder",
+            g1.generation,
+            "bad-tok",
+            5_000,
+        )
         .await;
     assert!(
         matches!(foreign_renew_inactive, Err(MembusError::NotFound(ref msg)) if msg.contains("already released") && !msg.contains("worker-a")),
@@ -487,21 +537,41 @@ async fn fenced_leases_acquire_conflict_renew_release_and_expiry_reclaim() {
         "expected NotFound for expired release, got {expired_release:?}"
     );
     let expired_renew = client
-        .renew_lease("jobs", "shard-0", "worker-b", g2.generation, &g2.token, 5_000)
+        .renew_lease(
+            "jobs",
+            "shard-0",
+            "worker-b",
+            g2.generation,
+            &g2.token,
+            5_000,
+        )
         .await;
     assert!(
         matches!(expired_renew, Err(MembusError::NotFound(ref msg)) if msg.contains("expired")),
         "expected NotFound for expired renew, got {expired_renew:?}"
     );
     let foreign_expired_release = client
-        .release_lease("jobs", "shard-0", "worker-intruder", g2.generation, "bad-tok")
+        .release_lease(
+            "jobs",
+            "shard-0",
+            "worker-intruder",
+            g2.generation,
+            "bad-tok",
+        )
         .await;
     assert!(
         matches!(foreign_expired_release, Err(MembusError::NotFound(ref msg)) if msg.contains("expired") && !msg.contains("worker-b")),
         "expected NotFound without prior holder leak for foreign release on expired lease, got {foreign_expired_release:?}"
     );
     let foreign_expired_renew = client
-        .renew_lease("jobs", "shard-0", "worker-intruder", g2.generation, "bad-tok", 5_000)
+        .renew_lease(
+            "jobs",
+            "shard-0",
+            "worker-intruder",
+            g2.generation,
+            "bad-tok",
+            5_000,
+        )
         .await;
     assert!(
         matches!(foreign_expired_renew, Err(MembusError::NotFound(ref msg)) if msg.contains("expired") && !msg.contains("worker-b")),
@@ -726,7 +796,9 @@ async fn inspect_lease_omits_secret_token_and_acquire_blocks_holder_echo_hijack(
     let Endpoint::Http(http_addr) = *http_handle.endpoint() else {
         panic!("expected http");
     };
-    let client = Client::connect(tcp_handle.endpoint()).await.expect("connect");
+    let client = Client::connect(tcp_handle.endpoint())
+        .await
+        .expect("connect");
 
     let grant = client
         .acquire_lease("jobs", "lock-1", "worker-a", 10_000)
@@ -741,7 +813,10 @@ async fn inspect_lease_omits_secret_token_and_acquire_blocks_holder_echo_hijack(
     let val: serde_json::Value = serde_json::from_str(&body).expect("json");
     assert_eq!(val["holder"], "worker-a");
     assert_eq!(val["generation"], 1);
-    assert!(val.get("token").is_none(), "inspect_lease leaked secret token!");
+    assert!(
+        val.get("token").is_none(),
+        "inspect_lease leaked secret token!"
+    );
 
     // Re-acquiring with the SAME holder string while active MUST be rejected (anti-hijack).
     let hijack = client
@@ -975,7 +1050,9 @@ async fn prefix_scoped_writer_cannot_escape_prefix_via_graph_edges_or_pipelined_
     };
 
     // B6: Pipelined [Authenticate, Put] sent concurrently on a fresh connection must NOT race!
-    let client = Client::connect(tcp_handle.endpoint()).await.expect("connect");
+    let client = Client::connect(tcp_handle.endpoint())
+        .await
+        .expect("connect");
     let auth_fut = client.authenticate("tok-prefix");
     let put_fut = client.put_indexed(
         "app:g",
@@ -1053,7 +1130,10 @@ async fn prefix_scoped_writer_cannot_escape_prefix_via_graph_edges_or_pipelined_
         .await
         .expect("subscribe");
     assert_eq!(
-        client.authenticate("tok-other").await.expect("switch principal"),
+        client
+            .authenticate("tok-other")
+            .await
+            .expect("switch principal"),
         "other-reader"
     );
     // Drain any already-buffered event and confirm stream ends promptly without delivering new events.
@@ -1072,7 +1152,10 @@ async fn prefix_scoped_writer_cannot_escape_prefix_via_graph_edges_or_pipelined_
             Err(_) => break,
         }
     }
-    assert!(ended, "active subscription must be revoked on principal switch");
+    assert!(
+        ended,
+        "active subscription must be revoked on principal switch"
+    );
 
     drop(client);
     tcp_handle.shutdown().await;
@@ -1196,9 +1279,14 @@ async fn same_id_narrower_grant_reauth_revokes_streams_and_pending_migration_use
 
     // Authenticate with broad token, open subscription on `app:events`, then re-auth with
     // same-id narrower token: full Principal equality must detect the downgrade and revoke!
-    let client = Client::connect(tcp_handle.endpoint()).await.expect("connect");
+    let client = Client::connect(tcp_handle.endpoint())
+        .await
+        .expect("connect");
     assert_eq!(
-        client.authenticate("tok-svc-broad").await.expect("broad auth"),
+        client
+            .authenticate("tok-svc-broad")
+            .await
+            .expect("broad auth"),
         "svc"
     );
     let mut sub = client
@@ -1222,8 +1310,13 @@ async fn same_id_narrower_grant_reauth_revokes_streams_and_pending_migration_use
     );
 
     // Verify pipelined [Subscribe, Authenticate(narrow)] never leaks an authorized stream!
-    let client2 = Client::connect(tcp_handle.endpoint()).await.expect("connect 2");
-    client2.authenticate("tok-svc-broad").await.expect("broad 2");
+    let client2 = Client::connect(tcp_handle.endpoint())
+        .await
+        .expect("connect 2");
+    client2
+        .authenticate("tok-svc-broad")
+        .await
+        .expect("broad 2");
     let (sub_res, reauth_res) = tokio::join!(
         client2.subscribe_each_change("app:events", b"", 0, 0),
         client2.authenticate("tok-svc-narrow")
@@ -1275,7 +1368,6 @@ async fn same_id_narrower_grant_reauth_revokes_streams_and_pending_migration_use
     tcp_handle.shutdown().await;
 }
 
-
 #[tokio::test]
 async fn binary_acquire_recovery_returns_same_grant_after_lost_reply() {
     let dir = TempDir::new().unwrap();
@@ -1311,7 +1403,10 @@ async fn binary_acquire_recovery_returns_same_grant_after_lost_reply() {
         ServerConfig::default(),
     )
     .with_auth(auth);
-    let handle = server.bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let handle = server
+        .bind_tcp("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
 
     let secret = membus::generate_recovery_secret().unwrap();
     let c1 = Client::connect(handle.endpoint()).await.unwrap();
@@ -1391,7 +1486,10 @@ async fn binary_acquire_recovery_rejects_other_principal() {
         ServerConfig::default(),
     )
     .with_auth(auth);
-    let handle = server.bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let handle = server
+        .bind_tcp("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
 
     let secret = membus::generate_recovery_secret().unwrap();
     let c1 = Client::connect(handle.endpoint()).await.unwrap();

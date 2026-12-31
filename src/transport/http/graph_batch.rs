@@ -110,10 +110,7 @@ fn encode_cursor(digest: &[u8], position: &ShardPosition, storage_cursor: &[u8])
     URL_SAFE_NO_PAD.encode(raw)
 }
 
-fn decode_cursor(
-    token: &str,
-    digest: &[u8],
-) -> Result<(ShardPosition, Vec<u8>), MembusError> {
+fn decode_cursor(token: &str, digest: &[u8]) -> Result<(ShardPosition, Vec<u8>), MembusError> {
     let invalid = || MembusError::InvalidArgument("invalid batch neighbor cursor".to_owned());
     let raw = URL_SAFE_NO_PAD.decode(token).map_err(|_| invalid())?;
     if raw.len() <= DIGEST_BYTES + POSITION_BYTES {
@@ -143,7 +140,10 @@ fn decode_cursor(
     Ok((position, storage_cursor.to_vec()))
 }
 
-fn check_floor(position: &ShardPosition, floor: Option<HttpMinPosition>) -> Result<(), MembusError> {
+fn check_floor(
+    position: &ShardPosition,
+    floor: Option<HttpMinPosition>,
+) -> Result<(), MembusError> {
     let Some(floor) = floor else {
         return Ok(());
     };

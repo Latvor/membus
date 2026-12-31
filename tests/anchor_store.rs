@@ -130,10 +130,7 @@ fn commit_link_index_and_resolve_across_reopen() {
             let new_id = store.put_selector(&selector, Ack::Fast).unwrap();
             let new_chunk = selector.chunk_digests()[0];
             assert_eq!(store.selectors_for_chunk(&new_chunk).unwrap(), vec![new_id]);
-            assert_eq!(
-                store.selectors_for_artifact("store-text").unwrap().len(),
-                2
-            );
+            assert_eq!(store.selectors_for_artifact("store-text").unwrap().len(), 2);
         }
         other => panic!("expected Reanchored, got {other:?}"),
     }
@@ -292,8 +289,8 @@ fn stored_scene_selector_goes_stale_on_regrade() {
 
 #[test]
 fn resolve_forged_selector_refusal_is_blob_presence_independent() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use membus::anchor::{resolve, ChunkSource, ResolvePolicy, Target};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct CountingSource<'a> {
         inner: &'a dyn ChunkSource,
@@ -347,7 +344,6 @@ fn resolve_forged_selector_refusal_is_blob_presence_independent() {
     }
 }
 
-
 #[test]
 fn selector_listing_reports_malformed_index_key_as_corruption() {
     let dir = TempDir::new().unwrap();
@@ -362,19 +358,39 @@ fn selector_listing_reports_malformed_index_key_as_corruption() {
     let (sel_id, _sel) = store
         .link("store-text", "r1", &quote_request(SECTION_V1), Ack::Fast)
         .unwrap();
-    assert_eq!(store.selectors_for_artifact("store-text").unwrap(), vec![sel_id]);
+    assert_eq!(
+        store.selectors_for_artifact("store-text").unwrap(),
+        vec![sel_id]
+    );
 
     // Uppercase twin key under anchor/a/<artifact>/ must be reported as Corruption, never duplicated.
     let upper_key = format!("anchor/a/store-text/{}", sel_id.hex().to_uppercase());
     storage
-        .put(NS, upper_key.as_bytes(), b"", Ack::Fast, membus::ExpectedVersion::Any)
+        .put(
+            NS,
+            upper_key.as_bytes(),
+            b"",
+            Ack::Fast,
+            membus::ExpectedVersion::Any,
+        )
         .unwrap();
     let err = store.selectors_for_artifact("store-text").unwrap_err();
-    assert!(matches!(err, MembusError::Corruption(_)), "expected Corruption, got {err:?}");
+    assert!(
+        matches!(err, MembusError::Corruption(_)),
+        "expected Corruption, got {err:?}"
+    );
     storage
-        .remove(NS, upper_key.as_bytes(), Ack::Fast, membus::ExpectedVersion::Any)
+        .remove(
+            NS,
+            upper_key.as_bytes(),
+            Ack::Fast,
+            membus::ExpectedVersion::Any,
+        )
         .unwrap();
-    assert_eq!(store.selectors_for_artifact("store-text").unwrap(), vec![sel_id]);
+    assert_eq!(
+        store.selectors_for_artifact("store-text").unwrap(),
+        vec![sel_id]
+    );
 
     // Stray non-hex suffix must surface as Corruption (500), never InvalidArgument (400).
     let bad_key = b"anchor/a/store-text/zz-not-hex";
@@ -382,7 +398,10 @@ fn selector_listing_reports_malformed_index_key_as_corruption() {
         .put(NS, bad_key, b"", Ack::Fast, membus::ExpectedVersion::Any)
         .unwrap();
     let err = store.selectors_for_artifact("store-text").unwrap_err();
-    assert!(matches!(err, MembusError::Corruption(_)), "expected Corruption, got {err:?}");
+    assert!(
+        matches!(err, MembusError::Corruption(_)),
+        "expected Corruption, got {err:?}"
+    );
 }
 
 #[test]
@@ -413,14 +432,28 @@ fn put_selector_refuses_foreign_value_at_selector_key() {
         )
         .unwrap();
     let err = store.put_selector(&sel, Ack::Fast).unwrap_err();
-    assert!(matches!(err, MembusError::Corruption(_)), "expected Corruption, got {err:?}");
-    assert!(store.selectors_for_artifact("store-text").unwrap().is_empty());
+    assert!(
+        matches!(err, MembusError::Corruption(_)),
+        "expected Corruption, got {err:?}"
+    );
+    assert!(store
+        .selectors_for_artifact("store-text")
+        .unwrap()
+        .is_empty());
 
     // After removing the corrupt key, putting and re-putting the genuine selector succeeds idempotently.
     storage
-        .remove(NS, sel_key.as_bytes(), Ack::Fast, membus::ExpectedVersion::Any)
+        .remove(
+            NS,
+            sel_key.as_bytes(),
+            Ack::Fast,
+            membus::ExpectedVersion::Any,
+        )
         .unwrap();
     assert_eq!(store.put_selector(&sel, Ack::Fast).unwrap(), id);
     assert_eq!(store.put_selector(&sel, Ack::Flush).unwrap(), id);
-    assert_eq!(store.selectors_for_artifact("store-text").unwrap(), vec![id]);
+    assert_eq!(
+        store.selectors_for_artifact("store-text").unwrap(),
+        vec![id]
+    );
 }

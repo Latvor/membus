@@ -4,9 +4,9 @@ use std::sync::Arc;
 #[cfg(feature = "server")]
 use std::time::Duration;
 
-use rustls::{ClientConfig, RootCertStore};
 #[cfg(feature = "server")]
 use rustls::{server::WebPkiClientVerifier, ServerConfig as RustlsServerConfig};
+use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::net::TcpStream;
@@ -98,11 +98,16 @@ pub fn build_http_tls_acceptor(cfg: &TlsServerConfig) -> Result<TlsAcceptor, Mem
 }
 
 /// Build a `tokio_rustls::TlsConnector` backed by the `ring` crypto provider.
-pub fn build_tls_connector(cfg: &TlsClientConfig) -> Result<(TlsConnector, ServerName<'static>), MembusError> {
+pub fn build_tls_connector(
+    cfg: &TlsClientConfig,
+) -> Result<(TlsConnector, ServerName<'static>), MembusError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let roots = load_root_store(&cfg.ca_pem_path)?;
     let server_name = ServerName::try_from(cfg.server_name.clone()).map_err(|err| {
-        MembusError::InvalidArgument(format!("invalid tls server_name '{}': {err}", cfg.server_name))
+        MembusError::InvalidArgument(format!(
+            "invalid tls server_name '{}': {err}",
+            cfg.server_name
+        ))
     })?;
 
     let builder = ClientConfig::builder_with_provider(provider)
@@ -218,7 +223,10 @@ pub async fn connect_tcp_tls(
 
 fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, MembusError> {
     let iter = CertificateDer::pem_file_iter(path).map_err(|err| {
-        MembusError::InvalidArgument(format!("failed to read PEM cert '{}': {err}", path.display()))
+        MembusError::InvalidArgument(format!(
+            "failed to read PEM cert '{}': {err}",
+            path.display()
+        ))
     })?;
     let mut certs = Vec::new();
     for item in iter {
@@ -237,7 +245,10 @@ fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, MembusError> 
 
 fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, MembusError> {
     PrivateKeyDer::from_pem_file(path).map_err(|err| {
-        MembusError::InvalidArgument(format!("failed to read PEM key '{}': {err}", path.display()))
+        MembusError::InvalidArgument(format!(
+            "failed to read PEM key '{}': {err}",
+            path.display()
+        ))
     })
 }
 

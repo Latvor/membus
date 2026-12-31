@@ -214,8 +214,14 @@ fn scoped_multi_key_tx_atomicity_guard_conflict_and_concurrency() {
         )
         .unwrap_err();
     assert!(matches!(mismatch, MembusError::Conflict { .. }));
-    assert_eq!(storage.get("bank", b"acct:a").unwrap().unwrap().value, b"100");
-    assert_eq!(storage.get("bank", b"acct:b").unwrap().unwrap().value, b"100");
+    assert_eq!(
+        storage.get("bank", b"acct:a").unwrap().unwrap().value,
+        b"100"
+    );
+    assert_eq!(
+        storage.get("bank", b"acct:b").unwrap().unwrap().value,
+        b"100"
+    );
 
     // Duplicate target rejection before touching RocksDB.
     let dup = storage
@@ -303,12 +309,24 @@ fn mvcc_snapshot_isolation_and_keyset_pagination() {
         let key = format!("doc/{i:04}");
         let val = format!("initial-{i:04}");
         storage
-            .put("docs", key.as_bytes(), val.as_bytes(), Ack::Fast, ExpectedVersion::Any)
+            .put(
+                "docs",
+                key.as_bytes(),
+                val.as_bytes(),
+                Ack::Fast,
+                ExpectedVersion::Any,
+            )
             .expect("seed");
     }
     // Add a neighbor namespace that shares a string prefix ("docs2").
     storage
-        .put("docs2", b"doc/0000", b"other-ns", Ack::Fast, ExpectedVersion::Any)
+        .put(
+            "docs2",
+            b"doc/0000",
+            b"other-ns",
+            Ack::Fast,
+            ExpectedVersion::Any,
+        )
         .expect("seed other ns");
 
     let snap = storage.open_snapshot().expect("open snapshot");
@@ -319,7 +337,13 @@ fn mvcc_snapshot_isolation_and_keyset_pagination() {
     for i in 0..60u32 {
         let key = format!("doc/{i:04}");
         storage
-            .put("docs", key.as_bytes(), b"mutated", Ack::Fast, ExpectedVersion::Any)
+            .put(
+                "docs",
+                key.as_bytes(),
+                b"mutated",
+                Ack::Fast,
+                ExpectedVersion::Any,
+            )
             .expect("mutate");
     }
     for i in 60..120u32 {
@@ -329,7 +353,13 @@ fn mvcc_snapshot_isolation_and_keyset_pagination() {
             .expect("delete");
     }
     storage
-        .put("docs", b"doc/9999", b"new-after-snap", Ack::Fast, ExpectedVersion::Any)
+        .put(
+            "docs",
+            b"doc/9999",
+            b"new-after-snap",
+            Ack::Fast,
+            ExpectedVersion::Any,
+        )
         .expect("insert");
 
     // Paginate entire prefix inside the frozen snapshot using both limit and byte caps.
@@ -413,15 +443,25 @@ fn blobdb_large_values_blob_cf_and_wal_tailing() {
         let wal_start = storage.rocksdb_latest_sequence();
 
         storage
-            .put("blobs", b"large-kv", &big_value, Ack::Flush, ExpectedVersion::Absent)
+            .put(
+                "blobs",
+                b"large-kv",
+                &big_value,
+                Ack::Flush,
+                ExpectedVersion::Absent,
+            )
             .expect("put large kv");
         storage
             .put_blob(b"sha256:demo", &blob_payload, Ack::Flush)
             .expect("put blob");
 
-        let wal_batches = storage.read_wal_since(wal_start, 64).expect("read_wal_since");
+        let wal_batches = storage
+            .read_wal_since(wal_start, 64)
+            .expect("read_wal_since");
         assert!(!wal_batches.is_empty(), "expected WAL updates after writes");
-        assert!(wal_batches.iter().all(|b| b.op_count > 0 && !b.raw_bytes.is_empty()));
+        assert!(wal_batches
+            .iter()
+            .all(|b| b.op_count > 0 && !b.raw_bytes.is_empty()));
     }
 
     // Reopen and verify large BlobDB values survive cleanly.
@@ -447,7 +487,13 @@ fn admission_gate_enforces_op_and_byte_limits_and_releases_on_drop() {
 
     // Op limit exceeded -> Busy.
     let busy_ops = gate.try_acquire(10).err().expect("busy ops");
-    assert!(matches!(busy_ops, MembusError::Busy { retry_after_ms: 7, .. }));
+    assert!(matches!(
+        busy_ops,
+        MembusError::Busy {
+            retry_after_ms: 7,
+            ..
+        }
+    ));
 
     drop(p2);
     assert_eq!(gate.in_flight_ops(), 1);
@@ -504,7 +550,13 @@ fn trim_log_before_rejects_future_sequence_horizon() {
 
     for i in 1..=5u64 {
         storage
-            .put("trim", format!("k{i}").as_bytes(), b"v", Ack::Fast, ExpectedVersion::Any)
+            .put(
+                "trim",
+                format!("k{i}").as_bytes(),
+                b"v",
+                Ack::Fast,
+                ExpectedVersion::Any,
+            )
             .expect("put");
     }
 
@@ -553,7 +605,13 @@ fn concurrent_trim_log_before_is_strictly_monotonic() {
         let storage = open_test_storage(&dir, StorageConfig::default());
         for i in 1..=100u64 {
             storage
-                .put("t", format!("k{i}").as_bytes(), b"v", Ack::Fast, ExpectedVersion::Any)
+                .put(
+                    "t",
+                    format!("k{i}").as_bytes(),
+                    b"v",
+                    Ack::Fast,
+                    ExpectedVersion::Any,
+                )
                 .expect("put");
         }
 
@@ -682,7 +740,6 @@ fn atomic_exchange_receipts_survive_reopen_and_rejected_arithmetic_writes_nothin
     ));
     assert_eq!(db.latest_seq(), seq);
 }
-
 
 #[test]
 fn namespace_digest_index_component_changes_with_postings() {

@@ -188,7 +188,11 @@ async fn live_zero_downtime_checkpoint_under_concurrent_writes() {
         writers.push(tokio::spawn(async move {
             let mut n = 0u32;
             while !stop_ref.load(Ordering::Relaxed) {
-                let ack = if n.is_multiple_of(4) { Ack::Flush } else { Ack::Fast };
+                let ack = if n.is_multiple_of(4) {
+                    Ack::Flush
+                } else {
+                    Ack::Fast
+                };
                 let _ = c
                     .put(
                         "hot",
@@ -222,12 +226,9 @@ async fn live_zero_downtime_checkpoint_under_concurrent_writes() {
     handle.shutdown().await;
 
     // Open the checkpoint directory as an independent RocksDbStorage instance.
-    let restored = RocksDbStorage::open(
-        &ckpt_dir,
-        StorageConfig::default(),
-        Arc::new(NoopPublisher),
-    )
-    .expect("open checkpoint DB");
+    let restored =
+        RocksDbStorage::open(&ckpt_dir, StorageConfig::default(), Arc::new(NoopPublisher))
+            .expect("open checkpoint DB");
 
     for i in 0..200u32 {
         let key = format!("k/{i:04}");
@@ -321,9 +322,7 @@ async fn checkpoint_refuses_unset_root_and_path_traversal() {
 
     let abs_dir = ckpt_root.path().join("abs_attempt");
     assert!(matches!(
-        client
-            .checkpoint(abs_dir.to_str().expect("utf8"))
-            .await,
+        client.checkpoint(abs_dir.to_str().expect("utf8")).await,
         Err(MembusError::InvalidArgument(_))
     ));
 

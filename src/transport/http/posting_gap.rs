@@ -43,7 +43,9 @@ struct RelationsProbe<'a> {
 /// carrying one. `None` for any other value.
 pub(crate) fn declared_relations(value: &[u8]) -> Option<usize> {
     if value.len() > MAX_SCANNED_VALUE_BYTES
-        || !value.windows(RELATIONS_KEY.len()).any(|w| w == RELATIONS_KEY)
+        || !value
+            .windows(RELATIONS_KEY.len())
+            .any(|w| w == RELATIONS_KEY)
     {
         return None;
     }
@@ -60,7 +62,9 @@ impl PostingGapWrites {
                 &item.mutation.namespace,
                 &item.mutation.key,
                 value,
-                item.indexes.as_ref().is_some_and(|idx| !idx.edges.is_empty()),
+                item.indexes
+                    .as_ref()
+                    .is_some_and(|idx| !idx.edges.is_empty()),
             );
         }
     }
@@ -113,7 +117,10 @@ mod tests {
             Some(1)
         );
         assert_eq!(declared_relations(br#"{"relations":[]}"#), Some(0));
-        assert_eq!(declared_relations(br#"{"content":{"relations":[1]}}"#), None);
+        assert_eq!(
+            declared_relations(br#"{"content":{"relations":[1]}}"#),
+            None
+        );
         assert_eq!(declared_relations(b"not json relations"), None);
         assert_eq!(declared_relations(br#"{"id":"a"}"#), None);
     }

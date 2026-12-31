@@ -4,8 +4,8 @@ use tokio::sync::{oneshot, OwnedSemaphorePermit};
 
 use crate::catalog::CollectionCatalog;
 use crate::protocol::{Request, Response, WriteOptions};
-use crate::transport::http::leases::recovery_digest;
 use crate::transport::connection::state::ConnectionState;
+use crate::transport::http::leases::recovery_digest;
 use crate::types::{AuthMode, CollectionDescriptor, MembusError, Permission, Principal};
 
 pub(super) async fn dispatch_lease(
@@ -89,11 +89,12 @@ pub(super) async fn dispatch_lease(
             let (reply, result_rx) = oneshot::channel();
             if let Err(e) = conn.ctx.renewals.submit(Box::new(move || {
                 let _permit = permit;
-                let res = ctx.acquire_client_write_fence(role_epoch).and_then(|_fence| {
-                    ctx.leases.renew_lease(
-                        &namespace, &resource, &holder, generation, &token, ttl_ms,
-                    )
-                });
+                let res = ctx
+                    .acquire_client_write_fence(role_epoch)
+                    .and_then(|_fence| {
+                        ctx.leases
+                            .renew_lease(&namespace, &resource, &holder, generation, &token, ttl_ms)
+                    });
                 let _ = reply.send(res);
             })) {
                 return Response::Error(e);
@@ -166,11 +167,7 @@ pub(super) async fn dispatch_lease(
     }
 }
 
-async fn run_catalog_write<F>(
-    conn: &Arc<ConnectionState>,
-    op_name: &'static str,
-    f: F,
-) -> Response
+async fn run_catalog_write<F>(conn: &Arc<ConnectionState>, op_name: &'static str, f: F) -> Response
 where
     F: FnOnce(&CollectionCatalog) -> Result<CollectionDescriptor, MembusError> + Send + 'static,
 {

@@ -79,7 +79,10 @@ async fn http_json(
 async fn http_ordered_index_version_guard_blocks_stale_tx_on_native_put_and_delete() {
     let dir = TempDir::new().unwrap();
     let (storage, server) = build_server(&dir, None);
-    let handle = server.bind_http("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let Endpoint::Http(addr) = *handle.endpoint() else {
         panic!("expected http endpoint");
     };
@@ -288,7 +291,10 @@ async fn ordered_index_version_guard_requires_read_permission() {
         },
     }]);
     let (_storage, server) = build_server(&dir, Some(auth));
-    let handle = server.bind_http("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let Endpoint::Http(addr) = *handle.endpoint() else {
         panic!("expected http endpoint");
     };
@@ -316,7 +322,10 @@ async fn ordered_index_version_guard_requires_read_permission() {
 async fn binary_ordered_index_version_guard_and_options_parity() {
     let dir = TempDir::new().unwrap();
     let (_storage, server) = build_server(&dir, None);
-    let handle = server.bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let handle = server
+        .bind_tcp("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let client = Client::connect(handle.endpoint()).await.unwrap();
 
     let p0 = client
@@ -510,7 +519,15 @@ fn ordered_index_version_maintains_checkpoint_and_replicated_delta_parity() {
         edges: vec![],
     };
     slot_a
-        .put_indexed("rep", b"t1", b"one", Ack::Flush, ExpectedVersion::Any, Some(&idx1), None)
+        .put_indexed(
+            "rep",
+            b"t1",
+            b"one",
+            Ack::Flush,
+            ExpectedVersion::Any,
+            Some(&idx1),
+            None,
+        )
         .unwrap();
 
     // Seed slot_b from checkpoint of slot_a -> inherits index_version = 1.
@@ -556,10 +573,14 @@ fn ordered_index_version_maintains_checkpoint_and_replicated_delta_parity() {
         },
         idempotency_receipt: None,
     };
-    let r1 = slot_b.apply_replicated_delta("slot-b", &delta, Ack::Flush).unwrap();
+    let r1 = slot_b
+        .apply_replicated_delta("slot-b", &delta, Ack::Flush)
+        .unwrap();
     assert!(r1.applied);
     // Replaying the same duplicate delta MUST NOT spuriously bump index_version!
-    let r2 = slot_b.apply_replicated_delta("slot-b", &delta, Ack::Flush).unwrap();
+    let r2 = slot_b
+        .apply_replicated_delta("slot-b", &delta, Ack::Flush)
+        .unwrap();
     assert!(!r2.applied);
 
     let snap_b2 = slot_b.open_snapshot().unwrap();
@@ -706,7 +727,12 @@ fn concurrent_native_put_and_guarded_tx_are_linearizable() {
         let tx_res = t_tx.join().unwrap();
         let snap_after = storage.open_snapshot().unwrap();
         let after = storage
-            .query_ordered_index(&snap_after, "race", "members", &OrderedQueryOptions::default())
+            .query_ordered_index(
+                &snap_after,
+                "race",
+                "members",
+                &OrderedQueryOptions::default(),
+            )
             .unwrap()
             .index_version;
         match tx_res {

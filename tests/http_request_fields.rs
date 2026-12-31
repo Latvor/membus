@@ -220,7 +220,10 @@ async fn scan_prefix_alias_is_refused_by_default_and_admitted_with_opt_out() {
     assert_unknown_fields(status, &body, json!(["prefix"]));
     assert_eq!(reported(&headers), None);
     assert!(body.get("records").is_none());
-    assert!(!body["message"].as_str().unwrap_or_default().contains("nothing was written"));
+    assert!(!body["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("nothing was written"));
 
     // Opt-out header admits legacy caller and reports the unknown field in the response header.
     let (status, headers, body) = send_with_strict_header(
@@ -516,16 +519,25 @@ async fn every_observed_json_route_reports_and_rejects_unknown_fields() {
         // refuses (such as the legacy scan `cursor`) is left out of it.
         let introspectable = !matches!(*path, "/v2/index/graph/postings");
         let Some(accepted) = accepted_fields(&body) else {
-            assert!(!introspectable, "{method} {path} lacks accepted_fields: {body}");
+            assert!(
+                !introspectable,
+                "{method} {path} lacks accepted_fields: {body}"
+            );
             continue;
         };
-        assert!(introspectable, "{method} {path} reports accepted_fields: {body}");
+        assert!(
+            introspectable,
+            "{method} {path} reports accepted_fields: {body}"
+        );
         assert!(!accepted.is_empty(), "{method} {path}");
         assert!(
             accepted.windows(2).all(|pair| pair[0] < pair[1]),
             "{method} {path} accepted_fields not sorted: {accepted:?}"
         );
-        assert!(!accepted.contains(&"zz_unknown".to_owned()), "{method} {path}");
+        assert!(
+            !accepted.contains(&"zz_unknown".to_owned()),
+            "{method} {path}"
+        );
         // Every accepted name passes the observer: a strict body made of them is never refused
         // as unknown, whatever the handler then decides about the values.
         let only_accepted: serde_json::Map<String, Value> = accepted
@@ -557,7 +569,15 @@ async fn every_observed_json_route_reports_and_rejects_unknown_fields() {
     .await;
     assert_eq!(
         put["detail"]["accepted_fields"],
-        json!(["ack", "expected", "indexes", "lease_guard", "search_op", "value_b64", "value_utf8"])
+        json!([
+            "ack",
+            "expected",
+            "indexes",
+            "lease_guard",
+            "search_op",
+            "value_b64",
+            "value_utf8"
+        ])
     );
     let (_, _, checkpoint) = send_with_strict_header(
         addr,
@@ -741,7 +761,9 @@ async fn strict_field_names_are_complete_when_the_health_counters_overflow() {
         addr,
         Method::PUT,
         "/v2/kv/strict/k",
-        Some(Bytes::from_static(br#"{"value_utf8":"v","unknown_000":true}"#)),
+        Some(Bytes::from_static(
+            br#"{"value_utf8":"v","unknown_000":true}"#,
+        )),
         Some("false"),
     )
     .await;
@@ -774,8 +796,7 @@ async fn kv_put_and_graph_owner_put_require_value_and_allow_explicit_empty() {
     let (_handle, addr) = start(&dir, ServerConfig::default()).await;
     let path = "/v2/kv/strict/valueless";
 
-    let (status, _, body) =
-        send_json(addr, Method::PUT, path, json!({"value_utf8": "keep"})).await;
+    let (status, _, body) = send_json(addr, Method::PUT, path, json!({"value_utf8": "keep"})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
     for (target, payload, opt_out) in [
@@ -792,7 +813,11 @@ async fn kv_put_and_graph_owner_put_require_value_and_allow_explicit_empty() {
             opt_out,
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{target} {payload}: {body}");
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{target} {payload}: {body}"
+        );
         assert_eq!(body["error"], json!("invalid_argument"), "{body}");
         assert_eq!(
             body["detail"]["missing_one_of"],
@@ -800,10 +825,21 @@ async fn kv_put_and_graph_owner_put_require_value_and_allow_explicit_empty() {
         );
         assert_eq!(
             body["detail"]["accepted_fields"],
-            json!(["ack", "expected", "indexes", "lease_guard", "search_op", "value_b64", "value_utf8"])
+            json!([
+                "ack",
+                "expected",
+                "indexes",
+                "lease_guard",
+                "search_op",
+                "value_b64",
+                "value_utf8"
+            ])
         );
         let msg = body["message"].as_str().unwrap_or_default();
-        assert!(msg.contains("value_utf8") && msg.contains("value_b64"), "{body}");
+        assert!(
+            msg.contains("value_utf8") && msg.contains("value_b64"),
+            "{body}"
+        );
     }
 
     // Stored value is unchanged after all missing-value refusals.
@@ -820,7 +856,10 @@ async fn kv_put_and_graph_owner_put_require_value_and_allow_explicit_empty() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body["message"].as_str().unwrap_or_default().contains("specify only one"));
+    assert!(body["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("specify only one"));
 
     // Explicit empty value_utf8 and value_b64 both succeed and store 0 bytes.
     for empty_body in [json!({"value_utf8": ""}), json!({"value_b64": ""})] {
@@ -928,7 +967,10 @@ async fn write_routes_refuse_record_envelopes_and_allow_conformant_callers() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(reported(&headers), Some("namespace"));
     let h = health(addr).await;
-    assert_eq!(h["unknown_request_fields_admitted"]["POST /v2/tx"], json!(1));
+    assert_eq!(
+        h["unknown_request_fields_admitted"]["POST /v2/tx"],
+        json!(1)
+    );
 }
 
 #[tokio::test]
@@ -1180,7 +1222,10 @@ async fn posting_gap_counter_flags_relations_without_edges_on_put_and_tx() {
             send_json(addr, Method::PUT, &format!("/v2/kv/gap-ns/{key}"), req).await;
         assert_eq!(status, StatusCode::OK, "{resp}");
     }
-    assert_eq!(health(addr).await["posting_gap_writes_total"].as_u64(), Some(1));
+    assert_eq!(
+        health(addr).await["posting_gap_writes_total"].as_u64(),
+        Some(1)
+    );
 
     // POST /v2/tx: one put without edges (counted), one with an edge (not counted).
     let tx_mutation = |key: &str, value: String, indexes: Value| {

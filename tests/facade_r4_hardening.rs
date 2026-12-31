@@ -232,7 +232,8 @@ impl FaultRelay {
                                         if fs.load(Ordering::SeqCst) {
                                             break;
                                         }
-                                        let _ = tokio::time::timeout(Duration::from_secs(5), n).await;
+                                        let _ =
+                                            tokio::time::timeout(Duration::from_secs(5), n).await;
                                     }
                                 }
                             }
@@ -254,7 +255,8 @@ impl FaultRelay {
                                     rb = rb.header(k, v);
                                 }
                             }
-                            let role_target = if method == Method::POST && path == "/v2/admin/role" {
+                            let role_target = if method == Method::POST && path == "/v2/admin/role"
+                            {
                                 serde_json::from_slice::<Value>(&body_bytes)
                                     .ok()
                                     .and_then(|v| v["new_role"].as_str().map(ToOwned::to_owned))
@@ -345,7 +347,11 @@ impl Drop for FaultRelay {
     }
 }
 
-fn router_config(slot_a_addr: SocketAddr, slot_b_addr: SocketAddr, hold: CutoverHoldConfig) -> RouterConfig {
+fn router_config(
+    slot_a_addr: SocketAddr,
+    slot_b_addr: SocketAddr,
+    hold: CutoverHoldConfig,
+) -> RouterConfig {
     RouterConfig {
         data_listen: "127.0.0.1:0".parse().unwrap(),
         admin_listen: "127.0.0.1:0".parse().unwrap(),
@@ -424,7 +430,11 @@ async fn ce1_prefence_inflight_write_drains_and_reroutes_across_cutover_without_
     .await;
     assert_eq!(cut_st, StatusCode::OK, "cutover 1A failed: {cut_body}");
     let (w_st, w_hdrs, w_body) = w_drain.await.expect("join w_drain");
-    assert_eq!(w_st, StatusCode::OK, "drain write must succeed without 409: {w_body}");
+    assert_eq!(
+        w_st,
+        StatusCode::OK,
+        "drain write must succeed without 409: {w_body}"
+    );
     assert_eq!(w_body["idempotent_replay"], false);
     assert_eq!(
         w_hdrs.get("x-route-primary").and_then(|v| v.to_str().ok()),
@@ -433,14 +443,8 @@ async fn ce1_prefence_inflight_write_drains_and_reroutes_across_cutover_without_
     );
 
     // Verify drained key survived onto new primary Slot B.
-    let (get_st, _, get_body) = http_req(
-        slot_b.addr,
-        Method::GET,
-        "/v2/kv/ce1/drain-k1",
-        &[],
-        None,
-    )
-    .await;
+    let (get_st, _, get_body) =
+        http_req(slot_b.addr, Method::GET, "/v2/kv/ce1/drain-k1", &[], None).await;
     assert_eq!(get_st, StatusCode::OK);
     assert_eq!(json_value_utf8(&get_body), "drained-on-a");
 
@@ -539,7 +543,11 @@ async fn ce1_prefence_inflight_write_drains_and_reroutes_across_cutover_without_
         Some(json!({"value_utf8": "should-fail", "expected": "Absent", "ack": "Flush"})),
     )
     .await;
-    assert_eq!(cas_st, StatusCode::CONFLICT, "CAS conflict must return 409: {cas_body}");
+    assert_eq!(
+        cas_st,
+        StatusCode::CONFLICT,
+        "CAS conflict must return 409: {cas_body}"
+    );
     assert_eq!(cas_body["error"], "conflict");
 
     // (ii) Expired caller deadline during fence-barrier re-route MUST return 504 with zero write.
@@ -591,15 +599,13 @@ async fn ce1_prefence_inflight_write_drains_and_reroutes_across_cutover_without_
         "expired crossing write must return 504: {exp_body}"
     );
     assert_eq!(exp_body["error"], "cutover_hold_expired");
-    let (absent_st, _, _) = http_req(
-        slot_b.addr,
-        Method::GET,
-        "/v2/kv/ce1/expired-k1",
-        &[],
-        None,
-    )
-    .await;
-    assert_eq!(absent_st, StatusCode::NOT_FOUND, "expired crossing write must never commit");
+    let (absent_st, _, _) =
+        http_req(slot_b.addr, Method::GET, "/v2/kv/ce1/expired-k1", &[], None).await;
+    assert_eq!(
+        absent_st,
+        StatusCode::NOT_FOUND,
+        "expired crossing write must never commit"
+    );
 
     // (iii) Uncoordinated manual fence of active primary (no cutover running) returns 409 role_fenced.
     let (_, _, bh) = http_req(slot_b.addr, Method::GET, "/v2/health", &[], None).await;
@@ -625,7 +631,11 @@ async fn ce1_prefence_inflight_write_drains_and_reroutes_across_cutover_without_
         Some(json!({"value_utf8": "blocked", "ack": "Flush"})),
     )
     .await;
-    assert_eq!(dual_st, StatusCode::CONFLICT, "uncoordinated dual-shadow must return 409: {dual_body}");
+    assert_eq!(
+        dual_st,
+        StatusCode::CONFLICT,
+        "uncoordinated dual-shadow must return 409: {dual_body}"
+    );
     assert_eq!(dual_body["error"], "role_fenced");
 
     router.shutdown().await;
@@ -706,7 +716,11 @@ async fn ce2_reverse_replication_preserves_version_across_arbitrary_resident_nod
         Some(json!({"namespaces": ["ce2"], "from_seq": 0})),
     )
     .await;
-    assert_eq!(cu_st, StatusCode::OK, "reverse catchup B->A failed: {cu_body}");
+    assert_eq!(
+        cu_st,
+        StatusCode::OK,
+        "reverse catchup B->A failed: {cu_body}"
+    );
 
     let (rb_st, _, rb_body) = http_req(
         admin_addr,
@@ -719,14 +733,8 @@ async fn ce2_reverse_replication_preserves_version_across_arbitrary_resident_nod
     assert_eq!(rb_st, StatusCode::OK, "rollback B->A failed: {rb_body}");
 
     // Key `k1` on Slot A MUST retain its exact original version (zero spurious bump!).
-    let (get_st, _, get_body) = http_req(
-        slot_a.addr,
-        Method::GET,
-        "/v2/kv/ce2/k1",
-        &[],
-        None,
-    )
-    .await;
+    let (get_st, _, get_body) =
+        http_req(slot_a.addr, Method::GET, "/v2/kv/ce2/k1", &[], None).await;
     assert_eq!(get_st, StatusCode::OK);
     assert_eq!(
         get_body["meta"]["version"].as_u64(),
@@ -749,12 +757,11 @@ async fn ce2_reverse_replication_preserves_version_across_arbitrary_resident_nod
         .expect("entries")
         .iter()
         .flat_map(|e| e["mutations"].as_array().into_iter().flatten())
-        .any(|m| {
-            m["origin_stamp"]["origin_node_id"]
-                .as_str()
-                == Some("A")
-        });
-    assert!(saw_origin_a, "Slot B log must record origin_node_id='A', not 'slot-a': {upd_body}");
+        .any(|m| m["origin_stamp"]["origin_node_id"].as_str() == Some("A"));
+    assert!(
+        saw_origin_a,
+        "Slot B log must record origin_node_id='A', not 'slot-a': {upd_body}"
+    );
 
     router.shutdown().await;
     slot_a.handle.shutdown().await;
@@ -838,14 +845,19 @@ async fn ce2_reverse_replication_preserves_version_across_arbitrary_resident_nod
         })),
     )
     .await;
-    assert_eq!(echo_st, StatusCode::OK, "replication apply failed: {echo_body}");
+    assert_eq!(
+        echo_st,
+        StatusCode::OK,
+        "replication apply failed: {echo_body}"
+    );
     assert_eq!(
         echo_body["echo_rejected"], true,
         "node 'z' MUST echo-reject its own origin stamp explicitly (not mask via LWW loss): {echo_body}"
     );
     assert_eq!(echo_body["applied"], false);
 
-    let (getz_st, _, getz_body) = http_req(slot_z.addr, Method::GET, "/v2/kv/ce2z/kz", &[], None).await;
+    let (getz_st, _, getz_body) =
+        http_req(slot_z.addr, Method::GET, "/v2/kv/ce2z/kz", &[], None).await;
     assert_eq!(getz_st, StatusCode::OK);
     assert_eq!(getz_body["meta"]["version"].as_u64(), Some(z_orig_ver));
 
@@ -933,16 +945,31 @@ async fn ce2_reverse_replication_preserves_version_across_arbitrary_resident_nod
     .await;
     assert_eq!(wc2, StatusCode::OK, "warm cutover B->A failed: {wc2b}");
 
-    let (_, _, pre_after) = http_req(slot_wa.addr, Method::GET, "/v2/kv/ce2w/pre-ckpt", &[], None).await;
-    let (_, _, post_after) = http_req(slot_wa.addr, Method::GET, "/v2/kv/ce2w/post-ckpt", &[], None).await;
-    assert_eq!(pre_after["meta"]["version"].as_u64(), Some(pre_ver), "pre-ckpt version drifted: {pre_after}");
-    assert_eq!(post_after["meta"]["version"].as_u64(), Some(post_ver), "post-ckpt version drifted: {post_after}");
+    let (_, _, pre_after) =
+        http_req(slot_wa.addr, Method::GET, "/v2/kv/ce2w/pre-ckpt", &[], None).await;
+    let (_, _, post_after) = http_req(
+        slot_wa.addr,
+        Method::GET,
+        "/v2/kv/ce2w/post-ckpt",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(
+        pre_after["meta"]["version"].as_u64(),
+        Some(pre_ver),
+        "pre-ckpt version drifted: {pre_after}"
+    );
+    assert_eq!(
+        post_after["meta"]["version"].as_u64(),
+        Some(post_ver),
+        "post-ckpt version drifted: {post_after}"
+    );
 
     router_w.shutdown().await;
     slot_wa.handle.shutdown().await;
     slot_wb.handle.shutdown().await;
 }
-
 
 #[tokio::test]
 async fn ce_r5_1_three_and_four_consecutive_role_fenced_overtakes_succeed_within_deadline_budget() {
@@ -994,7 +1021,11 @@ async fn ce_r5_1_three_and_four_consecutive_role_fenced_overtakes_succeed_within
     });
 
     for swap_idx in 0..4usize {
-        let active_relay = if swap_idx % 2 == 0 { &relay_a } else { &relay_b };
+        let active_relay = if swap_idx % 2 == 0 {
+            &relay_a
+        } else {
+            &relay_b
+        };
         let expected_hits = (swap_idx / 2) + 1;
         tokio::time::timeout(Duration::from_secs(3), async {
             while active_relay.delayed_count.load(Ordering::SeqCst) < expected_hits {
@@ -1052,14 +1083,8 @@ async fn ce_r5_1_three_and_four_consecutive_role_fenced_overtakes_succeed_within
     assert_eq!(status_body["cutover_hold"]["in_flight_dispatches"], 0);
 
     // Verify exact single committed value on Slot A.
-    let (get_st, _, get_body) = http_req(
-        slot_a.addr,
-        Method::GET,
-        "/v2/kv/r5ce1/multi-4x",
-        &[],
-        None,
-    )
-    .await;
+    let (get_st, _, get_body) =
+        http_req(slot_a.addr, Method::GET, "/v2/kv/r5ce1/multi-4x", &[], None).await;
     assert_eq!(get_st, StatusCode::OK);
     assert_eq!(json_value_utf8(&get_body), "survived-4-fences");
 
@@ -1077,7 +1102,11 @@ async fn ce_r5_1_three_and_four_consecutive_role_fenced_overtakes_succeed_within
         Some(json!({"value_utf8": "must-not-write", "expected": "Absent", "ack": "Flush"})),
     )
     .await;
-    assert_eq!(z_st, StatusCode::GATEWAY_TIMEOUT, "0ms deadline must return 504: {z_body}");
+    assert_eq!(
+        z_st,
+        StatusCode::GATEWAY_TIMEOUT,
+        "0ms deadline must return 504: {z_body}"
+    );
     assert_eq!(z_body["error"], "cutover_hold_expired");
     let (z_get_st, _, _) = http_req(
         slot_a.addr,
@@ -1109,7 +1138,11 @@ async fn ce_r5_1_three_and_four_consecutive_role_fenced_overtakes_succeed_within
         Some(json!({"value_utf8": "conflict", "expected": "Absent", "ack": "Flush"})),
     )
     .await;
-    assert_eq!(cas_st, StatusCode::CONFLICT, "CAS conflict must return 409: {cas_body}");
+    assert_eq!(
+        cas_st,
+        StatusCode::CONFLICT,
+        "CAS conflict must return 409: {cas_body}"
+    );
     assert_eq!(cas_body["error"], "conflict");
     let reroutes_after_cas = http_req(
         admin_addr,
@@ -1162,7 +1195,8 @@ async fn ce_r5_2_resident_rename_across_restart_preserves_echo_suppression_and_v
             node_id: Some(node_id),
             ..ServerConfig::default()
         };
-        let server = MembusServer::new(Arc::clone(&storage) as Arc<dyn StorageEngine>, broker, scfg);
+        let server =
+            MembusServer::new(Arc::clone(&storage) as Arc<dyn StorageEngine>, broker, scfg);
         let handle = server
             .bind_http("127.0.0.1:0".parse().unwrap())
             .await
@@ -1264,7 +1298,11 @@ async fn ce_r5_2_resident_rename_across_restart_preserves_echo_suppression_and_v
         Some(json!({"namespaces": ["r5ce2"], "from_seq": 0})),
     )
     .await;
-    assert_eq!(rev_st, StatusCode::OK, "reverse catchup B->A failed: {rev_body}");
+    assert_eq!(
+        rev_st,
+        StatusCode::OK,
+        "reverse catchup B->A failed: {rev_body}"
+    );
 
     let (_, _, k1_after) = http_req(addr_a2, Method::GET, "/v2/kv/r5ce2/k1", &[], None).await;
     let (_, _, kd_after) = http_req(addr_a2, Method::GET, "/v2/kv/r5ce2/k_direct", &[], None).await;
@@ -1327,7 +1365,10 @@ async fn ce_r5_2_resident_rename_across_restart_preserves_echo_suppression_and_v
     )
     .await;
     assert_eq!(echo_lo_st, StatusCode::OK);
-    assert_eq!(echo_lo_body["echo_rejected"], true, "0-reopened must echo-reject node-alpha: {echo_lo_body}");
+    assert_eq!(
+        echo_lo_body["echo_rejected"], true,
+        "0-reopened must echo-reject node-alpha: {echo_lo_body}"
+    );
     assert_eq!(echo_lo_body["applied"], false);
 
     // --- Sub-case B: Higher rename (`z-reopened`) MUST ALSO explicitly echo-reject (no LWW masking) ---
@@ -1475,7 +1516,11 @@ async fn ce_r5_2_resident_rename_across_restart_preserves_echo_suppression_and_v
         Some(pre_ver),
         "0-shadow must echo-reject pre-checkpoint seq without bumping version: {pre_cb}"
     );
-    assert_eq!(post_cb_st, StatusCode::OK, "post-ckpt write must replicate to 0-shadow: {post_cb}");
+    assert_eq!(
+        post_cb_st,
+        StatusCode::OK,
+        "post-ckpt write must replicate to 0-shadow: {post_cb}"
+    );
     assert_eq!(json_value_utf8(&post_cb), "after-ckpt");
 
     router_c.shutdown().await;

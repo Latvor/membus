@@ -252,9 +252,8 @@ pub(crate) fn apply_index_mutations_in_tx(
     let mut manifest = ReversePostings::default();
     let mut touched_ordered_indexes: BTreeSet<String> = BTreeSet::new();
     for old_ord in &prev.ord_keys {
-        touched_ordered_indexes.insert(
-            extract_ordered_index_id(target.namespace, old_ord)?.to_owned(),
-        );
+        touched_ordered_indexes
+            .insert(extract_ordered_index_id(target.namespace, old_ord)?.to_owned());
         tx.delete_cf(cfs.ord, old_ord).map_err(map_tx_err)?;
     }
     let mut seen = HashSet::with_capacity(muts.ordered.len());

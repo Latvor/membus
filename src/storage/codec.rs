@@ -100,7 +100,9 @@ pub fn kv_prefix_in_domain(raw: &[u8]) -> bool {
         return false;
     }
     let ns_len = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-    4usize.checked_add(ns_len).is_some_and(|end| end <= raw.len())
+    4usize
+        .checked_add(ns_len)
+        .is_some_and(|end| end <= raw.len())
 }
 
 /// RocksDB prefix-extractor `transform` returning `[u32_be ns_len][ns_bytes]`.
@@ -420,8 +422,7 @@ fn encode_log_mutation_delta(delta: &LogMutationDelta, out: &mut Vec<u8>) {
         MutationOp::Put { value } => {
             out.push(1);
             out.push(delta.flags);
-            let meta_bits =
-                u8::from(delta.preserve_indexes) | (u8::from(delta.is_tier_swap) << 1);
+            let meta_bits = u8::from(delta.preserve_indexes) | (u8::from(delta.is_tier_swap) << 1);
             out.push(meta_bits);
             out.extend_from_slice(&(delta.namespace.len() as u16).to_be_bytes());
             out.extend_from_slice(delta.namespace.as_bytes());
@@ -433,8 +434,7 @@ fn encode_log_mutation_delta(delta: &LogMutationDelta, out: &mut Vec<u8>) {
         MutationOp::Remove => {
             out.push(2);
             out.push(delta.flags);
-            let meta_bits =
-                u8::from(delta.preserve_indexes) | (u8::from(delta.is_tier_swap) << 1);
+            let meta_bits = u8::from(delta.preserve_indexes) | (u8::from(delta.is_tier_swap) << 1);
             out.push(meta_bits);
             out.extend_from_slice(&(delta.namespace.len() as u16).to_be_bytes());
             out.extend_from_slice(delta.namespace.as_bytes());
@@ -637,8 +637,8 @@ fn decode_log_entry_all(raw: &[u8]) -> Result<DecodedLogEntry, MembusError> {
             1 => {
                 let len = read_u32(&mut cur)? as usize;
                 let raw_receipt = read_slice(&mut cur, len)?;
-                let parsed: ReplicatedIdempotencyReceipt =
-                    serde_json::from_slice(raw_receipt).map_err(|err| {
+                let parsed: ReplicatedIdempotencyReceipt = serde_json::from_slice(raw_receipt)
+                    .map_err(|err| {
                         MembusError::Corruption(format!(
                             "corrupt log entry idempotency_receipt: {err}"
                         ))
@@ -820,7 +820,9 @@ fn read_str32(cur: &mut &[u8]) -> Result<String, MembusError> {
 
 fn read_u8(cur: &mut &[u8]) -> Result<u8, MembusError> {
     if cur.is_empty() {
-        return Err(MembusError::Corruption("unexpected eof reading u8".to_owned()));
+        return Err(MembusError::Corruption(
+            "unexpected eof reading u8".to_owned(),
+        ));
     }
     let v = cur[0];
     *cur = &cur[1..];

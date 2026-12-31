@@ -7,11 +7,11 @@ use std::time::Duration;
 use crate::protocol::DEFAULT_MAX_FRAME_BODY;
 use crate::types::MembusError;
 
-pub use super::endpoint::{load_secret_file, SlotEndpointConfig};
 pub use super::cutover_hold::{
     CutoverHoldConfig, DEFAULT_CUTOVER_HOLD_MAX_BYTES, DEFAULT_CUTOVER_HOLD_MAX_OPS,
     DEFAULT_CUTOVER_HOLD_TIMEOUT_MS,
 };
+pub use super::endpoint::{load_secret_file, SlotEndpointConfig};
 pub use super::slot::SlotId;
 
 impl SlotId {
@@ -704,8 +704,7 @@ fn apply_env_defaults(
     }
     if let Ok(v) = std::env::var("AB_SHADOW_MAX_BACKOFF_MS") {
         if !v.trim().is_empty() {
-            cfg.shadow.max_backoff_ms =
-                parse_positive_u64(v.trim(), "AB_SHADOW_MAX_BACKOFF_MS")?;
+            cfg.shadow.max_backoff_ms = parse_positive_u64(v.trim(), "AB_SHADOW_MAX_BACKOFF_MS")?;
         }
     }
     if let Ok(v) = std::env::var("AB_PRIMARY_TIMEOUT_MS") {
@@ -744,8 +743,7 @@ fn apply_env_defaults(
     }
     if let Ok(v) = std::env::var("AB_TLS_TERMINATED_BY_PROXY") {
         if !v.trim().is_empty() {
-            cfg.tls_terminated_by_proxy =
-                parse_bool_flag(v.trim(), "AB_TLS_TERMINATED_BY_PROXY")?;
+            cfg.tls_terminated_by_proxy = parse_bool_flag(v.trim(), "AB_TLS_TERMINATED_BY_PROXY")?;
         }
     }
     if let Ok(v) = std::env::var("AB_ALLOW_INSECURE_DATA_NON_LOOPBACK") {

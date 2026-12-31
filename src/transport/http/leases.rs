@@ -225,16 +225,18 @@ pub(super) async fn handle_lease_renew(
         // Keep admission charged through durable completion, even if the client disconnects.
         let _permit = permit;
         meter.started();
-        let grant = ctx.acquire_client_write_fence(role_epoch).and_then(|_fence| {
-            ctx.leases.renew_lease(
-                &req.namespace,
-                &req.resource,
-                &req.holder,
-                req.generation,
-                &req.token,
-                req.ttl_ms,
-            )
-        });
+        let grant = ctx
+            .acquire_client_write_fence(role_epoch)
+            .and_then(|_fence| {
+                ctx.leases.renew_lease(
+                    &req.namespace,
+                    &req.resource,
+                    &req.holder,
+                    req.generation,
+                    &req.token,
+                    req.ttl_ms,
+                )
+            });
         let _ = reply.send(grant);
     }))?;
     let grant = result

@@ -12,9 +12,8 @@ use sha2::{Digest, Sha256};
 use super::pressure::Meter;
 use super::state::{
     attach_idempotency_receipt_header, attach_node_id_header, authenticate_http,
-    decode_opt_bytes_field, default_ack,
-    parse_idempotency_key_header, parse_role_epoch_header, wants_idempotency_receipt, HttpError,
-    HttpState, HEADER_COMMIT_TS_MS, HEADER_IDEMPOTENT_REPLAY,
+    decode_opt_bytes_field, default_ack, parse_idempotency_key_header, parse_role_epoch_header,
+    wants_idempotency_receipt, HttpError, HttpState, HEADER_COMMIT_TS_MS, HEADER_IDEMPOTENT_REPLAY,
 };
 use super::write_dispatch::dispatch_write;
 use crate::types::{
@@ -192,7 +191,12 @@ pub(super) async fn handle_atomic_kv(
                 epoch: storage_epoch,
                 versions: vec![seq],
             };
-            attach_idempotency_receipt_header(&mut response, receipt_idem.as_ref(), &commit, Some(ar));
+            attach_idempotency_receipt_header(
+                &mut response,
+                receipt_idem.as_ref(),
+                &commit,
+                Some(ar),
+            );
         }
     }
     Ok(response)

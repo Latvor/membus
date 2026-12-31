@@ -1,9 +1,8 @@
 use crate::index::{BatchNeighborOptions, BfsOptions, NeighborQueryOptions, OrderedQueryOptions};
 use crate::protocol::{Request, Response};
 use crate::types::{
-    Ack, BatchNeighborPage, BfsResult, CommitResult, MembusError, NeighborPage,
-    OrderedIndexPage, SearchDocument,
-    SearchPage, SearchQuery,
+    Ack, BatchNeighborPage, BfsResult, CommitResult, MembusError, NeighborPage, OrderedIndexPage,
+    SearchDocument, SearchPage, SearchQuery,
 };
 
 use super::core::Client;

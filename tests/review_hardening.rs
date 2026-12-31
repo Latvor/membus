@@ -326,13 +326,22 @@ async fn http1_request(
             .expect("req")
     } else {
         builder
-            .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
+            .body(
+                Empty::<Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
             .expect("req")
     };
     let resp = sender.send_request(req).await.expect("send");
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = resp.into_body().collect().await.expect("collect").to_bytes();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
     (status, headers, bytes)
 }
 
@@ -401,8 +410,7 @@ async fn http_post_commit_search_ingest_failure_returns_ok_deferred_and_recovers
     assert_eq!(rec.meta.version, committed_seq);
 
     // Health exposes deferred counter and dirty flag.
-    let (st, _, health_body) =
-        http1_call_with_headers(addr, Method::GET, "/v2/health", None).await;
+    let (st, _, health_body) = http1_call_with_headers(addr, Method::GET, "/v2/health", None).await;
     assert_eq!(st, StatusCode::OK);
     let health: serde_json::Value = serde_json::from_slice(&health_body).expect("health");
     assert_eq!(health["search_ingest_deferred_total"].as_u64(), Some(1));
@@ -436,8 +444,7 @@ async fn http_post_commit_search_ingest_failure_returns_ok_deferred_and_recovers
     assert_eq!(after.hits.len(), 1);
     assert_eq!(after.hits[0].doc_id, "o1");
 
-    let (st, _, health_body) =
-        http1_call_with_headers(addr, Method::GET, "/v2/health", None).await;
+    let (st, _, health_body) = http1_call_with_headers(addr, Method::GET, "/v2/health", None).await;
     assert_eq!(st, StatusCode::OK);
     let health: serde_json::Value = serde_json::from_slice(&health_body).expect("health");
     assert_eq!(health["search_ingest_deferred_total"].as_u64(), Some(1));
@@ -706,7 +713,9 @@ fn search_dirty_never_clears_prematurely_before_dirty_through_seq_is_committed()
             )
             .expect("advance seq");
     }
-    let flushed = search.catch_up_from_log().expect("catch up through future_seq");
+    let flushed = search
+        .catch_up_from_log()
+        .expect("catch up through future_seq");
     assert!(flushed >= future_seq);
     assert!(
         !search.is_dirty(),
@@ -801,8 +810,8 @@ async fn health_cli_with_peer(
 ) -> std::process::Output {
     use bytes::BytesMut;
     use membus::protocol::{
-        DEFAULT_MAX_FRAME_BODY, Frame, FrameKind, decode_request, encode_frame_into,
-        encode_response, read_frame,
+        decode_request, encode_frame_into, encode_response, read_frame, Frame, FrameKind,
+        DEFAULT_MAX_FRAME_BODY,
     };
     use tokio::io::AsyncWriteExt;
 
@@ -1287,7 +1296,9 @@ impl StorageEngine for SpyStorage {
         options: &ScanOptions,
     ) -> Result<ScanPage, MembusError> {
         pause_storage_call(&self.scan_pause);
-        let page = self.inner.scan_prefix(snapshot, namespace, prefix, options)?;
+        let page = self
+            .inner
+            .scan_prefix(snapshot, namespace, prefix, options)?;
         if page.truncated {
             pause_storage_call(&self.after_truncated_scan_pause);
         }
@@ -1302,7 +1313,8 @@ impl StorageEngine for SpyStorage {
         options: &ScanOptions,
     ) -> Result<ScanPage<Vec<u8>>, MembusError> {
         pause_storage_call(&self.scan_pause);
-        self.inner.scan_prefix_keys(snapshot, namespace, prefix, options)
+        self.inner
+            .scan_prefix_keys(snapshot, namespace, prefix, options)
     }
     fn scan_range(
         &self,
@@ -1382,11 +1394,7 @@ impl StorageEngine for SpyStorage {
     fn scan_log_after(&self, after_seq: u64, limit: usize) -> Result<LogScanPage, MembusError> {
         self.inner.scan_log_after(after_seq, limit)
     }
-    fn append_search_log_op(
-        &self,
-        op: SearchLogOp,
-        ack: Ack,
-    ) -> Result<CommitResult, MembusError> {
+    fn append_search_log_op(&self, op: SearchLogOp, ack: Ack) -> Result<CommitResult, MembusError> {
         self.inner.append_search_log_op(op, ack)
     }
     fn scan_search_log_after(
@@ -1501,8 +1509,12 @@ async fn resident_shutdown_propagates_flush_errors_and_completes_clean_shutdown(
     {
         let dir = TempDir::new().expect("tempdir");
         let raw_storage = Arc::new(
-            RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-                .expect("open storage"),
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig::default(),
+                Arc::new(NoopPublisher),
+            )
+            .expect("open storage"),
         );
         let wal_called = Arc::new(AtomicBool::new(false));
         let spy = Arc::new(SpyStorage {
@@ -1548,8 +1560,12 @@ async fn resident_shutdown_propagates_flush_errors_and_completes_clean_shutdown(
     {
         let dir = TempDir::new().expect("tempdir");
         let raw_storage = Arc::new(
-            RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-                .expect("open storage"),
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig::default(),
+                Arc::new(NoopPublisher),
+            )
+            .expect("open storage"),
         );
         let wal_called = Arc::new(AtomicBool::new(false));
         let spy = Arc::new(SpyStorage {
@@ -1960,7 +1976,8 @@ async fn global_snapshot_stream_http_and_scan_admission_limits_enforce_caps() {
             max_scan_limit: 5,
             ..StorageConfig::default()
         };
-        let (storage, _search, server) = open_test_stack(&dir, storage_cfg, ServerConfig::default());
+        let (storage, _search, server) =
+            open_test_stack(&dir, storage_cfg, ServerConfig::default());
         let handle = server
             .bind_http("127.0.0.1:0".parse().unwrap())
             .await
@@ -1979,7 +1996,10 @@ async fn global_snapshot_stream_http_and_scan_admission_limits_enforce_caps() {
         assert_eq!(h["active_snapshots"].as_u64(), Some(2));
 
         // 3rd snapshot fails closed with Busy.
-        let busy = storage.open_snapshot().err().expect("3rd snapshot must fail");
+        let busy = storage
+            .open_snapshot()
+            .err()
+            .expect("3rd snapshot must fail");
         assert!(matches!(busy, MembusError::Busy { .. }));
 
         // Scan limit bound check (> max_scan_limit rejected cleanly).
@@ -2011,7 +2031,8 @@ async fn global_snapshot_stream_http_and_scan_admission_limits_enforce_caps() {
             max_active_streams: 2,
             ..ServerConfig::default()
         };
-        let (_storage, _search, server) = open_test_stack(&dir, StorageConfig::default(), server_cfg);
+        let (_storage, _search, server) =
+            open_test_stack(&dir, StorageConfig::default(), server_cfg);
         let handle = server
             .bind_http("127.0.0.1:0".parse().unwrap())
             .await
@@ -2066,8 +2087,12 @@ async fn global_snapshot_stream_http_and_scan_admission_limits_enforce_caps() {
     {
         let dir = TempDir::new().expect("tempdir");
         let raw_storage = Arc::new(
-            RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-                .expect("open"),
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig::default(),
+                Arc::new(NoopPublisher),
+            )
+            .expect("open"),
         );
         raw_storage
             .put("cap", b"hold", b"val", Ack::Flush, ExpectedVersion::Any)
@@ -2327,7 +2352,10 @@ async fn http_write_dispatch_refuses_without_mutation_and_drains_after_disconnec
     .expect("both workers must release their storage permits");
     assert_eq!(gate.granted - initial_admission.granted, 2);
     assert_eq!(gate.released - initial_admission.released, 2);
-    assert_eq!(gate.idempotent_replays - initial_admission.idempotent_replays, 1);
+    assert_eq!(
+        gate.idempotent_replays - initial_admission.idempotent_replays,
+        1
+    );
     assert_eq!(storage.latest_seq(), original_seq);
     assert_eq!(
         storage
@@ -2427,8 +2455,12 @@ fn http_lease_renewal_stays_responsive_during_prefix_and_flush_saturation() {
         for max_http_in_flight in [2, 3] {
             let dir = TempDir::new().expect("tempdir");
             let raw_storage = Arc::new(
-                RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-                    .expect("open storage"),
+                RocksDbStorage::open(
+                    dir.path(),
+                    StorageConfig::default(),
+                    Arc::new(NoopPublisher),
+                )
+                .expect("open storage"),
             );
             let seed = vec![b'x'; 64 * 1024];
             for i in 0..16 {
@@ -2482,7 +2514,8 @@ fn http_lease_renewal_stays_responsive_during_prefix_and_flush_saturation() {
                 "ttl_ms": 30_000
             });
             let (status, _, body) =
-                http1_call_with_headers(addr, Method::POST, "/v2/leases/acquire", Some(lease)).await;
+                http1_call_with_headers(addr, Method::POST, "/v2/leases/acquire", Some(lease))
+                    .await;
             assert_eq!(status, StatusCode::OK);
             let original: Value = serde_json::from_slice(&body).expect("original lease");
 
@@ -2504,7 +2537,9 @@ fn http_lease_renewal_stays_responsive_during_prefix_and_flush_saturation() {
             ));
             timeout(Duration::from_secs(5), async {
                 scan_ready.await.expect("scan entered with a snapshot");
-                write_ready.await.expect("Flush write entered the storage path");
+                write_ready
+                    .await
+                    .expect("Flush write entered the storage path");
             })
             .await
             .expect("both bulk workers occupied");
@@ -2520,12 +2555,15 @@ fn http_lease_renewal_stays_responsive_during_prefix_and_flush_saturation() {
                 http1_call_with_headers(addr, Method::POST, "/v2/leases/renew", Some(renewal)),
             )
             .await;
-            eprintln!("bulk limit {max_http_in_flight}, renewal {:?}", started.elapsed());
+            eprintln!(
+                "bulk limit {max_http_in_flight}, renewal {:?}",
+                started.elapsed()
+            );
 
             if max_http_in_flight == 2 {
-                let (status, _, _) = http1_call_with_headers(
-                    addr, Method::GET, "/v2/kv/saturation/durable", None,
-                ).await;
+                let (status, _, _) =
+                    http1_call_with_headers(addr, Method::GET, "/v2/kv/saturation/durable", None)
+                        .await;
                 assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
             }
             resume_scan.send(()).expect("release scan");
@@ -2543,7 +2581,11 @@ fn http_lease_renewal_stays_responsive_during_prefix_and_flush_saturation() {
             assert_eq!(page["records"].as_array().unwrap().len(), 16);
             assert_eq!(write.await.expect("write task").0, StatusCode::OK);
             assert_eq!(
-                raw_storage.get("saturation", b"durable").unwrap().unwrap().value,
+                raw_storage
+                    .get("saturation", b"durable")
+                    .unwrap()
+                    .unwrap()
+                    .value,
                 value.as_bytes(),
             );
             handle.shutdown().await;
@@ -2575,7 +2617,13 @@ fn owned_snapshot_multithreaded_concurrency_compaction_and_outliving_storage() {
         let key = format!("k{i:04}");
         let val = format!("baseline-v0-{i:04}");
         storage
-            .put("stress", key.as_bytes(), val.as_bytes(), Ack::Fast, ExpectedVersion::Any)
+            .put(
+                "stress",
+                key.as_bytes(),
+                val.as_bytes(),
+                Ack::Fast,
+                ExpectedVersion::Any,
+            )
             .expect("seed put");
     }
 
@@ -2599,8 +2647,14 @@ fn owned_snapshot_multithreaded_concurrency_compaction_and_outliving_storage() {
                 for i in 0..100u32 {
                     let key = format!("k{i:04}");
                     let val = format!("writer-{w}-round-{round}-{i:04}");
-                    st.put("stress", key.as_bytes(), val.as_bytes(), Ack::Fast, ExpectedVersion::Any)
-                        .expect("concurrent put");
+                    st.put(
+                        "stress",
+                        key.as_bytes(),
+                        val.as_bytes(),
+                        Ack::Fast,
+                        ExpectedVersion::Any,
+                    )
+                    .expect("concurrent put");
                 }
                 if round % 8 == 0 {
                     st.compact_all().expect("manual compaction");
@@ -3060,7 +3114,8 @@ async fn timed_out_first_pages_leave_no_retained_views() {
     use tokio::sync::oneshot;
 
     async fn active_snapshots(addr: SocketAddr) -> u64 {
-        let (status, _, body) = http1_call_with_headers(addr, Method::GET, "/v2/health", None).await;
+        let (status, _, body) =
+            http1_call_with_headers(addr, Method::GET, "/v2/health", None).await;
         assert_eq!(status, StatusCode::OK);
         let health: Value = serde_json::from_slice(&body).expect("health json");
         health["active_snapshots"]
@@ -3080,10 +3135,22 @@ async fn timed_out_first_pages_leave_no_retained_views() {
         .expect("open storage"),
     );
     raw_storage
-        .put("inventory", b"to-k00000", b"v0", Ack::Fast, ExpectedVersion::Absent)
+        .put(
+            "inventory",
+            b"to-k00000",
+            b"v0",
+            Ack::Fast,
+            ExpectedVersion::Absent,
+        )
         .expect("seed first row");
     raw_storage
-        .put("inventory", b"to-k00001", b"v1", Ack::Fast, ExpectedVersion::Absent)
+        .put(
+            "inventory",
+            b"to-k00001",
+            b"v1",
+            Ack::Fast,
+            ExpectedVersion::Absent,
+        )
         .expect("seed second row");
 
     let (truncated_entered, mut truncated_ready) = oneshot::channel();
@@ -3185,9 +3252,7 @@ async fn timed_out_first_pages_leave_no_retained_views() {
         "detached worker still holds the unsettled snapshot until released"
     );
 
-    resume_tx
-        .send(())
-        .expect("release timed-out scan worker");
+    resume_tx.send(()).expect("release timed-out scan worker");
 
     let drained = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -3205,13 +3270,8 @@ async fn timed_out_first_pages_leave_no_retained_views() {
 
     // Delivered truncated first page control: the exact same request without the barrier retains
     // a resumable snapshot handle until the final continuation completes.
-    let (status, _, body) = http1_call_with_headers(
-        addr,
-        Method::POST,
-        "/v2/scan/prefix",
-        Some(first_page_req),
-    )
-    .await;
+    let (status, _, body) =
+        http1_call_with_headers(addr, Method::POST, "/v2/scan/prefix", Some(first_page_req)).await;
     assert_eq!(status, StatusCode::OK);
     let first: Value = serde_json::from_slice(&body).expect("first page json");
     assert_eq!(first["projection"], json!("records-base64/1"));

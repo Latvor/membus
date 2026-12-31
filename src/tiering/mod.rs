@@ -80,8 +80,7 @@ impl ColdStore for FileColdStore {
         let mut attempt = 0u32;
         let (tmp, mut f) = loop {
             let seq = COLD_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate =
-                target.with_extension(format!("blob.tmp.{}.{seq}", std::process::id()));
+            let candidate = target.with_extension(format!("blob.tmp.{}.{seq}", std::process::id()));
             match OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -269,9 +268,8 @@ impl TieringManager {
                     tier_uri,
                     lineage_seq: rec.meta.version,
                 };
-                let ref_bytes = serde_json::to_vec(&cold_ref).map_err(|err| {
-                    MembusError::Storage(format!("encode ColdRef failed: {err}"))
-                })?;
+                let ref_bytes = serde_json::to_vec(&cold_ref)
+                    .map_err(|err| MembusError::Storage(format!("encode ColdRef failed: {err}")))?;
 
                 match self.storage.tier_swap_record(
                     &policy.namespace,

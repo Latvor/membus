@@ -7,9 +7,7 @@ use subtle::ConstantTimeEq;
 
 use crate::index::encode_index_prefix;
 use crate::storage::constants::encode_prefixed_key;
-use crate::types::{
-    ExpectedVersion, LeaseGuard, MembusError, ScanOptions, SearchLogOp,
-};
+use crate::types::{ExpectedVersion, LeaseGuard, MembusError, ScanOptions, SearchLogOp};
 
 pub(super) const META_KEY_HLC_FLOOR: &[u8] = b"hlc_floor_ms";
 

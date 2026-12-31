@@ -23,11 +23,11 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
+use crate::mesh::{WireDeltaLogPage, WireReplicatedDelta};
 use crate::router::endpoint::{load_secret_file, SlotEndpointConfig};
 use crate::router::http_headers::{is_hop_by_hop, strip_hop_by_hop_headers};
 use crate::router::route_effect;
 use crate::router::slot::SlotId;
-use crate::mesh::{WireDeltaLogPage, WireReplicatedDelta};
 use crate::transport::tls::{build_tls_connector, TlsClientConfig};
 use crate::types::{
     Ack, CollectionDescriptor, DeltaLogPage, HealthStatus, MembusError, NamespaceParityDigest,
@@ -356,10 +356,18 @@ impl UpstreamClient {
         let clean_headers = strip_hop_by_hop_headers(&inbound_headers);
         let opened = tokio::time::timeout(timeout, async {
             let mut sender = self.connect_new().await?;
-            let req =
-                self.build_request(&method, path_and_query, &clean_headers, &Bytes::new(), false)?;
+            let req = self.build_request(
+                &method,
+                path_and_query,
+                &clean_headers,
+                &Bytes::new(),
+                false,
+            )?;
             let resp = sender.send_request(req).await.map_err(|err| {
-                MembusError::Io(format!("upstream {} stream request failed: {err}", self.slot))
+                MembusError::Io(format!(
+                    "upstream {} stream request failed: {err}",
+                    self.slot
+                ))
             })?;
             Ok::<_, MembusError>((sender, resp))
         })
@@ -701,8 +709,9 @@ impl UpstreamClient {
             new_role: SlotRole,
             drain_timeout_ms: u64,
         }
-        let drain_timeout_ms =
-            u64::try_from((timeout / 2).as_millis()).unwrap_or(u64::MAX).max(1);
+        let drain_timeout_ms = u64::try_from((timeout / 2).as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
         let resp = self
             .send_json(
                 Method::POST,
@@ -794,7 +803,8 @@ impl UpstreamClient {
                 }
                 if earliest_available_seq == 0 {
                     if let Some(msg) = err_json.get("message").and_then(|v| v.as_str()) {
-                        earliest_available_seq = parse_u64_after(msg, "earliest available seq ").unwrap_or(0);
+                        earliest_available_seq =
+                            parse_u64_after(msg, "earliest available seq ").unwrap_or(0);
                         current_epoch = parse_u64_after(msg, "epoch ").unwrap_or(current_epoch);
                     }
                 }
@@ -817,7 +827,10 @@ impl UpstreamClient {
             return Ok(DeltaLogPage::from(wire_page));
         }
         serde_json::from_slice::<DeltaLogPage>(&resp.body).map_err(|err| {
-            MembusError::Protocol(format!("failed to decode JSON from {} {path}: {err}", self.slot))
+            MembusError::Protocol(format!(
+                "failed to decode JSON from {} {path}: {err}",
+                self.slot
+            ))
         })
     }
 
@@ -1410,7 +1423,10 @@ mod tests {
         // (i) Keyless POST /v2/leases/acquire on a stale reused socket MUST NOT replay.
         let (addr, accepts, heads) = spawn_stale_after_first_peer().await;
         let client = client_for(addr);
-        assert_eq!(get(&client).await.expect("seed pool").status, StatusCode::OK);
+        assert_eq!(
+            get(&client).await.expect("seed pool").status,
+            StatusCode::OK
+        );
         assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
         let err = client
@@ -1430,9 +1446,15 @@ mod tests {
         // (ii) Keyed PUT /v2/kv/ns/k with x-membus-idempotency-key replays once on a fresh socket!
         let (addr2, accepts2, heads2) = spawn_stale_after_first_peer().await;
         let client2 = client_for(addr2);
-        assert_eq!(get(&client2).await.expect("seed pool").status, StatusCode::OK);
+        assert_eq!(
+            get(&client2).await.expect("seed pool").status,
+            StatusCode::OK
+        );
         let mut hdrs = HeaderMap::new();
-        hdrs.insert("x-membus-idempotency-key", "idem-stale-replay".parse().unwrap());
+        hdrs.insert(
+            "x-membus-idempotency-key",
+            "idem-stale-replay".parse().unwrap(),
+        );
         let resp = client2
             .forward_client_raw(
                 Method::PUT,
@@ -1493,6 +1515,10 @@ mod tests {
         }
         client.put_idle(s2);
         let pool = client.idle.lock().expect("lock");
-        assert_eq!(pool.len(), 1, "expired bottom entry must be evicted below cap");
+        assert_eq!(
+            pool.len(),
+            1,
+            "expired bottom entry must be evicted below cap"
+        );
     }
 }

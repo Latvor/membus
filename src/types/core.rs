@@ -328,7 +328,9 @@ pub enum MembusError {
         actual: Option<u64>,
     },
 
-    #[error("lease '{resource}' held by '{holder}' (generation {generation}, expires {expires_at_ms})")]
+    #[error(
+        "lease '{resource}' held by '{holder}' (generation {generation}, expires {expires_at_ms})"
+    )]
     LeaseHeld {
         resource: String,
         holder: String,
@@ -352,7 +354,9 @@ pub enum MembusError {
     #[error("server busy (retry after {retry_after_ms}ms): {reason}")]
     Busy { retry_after_ms: u32, reason: String },
 
-    #[error("subscription gap: earliest available seq {earliest_available_seq}, epoch {current_epoch}")]
+    #[error(
+        "subscription gap: earliest available seq {earliest_available_seq}, epoch {current_epoch}"
+    )]
     Gap {
         earliest_available_seq: u64,
         current_epoch: u64,

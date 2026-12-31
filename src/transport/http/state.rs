@@ -348,9 +348,7 @@ impl IntoResponse for HttpError {
             MembusError::IdempotencyConflict(_) => (StatusCode::CONFLICT, "idempotency_conflict"),
             MembusError::Busy { .. } => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
             MembusError::Gap { .. } => (StatusCode::GONE, "gap"),
-            MembusError::FrameTooLarge { .. } => {
-                (StatusCode::PAYLOAD_TOO_LARGE, "frame_too_large")
-            }
+            MembusError::FrameTooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, "frame_too_large"),
             MembusError::Corruption(_) => (StatusCode::INTERNAL_SERVER_ERROR, "corruption"),
             MembusError::Storage(_) => (StatusCode::INTERNAL_SERVER_ERROR, "storage"),
             MembusError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "io"),
@@ -422,8 +420,7 @@ pub(super) fn extract_single_header<'a>(
 }
 
 pub(super) fn parse_role_epoch_header(headers: &HeaderMap) -> Result<Option<u64>, MembusError> {
-    let Some(s) = extract_single_header(headers, &HEADER_ROLE_EPOCH, "X-Membus-Role-Epoch")?
-    else {
+    let Some(s) = extract_single_header(headers, &HEADER_ROLE_EPOCH, "X-Membus-Role-Epoch")? else {
         return Ok(None);
     };
     let parsed = s.trim().parse::<u64>().map_err(|_| {
@@ -538,9 +535,7 @@ pub(super) fn is_readable_graph_locator(raw: &str) -> bool {
     let Some((namespace, key)) = rest.split_once(':') else {
         return false;
     };
-    !namespace.is_empty()
-        && !key.is_empty()
-        && !namespace.bytes().any(|b| b.is_ascii_whitespace())
+    !namespace.is_empty() && !key.is_empty() && !namespace.bytes().any(|b| b.is_ascii_whitespace())
 }
 
 pub(super) fn decode_opt_bytes_field(

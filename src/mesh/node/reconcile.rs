@@ -176,7 +176,9 @@ impl MeshNode {
         key_prefix: &[u8],
     ) -> Result<ReconcileReport, MembusError> {
         let local_before = self.local_digest_async(namespace, key_prefix).await?;
-        let remote_before = self.query_peer_digest(peer_id, namespace, key_prefix).await?;
+        let remote_before = self
+            .query_peer_digest(peer_id, namespace, key_prefix)
+            .await?;
         let was_divergent = local_before.xor_digest != remote_before.xor_digest
             || local_before.entry_count != remote_before.entry_count;
 

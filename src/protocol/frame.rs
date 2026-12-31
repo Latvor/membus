@@ -54,7 +54,9 @@ impl FrameKind {
             5 => Ok(Self::Ping),
             6 => Ok(Self::Pong),
             7 => Ok(Self::Cancel),
-            other => Err(MembusError::Protocol(format!("unknown frame kind: {other}"))),
+            other => Err(MembusError::Protocol(format!(
+                "unknown frame kind: {other}"
+            ))),
         }
     }
 }

@@ -298,10 +298,15 @@ async fn warm_tail_import_preserves_idempotency_receipts_and_survives_second_che
         Some(json!({"value_utf8": "guard-v1", "expected": "Absent", "ack": "Flush"})),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "create-only retry must replay 200, not 409: {guard_replay}");
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "create-only retry must replay 200, not 409: {guard_replay}"
+    );
     assert_eq!(guard_replay["idempotent_replay"], true);
     assert_eq!(
-        hdrs.get("x-membus-idempotent-replay").and_then(|v| v.to_str().ok()),
+        hdrs.get("x-membus-idempotent-replay")
+            .and_then(|v| v.to_str().ok()),
         Some("true")
     );
     assert_eq!(guard_replay["seq"], guard_orig["seq"]);
@@ -345,7 +350,8 @@ async fn warm_tail_import_preserves_idempotency_receipts_and_survives_second_che
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(
-        hdrs.get("x-membus-idempotent-replay").and_then(|v| v.to_str().ok()),
+        hdrs.get("x-membus-idempotent-replay")
+            .and_then(|v| v.to_str().ok()),
         Some("true")
     );
     assert_eq!(atomic_replay, atomic_orig);
@@ -376,7 +382,9 @@ async fn warm_tail_import_preserves_idempotency_receipts_and_survives_second_che
     // 5. Second checkpoint & restore of the warm successor MUST still retain all imported receipts (r3-o8)!
     let ckpt2 = tempfile::tempdir().expect("ckpt2");
     let ckpt2_path = ckpt2.path().join("ckpt2");
-    dst.storage.create_checkpoint(&ckpt2_path).expect("create ckpt2");
+    dst.storage
+        .create_checkpoint(&ckpt2_path)
+        .expect("create ckpt2");
     let dst2_dir = tempfile::tempdir().expect("dst2 dir");
     copy_dir_all(&ckpt2_path, dst2_dir.path());
     let dst2 = start_http_server(
@@ -408,7 +416,10 @@ async fn warm_tail_import_preserves_idempotency_receipts_and_survives_second_che
         RocksDbStorage::open(bounded_dir.path(), bounded_cfg, Arc::new(NoopPublisher))
             .expect("open bounded"),
     );
-    let page = src.storage.scan_deltas_after(cut_seq, 16).expect("scan deltas");
+    let page = src
+        .storage
+        .scan_deltas_after(cut_seq, 16)
+        .expect("scan deltas");
     for (idx, entry) in page.entries.iter().enumerate() {
         let last = entry.mutations.last().unwrap();
         let val_sha = match &last.op {
@@ -453,7 +464,13 @@ async fn warm_tail_import_preserves_idempotency_receipts_and_survives_second_che
 #[tokio::test]
 async fn atomic_lease_fencing_on_kv_put_delete_rejects_stale_and_reused_generation() {
     let dir = tempfile::tempdir().expect("dir");
-    let srv = start_http_server(dir, StorageConfig::default(), SlotRole::Active, "node-fence").await;
+    let srv = start_http_server(
+        dir,
+        StorageConfig::default(),
+        SlotRole::Active,
+        "node-fence",
+    )
+    .await;
 
     // Acquire generation=1 lease.
     let (st, _, grant_json) = http_req(
@@ -506,7 +523,11 @@ async fn atomic_lease_fencing_on_kv_put_delete_rejects_stale_and_reused_generati
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::CONFLICT, "expected 409 lease_held: {err_body}");
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "expected 409 lease_held: {err_body}"
+    );
     assert_eq!(err_body["error"], "lease_held");
     assert_eq!(
         srv.storage.get("fence", b"state").unwrap().unwrap().value,
@@ -560,14 +581,21 @@ async fn atomic_lease_fencing_on_kv_put_delete_rejects_stale_and_reused_generati
     // 4. Reused generation=1 on an independent store STILL rejects stale holder atomically at the effect!
     let fresh_dir = tempfile::tempdir().expect("fresh dir");
     let fresh_storage = Arc::new(
-        RocksDbStorage::open(fresh_dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .expect("open fresh"),
+        RocksDbStorage::open(
+            fresh_dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .expect("open fresh"),
     );
     let fresh_leases = LeaseManager::new(Arc::clone(&fresh_storage) as Arc<dyn StorageEngine>);
     let fresh_grant = fresh_leases
         .acquire_lease("fence", "slot/main", "holder-a", 60_000)
         .expect("fresh gen 1");
-    assert_eq!(fresh_grant.generation, 1, "independent store reused numeric generation 1");
+    assert_eq!(
+        fresh_grant.generation, 1,
+        "independent store reused numeric generation 1"
+    );
     assert_ne!(fresh_grant.token, grant.token);
     let err = fresh_storage
         .put_indexed_idempotent_with_lease(
@@ -581,8 +609,13 @@ async fn atomic_lease_fencing_on_kv_put_delete_rejects_stale_and_reused_generati
             None,
             Some(&guard),
         )
-        .expect_err("stale gen=1 token must be rejected atomically even when generation=1 is reused");
-    assert!(matches!(err, membus::MembusError::LeaseHeld { generation: 1, .. }));
+        .expect_err(
+            "stale gen=1 token must be rejected atomically even when generation=1 is reused",
+        );
+    assert!(matches!(
+        err,
+        membus::MembusError::LeaseHeld { generation: 1, .. }
+    ));
     assert!(fresh_storage.get("fence", b"state").unwrap().is_none());
 
     srv.handle.shutdown().await;
@@ -592,8 +625,10 @@ async fn atomic_lease_fencing_on_kv_put_delete_rejects_stale_and_reused_generati
 async fn ab_router_stable_entry_zero_client_retry_cutover_with_receipt_and_lease_custody() {
     let dir_a = tempfile::tempdir().expect("slot a");
     let dir_b = tempfile::tempdir().expect("slot b");
-    let slot_a = start_http_server(dir_a, StorageConfig::default(), SlotRole::Active, "slot-a").await;
-    let slot_b = start_http_server(dir_b, StorageConfig::default(), SlotRole::Shadow, "slot-b").await;
+    let slot_a =
+        start_http_server(dir_a, StorageConfig::default(), SlotRole::Active, "slot-a").await;
+    let slot_b =
+        start_http_server(dir_b, StorageConfig::default(), SlotRole::Shadow, "slot-b").await;
 
     let admin_tok = "r3-admin-secret-token";
     let cfg = RouterConfig {
@@ -681,7 +716,9 @@ async fn ab_router_stable_entry_zero_client_retry_cutover_with_receipt_and_lease
                 Method::PUT,
                 &format!("/v2/kv/app/during-{i}"),
                 &[("x-membus-idempotency-key", &idem)],
-                Some(json!({"value_utf8": format!("val-{i}"), "expected": "Absent", "ack": "Flush"})),
+                Some(
+                    json!({"value_utf8": format!("val-{i}"), "expected": "Absent", "ack": "Flush"}),
+                ),
             )
             .await;
             (i, st, hdrs, body)
@@ -717,7 +754,11 @@ async fn ab_router_stable_entry_zero_client_retry_cutover_with_receipt_and_lease
         Some(json!({"value_utf8": "v1", "expected": "Absent", "ack": "Flush"})),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "post-cutover create retry failed: {create_replay}");
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "post-cutover create retry failed: {create_replay}"
+    );
     assert_eq!(create_replay["idempotent_replay"], true);
     assert_eq!(create_replay["seq"], create_orig["seq"]);
     assert_eq!(create_replay["epoch"], create_orig["epoch"]);
@@ -759,7 +800,11 @@ async fn ab_router_stable_entry_zero_client_retry_cutover_with_receipt_and_lease
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "lease renewal after cutover must succeed: {renewed}");
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "lease renewal after cutover must succeed: {renewed}"
+    );
 
     let (st, _, _) = http_req(
         data_addr,
@@ -820,8 +865,10 @@ async fn ab_router_stable_entry_zero_client_retry_cutover_with_receipt_and_lease
 async fn cutover_hold_duplicate_concurrent_ids_exact_byte_accounting_and_expiry() {
     let dir_a = tempfile::tempdir().expect("slot a");
     let dir_b = tempfile::tempdir().expect("slot b");
-    let slot_a = start_http_server(dir_a, StorageConfig::default(), SlotRole::Active, "slot-a").await;
-    let slot_b = start_http_server(dir_b, StorageConfig::default(), SlotRole::Shadow, "slot-b").await;
+    let slot_a =
+        start_http_server(dir_a, StorageConfig::default(), SlotRole::Active, "slot-a").await;
+    let slot_b =
+        start_http_server(dir_b, StorageConfig::default(), SlotRole::Shadow, "slot-b").await;
 
     // Tiny byte cap (220 bytes) so two identical-key 90-byte requests fit (180 <= 220) while
     // a third concurrent duplicate-ID request MUST be rejected with 503 cutover_hold_saturated.

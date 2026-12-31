@@ -1,8 +1,8 @@
 use crate::protocol::{Request, Response, WriteOptions};
 use crate::types::{
     Ack, CommitResult, ExpectedVersion, IndexMutations, IndexedMutation, LeaseGuard, MembusError,
-    OrderedIndexVersionGuard,
-    ScanOptions, ScanPage, SearchLogOp, StoredRecord, VersionGuard, WriteMutation,
+    OrderedIndexVersionGuard, ScanOptions, ScanPage, SearchLogOp, StoredRecord, VersionGuard,
+    WriteMutation,
 };
 
 use super::core::Client;

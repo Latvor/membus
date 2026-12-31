@@ -27,10 +27,10 @@ use crate::storage::rocksdb_kv::index_apply::{
 };
 use crate::storage::rocksdb_kv::state::{LocalNodeIdentityHistory, RocksDbStorage};
 use crate::types::{
-    sanitize_search_log_op, validate_key, validate_namespace, validate_value, Ack, ApplyOutcome, CommitResult,
-    ExpectedVersion, LogMutationDelta, MembusError, MutationOp, ReplicatedApplyResult,
-    ReplicatedDelta, ReplicatedIdempotencyReceipt, ReplicationStamp, SearchLogOp, SignalEvent,
-    SignalKind,
+    sanitize_search_log_op, validate_key, validate_namespace, validate_value, Ack, ApplyOutcome,
+    CommitResult, ExpectedVersion, LogMutationDelta, MembusError, MutationOp,
+    ReplicatedApplyResult, ReplicatedDelta, ReplicatedIdempotencyReceipt, ReplicationStamp,
+    SearchLogOp, SignalEvent, SignalKind,
 };
 
 /// Upper ceiling for replicated timestamps so local `HlcClock::tick()` always retains headroom
@@ -205,8 +205,12 @@ impl RocksDbStorage {
     ) -> Result<(), MembusError> {
         let floor = self.hlc.current().max(stamp_ms);
         let meta_cf = self.cf(CF_META)?;
-        tx.put_cf(&meta_cf, super::helpers::META_KEY_HLC_FLOOR, floor.to_be_bytes())
-            .map_err(map_tx_err)?;
+        tx.put_cf(
+            &meta_cf,
+            super::helpers::META_KEY_HLC_FLOOR,
+            floor.to_be_bytes(),
+        )
+        .map_err(map_tx_err)?;
         tx.commit().map_err(map_tx_err)?;
         self.hlc.observe(floor);
         Ok(())
@@ -526,10 +530,9 @@ impl RocksDbStorage {
             }
         };
         let receipt_bytes = match &delta.idempotency_receipt {
-            Some(receipt) => validate_replicated_idempotency_receipt(
-                receipt,
-                self.config.max_value_bytes,
-            )?,
+            Some(receipt) => {
+                validate_replicated_idempotency_receipt(receipt, self.config.max_value_bytes)?
+            }
             None => 0,
         };
         let estimated_bytes = delta
@@ -588,8 +591,7 @@ impl RocksDbStorage {
         // Remove superseded local lineage / tombstone records so CF_META does not accumulate stale stamps.
         tx.delete_cf(cfs.meta, &keys.local_lww_key)
             .map_err(map_tx_err)?;
-        tx.delete_cf(cfs.meta, &keys.tomb_key)
-            .map_err(map_tx_err)?;
+        tx.delete_cf(cfs.meta, &keys.tomb_key).map_err(map_tx_err)?;
 
         let events = vec![SignalEvent {
             seq,
@@ -657,7 +659,14 @@ fn read_tier_swap_state(
     lww_key: &[u8],
     local_lww_key: &[u8],
     req: &TierSwapReq<'_>,
-) -> Result<(crate::types::RecordMeta, Option<StoredLwwRecord>, Option<StoredLocalLwwRecord>), MembusError> {
+) -> Result<
+    (
+        crate::types::RecordMeta,
+        Option<StoredLwwRecord>,
+        Option<StoredLocalLwwRecord>,
+    ),
+    MembusError,
+> {
     let tx_snap = tx.snapshot();
     let mut read_opts = ReadOptions::default();
     read_opts.set_snapshot(&tx_snap);
@@ -678,9 +687,8 @@ fn read_tier_swap_state(
         .get_pinned_for_update_cf_opt(meta_cf, lww_key, true, &read_opts)
         .map_err(map_tx_err)?
         .map(|r| {
-            serde_json::from_slice::<StoredLwwRecord>(r.as_ref()).map_err(|err| {
-                MembusError::Corruption(format!("corrupt mesh lww record: {err}"))
-            })
+            serde_json::from_slice::<StoredLwwRecord>(r.as_ref())
+                .map_err(|err| MembusError::Corruption(format!("corrupt mesh lww record: {err}")))
         })
         .transpose()?;
     let local_lww = tx
@@ -760,9 +768,8 @@ fn resolve_current_lww_stamp(
     let mut current_stamp: Option<ReplicationStamp> = None;
 
     if let Some(raw) = lww_raw {
-        let stored: StoredLwwRecord = serde_json::from_slice(raw.as_ref()).map_err(|err| {
-            MembusError::Corruption(format!("corrupt mesh lww record: {err}"))
-        })?;
+        let stored: StoredLwwRecord = serde_json::from_slice(raw.as_ref())
+            .map_err(|err| MembusError::Corruption(format!("corrupt mesh lww record: {err}")))?;
         current_local_seq = stored.local_applied_seq;
         current_stamp = Some(stored.stamp);
     }
@@ -900,11 +907,17 @@ fn stage_replicated_idempotency_receipt(
         retention_ord_seq: Some(local_ord_seq),
     };
     let rec_bytes = serde_json::to_vec(&rec).map_err(|err| {
-        MembusError::Storage(format!("encode replicated idempotency record failed: {err}"))
+        MembusError::Storage(format!(
+            "encode replicated idempotency record failed: {err}"
+        ))
     })?;
     tx.put_cf(meta_cf, &receipt.lookup_key, &rec_bytes)
         .map_err(map_tx_err)?;
-    tx.put_cf(meta_cf, encode_idempotency_ord_key(local_ord_seq), &receipt.lookup_key)
-        .map_err(map_tx_err)?;
+    tx.put_cf(
+        meta_cf,
+        encode_idempotency_ord_key(local_ord_seq),
+        &receipt.lookup_key,
+    )
+    .map_err(map_tx_err)?;
     Ok(())
 }

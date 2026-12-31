@@ -103,7 +103,13 @@ fn full_backup_incremental_delta_and_clean_room_restore_with_tantivy() {
         )
         .unwrap();
     storage
-        .put("app", b"k1", b"updated-value", Ack::Flush, ExpectedVersion::Any)
+        .put(
+            "app",
+            b"k1",
+            b"updated-value",
+            Ack::Flush,
+            ExpectedVersion::Any,
+        )
         .unwrap();
 
     let delta_file = delta_dir.path().join("delta_001.json");
@@ -220,7 +226,9 @@ fn restore_fails_closed_on_tampered_checkpoint_and_delta_bundle() {
     export_incremental_delta(&storage, manifest.checkpoint_seq, &delta_file).unwrap();
 
     // Tamper 1 byte in a checkpoint file and confirm verify/restore fail closed with Corruption.
-    let target_file = full_dest.join("checkpoint").join(&manifest.files[0].rel_path);
+    let target_file = full_dest
+        .join("checkpoint")
+        .join(&manifest.files[0].rel_path);
     let original_bytes = fs::read(&target_file).unwrap();
     let mut tampered = original_bytes.clone();
     if tampered.is_empty() {
@@ -254,7 +262,11 @@ fn restore_fails_closed_on_tampered_checkpoint_and_delta_bundle() {
         .expect("put value byte");
     bundle_json["entries"][0]["mutations"][0]["op"]["Put"]["value"][0] =
         serde_json::json!(first_byte ^ 0xFF);
-    fs::write(&delta_file, serde_json::to_vec_pretty(&bundle_json).unwrap()).unwrap();
+    fs::write(
+        &delta_file,
+        serde_json::to_vec_pretty(&bundle_json).unwrap(),
+    )
+    .unwrap();
 
     let err = restore_clean_room(&full_dest, &[delta_file], &restore_dir.path().join("t2"))
         .expect_err("restore must fail closed on tampered delta bundle");
@@ -274,9 +286,7 @@ fn restore_fails_closed_on_tampered_checkpoint_and_delta_bundle() {
 #[test]
 fn backup_and_restore_after_safe_trim_log_before_preserves_search_and_cold_indexes() {
     use membus::types::now_unix_ms;
-    use membus::{
-        ColdStore, FileColdStore, TieringManager, TieringPolicy,
-    };
+    use membus::{ColdStore, FileColdStore, TieringManager, TieringPolicy};
 
     let src_dir = TempDir::new().unwrap();
     let cold_dir = TempDir::new().unwrap();
@@ -354,7 +364,8 @@ fn backup_and_restore_after_safe_trim_log_before_preserves_search_and_cold_index
 
     // Full backup WITH Tantivy `search/` included in manifest!
     let full_dest = backup_dir.path().join("snap_trimmed");
-    let manifest = create_full_backup_with_search(storage.as_ref(), Some(&search), &full_dest).unwrap();
+    let manifest =
+        create_full_backup_with_search(storage.as_ref(), Some(&search), &full_dest).unwrap();
     assert!(!manifest.search_files.is_empty());
 
     // Post-checkpoint: archive & rehydrate `tiered_key` (B3) + add new search doc!
@@ -401,7 +412,8 @@ fn backup_and_restore_after_safe_trim_log_before_preserves_search_and_cold_index
         bg_sync_interval: None,
         ..Default::default()
     };
-    let restored_st = Arc::new(RocksDbStorage::open(&target, rcfg, Arc::new(NoopPublisher)).unwrap());
+    let restored_st =
+        Arc::new(RocksDbStorage::open(&target, rcfg, Arc::new(NoopPublisher)).unwrap());
     // B3 + tier-swap replay fix: secondary index, original ts_ms, LWW identity, and `is_tier_swap`
     // mesh exclusion MUST all survive replayed ColdRef + rehydrate_cold deltas!
     let restored_rec = restored_st.get("b1", b"tiered_key").unwrap().unwrap();
@@ -691,7 +703,9 @@ fn delta_bundle_interval_contract_rejects_inconsistent_extents_and_accepts_valid
     // Positive control 2: checkpoint overlap + sparse coverage within (from_seq, through_seq].
     let mut sparse = valid.clone();
     sparse.through_seq = s2 + 5;
-    sparse.entries.retain(|e| e.seq == manifest.checkpoint_seq || e.seq == s2);
+    sparse
+        .entries
+        .retain(|e| e.seq == manifest.checkpoint_seq || e.seq == s2);
     seal_delta_bundle(&mut sparse);
     let sparse_path = fixture.path().join("sparse.json");
     fs::write(&sparse_path, serde_json::to_vec_pretty(&sparse).unwrap()).unwrap();
@@ -705,7 +719,11 @@ fn delta_bundle_interval_contract_rejects_inconsistent_extents_and_accepts_valid
     inverted.through_seq = manifest.checkpoint_seq - 1;
     seal_delta_bundle(&mut inverted);
     let inverted_path = fixture.path().join("inverted.json");
-    fs::write(&inverted_path, serde_json::to_vec_pretty(&inverted).unwrap()).unwrap();
+    fs::write(
+        &inverted_path,
+        serde_json::to_vec_pretty(&inverted).unwrap(),
+    )
+    .unwrap();
     assert_restore_corruption(
         &backup,
         &[inverted_path],
@@ -734,7 +752,11 @@ fn delta_bundle_interval_contract_rejects_inconsistent_extents_and_accepts_valid
     above_through.entries.retain(|e| e.seq >= s1);
     seal_delta_bundle(&mut above_through);
     let above_path = fixture.path().join("above.json");
-    fs::write(&above_path, serde_json::to_vec_pretty(&above_through).unwrap()).unwrap();
+    fs::write(
+        &above_path,
+        serde_json::to_vec_pretty(&above_through).unwrap(),
+    )
+    .unwrap();
     assert_restore_corruption(
         &backup,
         &[above_path],
@@ -788,8 +810,14 @@ fn commit_tx_shared_commit_version_persists_through_backup_restore() {
         )
         .unwrap();
     assert_eq!(tx.versions, vec![tx.seq, tx.seq]);
-    assert_eq!(storage.get("app", b"k-a").unwrap().unwrap().meta.version, tx.seq);
-    assert_eq!(storage.get("app", b"k-b").unwrap().unwrap().meta.version, tx.seq);
+    assert_eq!(
+        storage.get("app", b"k-a").unwrap().unwrap().meta.version,
+        tx.seq
+    );
+    assert_eq!(
+        storage.get("app", b"k-b").unwrap().unwrap().meta.version,
+        tx.seq
+    );
 
     // I2: Backup restore preserves shared version grouping across replayed transactions.
     let delta_path = fixture.path().join("tx-delta.json");
@@ -808,5 +836,8 @@ fn commit_tx_shared_commit_version_persists_through_backup_restore() {
     .unwrap();
     let va = restored.get("app", b"k-a").unwrap().unwrap().meta.version;
     let vb = restored.get("app", b"k-b").unwrap().unwrap().meta.version;
-    assert_eq!(va, vb, "restored transaction mutations must keep one shared KV version");
+    assert_eq!(
+        va, vb,
+        "restored transaction mutations must keep one shared KV version"
+    );
 }

@@ -63,12 +63,8 @@ impl SlotNode {
             node_id: Some(node_id.to_owned()),
             ..ServerConfig::default()
         };
-        let server = MembusServer::new(
-            Arc::clone(&storage) as Arc<dyn StorageEngine>,
-            broker,
-            cfg,
-        )
-        .with_auth(auth);
+        let server = MembusServer::new(Arc::clone(&storage) as Arc<dyn StorageEngine>, broker, cfg)
+            .with_auth(auth);
 
         let tcp_handle = server
             .bind_tcp("127.0.0.1:0".parse::<SocketAddr>().unwrap())
@@ -182,7 +178,11 @@ async fn http_call(
             .expect("req")
     } else {
         builder
-            .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
+            .body(
+                Empty::<Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
             .expect("req")
     };
 
@@ -193,8 +193,9 @@ async fn http_call(
     let parsed = if raw.is_empty() {
         serde_json::Value::Null
     } else {
-        serde_json::from_slice(&raw)
-            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&raw).into_owned()))
+        serde_json::from_slice(&raw).unwrap_or_else(|_| {
+            serde_json::Value::String(String::from_utf8_lossy(&raw).into_owned())
+        })
     };
     (status, headers, parsed)
 }
@@ -511,7 +512,10 @@ async fn five_stage_live_ab_cutover_reverse_shadow_rollback_and_contract() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(adv["migration_state"]["Migrating"]["verified_through"], del1_seq);
+    assert_eq!(
+        adv["migration_state"]["Migrating"]["verified_through"],
+        del1_seq
+    );
 
     // =========================================================================
     // STAGE 2: Mirror A -> B via /v2/replication/apply, Echo-Loop & Shadow Fencing Checks
@@ -592,7 +596,10 @@ async fn five_stage_live_ab_cutover_reverse_shadow_rollback_and_contract() {
     assert!(slot_b.storage.get("orders", b"echo-key").unwrap().is_none());
 
     // Mirror Slot A's committed CF_LOG deltas to Shadow Slot B via /v2/replication/apply.
-    let deltas_page = slot_a.storage.scan_deltas_after(0, 100).expect("scan deltas");
+    let deltas_page = slot_a
+        .storage
+        .scan_deltas_after(0, 100)
+        .expect("scan deltas");
     for entry in &deltas_page.entries {
         for m in &entry.mutations {
             let (st, _, res) = mirror_delta(
@@ -799,7 +806,10 @@ async fn five_stage_live_ab_cutover_reverse_shadow_rollback_and_contract() {
     assert_eq!(rev_b["schema_version"], 2);
     assert_eq!(rev_b["compatibility_mode"], "ReverseShadow");
     assert_eq!(rev_b["compatible_versions"], serde_json::json!([1, 2]));
-    assert_eq!(rev_b["migration_state"]["ReverseShadow"]["rollback_version"], 1);
+    assert_eq!(
+        rev_b["migration_state"]["ReverseShadow"]["rollback_version"],
+        1
+    );
 
     // Write new v2 record to Active Slot B with valid X-Membus-Role-Epoch: 2.
     let v2_val = r#"{"id":"ord-4","amount":450,"currency":"USD"}"#;
@@ -1065,7 +1075,12 @@ async fn five_stage_live_ab_cutover_reverse_shadow_rollback_and_contract() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(!slot_a.storage.scan_deltas_after(0, 100).unwrap().entries.is_empty());
+    assert!(!slot_a
+        .storage
+        .scan_deltas_after(0, 100)
+        .unwrap()
+        .entries
+        .is_empty());
 
     // Transition Slot A: ReadOnly (5) -> Draining (6).
     let (st, _, drain_a) = http_call(
@@ -1117,10 +1132,17 @@ async fn five_stage_live_ab_cutover_reverse_shadow_rollback_and_contract() {
 async fn binary_rpc_and_ws_ab_primitives_and_role_fencing() {
     let slot = SlotNode::start("bin-slot", SlotRole::Active, ab_auth_config()).await;
 
-    let admin = Client::connect(&slot.tcp_endpoint).await.expect("connect admin");
+    let admin = Client::connect(&slot.tcp_endpoint)
+        .await
+        .expect("connect admin");
     admin.authenticate("tok-admin").await.expect("auth admin");
-    let writer = Client::connect(&slot.tcp_endpoint).await.expect("connect writer");
-    writer.authenticate("tok-writer").await.expect("auth writer");
+    let writer = Client::connect(&slot.tcp_endpoint)
+        .await
+        .expect("connect writer");
+    writer
+        .authenticate("tok-writer")
+        .await
+        .expect("auth writer");
 
     // HealthV2 reports slot_role + role_epoch while legacy Health preserves 7-field compatibility.
     let h2 = admin.health_v2().await.expect("health_v2");
@@ -1178,7 +1200,10 @@ async fn binary_rpc_and_ws_ab_primitives_and_role_fencing() {
     assert_eq!(rev.schema_version, 2);
     assert_eq!(rev.compatibility_mode, CompatibilityMode::ReverseShadow);
 
-    let rb = admin.rollback_migration("items", 1).await.expect("rollback");
+    let rb = admin
+        .rollback_migration("items", 1)
+        .await
+        .expect("rollback");
     assert_eq!(rb.schema_version, 1);
     assert_eq!(rb.compatibility_mode, CompatibilityMode::Strict);
 
@@ -1249,16 +1274,16 @@ async fn binary_rpc_and_ws_ab_primitives_and_role_fencing() {
         idempotency_receipt: None,
     };
     let writer_rep_err = writer
-        .apply_replicated_delta(rep_delta.clone(), Ack::Fast, Some("router:peer-slot".to_owned()))
+        .apply_replicated_delta(
+            rep_delta.clone(),
+            Ack::Fast,
+            Some("router:peer-slot".to_owned()),
+        )
         .await;
     assert!(matches!(writer_rep_err, Err(MembusError::Unauthorized(_))));
 
     let applied = admin
-        .apply_replicated_delta(
-            rep_delta,
-            Ack::Flush,
-            Some("router:peer-slot".to_owned()),
-        )
+        .apply_replicated_delta(rep_delta, Ack::Flush, Some("router:peer-slot".to_owned()))
         .await
         .expect("apply_replicated_delta");
     assert!(applied.applied);
@@ -1302,8 +1327,9 @@ async fn binary_rpc_and_ws_ab_primitives_and_role_fencing() {
 
     // WebSocket Put MUST also be rejected when slot is Shadow!
     let ws_url = format!("ws://{}/v2/ws", slot.http_addr);
-    let mut ws_req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(ws_url)
-        .expect("ws req");
+    let mut ws_req =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(ws_url)
+            .expect("ws req");
     ws_req
         .headers_mut()
         .insert(AUTHORIZATION, "Bearer tok-writer".parse().unwrap());
@@ -1541,16 +1567,25 @@ async fn slot_role_persistence_idempotency_pruning_cold_ref_digest_and_legacy_se
         .expect("cold"),
     );
     let payload = vec![b'Z'; 4096];
-    hot.put("archive", b"big", &payload, Ack::Flush, ExpectedVersion::Any)
-        .expect("hot put");
-    cold.put("archive", b"big", &payload, Ack::Flush, ExpectedVersion::Any)
-        .expect("cold put");
+    hot.put(
+        "archive",
+        b"big",
+        &payload,
+        Ack::Flush,
+        ExpectedVersion::Any,
+    )
+    .expect("hot put");
+    cold.put(
+        "archive",
+        b"big",
+        &payload,
+        Ack::Flush,
+        ExpectedVersion::Any,
+    )
+    .expect("cold put");
 
     let cold_store = Arc::new(FileColdStore::open(tier_dir.path()).expect("cold store"));
-    let tiering = TieringManager::new(
-        Arc::clone(&cold) as Arc<dyn StorageEngine>,
-        cold_store,
-    );
+    let tiering = TieringManager::new(Arc::clone(&cold) as Arc<dyn StorageEngine>, cold_store);
     let policy = TieringPolicy {
         namespace: "archive".to_owned(),
         key_prefix: Vec::new(),
@@ -1629,9 +1664,7 @@ async fn audit_linearizable_role_fencing_blocks_post_fence_commits() {
             let mut i = 0u64;
             while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
                 let key = format!("bin-{worker}-{i}");
-                let res = client
-                    .put("race", key.as_bytes(), b"v", Ack::Fast)
-                    .await;
+                let res = client.put("race", key.as_bytes(), b"v", Ack::Fast).await;
                 assert!(
                     matches!(res, Ok(_) | Err(MembusError::RoleFenced { .. })),
                     "unexpected binary result during fence race: {res:?}"
@@ -1680,7 +1713,9 @@ async fn audit_linearizable_role_fencing_blocks_post_fence_commits() {
 #[tokio::test]
 async fn audit_catalog_write_fencing_archived_digest_and_legacy_normalization() {
     let slot = SlotNode::start("cat-slot", SlotRole::Active, ab_auth_config()).await;
-    let admin = Client::connect(&slot.tcp_endpoint).await.expect("connect admin");
+    let admin = Client::connect(&slot.tcp_endpoint)
+        .await
+        .expect("connect admin");
     admin.authenticate("tok-admin").await.expect("auth admin");
 
     let s1 = b"schema-v1".to_vec();
@@ -2061,7 +2096,10 @@ async fn audit_multitenant_idempotency_scoping_and_flush_replay() {
     assert_eq!(st, StatusCode::OK);
     assert!(hdrs.get("x-membus-idempotent-replay").is_none());
     let seq2 = r2["seq"].as_u64().unwrap();
-    assert_ne!(seq1, seq2, "distinct principals must not share idempotency records");
+    assert_ne!(
+        seq1, seq2,
+        "distinct principals must not share idempotency records"
+    );
 
     // 2. Audit #9: Replaying an earlier `Ack::Fast` idempotent write with `Ack::Flush`
     //    flushes WAL durably and returns the original committed seq with replay header.
@@ -2118,7 +2156,10 @@ async fn audit_multitenant_idempotency_scoping_and_flush_replay() {
     assert_eq!(st, StatusCode::OK);
     assert!(hdrs.get("x-membus-idempotent-replay").is_none());
     let tx_seq = tx_res["seq"].as_u64().unwrap();
-    assert_ne!(tx_seq, kv_seq, "tx domain must not collide with namespace _tx");
+    assert_ne!(
+        tx_seq, kv_seq,
+        "tx domain must not collide with namespace _tx"
+    );
 
     slot.shutdown().await;
 }
@@ -2281,7 +2322,6 @@ async fn audit_echo_loop_duplicate_headers_and_parity_bounds() {
     slot.shutdown().await;
 }
 
-
 mod role_cas_source {
     use super::*;
 
@@ -2337,7 +2377,15 @@ mod role_cas_source {
             panic!("expected http endpoint");
         };
 
-        let (st, _, health) = http_call(addr, Method::GET, "/v2/health", Some("tok-admin"), &[], None).await;
+        let (st, _, health) = http_call(
+            addr,
+            Method::GET,
+            "/v2/health",
+            Some("tok-admin"),
+            &[],
+            None,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(health["slot_role"], "read_only");
         assert_eq!(health["role_epoch"], 0);
@@ -2480,7 +2528,10 @@ mod role_table {
                     ..ServerConfig::default()
                 },
             );
-            let h = server.bind_http("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let h = server
+                .bind_http("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
             h.shutdown().await;
         }
 
@@ -2512,11 +2563,22 @@ mod role_table {
             },
         )
         .with_auth(ab_auth_config());
-        let handle = server.bind_http("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let handle = server
+            .bind_http("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
         let Endpoint::Http(addr) = *handle.endpoint() else {
             panic!("expected http endpoint");
         };
-        let (st, _, health) = http_call(addr, Method::GET, "/v2/health", Some("tok-admin"), &[], None).await;
+        let (st, _, health) = http_call(
+            addr,
+            Method::GET,
+            "/v2/health",
+            Some("tok-admin"),
+            &[],
+            None,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(health["slot_role"], "shadow");
         assert_eq!(health["slot_role_flag_ignored"], true);

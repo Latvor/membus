@@ -29,8 +29,14 @@ fn open_storage(dir: &Path) -> Arc<RocksDbStorage> {
 
 async fn wait_for_peering(node_a: &MeshNode, node_b: &MeshNode, ns: &str) {
     for _ in 0..80 {
-        if node_a.query_peer_digest(node_b.node_id(), ns, b"").await.is_ok()
-            && node_b.query_peer_digest(node_a.node_id(), ns, b"").await.is_ok()
+        if node_a
+            .query_peer_digest(node_b.node_id(), ns, b"")
+            .await
+            .is_ok()
+            && node_b
+                .query_peer_digest(node_a.node_id(), ns, b"")
+                .await
+                .is_ok()
         {
             break;
         }
@@ -355,11 +361,7 @@ impl StorageEngine for PollOnlyStorage {
     fn scan_log_after(&self, after_seq: u64, limit: usize) -> Result<LogScanPage, MembusError> {
         self.inner.scan_log_after(after_seq, limit)
     }
-    fn append_search_log_op(
-        &self,
-        op: SearchLogOp,
-        ack: Ack,
-    ) -> Result<CommitResult, MembusError> {
+    fn append_search_log_op(&self, op: SearchLogOp, ack: Ack) -> Result<CommitResult, MembusError> {
         self.inner.append_search_log_op(op, ack)
     }
     fn scan_search_log_after(
@@ -504,7 +506,11 @@ async fn immediate_wakeup_beats_long_poll_interval_with_zero_idle_wakeups() {
     );
     assert_eq!(node_a.published_seq(), 1);
     assert_eq!(
-        node_b.peer_watermark("node-a").unwrap().unwrap().last_origin_seq,
+        node_b
+            .peer_watermark("node-a")
+            .unwrap()
+            .unwrap()
+            .last_origin_seq,
         1
     );
 
@@ -707,7 +713,11 @@ async fn restart_resumes_contiguous_watermark_and_immediate_wakeup() {
         .unwrap();
     assert!(rep.converged);
     assert_eq!(
-        node_b.peer_watermark("node-a").unwrap().unwrap().last_origin_seq,
+        node_b
+            .peer_watermark("node-a")
+            .unwrap()
+            .unwrap()
+            .last_origin_seq,
         15
     );
 
@@ -804,7 +814,11 @@ async fn trimmed_gap_recovery_advances_cursor_and_resumes_immediate_wakeup() {
     let stats = node_b.catchup_from_peer("node-a", Some(2)).await.unwrap();
     assert_eq!(stats.deltas_applied, 1);
     assert_eq!(
-        node_b.peer_watermark("node-a").unwrap().unwrap().last_origin_seq,
+        node_b
+            .peer_watermark("node-a")
+            .unwrap()
+            .unwrap()
+            .last_origin_seq,
         3
     );
 
@@ -1040,8 +1054,14 @@ async fn concurrent_settlement_wakes_immediately_when_contiguous_visibility_adva
     assert_eq!(storage_a.latest_seq(), 3);
 
     wait_for_peer_watermark(&node_b, "node-a", 3, Duration::from_secs(1)).await;
-    assert_eq!(storage_b.get("conc", b"second").unwrap().unwrap().value, b"v2");
-    assert_eq!(storage_b.get("conc", b"third").unwrap().unwrap().value, b"v3");
+    assert_eq!(
+        storage_b.get("conc", b"second").unwrap().unwrap().value,
+        b"v2"
+    );
+    assert_eq!(
+        storage_b.get("conc", b"third").unwrap().unwrap().value,
+        b"v3"
+    );
     assert_eq!(node_a.publisher_wake_stats().poll_wakes, 0);
 
     node_a.shutdown().await.unwrap();

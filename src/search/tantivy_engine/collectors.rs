@@ -355,7 +355,11 @@ impl Bm25StatisticsProvider for SpanningStats<'_> {
     }
 }
 
-fn build_bm25_query(index: &Index, fields: SearchSchemaFields, query: &SearchQuery) -> BooleanQuery {
+fn build_bm25_query(
+    index: &Index,
+    fields: SearchSchemaFields,
+    query: &SearchQuery,
+) -> BooleanQuery {
     let mut parser = QueryParser::for_index(index, vec![fields.title, fields.tags, fields.body]);
     parser.set_field_boost(fields.title, 3.0);
     parser.set_field_boost(fields.tags, 2.0);
@@ -432,10 +436,8 @@ pub(super) fn eval_bm25_tantivy(
         return Ok(matched);
     }
 
-    let live_docs = overlay_snap.live_docs_matching(
-        query.namespace.as_deref(),
-        query.kind.as_deref(),
-    );
+    let live_docs =
+        overlay_snap.live_docs_matching(query.namespace.as_deref(), query.kind.as_deref());
     let collector = FilteredBm25Collector {
         fields,
         overlay: Arc::clone(overlay_snap),
@@ -548,12 +550,18 @@ fn wrap_filters(
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, inner)];
     if let Some(ns) = &query.namespace {
         let term = Term::from_field_text(fields.namespace, ns);
-        let filter = ConstScoreQuery::new(Box::new(TermQuery::new(term, IndexRecordOption::Basic)), 0.0);
+        let filter = ConstScoreQuery::new(
+            Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+            0.0,
+        );
         clauses.push((Occur::Must, Box::new(filter)));
     }
     if let Some(kind) = &query.kind {
         let term = Term::from_field_text(fields.kind, kind);
-        let filter = ConstScoreQuery::new(Box::new(TermQuery::new(term, IndexRecordOption::Basic)), 0.0);
+        let filter = ConstScoreQuery::new(
+            Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+            0.0,
+        );
         clauses.push((Occur::Must, Box::new(filter)));
     }
     BooleanQuery::new(clauses)

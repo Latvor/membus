@@ -91,12 +91,10 @@ pub(super) async fn handle_ordered_query(
     Json(req): Json<HttpOrderedQueryReq>,
 ) -> Result<Json<OrderedIndexPage>, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
-    state.ctx.auth.authorize(
-        principal.as_ref(),
-        &req.namespace,
-        b"",
-        Permission::Read,
-    )?;
+    state
+        .ctx
+        .auth
+        .authorize(principal.as_ref(), &req.namespace, b"", Permission::Read)?;
     let defaults = OrderedQueryOptions::default();
     let options = OrderedQueryOptions {
         filter: match req.filter {
@@ -184,12 +182,10 @@ pub(super) async fn handle_graph_neighbors(
     Json(req): Json<HttpNeighborsReq>,
 ) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
-    state.ctx.auth.authorize(
-        principal.as_ref(),
-        &req.namespace,
-        b"",
-        Permission::Read,
-    )?;
+    state
+        .ctx
+        .auth
+        .authorize(principal.as_ref(), &req.namespace, b"", Permission::Read)?;
     if let Some(raw) = req.node_id_utf8.as_deref() {
         if is_readable_graph_locator(raw) {
             return Ok(HttpError::unsupported_graph_locator(
@@ -210,10 +206,10 @@ pub(super) async fn handle_graph_neighbors(
     };
     if let Some(max_bytes) = req.max_bytes {
         if max_bytes == 0 {
-            return Err(
-                MembusError::InvalidArgument("neighbor query max_bytes must be > 0".to_owned())
-                    .into(),
-            );
+            return Err(MembusError::InvalidArgument(
+                "neighbor query max_bytes must be > 0".to_owned(),
+            )
+            .into());
         }
         if max_bytes > MAX_GRAPH_POSTING_BYTES {
             return Err(MembusError::InvalidArgument(format!(
@@ -477,12 +473,10 @@ pub(super) async fn handle_graph_bfs(
     Json(req): Json<HttpBfsReq>,
 ) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
-    state.ctx.auth.authorize(
-        principal.as_ref(),
-        &req.namespace,
-        b"",
-        Permission::Read,
-    )?;
+    state
+        .ctx
+        .auth
+        .authorize(principal.as_ref(), &req.namespace, b"", Permission::Read)?;
     if let Some(raw) = req.seed_node_utf8.as_deref() {
         if is_readable_graph_locator(raw) {
             return Ok(HttpError::unsupported_graph_locator(
@@ -502,14 +496,10 @@ pub(super) async fn handle_graph_bfs(
         max_bytes: None,
     };
     let storage = Arc::clone(&state.ctx.storage);
-    let res = run_blocking_query(
-        state.ctx.config.query_timeout,
-        "graph_bfs",
-        move || {
-            let snap = storage.open_snapshot()?;
-            storage.bfs_traverse(&snap, &req.namespace, &req.index_id, &seed_node, &options)
-        },
-    )
+    let res = run_blocking_query(state.ctx.config.query_timeout, "graph_bfs", move || {
+        let snap = storage.open_snapshot()?;
+        storage.bfs_traverse(&snap, &req.namespace, &req.index_id, &seed_node, &options)
+    })
     .await?;
     Ok(Json(res).into_response())
 }
@@ -635,11 +625,9 @@ pub(super) async fn handle_search_query(
     let search = state.ctx.search.clone().ok_or_else(|| {
         MembusError::InvalidArgument("search engine is not enabled on this server".to_owned())
     })?;
-    let page = run_blocking_query(
-        state.ctx.config.query_timeout,
-        "search",
-        move || search.search(&query),
-    )
+    let page = run_blocking_query(state.ctx.config.query_timeout, "search", move || {
+        search.search(&query)
+    })
     .await?;
     Ok(Json(page))
 }

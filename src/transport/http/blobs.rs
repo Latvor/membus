@@ -201,11 +201,9 @@ pub(super) async fn handle_blob_get(
         .authorize(principal.as_ref(), &ns, b"", Permission::Read)?;
     let digest = parse_sha256_hex(&sha256_hex)?;
     let storage = Arc::clone(&state.ctx.storage);
-    let data = run_blocking_query(
-        state.ctx.config.query_timeout,
-        "get_cas_blob",
-        move || storage.get_cas_blob_with_source(&ns, &digest),
-    )
+    let data = run_blocking_query(state.ctx.config.query_timeout, "get_cas_blob", move || {
+        storage.get_cas_blob_with_source(&ns, &digest)
+    })
     .await?;
     match data {
         Some((bytes, source)) => {
@@ -218,22 +216,30 @@ pub(super) async fn handle_blob_get(
             };
             Ok((
                 StatusCode::OK,
-                [(header::CONTENT_TYPE.as_str(), "application/octet-stream"),
-                 ("x-membus-cas-read-source", source)],
+                [
+                    (header::CONTENT_TYPE.as_str(), "application/octet-stream"),
+                    ("x-membus-cas-read-source", source),
+                ],
                 bytes,
-            ).into_response())
+            )
+                .into_response())
         }
-        None => Err(HttpError(MembusError::NotFound("blob not found".to_owned()))),
+        None => Err(HttpError(MembusError::NotFound(
+            "blob not found".to_owned(),
+        ))),
     }
 }
 
- pub(super) async fn handle_blob_place(
+pub(super) async fn handle_blob_place(
     State(state): State<HttpState>,
     headers: HeaderMap,
     Path((ns, sha256_hex)): Path<(String, String)>,
 ) -> Result<StatusCode, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
-    state.ctx.auth.authorize_admin(principal.as_ref(), Some(&ns))?;
+    state
+        .ctx
+        .auth
+        .authorize_admin(principal.as_ref(), Some(&ns))?;
     let role_epoch = parse_role_epoch_header(&headers)?;
     state.ctx.check_client_write_allowed(role_epoch)?;
     let digest = parse_sha256_hex(&sha256_hex)?;
@@ -242,11 +248,15 @@ pub(super) async fn handle_blob_get(
     let placed = tokio::task::spawn_blocking(move || {
         let _fence = ctx.acquire_client_write_fence(role_epoch)?;
         storage.place_cas_blob(&ns, &digest)
-    }).await.map_err(|e| MembusError::Storage(format!("blob placement failed: {e}")))??;
+    })
+    .await
+    .map_err(|e| MembusError::Storage(format!("blob placement failed: {e}")))??;
     if placed {
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(HttpError(MembusError::NotFound("blob not found".to_owned())))
+        Err(HttpError(MembusError::NotFound(
+            "blob not found".to_owned(),
+        )))
     }
 }
 
@@ -262,15 +272,15 @@ pub(super) async fn handle_blob_head(
         .authorize(principal.as_ref(), &ns, b"", Permission::Read)?;
     let digest = parse_sha256_hex(&sha256_hex)?;
     let storage = Arc::clone(&state.ctx.storage);
-    let exists = run_blocking_query(
-        state.ctx.config.query_timeout,
-        "has_cas_blob",
-        move || storage.has_cas_blob(&ns, &digest),
-    )
+    let exists = run_blocking_query(state.ctx.config.query_timeout, "has_cas_blob", move || {
+        storage.has_cas_blob(&ns, &digest)
+    })
     .await?;
     if exists {
         Ok(StatusCode::OK)
     } else {
-        Err(HttpError(MembusError::NotFound("blob not found".to_owned())))
+        Err(HttpError(MembusError::NotFound(
+            "blob not found".to_owned(),
+        )))
     }
 }

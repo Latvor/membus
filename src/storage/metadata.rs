@@ -107,7 +107,9 @@ pub(crate) fn validate_encoded_idempotency_key(raw: &[u8]) -> Result<(), MembusE
     let expected_rest_len = 6usize
         .checked_add(principal_len)
         .and_then(|n| n.checked_add(64))
-        .ok_or_else(|| MembusError::InvalidArgument("idempotency lookup_key length overflow".to_owned()))?;
+        .ok_or_else(|| {
+            MembusError::InvalidArgument("idempotency lookup_key length overflow".to_owned())
+        })?;
     if rest.len() != expected_rest_len {
         return Err(MembusError::InvalidArgument(
             "replicated idempotency lookup_key length does not match encoded layout".to_owned(),

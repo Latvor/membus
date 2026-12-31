@@ -3,19 +3,22 @@ use std::sync::Arc;
 
 use membus::{
     Ack, BfsOptions, Client, ExpectedVersion, GraphDirection, GraphEdgeEntry,
-    GraphPostingQueryOptions, IndexMutations,
-    IndexedMutation, MembusError, MembusServer, MutationOp, NeighborQueryOptions, NoopPublisher,
-    OrderedIndexEntry, OrderedKeyFilter, OrderedQueryOptions, RocksDbStorage, ScanOptions, ServerConfig,
-    SignalBroker, SignalConfig, SignalPublisher, SignalRing, StorageConfig, StorageEngine,
-    VersionGuard, WriteMutation,
+    GraphPostingQueryOptions, IndexMutations, IndexedMutation, MembusError, MembusServer,
+    MutationOp, NeighborQueryOptions, NoopPublisher, OrderedIndexEntry, OrderedKeyFilter,
+    OrderedQueryOptions, RocksDbStorage, ScanOptions, ServerConfig, SignalBroker, SignalConfig,
+    SignalPublisher, SignalRing, StorageConfig, StorageEngine, VersionGuard, WriteMutation,
 };
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 fn open_storage(dir: &TempDir) -> Arc<RocksDbStorage> {
     Arc::new(
-        RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-            .expect("open storage"),
+        RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .expect("open storage"),
     )
 }
 

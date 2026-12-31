@@ -524,7 +524,10 @@ mod tests {
             .filter(|(k, _)| k.as_str() != "<overflow>")
             .map(|(_, &v)| v)
             .sum();
-        assert_eq!(named_sum, 37, "sum of named counters must equal admitted observations");
+        assert_eq!(
+            named_sum, 37,
+            "sum of named counters must equal admitted observations"
+        );
     }
 
     #[test]

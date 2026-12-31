@@ -1458,8 +1458,8 @@ fn manifest_digest_is_order_independent_and_tamper_evident() {
 
 #[test]
 fn wide_search_on_repetitive_multi_mib_unit_is_bounded_and_deadline_enforced() {
-    use std::time::{Duration, Instant};
     use membus::anchor::resolve_with_deadline;
+    use std::time::{Duration, Instant};
 
     // 2 MiB periodic 'a'*n chunk with a unique 48 KiB needle of 'a'*49151 + 'b'.
     let mut base_body = vec![b'a'; 64 * 1024];
@@ -1565,7 +1565,13 @@ fn anchor_locate_base_twin_identity_and_base_unique_wide_search() {
     let mut repo = Repo::default();
     let m1 = repo.commit(make_doc(
         "r1",
-        &["Morning arrived quietly.", refrain, "Noon brought salt wind.", refrain, "Night settled slowly."],
+        &[
+            "Morning arrived quietly.",
+            refrain,
+            "Noon brought salt wind.",
+            refrain,
+            "Night settled slowly.",
+        ],
     ));
 
     // 1. manuscript_rewritten_refrain_is_stale_not_twin
@@ -1578,7 +1584,13 @@ fn anchor_locate_base_twin_identity_and_base_unique_wide_search() {
     );
     let m2 = repo.commit(make_doc(
         "r2",
-        &["Morning arrived quietly.", refrain, "Noon brought salt wind.", "A completely rewritten fourth passage.", "Night settled slowly."],
+        &[
+            "Morning arrived quietly.",
+            refrain,
+            "Noon brought salt wind.",
+            "A completely rewritten fourth passage.",
+            "Night settled slowly.",
+        ],
     ));
     let out = repo.resolve(&s_p4, &m1, &m2);
     assert!(
@@ -1646,7 +1658,10 @@ fn anchor_locate_base_twin_identity_and_base_unique_wide_search() {
         ],
     ));
     let dup_p3 = dup_m1.unit("p3").unwrap();
-    let Locus::Text { start_byte: p3s, .. } = dup_p3.locus else {
+    let Locus::Text {
+        start_byte: p3s, ..
+    } = dup_p3.locus
+    else {
         panic!()
     };
     let offset_in_p3 = "Third prefix. ".len() as u64;

@@ -47,7 +47,11 @@ fn build_server(
 
 #[test]
 fn wire_frame_header_layout_and_validation() {
-    let frame = Frame::new(FrameKind::Request, 0x0102_0304_0506_0708, Bytes::from_static(b"hello"));
+    let frame = Frame::new(
+        FrameKind::Request,
+        0x0102_0304_0506_0708,
+        Bytes::from_static(b"hello"),
+    );
     let mut buf = BytesMut::new();
     encode_frame_into(&frame, &mut buf, DEFAULT_MAX_FRAME_BODY).expect("encode");
 
@@ -153,10 +157,20 @@ async fn run_multiplexed_pipeline_scenario(client: Client) {
             let key = format!("k/{i:04}");
             let val = format!("v-{i:04}");
             let commit = c
-                .cas("pipe", key.as_bytes(), val.as_bytes(), Ack::Fast, ExpectedVersion::Absent)
+                .cas(
+                    "pipe",
+                    key.as_bytes(),
+                    val.as_bytes(),
+                    Ack::Fast,
+                    ExpectedVersion::Absent,
+                )
                 .await
                 .expect("cas put");
-            let got = c.get("pipe", key.as_bytes()).await.expect("get").expect("some");
+            let got = c
+                .get("pipe", key.as_bytes())
+                .await
+                .expect("get")
+                .expect("some");
             assert_eq!(got.value, val.as_bytes());
             assert_eq!(got.meta.version, commit.seq);
         }));
@@ -297,7 +311,11 @@ async fn supports_over_256_simultaneous_tcp_connections() {
             c.put("scale", k.as_bytes(), b"ok", Ack::Fast)
                 .await
                 .expect("put");
-            let rec = c.get("scale", k.as_bytes()).await.expect("get").expect("some");
+            let rec = c
+                .get("scale", k.as_bytes())
+                .await
+                .expect("get")
+                .expect("some");
             assert_eq!(rec.value, b"ok");
         }));
     }
@@ -379,13 +397,8 @@ async fn credit_window_backpressure_returns_busy_without_dropping_connection() {
     for i in 0..64u32 {
         let c = client.clone();
         tasks.push(tokio::spawn(async move {
-            c.put(
-                "bp",
-                format!("k/{i}").as_bytes(),
-                b"payload",
-                Ack::Flush,
-            )
-            .await
+            c.put("bp", format!("k/{i}").as_bytes(), b"payload", Ack::Flush)
+                .await
         }));
     }
 
@@ -399,7 +412,10 @@ async fn credit_window_backpressure_returns_busy_without_dropping_connection() {
         }
     }
     assert!(ok_count > 0, "some requests should succeed");
-    assert!(busy_count > 0, "expected Busy backpressure responses when credit window is 2");
+    assert!(
+        busy_count > 0,
+        "expected Busy backpressure responses when credit window is 2"
+    );
     assert!(
         !client.is_closed(),
         "connection must stay open after Busy responses"
@@ -550,7 +566,10 @@ async fn slow_client_subscription_never_deadlocks_shared_connection_rpcs() {
             other => panic!("unexpected lagging stream result: {other:?}"),
         }
     }
-    assert!(saw_overflow, "expected explicit overflow error on lagged subscription");
+    assert!(
+        saw_overflow,
+        "expected explicit overflow error on lagged subscription"
+    );
 
     handle.shutdown().await;
 }
@@ -587,7 +606,13 @@ async fn outgoing_frame_size_limit_and_scan_limit_preserve_connection() {
     let (storage, server) = build_server(&dir, StorageConfig::default(), server_cfg);
     // Insert a 1024-byte value directly into storage so server response exceeds 512B.
     storage
-        .put("big", b"k1", &vec![0xAB; 1024], Ack::Fast, ExpectedVersion::Any)
+        .put(
+            "big",
+            b"k1",
+            &vec![0xAB; 1024],
+            Ack::Fast,
+            ExpectedVersion::Any,
+        )
         .expect("seed big");
 
     let handle = server
@@ -740,12 +765,14 @@ async fn dropping_client_closes_server_connection_promptly() {
     handle.shutdown().await;
 }
 
-
 #[tokio::test]
 async fn binary_fetch_add_retry_with_key_replays_receipt() {
     let dir = TempDir::new().unwrap();
     let (storage, server) = build_server(&dir, StorageConfig::default(), ServerConfig::default());
-    let handle = server.bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let handle = server
+        .bind_tcp("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
 
     let opts = membus::WriteOptions {
         idempotency_key: Some("bin-inc-key-1".to_owned()),
@@ -850,7 +877,10 @@ async fn binary_call_reports_not_sent_vs_in_doubt() {
 async fn binary_write_with_stale_role_epoch_is_fenced() {
     let dir = TempDir::new().unwrap();
     let (_storage, server) = build_server(&dir, StorageConfig::default(), ServerConfig::default());
-    let handle = server.bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let handle = server
+        .bind_tcp("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let client = Client::connect(handle.endpoint()).await.unwrap();
 
     // Default initial role_epoch is 1; supply stale role_epoch=0 (< 1) -> MUST be RoleFenced!
@@ -889,7 +919,6 @@ async fn binary_write_with_stale_role_epoch_is_fenced() {
     handle.shutdown().await;
 }
 
-
 #[tokio::test]
 async fn close_snapshot_bypasses_auth_after_principal_drop() {
     use membus::{AclGrant, AuthConfig, CallOutcome, Permission, Principal, TokenBinding};
@@ -921,7 +950,10 @@ async fn close_snapshot_bypasses_auth_after_principal_drop() {
         .await
         .unwrap();
     assert!(
-        matches!(outcome, CallOutcome::Reply(Response::Error(MembusError::NotFound(_)))),
+        matches!(
+            outcome,
+            CallOutcome::Reply(Response::Error(MembusError::NotFound(_)))
+        ),
         "expected NotFound on unauthed CloseSnapshot, got {outcome:?}"
     );
     drop(unauthed);
@@ -940,7 +972,8 @@ async fn close_snapshot_bypasses_auth_after_principal_drop() {
 }
 
 #[tokio::test]
-async fn client_subscription_drains_buffered_events_before_latched_terminal_error_and_releases_counters() {
+async fn client_subscription_drains_buffered_events_before_latched_terminal_error_and_releases_counters(
+) {
     use membus::{AclGrant, AuthConfig, Permission, Principal, TokenBinding};
 
     let dir = TempDir::new().unwrap();
@@ -990,7 +1023,10 @@ async fn client_subscription_drains_buffered_events_before_latched_terminal_erro
         ServerConfig::default(),
     )
     .with_auth(auth);
-    let handle = server.bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let handle = server
+        .bind_tcp("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
 
     let client = Client::connect(handle.endpoint()).await.unwrap();
     client.authenticate("tok-sub-alpha").await.unwrap();

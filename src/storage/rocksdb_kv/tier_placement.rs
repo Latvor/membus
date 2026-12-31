@@ -50,9 +50,12 @@ impl RocksDbStorage {
         let blob_key = encode_cas_blob_key(namespace, digest)?;
         let meta_key = placement_key(namespace, digest)?;
         let marker = (bytes.len() as u64).to_be_bytes();
-        let _permit = self
-            .admission
-            .try_acquire(meta_key.len().saturating_add(marker.len()).saturating_add(32))?;
+        let _permit = self.admission.try_acquire(
+            meta_key
+                .len()
+                .saturating_add(marker.len())
+                .saturating_add(32),
+        )?;
         let blob_cf = self.cf(CF_BLOB)?;
         let meta_cf = self.cf(CF_META)?;
         let mut wo = WriteOptions::default();

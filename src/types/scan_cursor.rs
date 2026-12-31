@@ -58,7 +58,8 @@ impl PrefixCursor {
     }
 
     pub fn decode(token: &str) -> Result<Self, MembusError> {
-        let invalid = |why: &str| MembusError::InvalidArgument(format!("invalid prefix cursor: {why}"));
+        let invalid =
+            |why: &str| MembusError::InvalidArgument(format!("invalid prefix cursor: {why}"));
         let raw = URL_SAFE_NO_PAD
             .decode(token)
             .map_err(|_| invalid("not base64url"))?;
@@ -144,9 +145,15 @@ mod tests {
     #[test]
     fn scope_and_expiry_are_enforced() {
         let c = cursor();
-        assert!(c.check_scope(&RoutingScope::new("tenant-a", "docs"), &[b'p', 0xff]).is_ok());
-        assert!(c.check_scope(&RoutingScope::new("tenant-b", "docs"), &[b'p', 0xff]).is_err());
-        assert!(c.check_scope(&RoutingScope::new("tenant-a", "docs"), b"p").is_err());
+        assert!(c
+            .check_scope(&RoutingScope::new("tenant-a", "docs"), &[b'p', 0xff])
+            .is_ok());
+        assert!(c
+            .check_scope(&RoutingScope::new("tenant-b", "docs"), &[b'p', 0xff])
+            .is_err());
+        assert!(c
+            .check_scope(&RoutingScope::new("tenant-a", "docs"), b"p")
+            .is_err());
         assert!(c.check_live(98).is_ok());
         assert!(matches!(c.check_live(99), Err(MembusError::CutExpired(_))));
     }

@@ -14,9 +14,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use membus::{
-    Ack, Client, Endpoint, MembusError, MembusServer, RocksDbStorage, ScanOptions,
-    ServerConfig, SignalBroker, SignalConfig, SignalPublisher, SignalRing, StorageConfig,
-    StorageEngine,
+    Ack, Client, Endpoint, MembusError, MembusServer, RocksDbStorage, ScanOptions, ServerConfig,
+    SignalBroker, SignalConfig, SignalPublisher, SignalRing, StorageConfig, StorageEngine,
 };
 use tempfile::TempDir;
 
@@ -143,7 +142,10 @@ async fn mailbox_each_change_disconnect_dedupe_rearm_and_gap_snapshot_recovery()
         }
     }
     if replay_from < persisted_cursor && persisted_cursor > 2 {
-        assert!(saw_duplicate, "replaying from an older cursor must surface duplicates for dedupe");
+        assert!(
+            saw_duplicate,
+            "replaying from an older cursor must surface duplicates for dedupe"
+        );
     }
 
     // 3. One-event rearm boundary: append one more message after drain and verify live delivery.

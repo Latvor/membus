@@ -6,12 +6,12 @@ use base64::Engine as _;
 use membus::index::MAX_BATCH_FRONTIER;
 use membus::{
     tenant_token_binding, Ack, AclGrant, AuthConfig, AuthStore, BatchNeighborOptions, BfsOptions,
-    Client, Endpoint, ExpectedVersion, GraphDirection, GraphEdgeEntry, IndexMutations,
-    MembusError, MembusServer, NeighborQueryOptions, OrderedIndexEntry, OrderedKeyFilter,
-    OrderedQueryOptions, OsCacheSamplerStatus, Permission, Principal, RocksDbStorage,
-    SearchConfig, SearchDocument, SearchEngine, SearchMode, SearchQuery, SearchVisibility,
-    ServerConfig, SignalBroker, SignalConfig, SignalPublisher, SignalRing, SlotRole,
-    StorageConfig, StorageEngine, StorageTierConfig, TokenBinding, META_KEY_SLOT_ROLE,
+    Client, Endpoint, ExpectedVersion, GraphDirection, GraphEdgeEntry, IndexMutations, MembusError,
+    MembusServer, NeighborQueryOptions, OrderedIndexEntry, OrderedKeyFilter, OrderedQueryOptions,
+    OsCacheSamplerStatus, Permission, Principal, RocksDbStorage, SearchConfig, SearchDocument,
+    SearchEngine, SearchMode, SearchQuery, SearchVisibility, ServerConfig, SignalBroker,
+    SignalConfig, SignalPublisher, SignalRing, SlotRole, StorageConfig, StorageEngine,
+    StorageTierConfig, TokenBinding, META_KEY_SLOT_ROLE,
 };
 use parking_lot::RwLock;
 
@@ -86,9 +86,13 @@ fn auth_config_rejects_duplicate_tokens_and_upsert_validates_secret() {
         Err(MembusError::InvalidArgument(_))
     ));
 
-    let valid_binding =
-        tenant_token_binding("fixture-valid-aaaaaaaaaaaaaaaa", "tenant:a", "a", vec![Permission::Read])
-            .expect("valid binding");
+    let valid_binding = tenant_token_binding(
+        "fixture-valid-aaaaaaaaaaaaaaaa",
+        "tenant:a",
+        "a",
+        vec![Permission::Read],
+    )
+    .expect("valid binding");
     let store = AuthStore::try_new(AuthConfig::enforced(vec![valid_binding])).expect("try_new");
 
     // try_reload / reload rejects duplicate configs and leaves active store intact.
@@ -249,11 +253,17 @@ async fn role_policy_fails_closed_on_corrupt_meta_and_health_reports_overlay_and
         .ingest_committed_op(seq, 0, storage.epoch(), membus::SearchLogOp::Index(doc))
         .expect("ingest to overlay");
     assert!(search.flush_sync().is_err());
-    assert_eq!(server.context().health_status().search_overlay_entries, Some(1));
+    assert_eq!(
+        server.context().health_status().search_overlay_entries,
+        Some(1)
+    );
 
     // Once Tantivy commit succeeds, overlay prunes back to 0.
     search.flush_sync().expect("flush recovers");
-    assert_eq!(server.context().health_status().search_overlay_entries, Some(0));
+    assert_eq!(
+        server.context().health_status().search_overlay_entries,
+        Some(0)
+    );
 }
 
 #[tokio::test]
@@ -424,13 +434,7 @@ async fn native_batch_neighbors_supports_snapshot_paging_auth_redaction_and_fron
         .map(|i| format!("pub:{i}").into_bytes())
         .collect();
     let err = client
-        .batch_neighbors(
-            "g",
-            "deps",
-            &huge,
-            BatchNeighborOptions::default(),
-            None,
-        )
+        .batch_neighbors("g", "deps", &huge, BatchNeighborOptions::default(), None)
         .await
         .expect_err("frontier cap");
     assert!(matches!(err, MembusError::InvalidArgument(_)));
@@ -506,12 +510,8 @@ async fn binary_index_and_search_pages_stay_within_frame_budget_instead_of_frame
         )
         .expect("put huge");
 
-    let server = MembusServer::new(
-        Arc::clone(&storage) as Arc<dyn StorageEngine>,
-        broker,
-        cfg,
-    )
-    .with_search(search);
+    let server = MembusServer::new(Arc::clone(&storage) as Arc<dyn StorageEngine>, broker, cfg)
+        .with_search(search);
     let bound = server
         .bind_tcp("127.0.0.1:0".parse().expect("addr"))
         .await
@@ -653,7 +653,11 @@ async fn http_post_json(
     path: &str,
     extra_headers: &[(&str, &str)],
     payload: &serde_json::Value,
-) -> (u16, std::collections::BTreeMap<String, String>, serde_json::Value) {
+) -> (
+    u16,
+    std::collections::BTreeMap<String, String>,
+    serde_json::Value,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let body = serde_json::to_vec(payload).expect("encode json");
     let mut req = format!(
@@ -811,7 +815,10 @@ async fn graph_select_pressure_preserves_attempted_cost_across_rollback_and_refu
             .expect("pressure header on 422"),
     )
     .expect("p422 json");
-    assert!(p422["cost"]["internal_reads"].as_u64().unwrap() >= 1, "{p422}");
+    assert!(
+        p422["cost"]["internal_reads"].as_u64().unwrap() >= 1,
+        "{p422}"
+    );
     assert!(
         p422["cost"]["stored_bytes"].as_u64().unwrap() >= single_record_bytes as u64,
         "{p422}"

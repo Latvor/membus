@@ -136,7 +136,9 @@ fn diag_verify_passes_healthy_and_catches_corrupt_blob_and_orphan_posting() {
                 None,
             )
             .unwrap();
-        storage.put_cas_blob("v", b"blob-content", Ack::Flush).unwrap();
+        storage
+            .put_cas_blob("v", b"blob-content", Ack::Flush)
+            .unwrap();
         storage.flush_wal(true).unwrap();
     }
 
@@ -172,7 +174,10 @@ fn diag_verify_passes_healthy_and_catches_corrupt_blob_and_orphan_posting() {
     }
 
     let broken = verify_data_dir(dir.path()).unwrap();
-    assert!(!broken.ok, "verify must fail on corrupted blob + orphan posting");
+    assert!(
+        !broken.ok,
+        "verify must fail on corrupted blob + orphan posting"
+    );
     assert!(
         broken.errors.iter().any(|e| e.contains("SHA-256 mismatch")),
         "expected CAS blob SHA-256 error, got {:?}",
@@ -203,7 +208,13 @@ fn diag_cli_parse_and_restore_roundtrip() {
     };
     let storage = RocksDbStorage::open(src_dir.path(), cfg, Arc::new(NoopPublisher)).unwrap();
     storage
-        .put("r", b"key", b"restored-via-cli", Ack::Flush, ExpectedVersion::Any)
+        .put(
+            "r",
+            b"key",
+            b"restored-via-cli",
+            Ack::Flush,
+            ExpectedVersion::Any,
+        )
         .unwrap();
 
     let snap = backup_dir.path().join("bk");
@@ -284,7 +295,10 @@ fn diag_verify_catches_orphan_idx_rev_corrupt_cold_ref_and_zero_epoch() {
     let report = verify_data_dir(dir.path()).unwrap();
     assert!(!report.ok);
     assert!(
-        report.errors.iter().any(|e| e.contains("corrupt ColdRef JSON")),
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("corrupt ColdRef JSON")),
         "expected ColdRef JSON error, got {:?}",
         report.errors
     );
@@ -320,10 +334,22 @@ fn diag_accounting_stays_consumer_neutral_by_default_and_honors_explicit_profile
         })
         .to_string();
         storage
-            .put("ns-acct", b"items/a", head.as_bytes(), Ack::Flush, ExpectedVersion::Any)
+            .put(
+                "ns-acct",
+                b"items/a",
+                head.as_bytes(),
+                Ack::Flush,
+                ExpectedVersion::Any,
+            )
             .unwrap();
         storage
-            .put("ns-acct", b"manifests/m1", edition.as_bytes(), Ack::Flush, ExpectedVersion::Any)
+            .put(
+                "ns-acct",
+                b"manifests/m1",
+                edition.as_bytes(),
+                Ack::Flush,
+                ExpectedVersion::Any,
+            )
             .unwrap();
         storage.flush_wal(true).unwrap();
         hex

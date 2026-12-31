@@ -106,13 +106,11 @@ impl ScanSnapshot {
                     }
                 }
             }
-            _ => {
-                return Err(MembusError::InvalidArgument(
-                    "snapshot_seq and snapshot_pin continue a pinned scan and must be sent together; \
+            _ => return Err(MembusError::InvalidArgument(
+                "snapshot_seq and snapshot_pin continue a pinned scan and must be sent together; \
                      copy both from the previous page"
-                        .to_owned(),
-                ))
-            }
+                    .to_owned(),
+            )),
         };
         Ok(Self {
             held: Some(held),
@@ -188,7 +186,11 @@ mod tests {
         .unwrap();
         assert_eq!(pins.active(), 1);
         drop(opened);
-        assert_eq!(pins.active(), 0, "unsettled opened pin must be released on Drop");
+        assert_eq!(
+            pins.active(),
+            0,
+            "unsettled opened pin must be released on Drop"
+        );
 
         // 2. Settling truncated=true retains the pin; acquiring it by name and dropping unsettled
         //    MUST preserve the named view so the caller can retry!

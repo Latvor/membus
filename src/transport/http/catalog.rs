@@ -56,9 +56,13 @@ pub(super) async fn handle_catalog_register(
     Json(req): Json<RegisterCollectionReq>,
 ) -> Result<Json<CollectionDescriptor>, HttpError> {
     let ns = req.descriptor.namespace.clone();
-    run_catalog_admin_write(&state, &headers, &ns, "register_collection", move |catalog| {
-        catalog.register_collection(req.expected_version, req.descriptor)
-    })
+    run_catalog_admin_write(
+        &state,
+        &headers,
+        &ns,
+        "register_collection",
+        move |catalog| catalog.register_collection(req.expected_version, req.descriptor),
+    )
     .await
 }
 
@@ -294,9 +298,13 @@ pub(super) async fn handle_migration_rollback(
     Json(req): Json<RollbackMigrationReq>,
 ) -> Result<Json<CollectionDescriptor>, HttpError> {
     let ns_owned = ns.clone();
-    run_catalog_admin_write(&state, &headers, &ns, "rollback_migration", move |catalog| {
-        catalog.rollback_migration(&ns_owned, req.rollback_version)
-    })
+    run_catalog_admin_write(
+        &state,
+        &headers,
+        &ns,
+        "rollback_migration",
+        move |catalog| catalog.rollback_migration(&ns_owned, req.rollback_version),
+    )
     .await
 }
 
@@ -314,8 +322,12 @@ pub(super) async fn handle_migration_contract(
     Json(req): Json<ContractMigrationReq>,
 ) -> Result<Json<CollectionDescriptor>, HttpError> {
     let ns_owned = ns.clone();
-    run_catalog_admin_write(&state, &headers, &ns, "contract_migration", move |catalog| {
-        catalog.contract_migration(&ns_owned, req.expected_version)
-    })
+    run_catalog_admin_write(
+        &state,
+        &headers,
+        &ns,
+        "contract_migration",
+        move |catalog| catalog.contract_migration(&ns_owned, req.expected_version),
+    )
     .await
 }

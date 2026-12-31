@@ -140,10 +140,12 @@ mod tests {
     }
 
     fn test_runtime(slot_a_url: String, slot_b_url: String, timeout_ms: u64) -> Arc<RouterRuntime> {
-        let mut cfg = RouterConfig::default();
-        cfg.slot_a = SlotEndpointConfig::new(slot_a_url);
-        cfg.slot_b = SlotEndpointConfig::new(slot_b_url);
-        cfg.primary_timeout_ms = timeout_ms;
+        let cfg = RouterConfig {
+            slot_a: SlotEndpointConfig::new(slot_a_url),
+            slot_b: SlotEndpointConfig::new(slot_b_url),
+            primary_timeout_ms: timeout_ms,
+            ..RouterConfig::default()
+        };
         let slot_a = Arc::new(
             UpstreamClient::new(SlotId::SlotA, &cfg.slot_a, cfg.max_body_bytes)
                 .expect("slot_a client"),
@@ -343,7 +345,9 @@ mod tests {
             let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
             let _ = sock.write_all(head.as_bytes()).await;
             let _ = sock
-                .write_all(&chunked_frame("event: subscribed\ndata: {\"slot\":\"b\"}\n\n"))
+                .write_all(&chunked_frame(
+                    "event: subscribed\ndata: {\"slot\":\"b\"}\n\n",
+                ))
                 .await;
             let _ = sock.write_all(b"0\r\n\r\n").await;
             let _ = sock.flush().await;

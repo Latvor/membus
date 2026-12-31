@@ -9,7 +9,9 @@ use sha2::Digest;
 use tempfile::TempDir;
 
 use super::*;
-use crate::cli::diag::accounting::{account_files, account_storage_with_profile, AccountingProfile};
+use crate::cli::diag::accounting::{
+    account_files, account_storage_with_profile, AccountingProfile,
+};
 use crate::storage::{encode_sha256_hex, CF_LOG};
 use crate::{
     create_full_backup, Ack, ExpectedVersion, GraphEdgeEntry, IndexMutations, SearchConfig,
@@ -278,7 +280,9 @@ fn set_fixture_progress(storage: &RocksDbStorage) {
     if let Some(dir) = storage.data_dir() {
         let search_dir = dir.join("search");
         if search_dir.is_dir() {
-            if let Some(index_id) = crate::search::tantivy_engine::read_search_index_id(storage).unwrap() {
+            if let Some(index_id) =
+                crate::search::tantivy_engine::read_search_index_id(storage).unwrap()
+            {
                 let mmap = tantivy::directory::MmapDirectory::open(&search_dir).unwrap();
                 let index = tantivy::Index::open(mmap).unwrap();
                 let mut writer: tantivy::IndexWriter = index.writer(15 * 1024 * 1024).unwrap();
@@ -621,7 +625,11 @@ fn reclamation_sweeps_more_than_one_batch_of_candidates() {
     let mut candidates = Vec::with_capacity(total);
     for i in 0..total {
         let payload = format!("batched-reclaim-payload-{i}");
-        candidates.push(storage.put_cas_blob(NS, payload.as_bytes(), Ack::Flush).unwrap());
+        candidates.push(
+            storage
+                .put_cas_blob(NS, payload.as_bytes(), Ack::Flush)
+                .unwrap(),
+        );
     }
     let backup = dir.path().join("backup");
     create_full_backup(&storage, &backup).unwrap();

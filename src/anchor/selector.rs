@@ -405,7 +405,10 @@ pub(crate) fn select_cached(
         })
     };
     let (target, anchor_hash) = match request {
-        SelectRequest::TextSpan { unit: unit_key, bytes } => {
+        SelectRequest::TextSpan {
+            unit: unit_key,
+            bytes,
+        } => {
             let unit = unit_named(unit_key)?;
             let chunk = manifest.chunk_of(unit);
             let Locus::Text {

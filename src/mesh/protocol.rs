@@ -373,7 +373,11 @@ impl From<LogDeltaEntry> for WireLogDeltaEntry {
             epoch: e.epoch,
             ts_ms: e.ts_ms,
             replicated: e.replicated,
-            mutations: e.mutations.into_iter().map(WireLogMutationDelta::from).collect(),
+            mutations: e
+                .mutations
+                .into_iter()
+                .map(WireLogMutationDelta::from)
+                .collect(),
             search_ops: e.search_ops,
             standalone_origin: e.standalone_origin,
             idempotency_receipt: e
@@ -390,7 +394,11 @@ impl From<WireLogDeltaEntry> for LogDeltaEntry {
             epoch: e.epoch,
             ts_ms: e.ts_ms,
             replicated: e.replicated,
-            mutations: e.mutations.into_iter().map(LogMutationDelta::from).collect(),
+            mutations: e
+                .mutations
+                .into_iter()
+                .map(LogMutationDelta::from)
+                .collect(),
             search_ops: e.search_ops,
             standalone_origin: e.standalone_origin,
             idempotency_receipt: e

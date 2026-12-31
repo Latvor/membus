@@ -119,7 +119,10 @@ fn partition_frontier(
         if resume.is_some_and(|(node, _, _)| id < node) {
             continue;
         }
-        by_group.entry(layout.route(id).0).or_default().push(id.clone());
+        by_group
+            .entry(layout.route(id).0)
+            .or_default()
+            .push(id.clone());
     }
     Ok(Partitioned {
         by_group,
@@ -149,7 +152,10 @@ pub fn expand_frontier(
             request.frontier.len()
         )));
     }
-    request.frontier.iter().try_for_each(|id| validate_key(id))?;
+    request
+        .frontier
+        .iter()
+        .try_for_each(|id| validate_key(id))?;
     if request.options.limit == 0 || request.options.max_bytes == 0 {
         return Err(MembusError::InvalidArgument(
             "batch neighbor limit and max_bytes must be > 0".to_owned(),

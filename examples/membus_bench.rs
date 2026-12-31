@@ -166,9 +166,8 @@ async fn main() {
 
 fn bench_in_process_fast_write_read(root: &std::path::Path) {
     let dir = make_bench_dir(root, "inproc_fast");
-    let storage =
-        RocksDbStorage::open(&dir, StorageConfig::default(), Arc::new(NoopPublisher))
-            .expect("open");
+    let storage = RocksDbStorage::open(&dir, StorageConfig::default(), Arc::new(NoopPublisher))
+        .expect("open");
 
     let n = 20_000usize;
     let payload = vec![0xABu8; 256];
@@ -181,7 +180,13 @@ fn bench_in_process_fast_write_read(root: &std::path::Path) {
         let key = format!("k/{i:06}");
         let t0 = Instant::now();
         storage
-            .put("bench", key.as_bytes(), &payload, Ack::Fast, ExpectedVersion::Any)
+            .put(
+                "bench",
+                key.as_bytes(),
+                &payload,
+                Ack::Fast,
+                ExpectedVersion::Any,
+            )
             .expect("put");
         let dt_w = t0.elapsed();
         write_elapsed += dt_w;
@@ -253,10 +258,7 @@ async fn bench_ipc_fast_write_read_and_signal_wake(root: &std::path::Path) {
     #[cfg(windows)]
     {
         let pipe_name = format!(r"\\.\pipe\membus-bench-{}", std::process::id());
-        let pipe_handle = server
-            .bind_named_pipe(&pipe_name)
-            .await
-            .expect("bind pipe");
+        let pipe_handle = server.bind_named_pipe(&pipe_name).await.expect("bind pipe");
         let pipe_client = Client::connect_named_pipe(&pipe_name)
             .await
             .expect("pipe client");
@@ -339,7 +341,11 @@ async fn run_signal_wake_probe(
 
 async fn bench_cross_process_signal_wake(root: &std::path::Path) {
     let exe = std::env::current_exe().expect("current_exe");
-    let bin_name = if cfg!(windows) { "membus.exe" } else { "membus" };
+    let bin_name = if cfg!(windows) {
+        "membus.exe"
+    } else {
+        "membus"
+    };
     let Some(server_bin) = exe
         .parent()
         .and_then(|p| p.parent())
@@ -619,12 +625,8 @@ async fn bench_warm_cold_reads_and_mvcc_snapshots(root: &std::path::Path) {
     let payload = vec![0x77u8; 1024];
 
     {
-        let storage = RocksDbStorage::open(
-            &dir,
-            StorageConfig::default(),
-            Arc::new(NoopPublisher),
-        )
-        .expect("open seed");
+        let storage = RocksDbStorage::open(&dir, StorageConfig::default(), Arc::new(NoopPublisher))
+            .expect("open seed");
         for i in 0..num_keys {
             storage
                 .put(
@@ -689,7 +691,10 @@ async fn bench_warm_cold_reads_and_mvcc_snapshots(root: &std::path::Path) {
                 let idx = (tid * 97 + i) % 512;
                 let key = format!("r/{idx:06}");
                 let t0 = Instant::now();
-                let rec = s.get("readset", key.as_bytes()).expect("8t get").expect("some");
+                let rec = s
+                    .get("readset", key.as_bytes())
+                    .expect("8t get")
+                    .expect("some");
                 lats.push(t0.elapsed().as_nanos() as u64);
                 assert_eq!(rec.value.len(), 1024);
             }
@@ -745,9 +750,8 @@ async fn bench_warm_cold_reads_and_mvcc_snapshots(root: &std::path::Path) {
 
 fn bench_partial_ordered_queue_and_graph_bfs(root: &std::path::Path) {
     let dir = make_bench_dir(root, "idx_graph");
-    let storage =
-        RocksDbStorage::open(&dir, StorageConfig::default(), Arc::new(NoopPublisher))
-            .expect("open");
+    let storage = RocksDbStorage::open(&dir, StorageConfig::default(), Arc::new(NoopPublisher))
+        .expect("open");
 
     // Seed 10,000 tasks where 1,000 are active in the partial "ready_queue" index.
     for i in 0..10_000u32 {
@@ -1135,8 +1139,14 @@ mod scratch_ownership_tests {
         let _ = std::fs::remove_dir_all(&case_dir);
         scratch.cleanup();
 
-        assert!(!scratch.path().exists(), "owned run directory must be cleaned");
-        assert!(caller_root.path().exists(), "caller root must not be removed");
+        assert!(
+            !scratch.path().exists(),
+            "owned run directory must be cleaned"
+        );
+        assert!(
+            caller_root.path().exists(),
+            "caller root must not be removed"
+        );
         assert_eq!(std::fs::read(&sentinel_file).unwrap(), b"caller-owned");
         assert_eq!(std::fs::read(&child_sentinel).unwrap(), b"existing-child");
     }

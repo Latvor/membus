@@ -77,7 +77,11 @@ fn resume_cut(
     {
         Ok(map) => map,
         Err(err) => {
-            cursor.cut.members.iter().for_each(|m| reader.release_cut(m));
+            cursor
+                .cut
+                .members
+                .iter()
+                .for_each(|m| reader.release_cut(m));
             return Err(err);
         }
     };
@@ -119,9 +123,15 @@ fn open_cut(
 }
 
 /// Rows must be strictly ascending and inside the requested ranges.
-fn check_group_rows(group: GroupId, rows: &[ScanEntry], ranges: &[KeyRange]) -> Result<(), MembusError> {
+fn check_group_rows(
+    group: GroupId,
+    rows: &[ScanEntry],
+    ranges: &[KeyRange],
+) -> Result<(), MembusError> {
     let ordered = rows.windows(2).all(|w| w[0].key < w[1].key);
-    let bounded = rows.iter().all(|row| ranges.iter().any(|r| r.contains(&row.key)));
+    let bounded = rows
+        .iter()
+        .all(|row| ranges.iter().any(|r| r.contains(&row.key)));
     if ordered && bounded {
         Ok(())
     } else {
@@ -170,9 +180,16 @@ fn fetch_group_pages(
         if page.more {
             // Keys this group has not returned are all greater than its last row, so nothing
             // beyond the smallest such row may be emitted yet.
-            let last = page.entries.last().map(|row| row.key.clone()).ok_or_else(|| {
-                MembusError::Protocol(format!("{} reported more rows without any", target.group))
-            })?;
+            let last = page
+                .entries
+                .last()
+                .map(|row| row.key.clone())
+                .ok_or_else(|| {
+                    MembusError::Protocol(format!(
+                        "{} reported more rows without any",
+                        target.group
+                    ))
+                })?;
             bound = Some(bound.map_or(last.clone(), |b| b.min(last)));
         }
         rows.extend(page.entries);

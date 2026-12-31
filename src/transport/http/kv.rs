@@ -17,10 +17,9 @@ use crate::storage::{OwnedSnapshot, StorageEngine};
 use crate::transport::helpers::run_blocking_query;
 use crate::transport::http::state::{
     attach_idempotency_receipt_header, attach_node_id_header, authenticate_http,
-    coordinated_commit_response_with_ts,
-    decode_bytes_field, decode_opt_bytes_field, default_ack, default_expected,
-    parse_idempotency_key_header, parse_role_epoch_header, wants_idempotency_receipt, HttpError,
-    HttpState,
+    coordinated_commit_response_with_ts, decode_bytes_field, decode_opt_bytes_field, default_ack,
+    default_expected, parse_idempotency_key_header, parse_role_epoch_header,
+    wants_idempotency_receipt, HttpError, HttpState,
 };
 use crate::transport::write_coord::{
     coordinated_put_indexed, coordinated_remove_indexed, lookup_commit_ts_ms, CoordinatedPutArgs,
@@ -65,8 +64,9 @@ fn fingerprint_kv_put(
             lg.holder.as_str(),
             lg.generation,
         );
-        let lg_bytes = serde_json::to_vec(&lg_id)
-            .map_err(|err| MembusError::Storage(format!("lease fingerprint encode failed: {err}")))?;
+        let lg_bytes = serde_json::to_vec(&lg_id).map_err(|err| {
+            MembusError::Storage(format!("lease fingerprint encode failed: {err}"))
+        })?;
         h.update((lg_bytes.len() as u32).to_be_bytes());
         h.update(&lg_bytes);
     }
@@ -98,8 +98,9 @@ fn fingerprint_kv_delete(
             lg.holder.as_str(),
             lg.generation,
         );
-        let lg_bytes = serde_json::to_vec(&lg_id)
-            .map_err(|err| MembusError::Storage(format!("lease fingerprint encode failed: {err}")))?;
+        let lg_bytes = serde_json::to_vec(&lg_id).map_err(|err| {
+            MembusError::Storage(format!("lease fingerprint encode failed: {err}"))
+        })?;
         h.update((lg_bytes.len() as u32).to_be_bytes());
         h.update(&lg_bytes);
     }

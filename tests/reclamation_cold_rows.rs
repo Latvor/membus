@@ -34,7 +34,15 @@ fn hex_of(d: &[u8; 32]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn setup_cold_backup(dir: &TempDir) -> (std::path::PathBuf, Arc<FileColdStore>, CasDigest, CasDigest, [u8; 32]) {
+fn setup_cold_backup(
+    dir: &TempDir,
+) -> (
+    std::path::PathBuf,
+    Arc<FileColdStore>,
+    CasDigest,
+    CasDigest,
+    [u8; 32],
+) {
     let src_dir = dir.path().join("src");
     let cold_dir = dir.path().join("cold");
     let backup_dir = dir.path().join("backup");
@@ -65,7 +73,13 @@ fn setup_cold_backup(dir: &TempDir) -> (std::path::PathBuf, Arc<FileColdStore>, 
     let cold_sha: [u8; 32] = Sha256::digest(&logical_body).into();
     let tier_uri = cold.put_object(&cold_sha, &logical_body).unwrap();
     let put_res = storage
-        .put("ns", b"rec/cold", &logical_body, Ack::Flush, ExpectedVersion::Any)
+        .put(
+            "ns",
+            b"rec/cold",
+            &logical_body,
+            Ack::Flush,
+            ExpectedVersion::Any,
+        )
         .unwrap();
     let cref = ColdRef {
         cold_sha256: cold_sha,
@@ -143,7 +157,11 @@ fn cold_row_without_cold_store_fails_closed() {
     .unwrap();
 
     let err = restore
-        .mark(&[kept_digest, dead_digest], &ReclamationRoots::default(), extract_digests)
+        .mark(
+            &[kept_digest, dead_digest],
+            &ReclamationRoots::default(),
+            extract_digests,
+        )
         .unwrap_err();
     assert!(
         matches!(err, MembusError::InvalidArgument(ref msg) if msg.contains("cold store")),
@@ -169,7 +187,11 @@ fn missing_or_corrupt_cold_object_fails_closed() {
     .unwrap()
     .with_cold_store(Arc::clone(&cold) as Arc<dyn ColdStore>);
     let err = restore_corrupt
-        .mark(&[kept_digest, dead_digest], &ReclamationRoots::default(), extract_digests)
+        .mark(
+            &[kept_digest, dead_digest],
+            &ReclamationRoots::default(),
+            extract_digests,
+        )
         .unwrap_err();
     assert!(matches!(err, MembusError::Corruption(_)), "{err:?}");
 
@@ -185,7 +207,11 @@ fn missing_or_corrupt_cold_object_fails_closed() {
     .unwrap()
     .with_cold_store(cold as Arc<dyn ColdStore>);
     let err = restore_missing
-        .mark(&[kept_digest, dead_digest], &ReclamationRoots::default(), extract_digests)
+        .mark(
+            &[kept_digest, dead_digest],
+            &ReclamationRoots::default(),
+            extract_digests,
+        )
         .unwrap_err();
     assert!(matches!(err, MembusError::Corruption(_)), "{err:?}");
 }

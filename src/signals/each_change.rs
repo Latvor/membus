@@ -113,13 +113,12 @@ impl EachChangeSubscription {
                     let storage = Arc::clone(&self.storage);
                     let after = self.fetched_seq;
                     let limit = self.batch_size;
-                    let page = tokio::task::spawn_blocking(move || {
-                        storage.scan_log_after(after, limit)
-                    })
-                    .await
-                    .map_err(|err| {
-                        MembusError::Storage(format!("log catch-up task failed: {err}"))
-                    })??;
+                    let page =
+                        tokio::task::spawn_blocking(move || storage.scan_log_after(after, limit))
+                            .await
+                            .map_err(|err| {
+                                MembusError::Storage(format!("log catch-up task failed: {err}"))
+                            })??;
 
                     if page.scanned_through_seq > self.fetched_seq {
                         self.fetched_seq = page.scanned_through_seq;

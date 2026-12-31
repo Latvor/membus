@@ -148,7 +148,9 @@ pub(super) fn spawn_commit_worker(
                         let (lock, cv) = &*self.worker_state;
                         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                         if state.fatal.is_none() {
-                            eprintln!("search: tantivy commit worker panicked; marking search fatal");
+                            eprintln!(
+                                "search: tantivy commit worker panicked; marking search fatal"
+                            );
                             state.fatal = Some(MembusError::Storage(
                                 "search commit worker exited".to_owned(),
                             ));
@@ -589,7 +591,6 @@ pub(super) fn persist_search_checkpoint(
     storage.meta_put(SEARCH_CHECKPOINT_META_KEY, &buf, true)
 }
 
-
 #[cfg(test)]
 mod liveness_tests {
     use super::*;
@@ -808,13 +809,19 @@ mod liveness_tests {
         {
             let (lock, cv) = &*ws;
             let mut st = lock.lock().unwrap();
-            st.fatal = Some(MembusError::Storage("search commit worker exited".to_owned()));
+            st.fatal = Some(MembusError::Storage(
+                "search commit worker exited".to_owned(),
+            ));
             cv.notify_all();
         }
         // Every flush_sync call MUST return Err promptly (sticky, never hangs, never consumed).
-        let err1 = engine.flush_sync().expect_err("first flush must return fatal");
+        let err1 = engine
+            .flush_sync()
+            .expect_err("first flush must return fatal");
         assert!(matches!(err1, MembusError::Storage(_)));
-        let err2 = engine.flush_sync().expect_err("second flush must also return fatal");
+        let err2 = engine
+            .flush_sync()
+            .expect_err("second flush must also return fatal");
         assert!(matches!(err2, MembusError::Storage(_)));
     }
 
@@ -950,7 +957,10 @@ mod liveness_tests {
             let deadline = Instant::now() + Duration::from_secs(5);
             while !*hit {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                assert!(!remaining.is_zero(), "merge thread never entered open_write");
+                assert!(
+                    !remaining.is_zero(),
+                    "merge thread never entered open_write"
+                );
                 let (guard, _) = cv.wait_timeout(hit, remaining).unwrap();
                 hit = guard;
             }
@@ -1028,7 +1038,10 @@ mod liveness_tests {
             let deadline = Instant::now() + Duration::from_secs(5);
             while !state.worker_paused {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                assert!(!remaining.is_zero(), "pause never completed after merge drained");
+                assert!(
+                    !remaining.is_zero(),
+                    "pause never completed after merge drained"
+                );
                 let (guard, _) = cv.wait_timeout(state, remaining).unwrap();
                 state = guard;
             }

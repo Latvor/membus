@@ -257,7 +257,10 @@ fn restored_voter_cannot_grant_second_vote_or_elect_without_acked_commit() {
     // A wins election with B, proposes and commits X using B's ack.
     let leader_a = elect(&a, &b);
     let append_x = a
-        .propose(&leader_a, Some(tx("committed-x", 99, ExpectedVersion::Absent)))
+        .propose(
+            &leader_a,
+            Some(tx("committed-x", 99, ExpectedVersion::Absent)),
+        )
         .unwrap();
     let (_, outcome) = commit(&a, &b, &append_x);
     assert_eq!(outcome.unwrap().result, ShardResult::Applied);

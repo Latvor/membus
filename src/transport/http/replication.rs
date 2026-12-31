@@ -237,9 +237,12 @@ pub(super) async fn handle_updates_scan(
                 annotate_historical_origin_stamps(storage.as_ref(), &local_node_id, &mut entry);
                 let seq = entry.seq;
                 let wire_entry = WireLogDeltaEntry::from(entry);
-                let entry_bytes = serde_json::to_vec(&wire_entry)
-                    .map(|v| v.len())
-                    .map_err(|err| MembusError::Protocol(format!("wire updates encode failed: {err}")))?;
+                let entry_bytes =
+                    serde_json::to_vec(&wire_entry)
+                        .map(|v| v.len())
+                        .map_err(|err| {
+                            MembusError::Protocol(format!("wire updates encode failed: {err}"))
+                        })?;
                 let next_used = used_bytes
                     .saturating_add(entry_bytes)
                     .saturating_add(usize::from(!kept.is_empty()));
@@ -420,9 +423,9 @@ pub(super) async fn handle_replication_leases_apply(
     state.ctx.check_replicated_apply_allowed(role_epoch)?;
     let mut decoded = Vec::with_capacity(req.entries.len());
     for item in req.entries {
-        let key = B64.decode(&item.key_b64).map_err(|err| {
-            MembusError::InvalidArgument(format!("invalid lease key_b64: {err}"))
-        })?;
+        let key = B64
+            .decode(&item.key_b64)
+            .map_err(|err| MembusError::InvalidArgument(format!("invalid lease key_b64: {err}")))?;
         let record = B64.decode(&item.record_b64).map_err(|err| {
             MembusError::InvalidArgument(format!("invalid lease record_b64: {err}"))
         })?;
@@ -449,7 +452,6 @@ pub(super) async fn handle_replication_leases_apply(
     )
         .into_response())
 }
-
 
 #[derive(Serialize)]
 struct HttpReplicatedCatalogResp {
@@ -507,7 +509,6 @@ pub(super) async fn handle_replication_catalog_install(
     )
         .into_response())
 }
-
 
 fn default_search_ops_ack() -> Ack {
     Ack::Fast

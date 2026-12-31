@@ -62,10 +62,7 @@ fn restore_rotates_epoch_and_records_lineage() {
     let restored = open_storage(&target);
     assert_eq!(restored.epoch(), report.db_epoch);
     assert_ne!(restored.epoch(), manifest.db_epoch);
-    assert_eq!(
-        restored.get("app", b"k2").unwrap().unwrap().value,
-        b"v2"
-    );
+    assert_eq!(restored.get("app", b"k2").unwrap().unwrap().value, b"v2");
 
     let lineage_raw = restored
         .meta_get(META_KEY_RESTORE_LINEAGE)
@@ -122,7 +119,9 @@ fn rotation_preserves_all_trim_fences() {
     let mut pub_raw = [0u8; 16];
     pub_raw[..8].copy_from_slice(&ep.to_be_bytes());
     pub_raw[8..16].copy_from_slice(&2u64.to_be_bytes());
-    storage.meta_put(META_KEY_MESH_PUB_SEQ, &pub_raw, true).unwrap();
+    storage
+        .meta_put(META_KEY_MESH_PUB_SEQ, &pub_raw, true)
+        .unwrap();
 
     let peer_wm = MeshPeerWatermark {
         peer_id: "peer-alpha".to_owned(),
@@ -202,7 +201,13 @@ fn restored_store_refuses_origin_delta_chain_continuation() {
 
     // Export a delta from the rotated restored store; its epoch is the NEW incarnation epoch.
     restored
-        .put("app", b"k2", b"after-restore", Ack::Flush, ExpectedVersion::Any)
+        .put(
+            "app",
+            b"k2",
+            b"after-restore",
+            Ack::Flush,
+            ExpectedVersion::Any,
+        )
         .unwrap();
     let rotated_delta_path = delta_dir.path().join("delta_rotated.json");
     let rotated_bundle = export_incremental_delta(
@@ -277,7 +282,10 @@ fn replicated_entries_keep_origin_stamp_after_restore() {
     assert_eq!(page.entries.len(), 1);
     assert!(page.entries[0].replicated);
     assert_eq!(page.entries[0].mutations.len(), 1);
-    assert_eq!(page.entries[0].mutations[0].origin_stamp.as_ref(), Some(&stamp));
+    assert_eq!(
+        page.entries[0].mutations[0].origin_stamp.as_ref(),
+        Some(&stamp)
+    );
 }
 
 #[test]
@@ -400,7 +408,10 @@ fn restore_of_rotated_backup_without_search_files_keeps_history() {
     assert_ne!(rep2.db_epoch, origin.epoch());
 
     let rotated2 = open_storage(&r2);
-    let lineage_raw = rotated2.meta_get(META_KEY_RESTORE_LINEAGE).unwrap().unwrap();
+    let lineage_raw = rotated2
+        .meta_get(META_KEY_RESTORE_LINEAGE)
+        .unwrap()
+        .unwrap();
     let lineage = decode_restore_lineage(&lineage_raw).unwrap();
     assert_eq!(lineage.len(), 2);
 

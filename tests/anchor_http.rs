@@ -211,7 +211,8 @@ async fn link_and_resolve_code_span_over_http() {
         Method::PUT,
         &format!("/v2/blobs/{NS}?ack=Flush"),
         Bytes::from_static(native),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let stored: Value = serde_json::from_slice(&stored).unwrap();
     assert_eq!(stored["sha256_hex"], native_pin);
@@ -242,7 +243,8 @@ async fn link_and_resolve_code_span_over_http() {
         Method::GET,
         &format!("/v2/blobs/{NS}/{native_pin}"),
         Bytes::new(),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers["x-membus-cas-read-source"], "hot");
     assert_eq!(format!("{:x}", Sha256::digest(&rendition)), native_pin);
@@ -466,7 +468,10 @@ async fn anchor_revision_stored_chunk_requires_namespace_blob_read() {
         let resp = sender.send_request(req).await.expect("send");
         let status = resp.status();
         let bytes = resp.into_body().collect().await.expect("body").to_bytes();
-        (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+        (
+            status,
+            serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+        )
     };
 
     let end = LIB_V1.find("}\n").unwrap() + 1;
@@ -497,11 +502,21 @@ async fn anchor_revision_stored_chunk_requires_namespace_blob_read() {
         .is_none());
 
     // Anchor + blob-write (without blob-read) is also refused on Stored chunks.
-    let (st, _) = authed_post("tok-anchor-blob-write", "/v2/anchor/revision", stored_rev("r1")).await;
+    let (st, _) = authed_post(
+        "tok-anchor-blob-write",
+        "/v2/anchor/revision",
+        stored_rev("r1"),
+    )
+    .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     // Anchor + blob-read succeeds (200) on Stored chunks.
-    let (st, body) = authed_post("tok-anchor-blob-read", "/v2/anchor/revision", stored_rev("r1")).await;
+    let (st, body) = authed_post(
+        "tok-anchor-blob-read",
+        "/v2/anchor/revision",
+        stored_rev("r1"),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{body}");
 
     // Inline chunks still require blob-write (anchor-only refused, anchor+blob-write succeeds).
@@ -513,7 +528,6 @@ async fn anchor_revision_stored_chunk_requires_namespace_blob_read() {
 
     handle.shutdown().await;
 }
-
 
 #[tokio::test]
 async fn anchor_requests_reject_unknown_nested_fields_without_writing() {
@@ -628,8 +642,14 @@ async fn anchor_requests_reject_unknown_nested_fields_without_writing() {
     )
     .await;
     let msg = String::from_utf8_lossy(&bytes);
-    assert!(status.is_client_error(), "select expected 4xx, got {status}: {msg}");
-    assert!(msg.contains("bogus"), "select body did not name field: {msg}");
+    assert!(
+        status.is_client_error(),
+        "select expected 4xx, got {status}: {msg}"
+    );
+    assert!(
+        msg.contains("bogus"),
+        "select body did not name field: {msg}"
+    );
 
     // Resolve nested unknown field (policy.bogus) -> 4xx naming `bogus`.
     let (status, _, bytes) = request(
@@ -647,8 +667,14 @@ async fn anchor_requests_reject_unknown_nested_fields_without_writing() {
     )
     .await;
     let msg = String::from_utf8_lossy(&bytes);
-    assert!(status.is_client_error(), "resolve expected 4xx, got {status}: {msg}");
-    assert!(msg.contains("bogus"), "resolve body did not name field: {msg}");
+    assert!(
+        status.is_client_error(),
+        "resolve expected 4xx, got {status}: {msg}"
+    );
+    assert!(
+        msg.contains("bogus"),
+        "resolve body did not name field: {msg}"
+    );
 
     // Nothing was written under anchor/ in `ns`.
     let (status, body) = post(

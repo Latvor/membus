@@ -143,19 +143,33 @@ impl ServeOptions {
                 "--os-cache-root requires Windows OS cache pressure sampling".to_owned(),
             ));
         }
-        if self.os_cache_root.is_none() && (self.os_max_iops.is_some() || self.os_max_inflight.is_some() || self.os_busy_cutoff_pct.is_some()) {
-            return Err(MembusError::InvalidArgument("OS cache limits require --os-cache-root".into()));
+        if self.os_cache_root.is_none()
+            && (self.os_max_iops.is_some()
+                || self.os_max_inflight.is_some()
+                || self.os_busy_cutoff_pct.is_some())
+        {
+            return Err(MembusError::InvalidArgument(
+                "OS cache limits require --os-cache-root".into(),
+            ));
         }
         let storage_tiers = if self.cold_blob_root.is_some() || self.os_cache_root.is_some() {
             let mut tiers = StorageTierConfig::new(data_dir.clone());
             tiers.cold_blob_root = self.cold_blob_root;
             tiers.os_cache_root = self.os_cache_root;
-            if let Some(v) = self.os_max_iops { tiers.max_iops = v; }
-            if let Some(v) = self.os_max_inflight { tiers.max_inflight = v; }
-            if let Some(v) = self.os_busy_cutoff_pct { tiers.disk_busy_cutoff_pct = v; }
+            if let Some(v) = self.os_max_iops {
+                tiers.max_iops = v;
+            }
+            if let Some(v) = self.os_max_inflight {
+                tiers.max_inflight = v;
+            }
+            if let Some(v) = self.os_busy_cutoff_pct {
+                tiers.disk_busy_cutoff_pct = v;
+            }
             tiers.validate()?;
             Some(tiers)
-        } else { None };
+        } else {
+            None
+        };
 
         let ServeListeners {
             tcp,
@@ -275,5 +289,7 @@ fn parse_u64(val: &str, flag: &str) -> Result<u64, MembusError> {
 }
 
 fn parse_u32(val: &str, flag: &str) -> Result<u32, MembusError> {
-    val.parse::<u32>().map_err(|err| MembusError::InvalidArgument(format!("invalid integer for {flag} ('{val}'): {err}")))
+    val.parse::<u32>().map_err(|err| {
+        MembusError::InvalidArgument(format!("invalid integer for {flag} ('{val}'): {err}"))
+    })
 }

@@ -1,8 +1,7 @@
 use crate::types::{
     Ack, CollectionDescriptor, IndexMutations, IndexedMutation, LeaseGuard, MembusError,
-    OrderedIndexVersionGuard,
-    MutationOp, ReplicatedDelta, ScanOptions, SearchDocument, SearchLogOp, SlotRole, VersionGuard,
-    WriteMutation,
+    MutationOp, OrderedIndexVersionGuard, ReplicatedDelta, ScanOptions, SearchDocument,
+    SearchLogOp, SlotRole, VersionGuard, WriteMutation,
 };
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
@@ -12,11 +11,11 @@ use super::wire::{
     take_bytes, take_count, take_expected, take_json, take_opt_u64, take_sha256, take_string,
     take_u32, take_u64, take_u8, MAX_BATCH_ITEMS,
 };
-use crate::index::MAX_BATCH_FRONTIER;
 use super::{
     BatchNeighborOptions, BfsOptions, NeighborQueryOptions, OrderedKeyFilter, OrderedQueryOptions,
     Request, WriteOptions,
 };
+use crate::index::MAX_BATCH_FRONTIER;
 use crate::types::MAX_IDEMPOTENCY_KEY_BYTES;
 
 const OP_GET: u8 = 1;
@@ -406,7 +405,10 @@ fn encode_indexed_request(req: &Request, buf: &mut BytesMut) -> Result<(), Membu
             }
             buf.put_u8(OP_COMMIT_INDEXED_TX_GUARDED);
             buf.put_u8(*ack as u8);
-            put_json(buf, &(guards, lease_guards, ordered_index_guards, mutations))?;
+            put_json(
+                buf,
+                &(guards, lease_guards, ordered_index_guards, mutations),
+            )?;
         }
         Request::QueryOrderedIndex {
             namespace,
@@ -1418,7 +1420,9 @@ impl WireNeighborQueryOptions {
             rel_filter: self.rel_filter,
             after_cursor: self.after_cursor,
             limit: self.limit as usize,
-            max_bytes: self.max_bytes.map(|b| usize::try_from(b).unwrap_or(usize::MAX)),
+            max_bytes: self
+                .max_bytes
+                .map(|b| usize::try_from(b).unwrap_or(usize::MAX)),
         }
     }
 }
@@ -1460,7 +1464,9 @@ impl WireBfsOptions {
             rel_filter: self.rel_filter,
             max_hops: self.max_hops,
             max_nodes: self.max_nodes as usize,
-            max_bytes: self.max_bytes.map(|b| usize::try_from(b).unwrap_or(usize::MAX)),
+            max_bytes: self
+                .max_bytes
+                .map(|b| usize::try_from(b).unwrap_or(usize::MAX)),
         }
     }
 }
@@ -1501,7 +1507,6 @@ impl WireBatchNeighborOptions {
         }
     }
 }
-
 
 fn validate_write_options(options: &WriteOptions, inner: &Request) -> Result<(), MembusError> {
     if let Some(key) = &options.idempotency_key {

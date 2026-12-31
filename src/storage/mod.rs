@@ -22,8 +22,8 @@ pub mod wal_sync;
 
 pub use os_cache::{OsCacheStats, OS_CACHE_MAX_REQUEST_BYTES};
 pub use tier_config::StorageTierConfig;
-pub use tiered_blob::TierReadStats;
 pub(crate) use tiered_blob::ensure_cold_dirs;
+pub use tiered_blob::TierReadStats;
 
 /// Compatibility re-export module preserving `membus::storage::rocksdb_engine::*` paths.
 pub mod rocksdb_engine;

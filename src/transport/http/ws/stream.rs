@@ -236,7 +236,11 @@ pub(super) struct WsStreamSlot {
 
 impl Drop for WsStreamSlot {
     fn drop(&mut self) {
-        self.conn.active_streams.lock().streams.remove(&self.stream_id);
+        self.conn
+            .active_streams
+            .lock()
+            .streams
+            .remove(&self.stream_id);
     }
 }
 
@@ -643,15 +647,12 @@ mod tests {
     use super::*;
     use crate::auth::{tenant_token_binding, AuthConfig, AuthStore};
     use crate::signals::{SignalBroker, SignalConfig, SignalRing};
-    use crate::SignalPublisher;
     use crate::storage::{RocksDbStorage, StorageConfig, StorageEngine};
     use crate::transport::{ServerConfig, ServerContext};
     use crate::types::{Ack, ExpectedVersion};
+    use crate::SignalPublisher;
 
-    fn test_ws_env(
-        auth_store: Arc<AuthStore>,
-        data_cap: usize,
-    ) -> (
+    type WsTestEnv = (
         tempfile::TempDir,
         Arc<RocksDbStorage>,
         Arc<WsConnState>,
@@ -659,7 +660,9 @@ mod tests {
         mpsc::Receiver<Message>,
         watch::Sender<bool>,
         watch::Receiver<bool>,
-    ) {
+    );
+
+    fn test_ws_env(auth_store: Arc<AuthStore>, data_cap: usize) -> WsTestEnv {
         let dir = tempfile::tempdir().expect("tempdir");
         let signal_cfg = SignalConfig::default();
         let ring = Arc::new(SignalRing::new(signal_cfg));
@@ -702,7 +705,15 @@ mod tests {
             control_tx,
             data_tx,
         });
-        (dir, storage, conn, control_rx, data_rx, shutdown_tx, shutdown_rx)
+        (
+            dir,
+            storage,
+            conn,
+            control_rx,
+            data_rx,
+            shutdown_tx,
+            shutdown_rx,
+        )
     }
 
     fn parse_ws_json(msg: Message) -> serde_json::Value {
@@ -817,13 +828,9 @@ mod tests {
             start_seq: sub.cursor_seq(),
         };
 
-        let narrowed = tenant_token_binding(
-            tok,
-            "tenant:wsnarrow",
-            "wsnarrow",
-            vec![Permission::Write],
-        )
-        .expect("narrowed");
+        let narrowed =
+            tenant_token_binding(tok, "tenant:wsnarrow", "wsnarrow", vec![Permission::Write])
+                .expect("narrowed");
         auth_store.upsert_token(narrowed).expect("upsert");
 
         launch_ws_subscription(

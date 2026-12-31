@@ -63,9 +63,7 @@ impl AdminError {
     fn is_unresolved_fencing(&self) -> bool {
         matches!(
             self.code,
-            "fence_uncertain_degraded"
-                | "ambiguous_promotion_degraded"
-                | "double_fenced_degraded"
+            "fence_uncertain_degraded" | "ambiguous_promotion_degraded" | "double_fenced_degraded"
         )
     }
 }
@@ -333,7 +331,13 @@ async fn handle_admin_catchup(
     }
     let report = state
         .runtime
-        .run_catchup_with_scope(&namespaces, req.mode, req.from_seq, req.full_verify, req.scope)
+        .run_catchup_with_scope(
+            &namespaces,
+            req.mode,
+            req.from_seq,
+            req.full_verify,
+            req.scope,
+        )
         .await
         .map_err(map_membus_error)?;
     Ok((StatusCode::OK, Json(report)).into_response())
@@ -347,9 +351,9 @@ async fn handle_admin_cutover(
     authorize_admin(&state.runtime, &headers)?;
     let req: CutoverReq = parse_optional_json(&body)?;
     let rt = Arc::clone(&state.runtime);
-    let swap_guard = rt.try_admit_admin_swap().map_err(|msg| {
-        admin_error(StatusCode::SERVICE_UNAVAILABLE, "router_shutting_down", msg)
-    })?;
+    let swap_guard = rt
+        .try_admit_admin_swap()
+        .map_err(|msg| admin_error(StatusCode::SERVICE_UNAVAILABLE, "router_shutting_down", msg))?;
     // Detach swap lifetime from the client HTTP connection so a peer disconnect mid-swap
     // cannot cancel the future and strand a half-fenced topology, while keeping the task
     // registered under the router-owned guard across lock waiting and shutdown drain.
@@ -444,9 +448,9 @@ async fn handle_admin_rollback(
     authorize_admin(&state.runtime, &headers)?;
     let req: RollbackReq = parse_optional_json(&body)?;
     let rt = Arc::clone(&state.runtime);
-    let swap_guard = rt.try_admit_admin_swap().map_err(|msg| {
-        admin_error(StatusCode::SERVICE_UNAVAILABLE, "router_shutting_down", msg)
-    })?;
+    let swap_guard = rt
+        .try_admit_admin_swap()
+        .map_err(|msg| admin_error(StatusCode::SERVICE_UNAVAILABLE, "router_shutting_down", msg))?;
     let swap = tokio::spawn(async move {
         let outcome = run_admin_rollback_task(&rt, req).await;
         record_swap_outcome(swap_guard, &outcome);
@@ -535,10 +539,7 @@ fn record_swap_outcome(guard: AdminSwapGuard, outcome: &Result<FencedSwapOutcome
     }
 }
 
-fn check_from_primary(
-    runtime: &RouterRuntime,
-    expected: Option<SlotId>,
-) -> Result<(), AdminError> {
+fn check_from_primary(runtime: &RouterRuntime, expected: Option<SlotId>) -> Result<(), AdminError> {
     if let Some(from) = expected {
         let cur = runtime.primary_slot();
         if from != cur {
@@ -565,7 +566,8 @@ fn check_verification_scope(
             "scope='declared_complete' requires a non-empty 'namespaces' list".to_owned(),
         ));
     }
-    if runtime.topology_snapshot().touched_overflow && scope != VerificationScope::DeclaredComplete {
+    if runtime.topology_snapshot().touched_overflow && scope != VerificationScope::DeclaredComplete
+    {
         return Err(admin_error(
             StatusCode::CONFLICT,
             "scope_unverifiable",
@@ -616,11 +618,13 @@ async fn execute_fenced_slot_swap(
     // the fence receives `role_fenced` and re-enters the hold gate to re-route onto the new primary.
     let hold_cfg = runtime.cutover_hold().config();
     if hold_cfg.enabled {
-        let pre_fence_budget = Duration::from_millis(
-            (hold_cfg.timeout_ms / 10)
-                .clamp(PRE_FENCE_DISPATCH_DRAIN_MIN_MS, PRE_FENCE_DISPATCH_DRAIN_MAX_MS),
-        );
-        let _ = runtime.wait_in_flight_dispatches_drain(pre_fence_budget).await;
+        let pre_fence_budget = Duration::from_millis((hold_cfg.timeout_ms / 10).clamp(
+            PRE_FENCE_DISPATCH_DRAIN_MIN_MS,
+            PRE_FENCE_DISPATCH_DRAIN_MAX_MS,
+        ));
+        let _ = runtime
+            .wait_in_flight_dispatches_drain(pre_fence_budget)
+            .await;
     }
 
     let fenced_old = fence_outgoing_primary(
@@ -922,7 +926,12 @@ async fn drain_and_verify_post_fence_parity(
     // Replicate `CF_META` catalog descriptors & migration state before parity verification.
     if let Err(err) = ctx
         .runtime
-        .sync_catalog(ctx.old_primary, &all_namespaces, ctx.candidate_epoch, ctx.timeout)
+        .sync_catalog(
+            ctx.old_primary,
+            &all_namespaces,
+            ctx.candidate_epoch,
+            ctx.timeout,
+        )
         .await
     {
         ctx.runtime.mark_parity_dirty();

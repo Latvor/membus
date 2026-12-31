@@ -539,9 +539,7 @@ impl RocksDbStorage {
         for (k, v) in self.meta_scan_prefix_impl(META_PREFIX_MESH_PEER)? {
             let peer_name = String::from_utf8_lossy(&k).into_owned();
             let json: serde_json::Value = serde_json::from_slice(&v).map_err(|err| {
-                MembusError::Corruption(format!(
-                    "corrupt mesh peer watermark '{peer_name}': {err}"
-                ))
+                MembusError::Corruption(format!("corrupt mesh peer watermark '{peer_name}': {err}"))
             })?;
             if let (Some(local_ep), Some(outbound_seq)) = (
                 json.get("local_epoch").and_then(|x| x.as_u64()),
@@ -660,9 +658,7 @@ impl RocksDbStorage {
         for (k, v) in puts {
             validate_key(k)?;
             validate_value(v, self.config.max_value_bytes)?;
-            total_bytes = total_bytes
-                .saturating_add(k.len())
-                .saturating_add(v.len());
+            total_bytes = total_bytes.saturating_add(k.len()).saturating_add(v.len());
         }
         for k in deletes {
             validate_key(k)?;

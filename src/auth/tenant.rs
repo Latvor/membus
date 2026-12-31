@@ -2,8 +2,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::RwLock;
-use tokio::sync::watch;
 use subtle::ConstantTimeEq;
+use tokio::sync::watch;
 
 use crate::auth::{AuthConfig, TokenBinding};
 use crate::types::{
@@ -200,10 +200,7 @@ impl AuthStore {
         self.inner.read().clone()
     }
 
-    fn check_expected_generation(
-        &self,
-        expected: Option<u64>,
-    ) -> Result<u64, MembusError> {
+    fn check_expected_generation(&self, expected: Option<u64>) -> Result<u64, MembusError> {
         let current = self.generation.load(Ordering::Acquire);
         if let Some(exp) = expected {
             if exp != current {
@@ -343,10 +340,7 @@ impl AuthStore {
         self.inner.read().authenticate_token(token)
     }
 
-    pub fn authenticate_digest(
-        &self,
-        digest: &[u8; 32],
-    ) -> Result<Option<Principal>, MembusError> {
+    pub fn authenticate_digest(&self, digest: &[u8; 32]) -> Result<Option<Principal>, MembusError> {
         self.inner.read().authenticate_digest(digest)
     }
 

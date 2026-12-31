@@ -1,11 +1,11 @@
 #[cfg(windows)]
 use std::ffi::c_void;
 #[cfg(windows)]
-use std::os::windows::io::AsRawHandle;
-#[cfg(windows)]
 use std::io;
 #[cfg(windows)]
 use std::mem::size_of;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 #[cfg(windows)]
 use std::ptr;
 #[cfg(all(windows, feature = "server"))]
@@ -71,7 +71,10 @@ pub fn pipe_sddl_for_user(user_sid: &str) -> String {
 }
 
 /// Verify that `owner_sid` matches one of `allowed_sids`, failing closed with `Unauthorized`.
-pub fn verify_pipe_owner_against(owner_sid: &str, allowed_sids: &[&str]) -> Result<(), MembusError> {
+pub fn verify_pipe_owner_against(
+    owner_sid: &str,
+    allowed_sids: &[&str],
+) -> Result<(), MembusError> {
     if allowed_sids
         .iter()
         .any(|allowed| owner_sid.eq_ignore_ascii_case(allowed))
@@ -207,7 +210,10 @@ fn create_pipe_instance(
     // SAFETY: `attrs` points to a valid `SECURITY_ATTRIBUTES` with an immutable
     // self-relative security descriptor alive for the duration of `CreateNamedPipeW`.
     unsafe {
-        opts.create_with_security_attributes_raw(pipe_name, (&mut attrs as *mut SecurityAttributes).cast::<c_void>())
+        opts.create_with_security_attributes_raw(
+            pipe_name,
+            (&mut attrs as *mut SecurityAttributes).cast::<c_void>(),
+        )
     }
 }
 
@@ -442,13 +448,7 @@ fn current_user_sid_string() -> Result<String, MembusError> {
     // SAFETY: Size-query call passing a null buffer and zero length with a valid `needed`
     // out-pointer and valid open `token` handle.
     unsafe {
-        GetTokenInformation(
-            token,
-            TOKEN_USER_CLASS,
-            ptr::null_mut(),
-            0,
-            &mut needed,
-        );
+        GetTokenInformation(token, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
     }
     if (needed as usize) < size_of::<TokenUser>() {
         return Err(MembusError::Io(format!(

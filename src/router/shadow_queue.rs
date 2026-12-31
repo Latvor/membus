@@ -287,9 +287,7 @@ impl RouteTopologyState {
 
     pub(crate) fn catchup_start_seq(&self) -> u64 {
         match self.min_failed_seq {
-            Some(failed_seq) => self
-                .last_shadowed_seq
-                .min(failed_seq.saturating_sub(1)),
+            Some(failed_seq) => self.last_shadowed_seq.min(failed_seq.saturating_sub(1)),
             None => self.last_shadowed_seq,
         }
     }
@@ -1380,7 +1378,9 @@ impl RouterRuntime {
 
         let default_start = topo.catchup_start_seq();
         let skipping_gap = from_seq.is_some_and(|seq| {
-            seq > default_start && (topo.dirty_reason == Some(DirtyReason::Gap) || default_start < primary_health.log_horizon_seq)
+            seq > default_start
+                && (topo.dirty_reason == Some(DirtyReason::Gap)
+                    || default_start < primary_health.log_horizon_seq)
         });
         if skipping_gap && !full_verify {
             return Err(MembusError::InvalidArgument(
@@ -1465,8 +1465,13 @@ impl RouterRuntime {
 
         // Replicate `CF_META` collection catalog descriptors & pending migrations so catalog
         // writes through the router converge cleanly without locking cutover/rollback.
-        self.sync_catalog(primary_slot, &verify_list, shadow_health.role_epoch, timeout)
-            .await?;
+        self.sync_catalog(
+            primary_slot,
+            &verify_list,
+            shadow_health.role_epoch,
+            timeout,
+        )
+        .await?;
 
         // `CF_LOG` carries no CAS blobs: copy what the Shadow lacks from the Primary inventory.
         let cas_sync = self.sync_cas_blobs(&verify_list, timeout).await?;
@@ -1495,7 +1500,8 @@ impl RouterRuntime {
         let declared_complete =
             scope == VerificationScope::DeclaredComplete && !requested_namespaces.is_empty();
         let scope_complete = !current.touched_overflow || declared_complete;
-        let full_verify_ok = !skipping_gap || (parity_verified && (cas_inventory_verified || verify_list.is_empty()));
+        let full_verify_ok = !skipping_gap
+            || (parity_verified && (cas_inventory_verified || verify_list.is_empty()));
         if caught_up
             && parity_verified
             && cas_clean
@@ -1692,14 +1698,16 @@ impl RouterRuntime {
                             touched_namespaces.insert(ns.to_owned());
                         }
                     }
-                    let search_stamp = entry.standalone_origin.clone().unwrap_or_else(|| {
-                        ReplicationStamp {
-                            timestamp_ms: entry.ts_ms,
-                            origin_node_id: primary_node_id.clone(),
-                            origin_seq: entry.seq,
-                            value_sha256: [0u8; 32],
-                        }
-                    });
+                    let search_stamp =
+                        entry
+                            .standalone_origin
+                            .clone()
+                            .unwrap_or_else(|| ReplicationStamp {
+                                timestamp_ms: entry.ts_ms,
+                                origin_node_id: primary_node_id.clone(),
+                                origin_seq: entry.seq,
+                                value_sha256: [0u8; 32],
+                            });
                     match shadow
                         .apply_replicated_search_ops(
                             &search_stamp,
@@ -1711,7 +1719,8 @@ impl RouterRuntime {
                         .await?
                     {
                         Some(resp) if resp.status.is_success() => {
-                            total_mutations = total_mutations.saturating_add(entry.search_ops.len() as u64);
+                            total_mutations =
+                                total_mutations.saturating_add(entry.search_ops.len() as u64);
                             self.shadow_applied_total.fetch_add(1, Ordering::AcqRel);
                         }
                         Some(resp) => {
@@ -2106,7 +2115,6 @@ pub(crate) async fn wait_shutdown_ref(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-
 #[cfg(test)]
 mod touched_scope_tests {
     use super::*;
@@ -2114,8 +2122,10 @@ mod touched_scope_tests {
     #[test]
     fn touched_namespace_overflow_sets_flag_and_resets_on_swap_commit() {
         let cfg = RouterConfig::default();
-        let a = Arc::new(UpstreamClient::new(SlotId::SlotA, &cfg.slot_a, cfg.max_body_bytes).unwrap());
-        let b = Arc::new(UpstreamClient::new(SlotId::SlotB, &cfg.slot_b, cfg.max_body_bytes).unwrap());
+        let a =
+            Arc::new(UpstreamClient::new(SlotId::SlotA, &cfg.slot_a, cfg.max_body_bytes).unwrap());
+        let b =
+            Arc::new(UpstreamClient::new(SlotId::SlotB, &cfg.slot_b, cfg.max_body_bytes).unwrap());
         let rt = RouterRuntime::new(a, b, &cfg, None).unwrap();
 
         rt.record_touched_namespace_with_cap("ns1", 2);
@@ -2138,12 +2148,10 @@ mod touched_scope_tests {
 
     fn test_runtime() -> Arc<RouterRuntime> {
         let cfg = RouterConfig::default();
-        let a = Arc::new(
-            UpstreamClient::new(SlotId::SlotA, &cfg.slot_a, cfg.max_body_bytes).unwrap(),
-        );
-        let b = Arc::new(
-            UpstreamClient::new(SlotId::SlotB, &cfg.slot_b, cfg.max_body_bytes).unwrap(),
-        );
+        let a =
+            Arc::new(UpstreamClient::new(SlotId::SlotA, &cfg.slot_a, cfg.max_body_bytes).unwrap());
+        let b =
+            Arc::new(UpstreamClient::new(SlotId::SlotB, &cfg.slot_b, cfg.max_body_bytes).unwrap());
         Arc::new(RouterRuntime::new(a, b, &cfg, None).unwrap())
     }
 

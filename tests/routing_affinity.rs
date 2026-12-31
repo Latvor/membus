@@ -26,7 +26,11 @@ fn split(start: &[u8], group: u32) -> RangeSplit {
     }
 }
 
-fn ordered(scope: RoutingScope, affinity: AffinityRule, splits: Vec<RangeSplit>) -> NamespaceLayout {
+fn ordered(
+    scope: RoutingScope,
+    affinity: AffinityRule,
+    splits: Vec<RangeSplit>,
+) -> NamespaceLayout {
     NamespaceLayout {
         scope,
         affinity,
@@ -72,7 +76,11 @@ fn partition_map_json_round_trips_and_gates_versions() {
     let mut doc: Value = serde_json::from_slice(&json).expect("value");
     doc["contract_version"] = Value::from(ROUTING_CONTRACT_VERSION + 1);
     let err = PartitionMap::from_json(doc.to_string().as_bytes()).expect_err("future version");
-    assert!(err.to_string().contains("unsupported routing contract version"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("unsupported routing contract version"),
+        "{err}"
+    );
 
     let mut doc: Value = serde_json::from_slice(&json).expect("value");
     doc["surprise"] = Value::from(1);
@@ -90,11 +98,27 @@ fn partition_map_json_round_trips_and_gates_versions() {
 fn partition_map_rejects_invalid_layouts() {
     let bad = |layout: NamespaceLayout| PartitionMap::new(1, vec![layout]).expect_err("invalid");
     bad(ordered(scope(), slash(1), vec![split(b"a/", 1)]));
-    bad(ordered(scope(), slash(1), vec![split(b"", 1), split(b"m/", 2), split(b"m/", 3)]));
-    bad(ordered(scope(), slash(1), vec![split(b"", 1), split(b"m/x", 2)]));
+    bad(ordered(
+        scope(),
+        slash(1),
+        vec![split(b"", 1), split(b"m/", 2), split(b"m/", 3)],
+    ));
+    bad(ordered(
+        scope(),
+        slash(1),
+        vec![split(b"", 1), split(b"m/x", 2)],
+    ));
     bad(ordered(scope(), slash(0), vec![split(b"", 1)]));
-    bad(ordered(RoutingScope::new("", NS), slash(1), vec![split(b"", 1)]));
-    bad(ordered(RoutingScope::new("bad\ntenant", NS), slash(1), vec![split(b"", 1)]));
+    bad(ordered(
+        RoutingScope::new("", NS),
+        slash(1),
+        vec![split(b"", 1)],
+    ));
+    bad(ordered(
+        RoutingScope::new("bad\ntenant", NS),
+        slash(1),
+        vec![split(b"", 1)],
+    ));
     bad(ordered(scope(), slash(1), Vec::new()));
     bad(NamespaceLayout {
         scope: scope(),
@@ -105,13 +129,16 @@ fn partition_map_rejects_invalid_layouts() {
     });
     let ok = ordered(scope(), slash(1), vec![split(b"", 1)]);
     assert!(PartitionMap::new(0, vec![ok.clone()]).is_err(), "epoch 0");
-    assert!(PartitionMap::new(1, vec![ok.clone(), ok]).is_err(), "duplicate scope");
+    assert!(
+        PartitionMap::new(1, vec![ok.clone(), ok]).is_err(),
+        "duplicate scope"
+    );
 }
 
 #[test]
 fn stale_map_epoch_is_an_explicit_error() {
-    let map = PartitionMap::new(7, vec![ordered(scope(), slash(1), vec![split(b"", 1)])])
-        .expect("map");
+    let map =
+        PartitionMap::new(7, vec![ordered(scope(), slash(1), vec![split(b"", 1)])]).expect("map");
     map.check_epoch(7).expect("current");
     match map.check_epoch(6) {
         Err(MembusError::StaleRoute {
@@ -139,7 +166,11 @@ fn tenants_are_isolated_and_unmapped_scopes_are_not_found() {
         1,
         vec![
             ordered(scope(), slash(1), vec![split(b"", 1)]),
-            ordered(RoutingScope::new("tenant-b", NS), slash(1), vec![split(b"", 2)]),
+            ordered(
+                RoutingScope::new("tenant-b", NS),
+                slash(1),
+                vec![split(b"", 2)],
+            ),
         ],
     )
     .expect("map");
@@ -185,7 +216,11 @@ fn affinity_family_keeps_record_guard_index_and_lease_keys_together() {
         vec![ordered(
             scope(),
             slash(2),
-            vec![split(b"", 1), split(b"users/42/", 2), split(b"users/43/", 3)],
+            vec![
+                split(b"", 1),
+                split(b"users/42/", 2),
+                split(b"users/43/", 3),
+            ],
         )],
     )
     .expect("ordered");
@@ -199,16 +234,29 @@ fn affinity_family_keeps_record_guard_index_and_lease_keys_together() {
         let (_, family) = stamps.into_iter().next().expect("one");
         assert_eq!(family, b"users/42/");
     }
-    assert_eq!(ordered_map.route(&scope(), b"users/42/x").expect("r").group, GroupId(2));
-    assert_eq!(ordered_map.route(&scope(), b"users/41/x").expect("r").group, GroupId(1));
-    assert_eq!(ordered_map.route(&scope(), b"users/43/x").expect("r").group, GroupId(3));
+    assert_eq!(
+        ordered_map.route(&scope(), b"users/42/x").expect("r").group,
+        GroupId(2)
+    );
+    assert_eq!(
+        ordered_map.route(&scope(), b"users/41/x").expect("r").group,
+        GroupId(1)
+    );
+    assert_eq!(
+        ordered_map.route(&scope(), b"users/43/x").expect("r").group,
+        GroupId(3)
+    );
 
     // Independent families spread across the hash buckets.
     let spread: BTreeSet<_> = (0..200)
         .map(|i| hashed.route(&scope(), format!("users/{i}/body").as_bytes()))
         .map(|s| s.expect("route").group)
         .collect();
-    assert!(spread.len() > 8, "families hashed to {} groups", spread.len());
+    assert!(
+        spread.len() > 8,
+        "families hashed to {} groups",
+        spread.len()
+    );
 }
 
 #[test]
@@ -246,21 +294,35 @@ fn prefix_plans_prune_split_and_unsplit_prefixes() {
             },
         ]
     );
-    assert_eq!(all.targets[3].ranges[0].end, None, "last range is unbounded");
+    assert_eq!(
+        all.targets[3].ranges[0].end, None,
+        "last range is unbounded"
+    );
 
     // Unsplit prefixes stay in one group.
     assert_eq!(groups(&plan(b"a")), vec![1]);
-    assert_eq!(groups(&plan(b"c")), vec![2], "prefix equal to a split start");
+    assert_eq!(
+        groups(&plan(b"c")),
+        vec![2],
+        "prefix equal to a split start"
+    );
     assert_eq!(groups(&plan(b"b\xff")), vec![1], "0xff tail before a split");
     assert_eq!(plan(b"b\xff").targets[0].ranges[0].end, Some(b"c".to_vec()));
 
     // Split prefixes contact exactly the overlapping groups.
     assert_eq!(groups(&plan(b"k")), vec![1, 3, 4]);
-    assert_eq!(groups(&plan(b"k\xff")), vec![3, 4], "0xff suffix spanning a split");
+    assert_eq!(
+        groups(&plan(b"k\xff")),
+        vec![3, 4],
+        "0xff suffix spanning a split"
+    );
     assert_eq!(groups(&plan(b"k\xff\xff")), vec![4]);
     let tail = plan(b"\xff\xff");
     assert_eq!(groups(&tail), vec![4]);
-    assert_eq!(tail.targets[0].ranges[0].end, None, "all-0xff prefix has no successor");
+    assert_eq!(
+        tail.targets[0].ranges[0].end, None,
+        "all-0xff prefix has no successor"
+    );
     assert_eq!(groups(&plan(b"d")), vec![2]);
 }
 
@@ -277,7 +339,9 @@ fn hashed_prefix_plans_pin_complete_families_to_one_group() {
         }],
     )
     .expect("map");
-    let family = map.plan_prefix(&scope(), b"users/42/profile").expect("plan");
+    let family = map
+        .plan_prefix(&scope(), b"users/42/profile")
+        .expect("plan");
     assert_eq!(family.family.as_deref(), Some(&b"users/42/"[..]));
     assert_eq!(family.targets.len(), 1);
     assert_eq!(
@@ -287,7 +351,10 @@ fn hashed_prefix_plans_pin_complete_families_to_one_group() {
     let scattered = map.plan_prefix(&scope(), b"users/").expect("plan");
     assert_eq!(scattered.family, None);
     assert_eq!(groups(&scattered), vec![1, 2, 3], "distinct buckets only");
-    assert_eq!(groups(&map.plan_prefix(&scope(), b"").expect("plan")), vec![1, 2, 3]);
+    assert_eq!(
+        groups(&map.plan_prefix(&scope(), b"").expect("plan")),
+        vec![1, 2, 3]
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -352,7 +419,11 @@ fn request(prefix: &[u8], cursor: Option<String>, limit: usize) -> PrefixScanReq
 fn map_v1() -> PartitionMap {
     PartitionMap::new(
         1,
-        vec![ordered(scope(), slash(1), vec![split(b"", 1), split(b"k/", 2)])],
+        vec![ordered(
+            scope(),
+            slash(1),
+            vec![split(b"", 1), split(b"k/", 2)],
+        )],
     )
     .expect("map v1")
 }
@@ -363,7 +434,12 @@ fn map_v2() -> PartitionMap {
         vec![ordered(
             scope(),
             slash(1),
-            vec![split(b"", 1), split(b"f/", 3), split(b"k/", 2), split(b"p/", 3)],
+            vec![
+                split(b"", 1),
+                split(b"f/", 3),
+                split(b"k/", 2),
+                split(b"p/", 3),
+            ],
         )],
     )
     .expect("map v2")
@@ -379,7 +455,11 @@ fn seed_keys(cluster: &Cluster, map: &PartitionMap) -> Vec<Vec<u8>> {
         }
     }
     // Keys exercising 0x00 and 0xff bytes at the family edge.
-    for key in [b"k/\x00".to_vec(), b"k/\xff".to_vec(), b"k/\xff\xff".to_vec()] {
+    for key in [
+        b"k/\x00".to_vec(),
+        b"k/\xff".to_vec(),
+        b"k/\xff\xff".to_vec(),
+    ] {
         cluster.put(map, &key, b"edge");
         keys.push(key);
     }
@@ -393,7 +473,11 @@ fn migrate_to_v2(cluster: &Cluster, v1: &PartitionMap, v2: &PartitionMap, keys: 
         let from = v1.route(&scope(), key).expect("v1").group;
         let to = v2.route(&scope(), key).expect("v2").group;
         if from != to {
-            let rec = cluster.storage(from).get(NS, key).expect("get").expect("present");
+            let rec = cluster
+                .storage(from)
+                .get(NS, key)
+                .expect("get")
+                .expect("present");
             cluster
                 .storage(to)
                 .put(NS, key, &rec.value, Ack::Fast, ExpectedVersion::Any)
@@ -429,8 +513,8 @@ fn prefix_cursor_pages_across_a_map_split_without_gaps_or_duplicates() {
     while let Some(token) = cursor {
         let decoded = PrefixCursor::decode(&token).expect("cursor");
         assert_eq!(decoded.map_epoch(), 1, "cursor stays on the planning epoch");
-        let page =
-            scan_prefix_page(&history, &cluster.groups, &request(b"", Some(token), 7)).expect("page");
+        let page = scan_prefix_page(&history, &cluster.groups, &request(b"", Some(token), 7))
+            .expect("page");
         assert!(
             page.contacted_groups.iter().all(|g| [1, 2].contains(&g.0)),
             "old cut is served by its own groups: {:?}",
@@ -442,15 +526,22 @@ fn prefix_cursor_pages_across_a_map_split_without_gaps_or_duplicates() {
         pages += 1;
     }
     assert!(pages > 10);
-    assert_eq!(seen, keys, "every key exactly once, in order, at the original cut");
-    assert_eq!(cluster.groups.pins().active(), 0, "final page releases the cut");
+    assert_eq!(
+        seen, keys,
+        "every key exactly once, in order, at the original cut"
+    );
+    assert_eq!(
+        cluster.groups.pins().active(),
+        0,
+        "final page releases the cut"
+    );
 
     // A fresh scan plans on the new map and sees the new state.
     let mut fresh = Vec::new();
     let mut cursor = None;
     loop {
-        let page = scan_prefix_page(&history, &cluster.groups, &request(b"", cursor, 50))
-            .expect("fresh");
+        let page =
+            scan_prefix_page(&history, &cluster.groups, &request(b"", cursor, 50)).expect("fresh");
         assert_eq!(page.cut.map_epoch, 2);
         fresh.extend(page.entries.into_iter().map(|e| e.key));
         cursor = page.next_cursor;
@@ -489,8 +580,8 @@ fn contacted_groups_match_the_pruned_plan() {
         assert!(page.entries.iter().all(|e| e.key.starts_with(prefix)));
         assert!(page.next_cursor.is_none());
     }
-    let ff = scan_prefix_page(&history, &cluster.groups, &request(b"k/\xff", None, 10))
-        .expect("ff");
+    let ff =
+        scan_prefix_page(&history, &cluster.groups, &request(b"k/\xff", None, 10)).expect("ff");
     let keys: Vec<&[u8]> = ff.entries.iter().map(|e| e.key.as_slice()).collect();
     assert_eq!(keys, vec![&b"k/\xff"[..], &b"k/\xff\xff"[..]]);
 }
@@ -546,16 +637,24 @@ fn prefix_cursor_expires_explicitly() {
     for member in &page.cut.members {
         assert!(cluster.groups.pins().release(member));
     }
-    let err = scan_prefix_page(&history, &cluster.groups, &request(b"", page.next_cursor, 5))
-        .expect_err("released");
+    let err = scan_prefix_page(
+        &history,
+        &cluster.groups,
+        &request(b"", page.next_cursor, 5),
+    )
+    .expect_err("released");
     assert!(matches!(err, MembusError::CutExpired(_)), "{err}");
 
     // Retired map epoch releases the cursor's pins immediately.
     let mut history = PartitionMapHistory::new(v1.clone(), 1).expect("history");
     let page = scan_prefix_page(&history, &cluster.groups, &request(b"", None, 5)).expect("p1");
     history.install(map_v2()).expect("v2");
-    let err = scan_prefix_page(&history, &cluster.groups, &request(b"", page.next_cursor, 5))
-        .expect_err("retired");
+    let err = scan_prefix_page(
+        &history,
+        &cluster.groups,
+        &request(b"", page.next_cursor, 5),
+    )
+    .expect_err("retired");
     assert!(matches!(err, MembusError::CutExpired(_)), "{err}");
     assert_eq!(cluster.groups.pins().active(), 0);
 
@@ -565,15 +664,23 @@ fn prefix_cursor_expires_explicitly() {
     req.ttl_ms = 250;
     let page = scan_prefix_page(&history, &cluster.groups, &req).expect("p1");
     std::thread::sleep(std::time::Duration::from_millis(600));
-    let err = scan_prefix_page(&history, &cluster.groups, &request(b"", page.next_cursor, 5))
-        .expect_err("deadline");
+    let err = scan_prefix_page(
+        &history,
+        &cluster.groups,
+        &request(b"", page.next_cursor, 5),
+    )
+    .expect_err("deadline");
     assert!(matches!(err, MembusError::CutExpired(_)), "{err}");
 
     // Scope replay and tampering are rejected outright.
     let page = scan_prefix_page(&history, &cluster.groups, &request(b"a", None, 2)).expect("p1");
     let token = page.next_cursor.expect("more");
-    let err = scan_prefix_page(&history, &cluster.groups, &request(b"b", Some(token.clone()), 2))
-        .expect_err("other prefix");
+    let err = scan_prefix_page(
+        &history,
+        &cluster.groups,
+        &request(b"b", Some(token.clone()), 2),
+    )
+    .expect_err("other prefix");
     assert!(matches!(err, MembusError::InvalidArgument(_)), "{err}");
     let mut forged = token;
     forged.push('A');
@@ -602,7 +709,8 @@ fn a_forged_cursor_cannot_release_a_neighbouring_scan() {
     let v1 = map_v1();
     seed_keys(&cluster, &v1);
     let history = PartitionMapHistory::new(v1, 1).expect("history");
-    let victim = scan_prefix_page(&history, &cluster.groups, &request(b"", None, 5)).expect("victim");
+    let victim =
+        scan_prefix_page(&history, &cluster.groups, &request(b"", None, 5)).expect("victim");
     let probe = scan_prefix_page(&history, &cluster.groups, &request(b"", None, 5)).expect("probe");
     let mut forged =
         PrefixCursor::decode(probe.next_cursor.as_deref().expect("more")).expect("decode");
@@ -615,8 +723,12 @@ fn a_forged_cursor_cannot_release_a_neighbouring_scan() {
         &cluster.groups,
         &request(b"", Some(forged.encode().expect("encode")), 5),
     );
-    let page = scan_prefix_page(&history, &cluster.groups, &request(b"", victim.next_cursor, 5))
-        .expect("the victim's cut survives a forged neighbour");
+    let page = scan_prefix_page(
+        &history,
+        &cluster.groups,
+        &request(b"", victim.next_cursor, 5),
+    )
+    .expect("the victim's cut survives a forged neighbour");
     assert!(!page.entries.is_empty());
 }
 
@@ -625,8 +737,16 @@ fn partition_map_rejects_same_namespace_across_tenants_on_one_group() {
     let shared_group = PartitionMap::new(
         1,
         vec![
-            ordered(RoutingScope::new("tenant-a", NS), slash(1), vec![split(b"", 1)]),
-            ordered(RoutingScope::new("tenant-b", NS), slash(1), vec![split(b"", 1)]),
+            ordered(
+                RoutingScope::new("tenant-a", NS),
+                slash(1),
+                vec![split(b"", 1)],
+            ),
+            ordered(
+                RoutingScope::new("tenant-b", NS),
+                slash(1),
+                vec![split(b"", 1)],
+            ),
         ],
     );
     assert!(
@@ -638,16 +758,32 @@ fn partition_map_rejects_same_namespace_across_tenants_on_one_group() {
     assert!(PartitionMap::new(
         1,
         vec![
-            ordered(RoutingScope::new("tenant-a", NS), slash(1), vec![split(b"", 1)]),
-            ordered(RoutingScope::new("tenant-b", NS), slash(1), vec![split(b"", 2)]),
+            ordered(
+                RoutingScope::new("tenant-a", NS),
+                slash(1),
+                vec![split(b"", 1)]
+            ),
+            ordered(
+                RoutingScope::new("tenant-b", NS),
+                slash(1),
+                vec![split(b"", 2)]
+            ),
         ],
     )
     .is_ok());
     assert!(PartitionMap::new(
         1,
         vec![
-            ordered(RoutingScope::new("tenant-a", "ns1"), slash(1), vec![split(b"", 1)]),
-            ordered(RoutingScope::new("tenant-b", "ns2"), slash(1), vec![split(b"", 1)]),
+            ordered(
+                RoutingScope::new("tenant-a", "ns1"),
+                slash(1),
+                vec![split(b"", 1)]
+            ),
+            ordered(
+                RoutingScope::new("tenant-b", "ns2"),
+                slash(1),
+                vec![split(b"", 1)]
+            ),
         ],
     )
     .is_ok());

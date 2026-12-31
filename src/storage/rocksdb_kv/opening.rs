@@ -14,7 +14,8 @@ use rocksdb::{
 use serde::{Deserialize, Serialize};
 
 use crate::storage::codec::{
-    decode_log_entry_delta, decode_log_seq, decode_record_parts, kv_prefix_in_domain, kv_prefix_transform,
+    decode_log_entry_delta, decode_log_seq, decode_record_parts, kv_prefix_in_domain,
+    kv_prefix_transform,
 };
 use crate::storage::constants::{
     ALL_COLUMN_FAMILIES, CF_BLOB, CF_IDX_EDGE, CF_IDX_ORD, CF_IDX_REV, CF_KV, CF_LEASE, CF_LOG,
@@ -29,9 +30,8 @@ use crate::types::{now_unix_ms, MembusError};
 
 use super::helpers::{
     decode_epoch_seq_meta, decode_u64_meta, map_rocksdb_err, map_tx_err, META_KEY_EPOCH,
-    META_KEY_HLC_FLOOR,
-    META_KEY_LOCAL_NODE_HISTORY, META_KEY_LOG_HORIZON, META_KEY_RESTORE_LINEAGE,
-    META_PREFIX_IDEM_ORD,
+    META_KEY_HLC_FLOOR, META_KEY_LOCAL_NODE_HISTORY, META_KEY_LOG_HORIZON,
+    META_KEY_RESTORE_LINEAGE, META_PREFIX_IDEM_ORD,
 };
 use super::log_meta::EPOCH_KEYED_WATERMARKS;
 use super::state::LocalNodeIdentityHistory;
@@ -366,7 +366,9 @@ fn legacy_mesh_timestamp(prefix: &[u8], suffix: &[u8], value: &[u8]) -> Result<u
             .map_err(|err| MembusError::Corruption(format!("corrupt mesh lww record: {err}"))),
         META_PREFIX_MESH_LOCAL_LWW => serde_json::from_slice::<LocalLineage>(value)
             .map(|row| row.ts_ms)
-            .map_err(|err| MembusError::Corruption(format!("corrupt mesh local_lww record: {err}"))),
+            .map_err(|err| {
+                MembusError::Corruption(format!("corrupt mesh local_lww record: {err}"))
+            }),
         META_PREFIX_MESH_TOMB if value.len() == 16 => {
             decode_u64_meta(&value[8..], "mesh tombstone timestamp")
         }
@@ -376,7 +378,9 @@ fn legacy_mesh_timestamp(prefix: &[u8], suffix: &[u8], value: &[u8]) -> Result<u
             .and_then(|key| key.rsplit_once(':'))
             .and_then(|(_, ts)| ts.parse().ok())
             .ok_or_else(|| MembusError::Corruption("corrupt mesh search receipt key".to_owned())),
-        _ => Err(MembusError::Corruption("invalid mesh clock metadata".to_owned())),
+        _ => Err(MembusError::Corruption(
+            "invalid mesh clock metadata".to_owned(),
+        )),
     }
 }
 
@@ -408,10 +412,7 @@ pub fn decode_restore_lineage(raw: &[u8]) -> Result<Vec<RestoreLineageEntry>, Me
 
 /// Return all `CF_LOG` epochs belonging to this store's lineage (`current_epoch` plus every
 /// origin and rotated epoch recorded in `restore:lineage`).
-pub fn accepted_lineage_epochs(
-    current_epoch: u64,
-    lineage: &[RestoreLineageEntry],
-) -> Vec<u64> {
+pub fn accepted_lineage_epochs(current_epoch: u64, lineage: &[RestoreLineageEntry]) -> Vec<u64> {
     let mut epochs = Vec::with_capacity(1 + lineage.len() * 2);
     epochs.push(current_epoch);
     for entry in lineage {
@@ -565,9 +566,8 @@ pub(crate) fn rotate_restored_incarnation(
         created_at_ms: now_unix_ms(),
     };
     lineage.push(entry.clone());
-    let lineage_bytes = serde_json::to_vec(&lineage).map_err(|err| {
-        MembusError::Storage(format!("encode restore:lineage failed: {err}"))
-    })?;
+    let lineage_bytes = serde_json::to_vec(&lineage)
+        .map_err(|err| MembusError::Storage(format!("encode restore:lineage failed: {err}")))?;
 
     let mut wo = WriteOptions::default();
     wo.set_sync(true);

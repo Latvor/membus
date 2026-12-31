@@ -539,8 +539,12 @@ mod tests {
     fn drain_until_aborts_on_deadline_and_restores_admission() {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(
-            RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-                .unwrap(),
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig::default(),
+                Arc::new(NoopPublisher),
+            )
+            .unwrap(),
         );
         let ctx = make_ctx(storage as Arc<dyn StorageEngine>, SlotRole::Active);
 
@@ -589,8 +593,12 @@ mod tests {
     fn sentinel_state_accepts_expected_read_only_zero_and_advances_monotonically() {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(
-            RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-                .unwrap(),
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig::default(),
+                Arc::new(NoopPublisher),
+            )
+            .unwrap(),
         );
         let disk_state = SlotRoleState {
             role: SlotRole::Active,
@@ -637,10 +645,17 @@ mod tests {
     fn non_sentinel_disk_divergence_adopts_disk_before_comparing() {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(
-            RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-                .unwrap(),
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig::default(),
+                Arc::new(NoopPublisher),
+            )
+            .unwrap(),
         );
-        let ctx = make_ctx(Arc::clone(&storage) as Arc<dyn StorageEngine>, SlotRole::Active);
+        let ctx = make_ctx(
+            Arc::clone(&storage) as Arc<dyn StorageEngine>,
+            SlotRole::Active,
+        );
         let disk_state = SlotRoleState {
             role: SlotRole::Shadow,
             role_epoch: 5,
@@ -657,7 +672,16 @@ mod tests {
         let err = ctx
             .transition_slot_role(SlotRole::Active, 1, SlotRole::Draining)
             .unwrap_err();
-        assert!(matches!(err, MembusError::Conflict { actual: Some(5), .. }), "{err:?}");
+        assert!(
+            matches!(
+                err,
+                MembusError::Conflict {
+                    actual: Some(5),
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
         assert_eq!(ctx.slot_role_state(), disk_state);
     }
 
@@ -665,10 +689,17 @@ mod tests {
     fn corrupt_disk_metadata_still_returns_corruption() {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(
-            RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-                .unwrap(),
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig::default(),
+                Arc::new(NoopPublisher),
+            )
+            .unwrap(),
         );
-        let ctx = make_ctx(Arc::clone(&storage) as Arc<dyn StorageEngine>, SlotRole::Active);
+        let ctx = make_ctx(
+            Arc::clone(&storage) as Arc<dyn StorageEngine>,
+            SlotRole::Active,
+        );
         storage
             .meta_put(META_KEY_SLOT_ROLE, b"not-valid-json", true)
             .unwrap();
@@ -682,8 +713,12 @@ mod tests {
     fn concurrent_transition_times_out_cleanly_while_first_transition_drains() {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(
-            RocksDbStorage::open(dir.path(), StorageConfig::default(), Arc::new(NoopPublisher))
-                .unwrap(),
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig::default(),
+                Arc::new(NoopPublisher),
+            )
+            .unwrap(),
         );
         let ctx = make_ctx(storage as Arc<dyn StorageEngine>, SlotRole::Active);
         let permit = ctx.acquire_client_write_fence(Some(1)).unwrap();

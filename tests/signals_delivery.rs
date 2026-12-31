@@ -105,7 +105,12 @@ async fn lagging_subscriber_catches_up_from_log_cf_and_transitions_to_ram_ring()
             .expect("timeout")
             .expect("ok")
             .expect("event");
-        assert!(ev.seq > last_seq, "non-monotonic seq {} <= {}", ev.seq, last_seq);
+        assert!(
+            ev.seq > last_seq,
+            "non-monotonic seq {} <= {}",
+            ev.seq,
+            last_seq
+        );
         assert_eq!(ev.key, format!("k/{i:04}").as_bytes());
         assert_eq!(ev.value_hint.as_deref(), Some(format!("v-{i}").as_bytes()));
         last_seq = ev.seq;
@@ -195,7 +200,13 @@ async fn trimmed_horizon_and_wrong_epoch_return_explicit_gap() {
 
     for i in 1..=30u64 {
         storage
-            .put("trim", format!("k{i}").as_bytes(), b"v", Ack::Fast, ExpectedVersion::Any)
+            .put(
+                "trim",
+                format!("k{i}").as_bytes(),
+                b"v",
+                Ack::Fast,
+                ExpectedVersion::Any,
+            )
             .expect("put");
     }
 
@@ -471,7 +482,13 @@ async fn atomic_multi_key_commit_tx_wakes_atomically_and_handles_oversized_batch
         .commit_tx(&[], &huge_muts, Ack::Fast)
         .expect("huge commit_tx");
     storage
-        .put("batch_ns", b"after_huge", b"ok", Ack::Fast, ExpectedVersion::Any)
+        .put(
+            "batch_ns",
+            b"after_huge",
+            b"ok",
+            Ack::Fast,
+            ExpectedVersion::Any,
+        )
         .expect("post huge put");
 
     for k in 0..24u32 {
@@ -498,7 +515,13 @@ async fn each_change_cursor_seq_tracks_delivered_events_and_rejects_future_since
 
     for i in 1..=20u64 {
         storage
-            .put("cur", format!("k{i}").as_bytes(), b"v", Ack::Fast, ExpectedVersion::Any)
+            .put(
+                "cur",
+                format!("k{i}").as_bytes(),
+                b"v",
+                Ack::Fast,
+                ExpectedVersion::Any,
+            )
             .expect("put");
     }
 
@@ -567,7 +590,13 @@ async fn signal_ring_bounds_ephemeral_namespaces_and_clamps_live_max_pending() {
         .expect("sub live");
     for i in 0..12u32 {
         storage
-            .put("clamped", format!("k{i}").as_bytes(), b"v", Ack::Fast, ExpectedVersion::Any)
+            .put(
+                "clamped",
+                format!("k{i}").as_bytes(),
+                b"v",
+                Ack::Fast,
+                ExpectedVersion::Any,
+            )
             .expect("put");
     }
     let err = sub.next_event().await.unwrap_err();
@@ -598,7 +627,13 @@ async fn need_log_catchup_non_matching_page_delivers_ram_event_without_hanging()
             .expect("put non-matching");
     }
     let hit_res = storage
-        .put("mix", b"want/hit", b"target", Ack::Fast, ExpectedVersion::Any)
+        .put(
+            "mix",
+            b"want/hit",
+            b"target",
+            Ack::Fast,
+            ExpectedVersion::Any,
+        )
         .expect("put matching");
 
     let mut sub = broker
@@ -625,7 +660,13 @@ async fn evicted_idle_namespace_channel_preserves_watermark_and_catches_up_via_l
     let (storage, broker) = setup_broker(&dir, signal_cfg);
 
     let first = storage
-        .put("evict_target", b"k1", b"v1", Ack::Fast, ExpectedVersion::Any)
+        .put(
+            "evict_target",
+            b"k1",
+            b"v1",
+            Ack::Fast,
+            ExpectedVersion::Any,
+        )
         .expect("put target");
 
     // Churn 256 ephemeral namespaces so `evict_target`'s idle channel is evicted from its shard.
@@ -656,7 +697,13 @@ async fn evicted_idle_namespace_channel_preserves_watermark_and_catches_up_via_l
     assert_eq!(ev1.key, b"k1");
 
     let second = storage
-        .put("evict_target", b"k2", b"v2", Ack::Fast, ExpectedVersion::Any)
+        .put(
+            "evict_target",
+            b"k2",
+            b"v2",
+            Ack::Fast,
+            ExpectedVersion::Any,
+        )
         .expect("put live");
     let ev2 = timeout(Duration::from_secs(2), sub.next_event())
         .await
@@ -1059,7 +1106,6 @@ mod durable_delivery {
     }
 }
 
-
 #[tokio::test]
 async fn literal_star_namespace_not_double_published_to_wildcard_ring() {
     let dir = TempDir::new().expect("tempdir");
@@ -1087,8 +1133,14 @@ async fn literal_star_namespace_not_double_published_to_wildcard_ring() {
         .expect("ok e2")
         .expect("event e2");
 
-    assert_eq!((e1.namespace.as_str(), e1.seq, e1.key.as_slice()), ("*", c1.seq, b"k1".as_slice()));
-    assert_eq!((e2.namespace.as_str(), e2.seq, e2.key.as_slice()), ("other", c2.seq, b"k2".as_slice()));
+    assert_eq!(
+        (e1.namespace.as_str(), e1.seq, e1.key.as_slice()),
+        ("*", c1.seq, b"k1".as_slice())
+    );
+    assert_eq!(
+        (e2.namespace.as_str(), e2.seq, e2.key.as_slice()),
+        ("other", c2.seq, b"k2".as_slice())
+    );
 }
 
 #[tokio::test]
@@ -1119,9 +1171,10 @@ async fn sse_each_mode_honors_last_event_id_header() {
 
     // Malformed Last-Event-ID is rejected with 400.
     let stream_bad = TcpStream::connect(addr).await.expect("connect bad");
-    let (mut sender_bad, conn_bad) = hyper::client::conn::http1::handshake(TokioIo::new(stream_bad))
-        .await
-        .expect("hs bad");
+    let (mut sender_bad, conn_bad) =
+        hyper::client::conn::http1::handshake(TokioIo::new(stream_bad))
+            .await
+            .expect("hs bad");
     tokio::spawn(async move {
         let _ = conn_bad.await;
     });
@@ -1145,7 +1198,10 @@ async fn sse_each_mode_honors_last_event_id_header() {
     });
     let req = Request::builder()
         .method(Method::GET)
-        .uri(format!("/v2/signals/sse_resume/stream?mode=each&epoch={}", c1.epoch))
+        .uri(format!(
+            "/v2/signals/sse_resume/stream?mode=each&epoch={}",
+            c1.epoch
+        ))
         .header("host", addr.to_string())
         .header("last-event-id", c1.seq.to_string())
         .body(Empty::<Bytes>::new())
@@ -1165,7 +1221,10 @@ async fn sse_each_mode_honors_last_event_id_header() {
             text.push_str(&String::from_utf8_lossy(chunk));
         }
     }
-    assert!(text.contains(&format!("\"start_seq\":{}", c1.seq)), "{text}");
+    assert!(
+        text.contains(&format!("\"start_seq\":{}", c1.seq)),
+        "{text}"
+    );
     assert!(text.contains(&format!("id: {}", c2.seq)), "{text}");
     assert!(!text.contains(&format!("id: {}", c1.seq)), "{text}");
 

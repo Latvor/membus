@@ -29,15 +29,14 @@ use crate::types::MembusError;
 pub use config::{
     load_secret_file, parse_router_args, router_usage_text, validate_router_bind_security,
     validate_router_config, CutoverHoldConfig, RouterCliCommand, RouterConfig, ShadowQueueConfig,
-    SlotEndpointConfig,
-    SlotId, DEFAULT_MAX_IN_FLIGHT, DEFAULT_ROUTER_DRAIN_TIMEOUT,
-};
-pub use shadow_queue::{
-    CasParityResult, CasParityStatus, CasSyncReport, CatchupReport, DirtyReason, NamespaceParityResult,
-    ParityCheckReport, RouterMetricsSnapshot, RouterRuntime, ShadowBlob, ShadowEnqueueStatus,
-    VerificationScope, VerifiedParityRecord,
+    SlotEndpointConfig, SlotId, DEFAULT_MAX_IN_FLIGHT, DEFAULT_ROUTER_DRAIN_TIMEOUT,
 };
 pub use cutover_hold::{CutoverHoldError, CutoverHoldGate, CutoverHoldGuard, CutoverHoldMetrics};
+pub use shadow_queue::{
+    CasParityResult, CasParityStatus, CasSyncReport, CatchupReport, DirtyReason,
+    NamespaceParityResult, ParityCheckReport, RouterMetricsSnapshot, RouterRuntime, ShadowBlob,
+    ShadowEnqueueStatus, VerificationScope, VerifiedParityRecord,
+};
 pub use upstream::{CasBlobPage, UpstreamClient, UpstreamResponse};
 
 /// Running handle to a live [`AbRouterServer`] exposing separate data and admin listeners.
@@ -193,7 +192,10 @@ impl RouterHandle {
 
     /// Trigger graceful shutdown using the default bounded drain timeout.
     pub async fn shutdown(self) {
-        if let Err(err) = self.shutdown_with_timeout(DEFAULT_ROUTER_DRAIN_TIMEOUT).await {
+        if let Err(err) = self
+            .shutdown_with_timeout(DEFAULT_ROUTER_DRAIN_TIMEOUT)
+            .await
+        {
             eprintln!("membus-ab-router shutdown error: {err}");
         }
     }
@@ -327,7 +329,9 @@ where
             let _ = std::io::stdout().flush();
 
             let signal_name = stop(handle.data_addr(), handle.admin_addr()).await?;
-            eprintln!("membus-ab-router received {signal_name}; draining listeners and shadow worker...");
+            eprintln!(
+                "membus-ab-router received {signal_name}; draining listeners and shadow worker..."
+            );
             handle.shutdown_with_timeout(drain_timeout).await
         }
     }

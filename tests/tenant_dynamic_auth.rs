@@ -13,14 +13,19 @@ fn tenant_namespace_and_prefix_isolation_validation() {
     assert_eq!(extract_tenant_id("t:acme:bad:ws"), None);
 
     for bad_tenant in ["", "a:b", "a*b", "../x", "-bad", "has space"] {
-        assert!(tenant_namespace(bad_tenant, "ws").is_err(), "{bad_tenant:?}");
+        assert!(
+            tenant_namespace(bad_tenant, "ws").is_err(),
+            "{bad_tenant:?}"
+        );
     }
     for bad_ws in ["", "a:b", "a*b", "a..b", "trail.", ".lead"] {
         assert!(tenant_namespace("acme", bad_ws).is_err(), "{bad_ws:?}");
     }
     // Reject short or whitespace-padded tokens.
     assert!(tenant_token_binding("short", "p1", "acme", vec![Permission::Read]).is_err());
-    assert!(tenant_token_binding(" 0123456789abcdef", "p1", "acme", vec![Permission::Read]).is_err());
+    assert!(
+        tenant_token_binding(" 0123456789abcdef", "p1", "acme", vec![Permission::Read]).is_err()
+    );
 }
 
 #[tokio::test]
@@ -66,7 +71,10 @@ async fn dynamic_auth_store_enforces_tenant_isolation_and_live_rotation_without_
 
     // 1. Tenant `alpha` can write to `t:alpha:ws1` but CANNOT touch `t:alpha2:ws1` (no prefix bleed!).
     let c_alpha = Client::connect(bound.endpoint()).await.expect("connect");
-    assert_eq!(c_alpha.authenticate(tok_alpha).await.unwrap(), "tenant:alpha");
+    assert_eq!(
+        c_alpha.authenticate(tok_alpha).await.unwrap(),
+        "tenant:alpha"
+    );
 
     let ns_alpha = tenant_namespace("alpha", "ws1").unwrap();
     let ns_alpha2 = tenant_namespace("alpha2", "ws1").unwrap();
@@ -91,7 +99,9 @@ async fn dynamic_auth_store_enforces_tenant_isolation_and_live_rotation_without_
     .expect("beta binding");
     auth_store.upsert_token(beta_binding).expect("upsert beta");
 
-    let c_beta = Client::connect(bound.endpoint()).await.expect("connect beta");
+    let c_beta = Client::connect(bound.endpoint())
+        .await
+        .expect("connect beta");
     assert_eq!(c_beta.authenticate(tok_beta).await.unwrap(), "tenant:beta");
     let ns_beta = tenant_namespace("beta", "ws1").unwrap();
     c_beta
@@ -106,7 +116,9 @@ async fn dynamic_auth_store_enforces_tenant_isolation_and_live_rotation_without_
     // 3. Instant revocation prevents any new auth with revoked token.
     assert!(auth_store.revoke_token(tok_beta));
     assert!(!auth_store.revoke_token(tok_beta));
-    let c_beta2 = Client::connect(bound.endpoint()).await.expect("connect beta2");
+    let c_beta2 = Client::connect(bound.endpoint())
+        .await
+        .expect("connect beta2");
     assert!(matches!(
         c_beta2.authenticate(tok_beta).await,
         Err(MembusError::Unauthorized(_))
@@ -178,10 +190,13 @@ fn golden_auth_config_json_contract_and_tenant_attribution_parity() {
             permissions: vec![Permission::Read],
         }],
     };
-    assert!(store.authorize(Some(&p), "t:acme:work", b"k", Permission::Read).is_ok());
-    assert!(store.authorize(Some(&p), "t:acme:bad:ws", b"k", Permission::Read).is_err());
+    assert!(store
+        .authorize(Some(&p), "t:acme:work", b"k", Permission::Read)
+        .is_ok());
+    assert!(store
+        .authorize(Some(&p), "t:acme:bad:ws", b"k", Permission::Read)
+        .is_err());
 }
-
 
 #[tokio::test]
 async fn revoke_reaches_open_binary_connection() {
@@ -216,7 +231,10 @@ async fn revoke_reaches_open_binary_connection() {
         ServerConfig::default(),
     )
     .with_auth_store(Arc::clone(&auth_store));
-    let handle = server.bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let handle = server
+        .bind_tcp("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let client = Client::connect(handle.endpoint()).await.unwrap();
     client.authenticate(tok).await.unwrap();
 
@@ -269,7 +287,10 @@ async fn revoke_ends_open_subscription() {
         ServerConfig::default(),
     )
     .with_auth_store(Arc::clone(&auth_store));
-    let handle = server.bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let handle = server
+        .bind_tcp("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let client = Client::connect(handle.endpoint()).await.unwrap();
     client.authenticate(tok).await.unwrap();
 
@@ -326,7 +347,10 @@ async fn revoke_reaches_open_ws_connection() {
         ServerConfig::default(),
     )
     .with_auth_store(Arc::clone(&auth_store));
-    let handle = server.bind_http("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let membus::Endpoint::Http(addr) = *handle.endpoint() else {
         panic!("expected http endpoint");
     };
@@ -425,15 +449,18 @@ async fn write_only_guarded_put_requires_read_binary() {
         signal_cfg,
     ));
     let tok_wo = "test-wobin-aaaaa";
-    let binding = tenant_token_binding(tok_wo, "tenant:wobin", "wobin", vec![Permission::Write])
-        .unwrap();
+    let binding =
+        tenant_token_binding(tok_wo, "tenant:wobin", "wobin", vec![Permission::Write]).unwrap();
     let server = MembusServer::new(
         Arc::clone(&storage) as Arc<dyn StorageEngine>,
         broker,
         ServerConfig::default(),
     )
     .with_auth(AuthConfig::enforced(vec![binding]));
-    let handle = server.bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let handle = server
+        .bind_tcp("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let client = Client::connect(handle.endpoint()).await.unwrap();
     client.authenticate(tok_wo).await.unwrap();
 
@@ -443,7 +470,13 @@ async fn write_only_guarded_put_requires_read_binary() {
 
     // Guarded PUT (Absent or Version) MUST return Unauthorized (never Conflict with actual version!).
     let err = client
-        .cas(&ns, b"k1", b"probe", Ack::Flush, membus::ExpectedVersion::Absent)
+        .cas(
+            &ns,
+            b"k1",
+            b"probe",
+            Ack::Flush,
+            membus::ExpectedVersion::Absent,
+        )
         .await
         .expect_err("write-only guarded PUT must be Unauthorized");
     assert!(matches!(err, MembusError::Unauthorized(_)), "{err:?}");
@@ -482,15 +515,18 @@ async fn write_only_guarded_put_requires_read_http() {
         signal_cfg,
     ));
     let tok_wo = "test-wohttp-aaaa";
-    let binding = tenant_token_binding(tok_wo, "tenant:wohttp", "wohttp", vec![Permission::Write])
-        .unwrap();
+    let binding =
+        tenant_token_binding(tok_wo, "tenant:wohttp", "wohttp", vec![Permission::Write]).unwrap();
     let server = MembusServer::new(
         Arc::clone(&storage) as Arc<dyn StorageEngine>,
         broker,
         ServerConfig::default(),
     )
     .with_auth(AuthConfig::enforced(vec![binding]));
-    let handle = server.bind_http("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let membus::Endpoint::Http(addr) = *handle.endpoint() else {
         panic!("expected http endpoint");
     };
@@ -585,7 +621,10 @@ async fn revoke_ends_open_sse_stream_and_blocks_post_revocation_signals() {
         ServerConfig::default(),
     )
     .with_auth_store(Arc::clone(&auth_store));
-    let handle = server.bind_http("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let membus::Endpoint::Http(addr) = *handle.endpoint() else {
         panic!("expected http endpoint");
     };
@@ -624,7 +663,13 @@ async fn revoke_ends_open_sse_stream_and_blocks_post_revocation_signals() {
 
     // 2. Pre-revocation write arrives as `event: signal`.
     storage
-        .put(&ns, b"k_before", b"visible", Ack::Flush, membus::ExpectedVersion::Any)
+        .put(
+            &ns,
+            b"k_before",
+            b"visible",
+            Ack::Flush,
+            membus::ExpectedVersion::Any,
+        )
         .unwrap();
     while !buf.contains("event: signal") {
         let frame = timeout(Duration::from_secs(3), body.frame())
@@ -640,7 +685,13 @@ async fn revoke_ends_open_sse_stream_and_blocks_post_revocation_signals() {
     // 3. Revoke token -> SSE stream MUST emit `event: error` and close, never delivering post-revoke writes!
     assert!(auth_store.revoke_token(tok));
     storage
-        .put(&ns, b"k_after", b"secret", Ack::Flush, membus::ExpectedVersion::Any)
+        .put(
+            &ns,
+            b"k_after",
+            b"secret",
+            Ack::Flush,
+            membus::ExpectedVersion::Any,
+        )
         .unwrap();
 
     let mut post_buf = String::new();
@@ -699,8 +750,14 @@ async fn concurrent_revoke_during_subscribe_never_retains_live_stream_all_transp
         ServerConfig::default(),
     )
     .with_auth_store(Arc::clone(&auth_store));
-    let tcp_handle = server.bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let http_handle = server.bind_http("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let tcp_handle = server
+        .bind_tcp("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let http_handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let membus::Endpoint::Http(http_addr) = *http_handle.endpoint() else {
         panic!("expected http endpoint");
     };
@@ -754,7 +811,10 @@ async fn concurrent_revoke_during_subscribe_never_retains_live_stream_all_transp
                         other => panic!("unexpected binary stream result: {other:?}"),
                     }
                 }
-                assert!(terminated, "binary stream did not end Unauthorized on iter {i}");
+                assert!(
+                    terminated,
+                    "binary stream did not end Unauthorized on iter {i}"
+                );
             }
             Err(other) => panic!("unexpected binary subscribe error: {other:?}"),
         }

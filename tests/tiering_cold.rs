@@ -87,7 +87,12 @@ fn archive_cold_entries_read_modes_rehydrate_and_index_preservation() {
     // Secondary ordered index MUST still be preserved after cold archival!
     let snap = storage.open_snapshot().unwrap();
     let ord = storage
-        .query_ordered_index(&snap, "archive_ns", "by_age", &OrderedQueryOptions::default())
+        .query_ordered_index(
+            &snap,
+            "archive_ns",
+            "by_age",
+            &OrderedQueryOptions::default(),
+        )
         .unwrap();
     assert_eq!(ord.entries.len(), 1);
     assert_eq!(ord.entries[0].primary_key, b"doc/large");
@@ -233,22 +238,34 @@ fn concurrent_same_process_cold_put_and_hydrated_crc32() {
         handles.push(std::thread::spawn(move || cs.put_object(&sha, &b)));
     }
     for h in handles {
-        h.join().unwrap().expect("concurrent put_object must never collide");
+        h.join()
+            .unwrap()
+            .expect("concurrent put_object must never collide");
     }
-    assert_eq!(cold_store.get_object(&sha).unwrap(), Some((*shared_bytes).clone()));
+    assert_eq!(
+        cold_store.get_object(&sha).unwrap(),
+        Some((*shared_bytes).clone())
+    );
 
     // Hardening: HydrateCold must recompute meta.crc32 over the hydrated payload bytes.
     let cfg = StorageConfig {
         bg_sync_interval: None,
         ..Default::default()
     };
-    let storage = Arc::new(RocksDbStorage::open(db_dir.path(), cfg, Arc::new(NoopPublisher)).unwrap());
+    let storage =
+        Arc::new(RocksDbStorage::open(db_dir.path(), cfg, Arc::new(NoopPublisher)).unwrap());
     let tiering = TieringManager::new(
         Arc::clone(&storage) as Arc<dyn StorageEngine>,
         Arc::clone(&cold_store) as Arc<dyn ColdStore>,
     );
     storage
-        .put("crc_ns", b"k", &shared_bytes, Ack::Flush, ExpectedVersion::Any)
+        .put(
+            "crc_ns",
+            b"k",
+            &shared_bytes,
+            Ack::Flush,
+            ExpectedVersion::Any,
+        )
         .unwrap();
     tiering
         .archive_cold_entries(

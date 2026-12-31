@@ -106,8 +106,15 @@ impl StorageEngine for InstrumentedStorage {
         ack: Ack,
         expected: ExpectedVersion,
     ) -> Result<CommitResult, MembusError> {
-        self.inner
-            .put_with_flags(namespace, key, value, flags, preserve_indexes, ack, expected)
+        self.inner.put_with_flags(
+            namespace,
+            key,
+            value,
+            flags,
+            preserve_indexes,
+            ack,
+            expected,
+        )
     }
     fn tier_swap_record(
         &self,
@@ -187,7 +194,9 @@ impl StorageEngine for InstrumentedStorage {
     ) -> Result<CommitResult, MembusError> {
         if self.inject_tx_conflict_once.swap(false, Ordering::SeqCst) {
             let _ = self.inner.commit_tx(guards, mutations, Ack::Fast)?;
-            return Err(MembusError::TxConflict("simulated equal race winner".into()));
+            return Err(MembusError::TxConflict(
+                "simulated equal race winner".into(),
+            ));
         }
         self.inner.commit_tx(guards, mutations, ack)
     }
@@ -307,11 +316,7 @@ impl StorageEngine for InstrumentedStorage {
     fn scan_log_after(&self, after_seq: u64, limit: usize) -> Result<LogScanPage, MembusError> {
         self.inner.scan_log_after(after_seq, limit)
     }
-    fn append_search_log_op(
-        &self,
-        op: SearchLogOp,
-        ack: Ack,
-    ) -> Result<CommitResult, MembusError> {
+    fn append_search_log_op(&self, op: SearchLogOp, ack: Ack) -> Result<CommitResult, MembusError> {
         self.inner.append_search_log_op(op, ack)
     }
     fn scan_search_log_after(
@@ -321,11 +326,7 @@ impl StorageEngine for InstrumentedStorage {
     ) -> Result<SearchLogPage, MembusError> {
         self.inner.scan_search_log_after(after_seq, limit)
     }
-    fn scan_deltas_after(
-        &self,
-        after_seq: u64,
-        limit: usize,
-    ) -> Result<DeltaLogPage, MembusError> {
+    fn scan_deltas_after(&self, after_seq: u64, limit: usize) -> Result<DeltaLogPage, MembusError> {
         self.inner.scan_deltas_after(after_seq, limit)
     }
     fn trim_log_before(&self, keep_from_seq: u64) -> Result<(), MembusError> {

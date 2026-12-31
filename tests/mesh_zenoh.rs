@@ -180,7 +180,13 @@ async fn partition_diverge_xor_digest_catchup_and_lww_convergence() {
     // Diverging writes during partition:
     // Node A writes `only_a` and `shared_key` (earlier timestamp).
     storage_a
-        .put("sync", b"only_a", b"val-a", Ack::Flush, ExpectedVersion::Any)
+        .put(
+            "sync",
+            b"only_a",
+            b"val-a",
+            Ack::Flush,
+            ExpectedVersion::Any,
+        )
         .unwrap();
     storage_a
         .put(
@@ -196,7 +202,13 @@ async fn partition_diverge_xor_digest_catchup_and_lww_convergence() {
     // Ensure Node B's write to `shared_key` has a strictly higher timestamp so LWW is deterministic.
     tokio::time::sleep(Duration::from_millis(25)).await;
     storage_b
-        .put("sync", b"only_b", b"val-b", Ack::Flush, ExpectedVersion::Any)
+        .put(
+            "sync",
+            b"only_b",
+            b"val-b",
+            Ack::Flush,
+            ExpectedVersion::Any,
+        )
         .unwrap();
     storage_b
         .put(
@@ -226,8 +238,14 @@ async fn partition_diverge_xor_digest_catchup_and_lww_convergence() {
 
     // Wait briefly for TCP peering to establish.
     for _ in 0..40 {
-        if node_b.query_peer_digest("node-a", "sync", b"").await.is_ok()
-            && node_a.query_peer_digest("node-b", "sync", b"").await.is_ok()
+        if node_b
+            .query_peer_digest("node-a", "sync", b"")
+            .await
+            .is_ok()
+            && node_a
+                .query_peer_digest("node-b", "sync", b"")
+                .await
+                .is_ok()
         {
             break;
         }
@@ -235,10 +253,16 @@ async fn partition_diverge_xor_digest_catchup_and_lww_convergence() {
     }
 
     // Anti-entropy digest detects divergence and reconciles both directions.
-    let rep_b = node_b.reconcile_with_peer("node-a", "sync", b"").await.unwrap();
+    let rep_b = node_b
+        .reconcile_with_peer("node-a", "sync", b"")
+        .await
+        .unwrap();
     assert!(rep_b.was_divergent, "nodes must initially be divergent");
 
-    let rep_a = node_a.reconcile_with_peer("node-b", "sync", b"").await.unwrap();
+    let rep_a = node_a
+        .reconcile_with_peer("node-b", "sync", b"")
+        .await
+        .unwrap();
     assert!(rep_a.converged, "node A must converge to node B after pull");
 
     let digest_a = node_a.local_digest("sync", b"").unwrap();
@@ -379,7 +403,10 @@ async fn mesh_gap_on_trimmed_horizon_and_sealed_visibility_isolation() {
     // Requesting catch-up from seq 2 succeeds for seq 3..=4, and Sealed plaintext NEVER reaches Node B search.
     let stats = node_b.catchup_from_peer("node-a", Some(2)).await.unwrap();
     assert_eq!(stats.deltas_applied, 2);
-    assert_eq!(storage_b.get("sec", b"k4").unwrap().unwrap().value, b"opaque");
+    assert_eq!(
+        storage_b.get("sec", b"k4").unwrap().unwrap().value,
+        b"opaque"
+    );
 
     let hits = search_b
         .search(&SearchQuery {
@@ -476,7 +503,10 @@ async fn out_of_order_pubsub_preserves_contiguous_watermark_and_reconcile_recove
     );
 
     // Reconcile pulls the missed gap (seq 1) and converges bit-for-bit.
-    let report = node_b.reconcile_with_peer("node-a", "ooo", b"").await.unwrap();
+    let report = node_b
+        .reconcile_with_peer("node-a", "ooo", b"")
+        .await
+        .unwrap();
     assert!(report.was_divergent);
     assert!(report.converged);
     assert_eq!(
@@ -582,7 +612,13 @@ async fn three_node_transitive_chain_and_standalone_search_replication() {
 
     // Write KV + standalone SearchDocument on Node A.
     storage_a
-        .put("chain", b"from_a", b"hop-across-b", Ack::Flush, ExpectedVersion::Any)
+        .put(
+            "chain",
+            b"from_a",
+            b"hop-across-b",
+            Ack::Flush,
+            ExpectedVersion::Any,
+        )
         .unwrap();
     search_a
         .index_document(
@@ -682,7 +718,13 @@ async fn negative_clock_skew_hlc_and_forced_trim_recovery_and_epoch_reset() {
 
     // Local write causally after observing future remote delta must get strictly higher HLC ts_ms!
     st_hlc
-        .put("hlc", b"k", b"local-causal-update", Ack::Flush, ExpectedVersion::Any)
+        .put(
+            "hlc",
+            b"k",
+            b"local-causal-update",
+            Ack::Flush,
+            ExpectedVersion::Any,
+        )
         .unwrap();
     let rec = st_hlc.get("hlc", b"k").unwrap().unwrap();
     assert!(
@@ -756,7 +798,11 @@ async fn negative_clock_skew_hlc_and_forced_trim_recovery_and_epoch_reset() {
     node_b.catchup_from_peer("node-a", Some(1)).await.unwrap();
     let old_epoch = storage_a1.epoch();
     assert_eq!(
-        node_b.peer_watermark("node-a").unwrap().unwrap().remote_epoch,
+        node_b
+            .peer_watermark("node-a")
+            .unwrap()
+            .unwrap()
+            .remote_epoch,
         old_epoch
     );
     node_a1.shutdown().await.unwrap();
@@ -769,7 +815,13 @@ async fn negative_clock_skew_hlc_and_forced_trim_recovery_and_epoch_reset() {
     let storage_a2 = open_node_storage(dir_a2.path());
     assert_ne!(storage_a2.epoch(), old_epoch);
     let c_a2 = storage_a2
-        .put("m7", b"fresh_key", b"after-epoch-reset", Ack::Flush, ExpectedVersion::Any)
+        .put(
+            "m7",
+            b"fresh_key",
+            b"after-epoch-reset",
+            Ack::Flush,
+            ExpectedVersion::Any,
+        )
         .unwrap();
     let mut pre_pub = [0u8; 16];
     pre_pub[0..8].copy_from_slice(&storage_a2.epoch().to_be_bytes());
@@ -854,9 +906,20 @@ async fn cold_tier_swap_and_rehydrate_never_poison_lww_signals_or_mesh() {
 
     let payload = vec![0x42u8; 2048];
     let c1 = storage
-        .put("tier_mesh", b"big", &payload, Ack::Flush, ExpectedVersion::Any)
+        .put(
+            "tier_mesh",
+            b"big",
+            &payload,
+            Ack::Flush,
+            ExpectedVersion::Any,
+        )
         .unwrap();
-    let original_ts = storage.get("tier_mesh", b"big").unwrap().unwrap().meta.ts_ms;
+    let original_ts = storage
+        .get("tier_mesh", b"big")
+        .unwrap()
+        .unwrap()
+        .meta
+        .ts_ms;
 
     // Subscribe AFTER initial put so we catch any spurious ColdRef/rehydrate signals.
     let mut sub = broker
@@ -879,7 +942,12 @@ async fn cold_tier_swap_and_rehydrate_never_poison_lww_signals_or_mesh() {
         .unwrap();
     assert_eq!(rep.archived, 1);
     assert_eq!(
-        storage.get("tier_mesh", b"big").unwrap().unwrap().meta.ts_ms,
+        storage
+            .get("tier_mesh", b"big")
+            .unwrap()
+            .unwrap()
+            .meta
+            .ts_ms,
         original_ts,
         "ColdRef archival must preserve original logical timestamp_ms"
     );
@@ -888,7 +956,12 @@ async fn cold_tier_swap_and_rehydrate_never_poison_lww_signals_or_mesh() {
         .rehydrate_cold("tier_mesh", b"big", Ack::Flush)
         .unwrap();
     assert_eq!(
-        storage.get("tier_mesh", b"big").unwrap().unwrap().meta.ts_ms,
+        storage
+            .get("tier_mesh", b"big")
+            .unwrap()
+            .unwrap()
+            .meta
+            .ts_ms,
         original_ts,
         "rehydrate_cold must preserve original logical timestamp_ms"
     );
@@ -945,7 +1018,13 @@ async fn catchup_batch_byte_budget_and_outbound_ack_first_no_spurious_epoch_mism
         let key = format!("k{i}");
         let val = vec![b'A' + i; 1200];
         storage_a
-            .put("bud", key.as_bytes(), &val, Ack::Flush, ExpectedVersion::Any)
+            .put(
+                "bud",
+                key.as_bytes(),
+                &val,
+                Ack::Flush,
+                ExpectedVersion::Any,
+            )
             .unwrap();
     }
     // Pre-mark published_seq on Node A & B so live Pub/Sub doesn't race with explicit catchup.
@@ -957,7 +1036,13 @@ async fn catchup_batch_byte_budget_and_outbound_ack_first_no_spurious_epoch_mism
         .unwrap();
 
     storage_b
-        .put("bud", b"from_b", b"hello-from-b", Ack::Flush, ExpectedVersion::Any)
+        .put(
+            "bud",
+            b"from_b",
+            b"hello-from-b",
+            Ack::Flush,
+            ExpectedVersion::Any,
+        )
         .unwrap();
     let mut pre_b = [0u8; 16];
     pre_b[0..8].copy_from_slice(&storage_b.epoch().to_be_bytes());
@@ -1013,7 +1098,10 @@ async fn catchup_batch_byte_budget_and_outbound_ack_first_no_spurious_epoch_mism
 
     // 1. Test oversized since_origin_seq clamping in `record_peer_outbound_ack` on Node A
     //    before Node B has emitted any inbound Pub/Sub envelopes (sentinel `remote_epoch == 0`).
-    let _ = node_b.catchup_from_peer("node-a", Some(999_999)).await.unwrap();
+    let _ = node_b
+        .catchup_from_peer("node-a", Some(999_999))
+        .await
+        .unwrap();
     let wm_on_a_before = node_a
         .peer_watermark("node-b")
         .unwrap()

@@ -631,7 +631,6 @@ async fn retained_scan_snapshots_are_bounded_and_released() {
     assert_eq!(status, StatusCode::GONE, "{body}");
 }
 
-
 // Timed-out truncated first-page abandonment is covered in tests/review_hardening.rs via SpyStorage.
 
 #[tokio::test]
