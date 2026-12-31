@@ -176,6 +176,35 @@ def _header_map(items: Iterable[tuple[str, str]]) -> dict[str, str]:
     return headers
 
 
+def _read_success(response: http.client.HTTPResponse, budget: int | None) -> bytes:
+    if budget is None:
+        return response.read()
+    raw = response.read(budget + 1)
+    if len(raw) > budget:
+        raise MembusError(response.status, "response_too_large", "Membus response exceeds the byte budget")
+    # Unlike read(), read(n) can return early at EOF with Content-Length
+    # still outstanding. Preserve the transport failure for safe read retries.
+    if response.length:
+        raise http.client.IncompleteRead(raw, response.length)
+    return raw
+
+
+def _read_error(
+    status: int, response: http.client.HTTPResponse, headers: Mapping[str, str] | None, budget: int | None,
+) -> MembusError:
+    if status < 400:
+        return _parse_http_error(status, b"", headers=headers)
+    limit = _ERROR_BODY_LIMIT if budget is None else min(budget, _ERROR_BODY_LIMIT)
+    raw = response.read(limit)
+    # A selection refusal can itself exceed the remaining proof read budget.
+    # Only attribute clipping to the caller when we reached that limit and
+    # the HTTP framing still promises bytes.
+    if status == 422 and len(raw) == budget and response.length:
+        return MembusError(status, "response_too_large", "Membus refusal exceeds the byte budget",
+                           headers=headers)
+    return _parse_http_error(status, raw, headers=headers)
+
+
 @dataclass(frozen=True)
 class CasBlobRead:
     """A CAS blob read together with its response metadata.
@@ -415,16 +444,10 @@ class MembusClient(MembusControlPlaneMixin):
                 response = self._opener.open(req, timeout=self.timeout)
             except urllib.error.HTTPError as err:
                 with err:
-                    error_budget = _ERROR_BODY_LIMIT if budget is None else min(budget, _ERROR_BODY_LIMIT)
-                    raw = b"" if 300 <= err.code < 400 else err.read(error_budget)
                     err_headers = _header_map(err.headers.items()) if err.headers is not None else None
-                    raise _parse_http_error(err.code, raw, headers=err_headers) from None
+                    raise _read_error(err.code, err.fp, err_headers, budget) from None
             with response:
-                raw = response.read() if budget is None else response.read(budget + 1)
-                if budget is not None and len(raw) > budget:
-                    raise MembusError(
-                        response.status, "response_too_large", "Membus response exceeds the byte budget"
-                    )
+                raw = _read_success(response, budget)
                 return response.status, raw, _header_map(response.headers.items())
         except (urllib.error.URLError, http.client.HTTPException, OSError) as err:
             raise MembusUnavailableError(0, "transport", type(err).__name__) from None
@@ -459,6 +482,10 @@ class MembusClient(MembusControlPlaneMixin):
                     self._pool_stats["reused_requests"] += 1
             try:
                 return self._read_pooled_response(conn, response, budget)
+            except MembusError:
+                # A bounded body may still have unread bytes.
+                self._drop_pooled_connection(conn)
+                raise
             except (http.client.HTTPException, OSError) as err:
                 self._drop_pooled_connection(conn)
                 raise MembusUnavailableError(0, "transport", type(err).__name__) from None
@@ -473,16 +500,8 @@ class MembusClient(MembusControlPlaneMixin):
         status = response.status
         headers = _header_map(response.getheaders())
         if status >= 300:
-            # Error and redirect bodies are read only up to a limit, so the
-            # connection may hold unread bytes: never reuse it.
-            error_budget = _ERROR_BODY_LIMIT if budget is None else min(budget, _ERROR_BODY_LIMIT)
-            raw = b"" if status < 400 else response.read(error_budget)
-            self._drop_pooled_connection(conn)
-            raise _parse_http_error(status, raw, headers=headers)
-        raw = response.read() if budget is None else response.read(budget + 1)
-        if budget is not None and len(raw) > budget:
-            self._drop_pooled_connection(conn)
-            raise MembusError(status, "response_too_large", "Membus response exceeds the byte budget")
+            raise _read_error(status, response, headers, budget)
+        raw = _read_success(response, budget)
         # Reuse only a connection whose response was read to its end and that
         # the server keeps open (HTTP/1.1 without "Connection: close").
         if response.will_close or not response.isclosed():
@@ -503,7 +522,7 @@ class MembusClient(MembusControlPlaneMixin):
         if payload is not None:
             body = json.dumps(payload).encode("utf-8")
             content_type = "application/json"
-        _status, raw = self._request_raw(
+        status, raw = self._request_raw(
             method,
             path,
             body=body,
@@ -511,6 +530,8 @@ class MembusClient(MembusControlPlaneMixin):
             extra_headers=extra_headers,
             max_response_bytes=max_response_bytes,
         )
+        if method == "GET" and status != 200:
+            raise MembusError(status, "protocol", "expected a complete JSON response")
         if not raw:
             return None
         try:
@@ -746,9 +767,10 @@ class MembusClient(MembusControlPlaneMixin):
             raise ValueError("pin must be a bool")
         if (snapshot_seq is None) != (snapshot_pin is None):
             raise ValueError("snapshot_seq and snapshot_pin must be passed together")
-        for name, value in (("snapshot_seq", snapshot_seq), ("snapshot_pin", snapshot_pin)):
-            if value is not None and (type(value) is not int or value < 0):
-                raise ValueError(f"{name} must be a non-negative integer")
+        if snapshot_seq is not None and (type(snapshot_seq) is not int or snapshot_seq < 0):
+            raise ValueError("snapshot_seq must be a non-negative integer")
+        if snapshot_pin is not None and (type(snapshot_pin) is not int or snapshot_pin < 1):
+            raise ValueError("snapshot_pin must be a positive integer")
         if retain_ms is not None and (type(retain_ms) is not int or retain_ms < 1):
             raise ValueError("retain_ms must be a positive integer")
         pinning: dict[str, Any] = {}
@@ -770,10 +792,12 @@ class MembusClient(MembusControlPlaneMixin):
             raise MembusError(
                 500, "protocol", "pinned prefix page was read from a different snapshot"
             )
-        if pinning and page.truncated and page.snapshot_pin is None:
-            raise MembusError(
-                500, "protocol", "Membus did not retain the prefix scan snapshot"
-            )
+        if pinning and page.truncated:
+            expected_pin = pinning.get("snapshot_pin")
+            if page.snapshot_pin is None or (expected_pin is not None and page.snapshot_pin != expected_pin):
+                raise MembusError(
+                    500, "protocol", "Membus did not retain the prefix scan snapshot"
+                )
         return page
 
     def _scan_prefix_json(

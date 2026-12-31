@@ -34,10 +34,17 @@ impl RecentLeaseWrites {
     const LIMIT: usize = 64;
 
     pub(super) fn record(&mut self, before: u64, after: u64, namespace: &str) {
+        // Different stripes can report out of order. Keep the newest lower
+        // bounds: an interval starting before a cut cannot certify that cut,
+        // even if a delayed writer sampled its upper bound much later.
         if self.0.len() == Self::LIMIT {
+            if before < self.0[0].0 {
+                return;
+            }
             self.0.pop_front();
         }
-        self.0.push_back((before, after, namespace.to_owned()));
+        let pos = self.0.partition_point(|&(start, _, _)| start <= before);
+        self.0.insert(pos, (before, after, namespace.to_owned()));
     }
 
     pub(super) fn covers(&self, namespace: &str, before: u64, after: u64) -> bool {
@@ -306,6 +313,39 @@ impl RocksDbStorage {
 #[cfg(test)]
 mod tests {
     use super::RecentLeaseWrites;
+
+    #[test]
+    fn late_lease_reports_preserve_the_newest_complete_window() {
+        let mut writes = RecentLeaseWrites::default();
+        for start in (100..164).rev() {
+            writes.record(start, start + 1, "other");
+        }
+        assert!(writes.covers("reader", 100, 164));
+        for end in [100, 164] {
+            writes.record(99, end, "other");
+            assert!(writes.covers("reader", 100, 164));
+        }
+        assert!(!writes.covers("reader", 99, 164));
+        writes.record(164, 165, "other");
+        assert!(writes.covers("reader", 101, 165));
+        assert!(!writes.covers("reader", 100, 165));
+    }
+
+    #[test]
+    fn older_foreign_reports_cannot_fill_a_gap_or_hide_a_local_write() {
+        for local in [false, true] {
+            let mut writes = RecentLeaseWrites::default();
+            if local {
+                writes.record(100, 101, "reader");
+            }
+            for start in 101..164 {
+                writes.record(start, start + 1, "other");
+            }
+            writes.record(99, 100, "other");
+            assert!(!writes.covers("reader", 100, 164));
+            assert!(writes.covers("reader", 101, 164));
+        }
+    }
 
     #[test]
     fn overlapping_commit_intervals_must_account_for_every_sequence() {

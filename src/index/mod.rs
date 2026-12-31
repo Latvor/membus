@@ -93,6 +93,11 @@ pub const MAX_BATCH_FRONTIER: usize = 4_096;
 
 pub use crate::types::BatchNeighborOptions;
 
+// A cursor carries the raw frontier node as well as four terminated posting
+// fields. Every byte of each field can be an escaped zero.
+pub(crate) const MAX_BATCH_CURSOR_BYTES: usize =
+    5 + crate::types::MAX_KEY_BYTES + 4 * (2 * crate::types::MAX_KEY_BYTES + 2);
+
 /// Encode a batch neighbor continuation: `[u32_be node_len][node][dir_tag][posting_suffix]`.
 pub fn encode_batch_cursor(node: &[u8], dir_tag: u8, suffix: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + node.len() + suffix.len());
@@ -108,9 +113,18 @@ pub type BatchCursor = (Vec<u8>, u8, Vec<u8>);
 
 /// Decode a cursor produced by [`encode_batch_cursor`].
 pub fn decode_batch_cursor(raw: &[u8]) -> Result<BatchCursor, MembusError> {
+    if raw.len() > MAX_BATCH_CURSOR_BYTES {
+        return Err(MembusError::InvalidArgument(format!(
+            "batch neighbor cursor length {} exceeds {MAX_BATCH_CURSOR_BYTES}",
+            raw.len()
+        )));
+    }
     let invalid = || MembusError::InvalidArgument("invalid batch neighbor cursor".to_owned());
     let mut cur = raw;
     let len = take_u32(&mut cur).map_err(|_| invalid())? as usize;
+    if len > crate::types::MAX_KEY_BYTES {
+        return Err(invalid());
+    }
     let node = take_slice(&mut cur, len).map_err(|_| invalid())?.to_vec();
     let (&dir_tag, suffix) = cur.split_first().ok_or_else(invalid)?;
     if dir_tag != EDGE_DIR_FORWARD && dir_tag != EDGE_DIR_REVERSE {

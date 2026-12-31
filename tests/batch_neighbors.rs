@@ -616,6 +616,43 @@ fn seed_expansion_dedups_authorizes_and_merges_views_across_groups() {
 }
 
 #[test]
+fn terminal_group_positions_resume_across_a_cluster_page_boundary() {
+    let cluster = GraphCluster::new();
+    let a = format!("g4/{}", "a".repeat(52_437));
+    let b = format!("g5/{}", "b".repeat(52_436));
+    let relation = "r".repeat(52_439);
+    let owner = "o".repeat(52_438);
+    for node in [&a, &b] {
+        let group = cluster.groups.storage(cluster.group_of(node)).unwrap();
+        put_edges(group.as_ref(), &owner, vec![edge(&a, &relation, &b)]);
+    }
+    let cut = cluster.cut();
+    let read = |limit, after_cursor| {
+        let request = FrontierRequest {
+            scope: scope(),
+            index_id: IDX.to_owned(),
+            frontier: ids(&[&a, &b]),
+            options: BatchNeighborOptions {
+                after_cursor,
+                limit,
+                ..BatchNeighborOptions::default()
+            },
+        };
+        expand_frontier(&cluster.map, &cut, &cluster.groups, &request, &|_| true).unwrap()
+    };
+    let all = read(2, None);
+    assert_eq!(all.views.len(), 2);
+    let first = read(1, None);
+    let cursor = first.next_cursor.unwrap();
+    assert_eq!(cursor.len(), 262_209);
+    let last = read(1, Some(cursor));
+    assert!(!last.truncated);
+    assert_eq!([first.views, last.views].concat(), all.views);
+    assert_eq!(first.edges, all.edges);
+    assert_eq!(last.edges, all.edges);
+}
+
+#[test]
 fn seed_pages_merge_deterministically_at_one_cut() {
     let cluster = GraphCluster::new();
     seed_fixture(&cluster);

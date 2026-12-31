@@ -17,13 +17,12 @@ use crate::storage::rocksdb_kv::state::RocksDbStorage;
 use crate::storage::snapshot::OwnedSnapshot;
 use crate::types::{
     validate_key, validate_namespace, BatchNeighborPage, GraphDirection, LogicalEdge, MembusError,
-    TraversalView, MAX_KEY_BYTES,
+    TraversalView,
 };
 
 use super::index_apply::GraphMetadata;
 
 const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
-const MAX_BATCH_CURSOR_BYTES: usize = 4 * MAX_KEY_BYTES + 64;
 
 type EdgeIdentity = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
 
@@ -225,14 +224,6 @@ impl RocksDbStorage {
             return Err(MembusError::InvalidArgument(format!(
                 "batch neighbor max_bytes must be in 1..={MAX_BATCH_BYTES}"
             )));
-        }
-        if let Some(cursor) = &options.after_cursor {
-            if cursor.len() > MAX_BATCH_CURSOR_BYTES {
-                return Err(MembusError::InvalidArgument(format!(
-                    "batch neighbor cursor length {} exceeds {MAX_BATCH_CURSOR_BYTES}",
-                    cursor.len()
-                )));
-            }
         }
         Ok(())
     }
@@ -436,10 +427,28 @@ fn apply_presence<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::MAX_BATCH_CURSOR_BYTES;
     use crate::storage::{NoopPublisher, StorageConfig, StorageEngine};
     use crate::types::{Ack, ExpectedVersion, GraphEdgeEntry, IndexMutations};
     use std::cell::RefCell;
     use std::sync::Arc;
+
+    #[test]
+    fn maximally_escaped_posting_fits_the_cursor_bound() {
+        let key = vec![0; crate::types::MAX_KEY_BYTES];
+        let mut suffix = Vec::new();
+        for _ in 0..4 {
+            crate::index::encode_order_preserving(&key, &mut suffix);
+        }
+        let mut cursor = encode_batch_cursor(&key, EDGE_DIR_REVERSE, &suffix);
+        assert_eq!(cursor.len(), MAX_BATCH_CURSOR_BYTES);
+        assert_eq!(
+            decode_batch_cursor(&cursor).unwrap(),
+            (key, EDGE_DIR_REVERSE, suffix)
+        );
+        cursor.push(0);
+        assert!(decode_batch_cursor(&cursor).is_err());
+    }
 
     type Batch = Vec<Vec<u8>>;
     thread_local! {

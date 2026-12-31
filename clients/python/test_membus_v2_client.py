@@ -28,6 +28,7 @@ _ADDED_SYS_PATH = _CLIENT_DIR not in sys.path
 if _ADDED_SYS_PATH:
     sys.path.insert(0, _CLIENT_DIR)
 try:
+    from membus_handoff_retry import HandoffRetryClient
     from membus_v2_client import (
         CAS_READ_SOURCE_HEADER,
         CasBlobInventoryPage,
@@ -420,6 +421,7 @@ class MembusPythonTransportTest(unittest.TestCase):
             ({"pin": True}, page(b"records/a", pin=None)),
             # A continuation answered from another snapshot.
             ({"snapshot_seq": 7, "snapshot_pin": 3}, page(b"records/b", seq=8)),
+            ({"snapshot_seq": 7, "snapshot_pin": 3}, page(b"records/b", pin=4)),
             # A pin on a final page.
             ({}, page(b"records/a", truncated=False)),
         )
@@ -429,13 +431,41 @@ class MembusPythonTransportTest(unittest.TestCase):
                     client.scan_prefix_keys("allowed", "records/", limit=1, **options)
                 self.assertEqual(error.exception.code, "protocol")
 
-        for options in ({"snapshot_seq": 7}, {"snapshot_pin": 3}, {"pin": 1}, {"retain_ms": 0, "pin": True}):
+        for options in ({"snapshot_seq": 7}, {"snapshot_pin": 3}, {"snapshot_seq": 7, "snapshot_pin": 0},
+                        {"pin": 1}, {"retain_ms": 0, "pin": True}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 client.scan_prefix("allowed", "records/", **options)
 
         expired = json.dumps({"error": "cut_expired", "message": "gone"}).encode()
         self.assertIsInstance(_parse_http_error(410, expired), MembusSnapshotExpiredError)
         self.assertNotIsInstance(_parse_http_error(410, b'{"error": "gap"}'), MembusSnapshotExpiredError)
+
+    def test_same_sequence_cannot_substitute_a_different_snapshot_pin(self) -> None:
+        client = MembusClient(self.endpoint)
+        self.addCleanup(client.close)
+
+        def page(key, pin, projection):
+            encoded = base64.b64encode(key).decode() if projection else list(key)
+            record = dict(key=encoded, value="" if projection else [],
+                          meta=dict(version=1, flags=0, ts_ms=1, crc32=0))
+            return dict(projection=projection, records=[record], next_cursor=encoded,
+                        truncated=True, snapshot_seq=7, snapshot_pin=pin)
+
+        for reader in (client, HandoffRetryClient(client)):
+            for projection in (None, "records-base64/1", "keys-base64/1"):
+                replies = [page(b"a", 3, projection), page(b"b", 4, projection)]
+                with self.subTest(reader=type(reader).__name__, projection=projection), patch.object(
+                    client, "_request_json", side_effect=replies
+                ) as send:
+                    pages = reader.iter_prefix_pages("allowed", b"", limit=1,
+                                                     keys_only=projection == "keys-base64/1",
+                                                     compact=projection == "records-base64/1")
+                    self.assertEqual(next(pages).snapshot_pin, 3)
+                    with self.assertRaises(MembusError) as error:
+                        next(pages)
+                    self.assertEqual(error.exception.code, "protocol")
+                    self.assertEqual(send.call_count, 2)
+                    self.assertEqual(send.call_args.args[2]["snapshot_pin"], 3)
 
 
 class MembusPythonClientEndToEndTest(unittest.TestCase):
@@ -1859,7 +1889,8 @@ class _RecordingMembusServer:
                 self.send_response(status)
                 for name, value in headers.items():
                     self.send_header(name, value)
-                self.send_header("Content-Length", str(0 if self.command == "HEAD" else len(payload)))
+                if "Content-Length" not in headers:
+                    self.send_header("Content-Length", str(0 if self.command == "HEAD" else len(payload)))
                 self.end_headers()
                 if self.command != "HEAD":
                     self.wfile.write(payload)
@@ -2112,6 +2143,19 @@ class GraphOwnerWireTest(unittest.TestCase):
                         self.assertIsNone(self.read(client, **opts)["gap"])
                         self.server.routes["GET", route] = (200, {}, body + b" ")
                         self.gap(self.read(client, **opts), "byte_limit")
+
+    def test_refusal_clipped_at_the_read_limit_is_distinct_from_early_eof(self):
+        discovery = len(self.server.routes["GET", _CAPS][2])
+        body = b'{"error":"size_budget_too_small"}'
+        headers = {"Content-Length": str(len(body)), "Connection": "close"}
+        for pooled in (False, True):
+            with self.subTest(pooled=pooled), MembusClient(self.server.endpoint, keep_alive=pooled) as client:
+                for payload, extra, reason in ((body, 0, "byte_limit"), (body, -1, "byte_limit"),
+                                               (body[:-2], -1, "incomplete_page")):
+                    self.server.records.clear()
+                    self.server.routes["POST", _SELECT] = (422, headers, payload)
+                    self.gap(self.read(client, max_bytes=discovery + len(body) + extra), reason)
+                    self.assertEqual([r["path"] for r in self.server.records], [_CAPS, _SELECT])
 
     def test_exact_wire_scope_limits_and_parallel_occurrences(self):
         self.assertEqual(len(_OWNER_A), 80)
@@ -2826,6 +2870,33 @@ class MembusPythonKeepAliveTransportTest(unittest.TestCase):
                 self.assertEqual(client._pool_conns, [])
             self.assertEqual(client.transport_stats()["resends"], 0)
             self.assertNotIn("/elsewhere", [r["path"] for r in self.fake.records])
+
+    def test_point_reads_require_complete_http_responses(self) -> None:
+        route = ("GET", "/v2/kv/ns/k")
+        body = b'{"key":[107],"value":[0,255,128],"meta":{"version":7,"flags":0,"ts_ms":9,"crc32":17}}'
+        short = (200, {"Content-Length": str(len(body) + 1), "Connection": "close"}, body)
+        for pooled in (False, True):
+            for wire, value in ((None, None), (None, 3), (len(body), None)):
+                with self.subTest(pooled=pooled, wire=wire, value=value), MembusClient(
+                    self.fake.endpoint, keep_alive=pooled, max_response_bytes=wire
+                ) as client:
+                    self.fake.routes[route] = short
+                    with self.assertRaises(MembusUnavailableError) as failure:
+                        client.get("ns", "k", max_value_bytes=value)
+                    self.assertEqual(failure.exception.code, "transport")
+                    self.assertEqual(client._pool_conns, [])
+                    self.fake.routes[route] = (206, {}, body)
+                    with self.assertRaises(MembusError) as partial:
+                        client.get("ns", "k", max_value_bytes=value)
+                    self.assertEqual(partial.exception.code, "protocol")
+                    self.fake.routes[route] = (200, {}, body)
+                    self.assertEqual(client.get("ns", "k", max_value_bytes=value).meta.version, 7)
+
+            replies = iter([short, (200, {}, body.replace(b'"version":7', b'"version":8'))])
+            self.fake.routes[route] = lambda: next(replies)
+            with MembusClient(self.fake.endpoint, keep_alive=pooled, max_response_bytes=len(body)) as client:
+                retry = HandoffRetryClient(client, sleep=lambda _: None)
+                self.assertEqual(retry.get("ns", "k").meta.version, 8)
 
     def test_default_copy_and_close_have_independent_lifetimes(self) -> None:
         with MembusClient(self.fake.endpoint) as client:
