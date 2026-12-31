@@ -9,7 +9,7 @@ Retains:
   5. The most recent `N` tagged release digests
   6. Any manifest younger than `min_age_hours` (protecting in-flight builds)
 
-Defaults to dry-run planning. Supports real OCI Distribution v2 / GHCR manifest listing
+Defaults to dry-run planning. Supports OCI Distribution v2 manifest listing
 (with RFC 8288 `Link` pagination) and manifest `DELETE` with `--execute`.
 Execution requires live registry inventory and immutable pins for Slot A, Slot B,
 and ab-router. Offline JSON inventory is for dry-run planning only.
@@ -683,12 +683,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--registry-url",
         default=None,
-        help="Live OCI Distribution v2 registry base URL (e.g. https://ghcr.io).",
+        help="Live OCI Distribution v2 registry base URL (e.g. https://registry.example.com).",
     )
     parser.add_argument(
         "--repository",
         default=None,
-        help="OCI repository name (e.g. oulipoly/membus), required with --registry-url.",
+        help="OCI repository name (e.g. team/membus), required with --registry-url.",
     )
     parser.add_argument(
         "--token-env",

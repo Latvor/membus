@@ -21,9 +21,9 @@ from typing import Iterable
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 ITEM_START_RE = re.compile(r"^(\s*)-\s+(.*)$")
 SLOT_IMAGE_NAMES = {
-    "slot-a": "ghcr.io/oulipoly/membus-slot-a",
-    "slot-b": "ghcr.io/oulipoly/membus-slot-b",
-    "ab-router": "ghcr.io/oulipoly/membus-ab-router",
+    "slot-a": "membus-slot-a",
+    "slot-b": "membus-slot-b",
+    "ab-router": "membus-ab-router",
 }
 
 
@@ -136,9 +136,12 @@ def _rewrite_images_block(
                 if len(leading) > len(dash_indent):
                     field_indent = leading
 
-        if item_name != target_image:
+        # Kustomize matches the slot placeholder in name. Overlays can share a newName.
+        if not item_name or item_name.rsplit("/", 1)[-1] != target_image:
             rebuilt.extend(item_lines)
             continue
+        if updated:
+            raise ValueError(f"ambiguous target image {target_image!r} in images")
 
         new_item = list(item_lines)
         if digest_line_idx is not None:

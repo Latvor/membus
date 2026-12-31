@@ -35,11 +35,11 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 images:
   - digest: "{_digest('a')}"  # slot A pin
-    name: 'ghcr.io/oulipoly/membus-slot-a'
-  - name: "ghcr.io/oulipoly/membus-slot-b" # slot B
+    name: 'registry.example.com/team/membus-slot-a'
+  - name: "registry.example.com/team/membus-slot-b" # slot B
     digest: '{_digest('b')}'
   - digest: {_digest('c')}
-    name: ghcr.io/oulipoly/membus-ab-router # router
+    name: registry.example.com/team/membus-ab-router # router
 """
         pins = registry_gc.extract_kustomize_pins(kustomize)
         self.assertEqual(pins["slot_a"], {_digest("a")})
@@ -49,7 +49,7 @@ images:
         # Malformed digest MUST fail closed!
         bad_kustomize = """
 images:
-  - name: ghcr.io/oulipoly/membus-slot-a
+  - name: registry.example.com/team/membus-slot-a
     digest: sha256:not-a-valid-64-hex-digest
 """
         with self.assertRaises(ValueError):
@@ -109,9 +109,9 @@ images:
             kust.write_text(
                 f"""
 images:
-  - name: ghcr.io/oulipoly/membus-slot-a
+  - name: registry.example.com/team/membus-slot-a
     digest: {_digest("a")}
-  - name: ghcr.io/oulipoly/membus-slot-b
+  - name: registry.example.com/team/membus-slot-b
     digest: {_digest("b")}
 """,
                 encoding="utf-8",
@@ -356,14 +356,14 @@ images:
                 f"""apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 images:
-  - name: ghcr.io/oulipoly/membus-slot-a
-    newName: ghcr.io/oulipoly/membus
+  - name: registry.example.com/team/membus-slot-a
+    newName: registry.example.com/team/membus
     digest: {_digest("a")}
-  - name: ghcr.io/oulipoly/membus-slot-b
-    newName: ghcr.io/oulipoly/membus
+  - name: registry.example.com/team/membus-slot-b
+    newName: registry.example.com/team/membus
     digest: {_digest("b")}
-  - name: ghcr.io/oulipoly/membus-ab-router
-    newName: ghcr.io/oulipoly/membus
+  - name: registry.example.com/team/membus-ab-router
+    newName: registry.example.com/team/membus
     digest: {_digest("c")}
 """,
                 encoding="utf-8",
@@ -395,11 +395,11 @@ images:
                     "apiVersion: kustomize.config.k8s.io/v1beta1\n"
                     "kind: Kustomization\n"
                     "images:\n"
-                    "  - newName: ghcr.io/oulipoly/membus\n"
-                    "    name: ghcr.io/oulipoly/membus-slot-a\n"
+                    "  - newName: registry.example.com/team/membus\n"
+                    "    name: registry.example.com/team/membus-slot-a\n"
                     f"    digest: {_digest('a')}\n"
-                    "  - newName: ghcr.io/oulipoly/membus\n"
-                    "    name: ghcr.io/oulipoly/membus-slot-b"
+                    "  - newName: registry.example.com/team/membus\n"
+                    "    name: registry.example.com/team/membus-slot-b"
                 ),
                 encoding="utf-8",
             )
@@ -419,30 +419,30 @@ images:
         with self.assertRaises(ValueError):
             registry_gc.OciRegistryClient(
                 "http://registry.example.com",
-                "oulipoly/membus",
+                "team/membus",
                 bearer_token="secret-tok",
             )
 
         # Reject invalid OCI repository grammar (traversal, query, uppercase).
         for bad_repo in ["../escape", "org/repo?x=1", "ORG/Repo", "org//repo"]:
             with self.assertRaises(ValueError):
-                registry_gc.OciRegistryClient("https://ghcr.io", bad_repo)
+                registry_gc.OciRegistryClient("https://registry.example.com", bad_repo)
 
         # Reject userinfo or query in registry_url.
         with self.assertRaises(ValueError):
-            registry_gc.OciRegistryClient("https://user:secret" + "@registry.example", "oulipoly/membus")
+            registry_gc.OciRegistryClient("https://user:secret" + "@registry.example", "team/membus")
 
         # Reject cross-origin Link pagination header!
-        client = registry_gc.OciRegistryClient("https://ghcr.io", "oulipoly/membus")
+        client = registry_gc.OciRegistryClient("https://registry.example.com", "team/membus")
         with self.assertRaises(RuntimeError):
-            client._validate_same_origin_v2_url("https://evil.example.com/v2/oulipoly/membus/tags/list")
+            client._validate_same_origin_v2_url("https://evil.example.com/v2/team/membus/tags/list")
         with self.assertRaises(RuntimeError):
             client._validate_same_origin_v2_url("file:///etc/passwd")
         with self.assertRaises(RuntimeError):
             client._validate_same_origin_v2_url("/not-v2/tags/list")
         self.assertEqual(
-            client._validate_same_origin_v2_url("/v2/oulipoly/membus/tags/list?page=2"),
-            "https://ghcr.io/v2/oulipoly/membus/tags/list?page=2",
+            client._validate_same_origin_v2_url("/v2/team/membus/tags/list?page=2"),
+            "https://registry.example.com/v2/team/membus/tags/list?page=2",
         )
 
 
@@ -456,7 +456,7 @@ images:
         ):
             with self.subTest(url=bad_url):
                 with self.assertRaises(ValueError):
-                    registry_gc.OciRegistryClient(bad_url, "oulipoly/membus", bearer_token="secret-tok")
+                    registry_gc.OciRegistryClient(bad_url, "team/membus", bearer_token="secret-tok")
 
     def test_plaintext_token_allowed_for_ipv4_ipv6_loopback_literals(self) -> None:
         for ok_url in (
@@ -467,7 +467,7 @@ images:
             "http://[::1]:5000",
         ):
             with self.subTest(url=ok_url):
-                client = registry_gc.OciRegistryClient(ok_url, "oulipoly/membus", bearer_token="local-tok")
+                client = registry_gc.OciRegistryClient(ok_url, "team/membus", bearer_token="local-tok")
                 self.assertEqual(client.bearer_token, "local-tok")
 
     def test_update_flux_digest_crlf_byte_equality_outside_digest_line(self) -> None:
@@ -478,14 +478,14 @@ images:
                 "kind: Kustomization\r\n"
                 "# preserve comments and CRLF\r\n"
                 "images:\r\n"
-                "  - name: ghcr.io/oulipoly/membus-slot-a\r\n"
-                "    newName: ghcr.io/oulipoly/membus\r\n"
+                "  - name: registry.example.com/team/membus-slot-a\r\n"
+                "    newName: registry.example.com/team/membus\r\n"
                 f"    digest: {_digest('a')}\r\n"
-                "  - name: ghcr.io/oulipoly/membus-slot-b\r\n"
-                "    newName: ghcr.io/oulipoly/membus\r\n"
+                "  - name: registry.example.com/team/membus-slot-b\r\n"
+                "    newName: registry.example.com/team/membus\r\n"
                 f"    digest: {_digest('b')}\r\n"
-                "  - name: ghcr.io/oulipoly/membus-ab-router\r\n"
-                "    newName: ghcr.io/oulipoly/membus\r\n"
+                "  - name: registry.example.com/team/membus-ab-router\r\n"
+                "    newName: registry.example.com/team/membus\r\n"
                 f"    digest: {_digest('c')}\r\n"
             ).encode("utf-8")
             kust.write_bytes(original)
@@ -504,7 +504,7 @@ images:
                     "apiVersion: kustomize.config.k8s.io/v1beta1\n"
                     "kind: Kustomization\n"
                     "images:\n"
-                    "  - name: ghcr.io/oulipoly/membus-slot-b\n"
+                    "  - name: registry.example.com/team/membus-slot-b\n"
                     f"    digest: {_digest('b')}\n"
                 ).encode("utf-8")
             )
@@ -523,7 +523,7 @@ images:
             kust.write_bytes(
                 (
                     "images:\n"
-                    "  - name: ghcr.io/oulipoly/membus-slot-b\n"
+                    "  - name: registry.example.com/team/membus-slot-b\n"
                     f"    digest: {_digest('b')}\n"
                 ).encode("utf-8")
             )
@@ -595,7 +595,7 @@ images:
                 contextlib.redirect_stderr(io.StringIO()) as stderr,
             ):
                 rc = registry_gc.main([
-                    "--registry-url", "https://ghcr.io",
+                    "--registry-url", "https://registry.example.com",
                     "--repository", "example/app",
                     "--kustomization", str(kust),
                     "--rollback-digest-file", str(rollback),
@@ -608,6 +608,38 @@ images:
         self.assertIn("HTTP 500", report["error"])
         self.assertIn("HTTP 500", stderr.getvalue())
 
+    def test_update_flux_digest_matches_only_the_exact_slot_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kust = pathlib.Path(tmp) / "kustomization.yaml"
+            overlay = (
+                "images:\n"
+                "  - name: other-membus-slot-b\n"
+                "    newName: mirror.example/team/membus-slot-b\n"
+                f"    digest: {_digest('a')}\n"
+                "  - name: localhost:5000/membus-slot-b\n"
+                "    newName: mirror.example/team/membus\n"
+                f"    digest: {_digest('b')}\n"
+            )
+            kust.write_text(overlay, encoding="utf-8")
+            previous = update_flux_digest.update_overlay_digest(kust, "slot-b", _digest("c"))
+            self.assertEqual(previous, _digest("b"))
+            self.assertEqual(kust.read_text(encoding="utf-8"), overlay.replace(_digest("b"), _digest("c")))
+
+    def test_update_flux_digest_rejects_ambiguous_slot_without_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kust = pathlib.Path(tmp) / "kustomization.yaml"
+            overlay = (
+                "images:\n"
+                "  - name: first.example/team/membus-slot-a\n"
+                f"    digest: {_digest('a')}\n"
+                "  - name: second.example/team/membus-slot-a\n"
+                f"    digest: {_digest('b')}\n"
+            ).encode("utf-8")
+            kust.write_bytes(overlay)
+            with self.assertRaisesRegex(ValueError, "ambiguous target"):
+                update_flux_digest.update_overlay_digest(kust, "slot-a", _digest("c"))
+            self.assertEqual(kust.read_bytes(), overlay)
+
     def test_update_flux_digest_records_displaced_previous_digest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -616,14 +648,14 @@ images:
                 f"""apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 images:
-  - name: ghcr.io/oulipoly/membus-slot-a
-    newName: ghcr.io/oulipoly/membus
+  - name: registry.example.com/team/membus-slot-a
+    newName: registry.example.com/team/membus
     digest: {_digest('a')}
-  - name: ghcr.io/oulipoly/membus-slot-b
-    newName: ghcr.io/oulipoly/membus
+  - name: registry.example.com/team/membus-slot-b
+    newName: registry.example.com/team/membus
     digest: {_digest('b')}
-  - name: ghcr.io/oulipoly/membus-ab-router
-    newName: ghcr.io/oulipoly/membus
+  - name: registry.example.com/team/membus-ab-router
+    newName: registry.example.com/team/membus
     digest: {_digest('c')}
 """,
                 encoding="utf-8",

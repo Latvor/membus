@@ -12,7 +12,7 @@
 
 env:
   # Override at pipeline upload. Existing installations retain their image path.
-  OCI_REGISTRY_REPO: "${OCI_REGISTRY_REPO:-ghcr.io/oulipoly/membus}"
+  OCI_REGISTRY_REPO: "${OCI_REGISTRY_REPO:-oci.oulipoly.ai/latvor/membus}"
   RETAIN_RELEASES: "5"
 
 steps:

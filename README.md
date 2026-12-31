@@ -34,6 +34,15 @@ Verify CLI usage at any time with:
 
 The container image includes `membus`, `membus-ab-router` and `membus-cli`.
 Build it locally with `docker build -f Containerfile -t membus:local .`.
+The default image is `oci.oulipoly.ai/latvor/membus`.
+
+The public registry accepts pulls only. For GitHub Actions, set the
+`OCI_PUSH_REGISTRY` variable to the writable registry host (with an optional
+port) and `OCI_PUBLISH_RUNNER` to a runner with access to it. Store the
+publisher credentials in `OCI_REGISTRY_USERNAME` and `OCI_REGISTRY_TOKEN`
+secrets. Buildkite accepts the full `OCI_REGISTRY_REPO` override at pipeline
+upload for publishing, cache lookups and registry garbage collection.
+
 On macOS, install Apple's command line tools with `xcode-select --install`
 if needed. With a current Rust toolchain, install just the native client
 without the storage, search or mesh dependencies.
