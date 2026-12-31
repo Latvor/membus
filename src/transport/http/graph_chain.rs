@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::transport::write_coord::{
-    coordinated_commit_indexed_tx_idempotent, lookup_commit_ts_ms, project_search,
+    coordinated_commit_indexed_tx_idempotent, lookup_commit_ts_ms, project_tx_search,
 };
 use crate::types::{
     Ack, AuthMode, CommitResult, CoordinatedCommit, ExpectedVersion, IdempotencyContext,
@@ -271,14 +271,12 @@ impl Plan {
         }
         let receipt = replay
             .ok_or_else(|| MembusError::TxConflict("graph chain predecessor differs".to_owned()))?;
-        Ok(project_search(
+        Ok(project_tx_search(
             ctx.search.as_ref(),
             receipt,
             true,
             true,
-            std::mem::take(&mut self.request.mutations)
-                .into_iter()
-                .filter_map(|mutation| mutation.search_op),
+            std::mem::take(&mut self.request.mutations),
         ))
     }
 

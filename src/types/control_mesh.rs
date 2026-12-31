@@ -471,7 +471,7 @@ pub struct HealthStatus {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unknown_request_fields_admitted: BTreeMap<String, u64>,
     /// Puts whose body declares a non-empty top-level `relations` array while the request sent no
-    /// graph edges. Flag-only: the write is never refused or changed.
+    /// graph edges, excluding explicit top-level boolean inactivity. Observation only.
     #[serde(default)]
     pub posting_gap_writes_total: u64,
     /// The same observations keyed by namespace (bounded; extra namespaces share `<overflow>`).

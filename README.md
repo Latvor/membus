@@ -436,10 +436,30 @@ entry per mutation, each equal to `seq`, and subsequent `get` reads report
 transactions may be renumbered to a new sequence, but all mutations of a
 transaction still share one commit version. Check its search status separately.
 `SearchDocument` opts a KV write into the search projection with an explicit
-visibility. `visibility="Sealed"` removes the search projection. Use
-`tombstone_search=True` to remove it alongside a KV delete. Transaction
-mutation mappings accept the same `search_document` and `tombstone_search`
-options.
+visibility. `visibility="Sealed"` removes the search projection. A KV delete
+without a `search_op` removes the document with the same namespace and exact
+key as its ID. This also applies to transaction removals and log replay.
+Binary keys that are invalid UTF-8 or contain NUL have no implicit document
+ID. An explicit `search_op` takes precedence. Use an explicit delete for a
+custom document ID. The Python `tombstone_search=True` option still sends an
+explicit delete for the key, including to older servers.
+
+Search also supports standalone documents. Use distinct IDs for documents
+that must outlive a KV deletion. An empty KV namespace alone does not establish
+that all its search documents are obsolete.
+
+For stale hits already covered by the search checkpoint, pause writers for
+the affected IDs and confirm which documents are obsolete. Delete individual
+documents with `DELETE /v2/search/documents/{ns}/{doc_id}?ack=Flush` using
+URL-encoded identifiers. For a retired namespace, only after verifying that
+all search documents can be discarded, an administrator can send
+`POST /v2/search/revoke-prefix` with
+`{"namespace":"retired","prefix":"","ack":"Flush"}`. The empty prefix
+revokes every search document in that namespace, including standalone ones.
+Check the search synchronization status and repeat the original queries
+after the committed search sequence covers the cleanup commit. Resolve
+deferred synchronization before resuming writes. These operations leave KV
+data intact and require no restart or index directory changes.
 
 Use `scan_prefix(namespace, prefix, limit=..., max_bytes=...)` to read a
 `PrefixScanPage`. Pass the page's `next_cursor` as `after` while it is

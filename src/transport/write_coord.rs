@@ -4,8 +4,8 @@ use crate::search::SearchEngine;
 use crate::storage::StorageEngine;
 use crate::types::{
     Ack, CommitResult, ExpectedVersion, IdempotencyContext, IndexMutations, IndexedMutation,
-    LeaseGuard, MembusError, OrderedIndexVersionGuard, ReplicatedApplyResult, ReplicatedDelta,
-    SearchDocument, SearchLogOp, SearchSyncStatus, VersionGuard,
+    LeaseGuard, MembusError, MutationOp, OrderedIndexVersionGuard, ReplicatedApplyResult,
+    ReplicatedDelta, SearchDocument, SearchLogOp, SearchSyncStatus, VersionGuard,
 };
 
 pub use crate::types::CoordinatedCommit;
@@ -85,12 +85,17 @@ pub(crate) fn coordinated_remove_indexed(
         args.idempotency,
         args.lease_guard,
     )?;
+    let op = if search.is_some() {
+        MutationOp::Remove.search_projection(args.namespace, args.key, args.search_op)
+    } else {
+        args.search_op
+    };
     Ok(project_search(
         search,
         commit,
         replayed,
         args.idempotency.is_some(),
-        args.search_op.into_iter(),
+        op.into_iter(),
     ))
 }
 
@@ -163,16 +168,34 @@ pub(crate) fn coordinated_commit_indexed_tx_idempotent_with_guards(
         ack,
         idempotency,
     )?;
-    Ok(project_search(
+    Ok(project_tx_search(
         search,
         commit,
         replayed,
         idempotency.is_some(),
-        mutations.into_iter().filter_map(|m| m.search_op),
+        mutations,
     ))
 }
 
-pub(crate) fn project_search(
+pub(crate) fn project_tx_search(
+    search: Option<&Arc<SearchEngine>>,
+    commit: CommitResult,
+    replayed: bool,
+    idempotent: bool,
+    mutations: Vec<IndexedMutation>,
+) -> CoordinatedCommit {
+    let ops = mutations.into_iter().filter_map(|item| {
+        // Without a search engine only an explicit request can be deferred.
+        if search.is_none() {
+            return item.search_op;
+        }
+        let m = item.mutation;
+        m.op.search_projection(&m.namespace, &m.key, item.search_op)
+    });
+    project_search(search, commit, replayed, idempotent, ops)
+}
+
+fn project_search(
     search: Option<&Arc<SearchEngine>>,
     commit: CommitResult,
     replayed: bool,
@@ -231,9 +254,15 @@ pub(crate) fn coordinated_apply_replicated_delta(
     }
 
     let result = storage.apply_replicated_delta(local_node_id, delta, ack)?;
-    let search_sync = match (search, result.local_seq, &delta.search_op) {
-        (Some(engine), Some(local_seq), Some(op)) if result.applied => {
-            ingest_or_defer(engine, local_seq, 0, storage.epoch(), op.clone())
+    let search_sync = match (search, result.local_seq) {
+        (Some(engine), Some(local_seq)) if result.applied => {
+            match delta
+                .op
+                .search_projection(&delta.namespace, &delta.key, delta.search_op.clone())
+            {
+                Some(op) => ingest_or_defer(engine, local_seq, 0, storage.epoch(), op),
+                None => SearchSyncStatus::Synced,
+            }
         }
         _ => SearchSyncStatus::Synced,
     };

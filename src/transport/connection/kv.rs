@@ -214,6 +214,22 @@ async fn dispatch_kv_write(
     let storage = Arc::clone(&conn.ctx.storage);
     let role_epoch = opts.role_epoch;
     let principal_id = idem_principal_id(conn, principal);
+    // Plain removes need the same immediate search projection as indexed ones.
+    let req = match req {
+        Request::Remove {
+            namespace,
+            key,
+            ack,
+            expected,
+        } => Request::RemoveIndexed {
+            namespace,
+            key,
+            ack,
+            expected,
+            search_op: None,
+        },
+        other => other,
+    };
     match req {
         Request::AtomicKv {
             namespace,
@@ -360,55 +376,6 @@ async fn dispatch_kv_write(
                 Err(e) => Response::Error(e),
             }
         }
-        Request::Remove {
-            namespace,
-            key,
-            ack,
-            expected,
-        } => {
-            let idem = match opts.idempotency_key {
-                None => None,
-                Some(idem_key) => match fp_kv_delete(&namespace, &key, expected, None) {
-                    Ok(fp) => Some(IdempotencyContext {
-                        scope_namespace: namespace.clone(),
-                        principal_id,
-                        is_tx: false,
-                        key: idem_key,
-                        request_fingerprint_sha256: fp,
-                    }),
-                    Err(err) => return Response::Error(err),
-                },
-            };
-            let ctx = conn.ctx.clone();
-            let search = conn.ctx.search.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                let _fence = ctx.acquire_client_write_fence(role_epoch)?;
-                if idem.is_some() {
-                    coordinated_remove_indexed(
-                        &storage,
-                        search.as_ref(),
-                        CoordinatedRemoveArgs {
-                            namespace: &namespace,
-                            key: &key,
-                            ack,
-                            expected,
-                            search_op: None,
-                            idempotency: idem.as_ref(),
-                            lease_guard: None,
-                        },
-                    )
-                    .map(|coord| coord.commit)
-                } else {
-                    storage.remove(&namespace, &key, ack, expected)
-                }
-            })
-            .await
-            .unwrap_or_else(|e| Err(MembusError::Storage(format!("remove task failed: {e}"))));
-            match result {
-                Ok(commit) => Response::Commit(commit),
-                Err(e) => Response::Error(e),
-            }
-        }
         Request::RemoveIndexed {
             namespace,
             key,
@@ -471,64 +438,26 @@ pub(super) async fn dispatch_tx(
     let storage = Arc::clone(&conn.ctx.storage);
     let role_epoch = opts.role_epoch;
     let principal_id = idem_principal_id(conn, principal);
-    match req {
+    let req = match req {
         Request::CommitTx {
             ack,
             guards,
             mutations,
-        } => {
-            let ctx = conn.ctx.clone();
-            let search = conn.ctx.search.clone();
-            let indexed_if_idem = if let Some(idem_key) = opts.idempotency_key {
-                let idx_muts: Vec<IndexedMutation> = mutations
-                    .iter()
-                    .cloned()
-                    .map(|mutation| IndexedMutation {
-                        mutation,
-                        indexes: None,
-                        search_op: None,
-                    })
-                    .collect();
-                match fp_tx(&guards, &[], &[], &idx_muts) {
-                    Ok((scope_namespace, fp)) => Some((
-                        idx_muts,
-                        IdempotencyContext {
-                            scope_namespace,
-                            principal_id,
-                            is_tx: true,
-                            key: idem_key,
-                            request_fingerprint_sha256: fp,
-                        },
-                    )),
-                    Err(err) => return Response::Error(err),
-                }
-            } else {
-                None
-            };
-            let result = tokio::task::spawn_blocking(move || {
-                let _fence = ctx.acquire_client_write_fence(role_epoch)?;
-                if let Some((idx_muts, idem)) = indexed_if_idem {
-                    coordinated_commit_indexed_tx_idempotent_with_leases(
-                        &storage,
-                        search.as_ref(),
-                        &guards,
-                        &[],
-                        idx_muts,
-                        ack,
-                        Some(&idem),
-                    )
-                    .map(|coord| coord.commit)
-                } else {
-                    storage.commit_tx(&guards, &mutations, ack)
-                }
-            })
-            .await
-            .unwrap_or_else(|e| Err(MembusError::Storage(format!("commit_tx task failed: {e}"))));
-            match result {
-                Ok(commit) => Response::Commit(commit),
-                Err(e) => Response::Error(e),
-            }
-        }
+        } => Request::CommitIndexedTx {
+            ack,
+            guards,
+            mutations: mutations
+                .into_iter()
+                .map(|mutation| IndexedMutation {
+                    mutation,
+                    indexes: None,
+                    search_op: None,
+                })
+                .collect(),
+        },
+        other => other,
+    };
+    match req {
         Request::CommitIndexedTx {
             ack,
             guards,

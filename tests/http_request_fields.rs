@@ -1208,9 +1208,11 @@ async fn posting_gap_counter_flags_relations_without_edges_on_put_and_tx() {
         body.len()
     );
 
-    // PUT with an edge, a body without relations, and an empty relations array: not counted.
+    // Retiring an indexed record retracts its edges while retaining its relations.
+    let retired = json!({"active": false, "relations": [{"target": "other"}]}).to_string();
     for (key, value, indexes) in [
         ("records/r2", relations_record("r2"), Some(one_edge())),
+        ("records/r2", retired.clone(), None),
         ("records/r3", json!({"id": "r3"}).to_string(), None),
         ("records/r4", json!({"relations": []}).to_string(), None),
     ] {
@@ -1227,7 +1229,7 @@ async fn posting_gap_counter_flags_relations_without_edges_on_put_and_tx() {
         Some(1)
     );
 
-    // POST /v2/tx: one put without edges (counted), one with an edge (not counted).
+    // The same rule applies to each mutation in a transaction.
     let tx_mutation = |key: &str, value: String, indexes: Value| {
         json!({
             "mutation": {
@@ -1248,6 +1250,7 @@ async fn posting_gap_counter_flags_relations_without_edges_on_put_and_tx() {
             "mutations": [
                 tx_mutation("records/t1", relations_record("t1"), Value::Null),
                 tx_mutation("records/t2", relations_record("t2"), one_edge()),
+                tx_mutation("records/t3", retired, Value::Null),
             ],
         }),
     )

@@ -1,5 +1,5 @@
 //! Flag-only observation of record writes whose body declares `relations` but whose request
-//! carried no graph edges.
+//! carried no graph edges. An explicitly inactive record can retain relations while retracting edges.
 //!
 //! The engine posts exactly the index entries a writer sends (`indexes` on a PUT or on a
 //! transaction mutation) and never reads a record body. A writer that forgets `indexes` therefore
@@ -27,7 +27,7 @@ struct GapCounts {
     by_namespace: BTreeMap<String, u64>,
 }
 
-/// Writes seen with a non-empty `relations` array and no edges, per namespace (bounded).
+/// Possible missing postings per namespace (bounded).
 #[derive(Default)]
 pub(crate) struct PostingGapWrites {
     counts: Mutex<GapCounts>,
@@ -37,11 +37,12 @@ pub(crate) struct PostingGapWrites {
 struct RelationsProbe<'a> {
     #[serde(borrow, default)]
     relations: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    active: Option<&'a RawValue>,
 }
 
-/// Number of entries in the value's top-level `relations` array, when the value is a JSON object
-/// carrying one. `None` for any other value.
-pub(crate) fn declared_relations(value: &[u8]) -> Option<usize> {
+/// Count top-level relations unless the writer explicitly declared the record inactive.
+pub(crate) fn expected_relations(value: &[u8]) -> Option<usize> {
     if value.len() > MAX_SCANNED_VALUE_BYTES
         || !value
             .windows(RELATIONS_KEY.len())
@@ -50,6 +51,10 @@ pub(crate) fn declared_relations(value: &[u8]) -> Option<usize> {
         return None;
     }
     let probe: RelationsProbe<'_> = from_slice(value).ok()?;
+    // Only a JSON boolean opts out. Other shapes must not hide a gap.
+    if probe.active.is_some_and(|active| active.get() == "false") {
+        return None;
+    }
     let raw = probe.relations?;
     let items: Vec<&RawValue> = from_slice(raw.get().as_bytes()).ok()?;
     Some(items.len())
@@ -74,7 +79,7 @@ impl PostingGapWrites {
         if has_edges {
             return;
         }
-        let Some(relations) = declared_relations(value).filter(|n| *n > 0) else {
+        let Some(relations) = expected_relations(value).filter(|n| *n > 0) else {
             return;
         };
         let (first_for_namespace, namespace_count) = {
@@ -111,18 +116,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn declared_relations_counts_top_level_array_only() {
+    fn expected_relations_counts_top_level_array_only() {
         assert_eq!(
-            declared_relations(br#"{"id":"a","relations":[{"relation":"bears-on","target":"b"}]}"#),
+            expected_relations(br#"{"id":"a","relations":[{"relation":"bears-on","target":"b"}]}"#),
             Some(1)
         );
-        assert_eq!(declared_relations(br#"{"relations":[]}"#), Some(0));
+        assert_eq!(expected_relations(br#"{"relations":[]}"#), Some(0));
         assert_eq!(
-            declared_relations(br#"{"content":{"relations":[1]}}"#),
+            expected_relations(br#"{"content":{"relations":[1]}}"#),
             None
         );
-        assert_eq!(declared_relations(b"not json relations"), None);
-        assert_eq!(declared_relations(br#"{"id":"a"}"#), None);
+        assert_eq!(expected_relations(b"not json relations"), None);
+        assert_eq!(expected_relations(br#"{"id":"a"}"#), None);
+    }
+
+    #[test]
+    fn only_explicit_top_level_false_suppresses_a_gap() {
+        let gaps = PostingGapWrites::default();
+        gaps.observe_put("ns", b"k", br#"{"relations":[1],"active": false }"#, false);
+        assert_eq!(gaps.snapshot(), (0, BTreeMap::new()));
+
+        for body in [
+            r#"{"active":true,"relations":[1]}"#,
+            r#"{"content":{"active":false},"relations":[1]}"#,
+            r#"{"active":"false","relations":[1]}"#,
+            r#"{"active":null,"relations":[1]}"#,
+            r#"{"active":0,"relations":[1]}"#,
+        ] {
+            gaps.observe_put("ns", b"k", body.as_bytes(), false);
+        }
+        assert_eq!(gaps.snapshot(), (5, BTreeMap::from([("ns".to_owned(), 5)])));
     }
 
     #[test]

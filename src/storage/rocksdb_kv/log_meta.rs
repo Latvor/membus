@@ -7,9 +7,8 @@ use rocksdb::{Direction, IteratorMode, OptimisticTransactionOptions, ReadOptions
 use sha2::{Digest, Sha256};
 
 use crate::storage::codec::{
-    decode_log_entry, decode_log_entry_delta, decode_log_entry_full, decode_log_seq,
-    encode_cas_blob_key, encode_cas_blob_prefix, encode_log_entry_v4, encode_log_seq,
-    encode_raw_blob_key,
+    decode_log_entry, decode_log_entry_delta, decode_log_seq, encode_cas_blob_key,
+    encode_cas_blob_prefix, encode_log_entry_v4, encode_log_seq, encode_raw_blob_key,
 };
 use crate::storage::constants::{CF_BLOB, CF_LEASE, CF_LOG, CF_META};
 use crate::storage::mesh_replication::META_PREFIX_MESH_PEER;
@@ -365,12 +364,19 @@ impl RocksDbStorage {
                 hit_limit = true;
                 break;
             }
-            let (epoch, entry_seq, _events, ops) = decode_log_entry_full(&raw_v)?;
-            for (idx, op) in ops.into_iter().enumerate() {
+            // Derive tombstones from the durable removes, including older
+            // entries. Keep the wire decoder faithful to the supplied operations.
+            let entry = decode_log_entry_delta(&raw_v)?;
+            let ops = entry
+                .mutations
+                .into_iter()
+                .filter_map(|m| m.op.search_projection(&m.namespace, &m.key, m.search_op))
+                .chain(entry.search_ops);
+            for (idx, op) in ops.enumerate() {
                 records.push(SearchLogRecord {
-                    seq: entry_seq,
+                    seq: entry.seq,
                     op_idx: u32::try_from(idx).unwrap_or(u32::MAX),
-                    epoch,
+                    epoch: entry.epoch,
                     op,
                 });
             }

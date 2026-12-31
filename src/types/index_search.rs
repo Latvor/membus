@@ -251,6 +251,31 @@ pub enum SearchLogOp {
     RevokePrefix { namespace: String, prefix: String },
 }
 
+#[cfg(feature = "server")]
+impl super::core::MutationOp {
+    /// The overlay and log replay must project the same ordered stream. A plain
+    /// removal retires the document identified by the exact namespace and key.
+    /// Never guess a document ID for a binary key or replace an explicit operation.
+    pub(crate) fn search_projection(
+        &self,
+        namespace: &str,
+        key: &[u8],
+        explicit: Option<SearchLogOp>,
+    ) -> Option<SearchLogOp> {
+        if explicit.is_some() || !matches!(self, Self::Remove) {
+            return explicit;
+        }
+        let doc_id = std::str::from_utf8(key).ok()?;
+        if doc_id.is_empty() || key.len() > MAX_KEY_BYTES || key.contains(&0) {
+            return None;
+        }
+        Some(SearchLogOp::Delete {
+            namespace: namespace.to_owned(),
+            doc_id: doc_id.to_owned(),
+        })
+    }
+}
+
 /// One replayed search mutation with its durable commit sequence, intra-tx index, and DB epoch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchLogRecord {

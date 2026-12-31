@@ -50,9 +50,14 @@ pub(super) fn apply_envelope_blocking(
         let res = storage.apply_replicated_delta(local_node_id, &clean_delta, Ack::Fast)?;
         if res.applied {
             applied = applied.saturating_add(1);
-            if let (Some(engine), Some(local_seq), Some(op)) =
-                (search, res.local_seq, clean_delta.search_op)
-            {
+            if let (Some(engine), Some(local_seq)) = (search, res.local_seq) {
+                let Some(op) = clean_delta.op.search_projection(
+                    &clean_delta.namespace,
+                    &clean_delta.key,
+                    clean_delta.search_op,
+                ) else {
+                    continue;
+                };
                 if let Err(err) = engine.ingest_committed_op(local_seq, 0, storage.epoch(), op) {
                     engine.record_deferred_ingest(local_seq, &err);
                 }

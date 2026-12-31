@@ -631,9 +631,7 @@ fn restart_replay_from_cf_log_and_epoch_fenced_prefix_revocation() {
     assert_eq!(persisted_ids, vec!["tenant/a/4", "tenant/b/1"]);
 }
 
-#[tokio::test]
-async fn put_indexed_with_search_op_is_immediately_searchable_via_client() {
-    let dir = TempDir::new().expect("tempdir");
+async fn search_server(dir: &TempDir) -> (membus::ServerHandle, Client, Arc<SearchEngine>) {
     let signal_cfg = SignalConfig::default();
     let ring = Arc::new(SignalRing::new(signal_cfg));
     let storage = Arc::new(
@@ -665,13 +663,20 @@ async fn put_indexed_with_search_op_is_immediately_searchable_via_client() {
         broker,
         ServerConfig::default(),
     )
-    .with_search(search);
+    .with_search(Arc::clone(&search));
     let handle = server
         .bind_tcp("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
         .expect("bind");
     let client = Client::connect(handle.endpoint()).await.expect("connect");
 
+    (handle, client, search)
+}
+
+#[tokio::test]
+async fn put_indexed_with_search_op_is_immediately_searchable_via_client() {
+    let dir = TempDir::new().expect("tempdir");
+    let (handle, client, _search) = search_server(&dir).await;
     client
         .put_indexed(
             "notes",
@@ -708,6 +713,128 @@ async fn put_indexed_with_search_op_is_immediately_searchable_via_client() {
 
     drop(client);
     handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn plain_kv_removals_retire_only_the_matching_search_documents() {
+    let dir = TempDir::new().unwrap();
+    let (handle, client, search) = search_server(&dir).await;
+    let put = |key: &'static str| {
+        let mut doc = checkpoint_doc();
+        doc.doc_id = key.to_owned();
+        client.put_indexed(
+            "kb",
+            key.as_bytes(),
+            b"value",
+            Ack::Flush,
+            ExpectedVersion::Absent,
+            None,
+            Some(SearchLogOp::Index(doc)),
+        )
+    };
+    put("one").await.unwrap();
+    put("two").await.unwrap();
+    let mut independent = checkpoint_doc();
+    independent.namespace = "other".into();
+    independent.doc_id = "one".into();
+    search.index_document(independent, Ack::Flush).unwrap();
+    search.flush_sync().unwrap();
+    assert_eq!(checkpoint_hits(&search), 2);
+
+    client
+        .remove("kb", b"one", Ack::Flush, ExpectedVersion::Any)
+        .await
+        .unwrap();
+    assert_eq!(checkpoint_hits(&search), 1);
+    client
+        .commit_tx(
+            vec![],
+            vec![membus::WriteMutation {
+                namespace: "kb".into(),
+                key: b"two".to_vec(),
+                op: membus::MutationOp::Remove,
+            }],
+            Ack::Flush,
+        )
+        .await
+        .unwrap();
+
+    // The last key is gone. Check the overlay and then the committed segments.
+    for _ in 0..2 {
+        for mode in [SearchMode::Bm25, SearchMode::LiteralSubstring] {
+            let result = search
+                .search(&SearchQuery {
+                    query: "Quasar".into(),
+                    namespace: None,
+                    kind: None,
+                    mode,
+                    limit: 10,
+                })
+                .unwrap();
+            assert_eq!(result.hits.len(), 1);
+            assert_eq!(result.hits[0].namespace, "other");
+        }
+        search.flush_sync().unwrap();
+    }
+    put("one").await.unwrap();
+    assert_eq!(checkpoint_hits(&search), 1);
+    search.flush_sync().unwrap();
+    assert_eq!(checkpoint_hits(&search), 1);
+    drop(client);
+    handle.shutdown().await;
+}
+
+#[test]
+fn replay_derives_exact_tombstones_in_transaction_order() {
+    let dir = TempDir::new().unwrap();
+    let (storage, search) = open_engine_with(&dir, SearchConfig::default());
+    let index = SearchLogOp::Index(checkpoint_doc());
+    storage
+        .put_indexed(
+            "kb",
+            b"bound",
+            b"value",
+            Ack::Flush,
+            ExpectedVersion::Absent,
+            None,
+            Some(&index),
+        )
+        .unwrap();
+    search.flush_sync().unwrap();
+    assert_eq!(checkpoint_hits(&search), 1);
+    drop(search);
+
+    let remove = |key: &[u8], search_op| membus::IndexedMutation {
+        mutation: membus::WriteMutation {
+            namespace: "kb".into(),
+            key: key.to_vec(),
+            op: membus::MutationOp::Remove,
+        },
+        indexes: None,
+        search_op,
+    };
+    let before = storage.latest_seq();
+    let batch = [
+        remove(b"\xff", None),
+        remove(b"a\0b", None),
+        remove(b"custom", Some(index.clone())),
+        remove(b"bound", None),
+    ];
+    storage.commit_indexed_tx(&[], &batch, Ack::Flush).unwrap();
+    let ops = storage.scan_search_log_after(before, 8).unwrap().records;
+    assert_eq!(ops.len(), 2);
+    assert_eq!(ops[0].op, index);
+    assert_eq!(ops[1].op_idx, 1);
+    assert_eq!(
+        ops[1].op,
+        SearchLogOp::Delete {
+            namespace: "kb".into(),
+            doc_id: "bound".into()
+        }
+    );
+
+    let reopened = SearchEngine::open(dir.path(), storage, SearchConfig::default()).unwrap();
+    assert_eq!(checkpoint_hits(&reopened), 0);
 }
 
 #[test]
