@@ -73,6 +73,32 @@ confirm access. The create requires write access and fails if the key exists.
 Read the key before retrying an uncertain write. To revoke a token, remove
 its binding from the enforced server configuration and restart the resident.
 
+### Read JSON values
+
+For values stored as UTF-8 JSON, add `--decode-json` to `get` or `get-batch`.
+Use `--select PATH` to return only part of each document. It implies
+`--decode-json`. For example, given a value of `{"items":[{"name":"tea"}]}`,
+both selections below return `"tea"` in the corresponding `value` field.
+
+```sh
+echo '{"point":{"namespace":"demo","key":"order"}}' | membus-cli --origin "$origin" get --decode-json
+echo '{"point":{"namespace":"demo","key":"order"}}' | membus-cli --origin "$origin" get --select items.0.name
+echo '[{"point":{"namespace":"demo","key":"order"}}]' | membus-cli --origin "$origin" get-batch --select /items/0/name
+```
+
+A dotted path can start with a dot. Array indexes start at zero. Use a JSON
+Pointer for literal dots, empty keys or escaped characters (`~1` for `/`,
+`~0` for `~`). The client labels decoded results `records-json/1` and replaces
+`result.value` for a point or each `result.records[].value` for a prefix or
+range. Keys and cursors stay base64. Metadata still describes the stored bytes.
+Without either option, reads return the original `records-base64/1` projection.
+
+A selected `null` succeeds. Invalid UTF-8, invalid JSON or a missing path fails
+the read with `failure.kind` set to `projection` and `failure.error` set to
+`invalid_utf8`, `invalid_json` or `missing_select`. A scan page succeeds only
+if every record projects successfully. A batch keeps all positions, including
+successful point misses, and exits nonzero if any read fails.
+
 ## 2-Minute Verified Quickstart
 
 1. **Start a local resident** (loopback binds require zero TLS/auth ceremony for local dev):

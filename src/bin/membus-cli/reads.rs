@@ -1,5 +1,6 @@
 use crate::{
     bytes, decode,
+    projection::Projection,
     transport::{self, Client, Failure, Message, Reply, Result},
 };
 use membus::types::{RecordMeta, ScanOptions};
@@ -64,8 +65,7 @@ struct Record {
 }
 
 impl Record {
-    fn check(&self) -> Result<Vec<u8>> {
-        decode(&self.value).map_err(|_| Failure::protocol())?;
+    fn decoded_key(&self) -> Result<Vec<u8>> {
         decode(&self.key).map_err(|_| Failure::protocol())
     }
 }
@@ -198,12 +198,12 @@ impl Expected {
             Self::Point(key, version) => {
                 let hit: Hit = reply.json()?;
                 if hit.projection != PROJECTION
-                    || hit.record.check()? != key.as_bytes()
+                    || hit.record.decoded_key()? != key.as_bytes()
                     || version.is_some_and(|v| v != hit.record.meta.version)
                 {
                     return Err(Failure::protocol());
                 }
-                Ok(json!({"ok":true,"result":hit}))
+                Ok(json!(hit))
             }
             Self::Scan {
                 bounds,
@@ -227,7 +227,7 @@ impl Expected {
                     return Err(Failure::protocol());
                 }
                 for record in &page.records {
-                    let key = record.check()?;
+                    let key = record.decoded_key()?;
                     let inside = match &bounds {
                         Bounds::Prefix(prefix) => key.starts_with(prefix),
                         Bounds::Range(start, end) => {
@@ -239,14 +239,14 @@ impl Expected {
                     }
                     after = Some(key);
                 }
-                Ok(json!({"ok":true,"result":page}))
+                Ok(json!(page))
             }
         }
     }
 }
 
 impl Prepared {
-    async fn execute(self, client: &mut Client) -> Result<Value> {
+    async fn execute(self, client: &mut Client, projection: &Projection) -> Result<Value> {
         match client.send(self.request).await {
             Err(e)
                 if self.kind == "point"
@@ -256,16 +256,33 @@ impl Prepared {
                 Ok(json!({"ok":true,"miss":true,"status":404,"error":"not_found"}))
             }
             Err(e) => Err(e),
-            Ok(reply) => self.expected.check(reply).inspect_err(|_| client.discard()),
+            Ok(reply) => {
+                let result = self
+                    .expected
+                    .check(reply)
+                    .and_then(|result| projection.render(result))
+                    .inspect_err(|err| {
+                        if err.kind == "protocol" {
+                            client.discard();
+                        }
+                    })?;
+                let mut output = json!({"ok":true});
+                output["result"] = result;
+                Ok(output)
+            }
         }
     }
 }
 
-pub async fn one(client: &mut Client, read: Read) -> Result<Value> {
-    read.prepare()?.execute(client).await
+pub async fn one(client: &mut Client, read: Read, projection: &Projection) -> Result<Value> {
+    read.prepare()?.execute(client, projection).await
 }
 
-pub async fn batch(client: &mut Client, reads: Vec<Read>) -> Result<Value> {
+pub async fn batch(
+    client: &mut Client,
+    reads: Vec<Read>,
+    projection: &Projection,
+) -> Result<Value> {
     // Validate all selectors before contacting the peer.
     let prepared = reads
         .into_iter()
@@ -275,7 +292,10 @@ pub async fn batch(client: &mut Client, reads: Vec<Read>) -> Result<Value> {
     let mut ok = true;
     for (position, item) in prepared.into_iter().enumerate() {
         let kind = item.kind;
-        let mut row = item.execute(client).await.unwrap_or_else(Failure::output);
+        let mut row = item
+            .execute(client, projection)
+            .await
+            .unwrap_or_else(Failure::output);
         row["position"] = position.into();
         row["kind"] = kind.into();
         ok &= row["ok"] == true;

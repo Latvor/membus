@@ -196,6 +196,8 @@ fn help_and_health() {
     for term in [
         "--origin",
         "get-batch",
+        "--decode-json",
+        "--select",
         "stdin",
         "snapshot_pin",
         "nonzero",
@@ -297,6 +299,152 @@ fn mixed_order_multiplicity_miss_and_conflict() {
         false,
     );
     assert_eq!(run.accepts, 0);
+}
+
+fn with_value(mut row: Value, bytes: &[u8]) -> Value {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    row["value"] = STANDARD.encode(bytes).into();
+    row
+}
+
+#[test]
+fn json_point_is_local_and_preserves_metadata() {
+    let data = json!({"list":[{"name":"café"}],"value":MAX});
+    let reply = with_value(hit(), &serde_json::to_vec(&data).unwrap());
+    let raw = invoke(&["get"], point(), vec![ok(&reply)], true);
+    assert_eq!(raw.output["result"], reply);
+    for (args, expected) in [
+        (&["get", "--decode-json"][..], data),
+        (&["get", "--select", "list.0.name"], json!("café")),
+        (&["get", "--select", "/value", "--decode-json"], json!(MAX)),
+    ] {
+        let run = invoke(args, point(), vec![ok(&reply)], true);
+        assert_eq!(run.requests[0].line, raw.requests[0].line);
+        assert_eq!(
+            run.output["result"],
+            json!({
+                "projection":"records-json/1","key":"YQ==","meta":reply["meta"],"value":expected
+            })
+        );
+    }
+}
+
+#[test]
+fn json_batch_keeps_misses_errors_duplicates_and_connection() {
+    let valid = with_value(hit(), br#"{"result":null,"unused":"private-value"}"#);
+    let args = ["get-batch", "--decode-json", "--select", "/result"];
+    let run = invoke(
+        &args,
+        Value::Array(vec![point(); 7]),
+        vec![
+            ok(&valid),
+            refusal(404, "not_found"),
+            ok(&hit()),
+            ok(&with_value(hit(), b"private-value")),
+            ok(&with_value(hit(), br#"{"other":"private-value"}"#)),
+            refusal(409, "conflict"),
+            ok(&valid),
+        ],
+        false,
+    );
+    assert_eq!(run.accepts, 1);
+    let rows = run.output["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 7);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["position"], i);
+        assert_eq!(row["kind"], "point");
+    }
+    assert_eq!(rows[0]["ok"], true);
+    assert_eq!(rows[0]["result"].get("value"), Some(&Value::Null));
+    assert_eq!(rows[1]["ok"], true);
+    assert_eq!(rows[1]["miss"], true);
+    for (row, reason) in rows[2..5]
+        .iter()
+        .zip(["invalid_utf8", "invalid_json", "missing_select"])
+    {
+        assert_eq!(row["ok"], false);
+        assert_eq!(row["failure"]["kind"], "projection");
+        assert_eq!(row["failure"]["error"], reason);
+        assert!(row.get("result").is_none());
+    }
+    assert_eq!(rows[5]["failure"]["error"], "conflict");
+    assert_eq!(rows[6]["result"], rows[0]["result"]);
+
+    let run = invoke(
+        &["get-batch", "--decode-json"],
+        json!([point(), point()]),
+        vec![refusal(404, "not_found"), ok(&with_value(hit(), b"false"))],
+        true,
+    );
+    assert_eq!(run.output["results"][0]["miss"], true);
+    assert_eq!(run.output["results"][1]["result"]["value"], false);
+}
+
+#[test]
+fn json_scans_keep_cursor_and_fail_the_whole_page_on_missing_path() {
+    let prefix = json!({"prefix":{"namespace":"n","prefix_utf8":"","pin":true}});
+    let range = json!({"range":{"namespace":"n","start_key_b64":"","end_key_b64":""}});
+    let mut first = page();
+    first["records"] = json!([
+        with_value(record("YQ=="), br#"{"n":1}"#),
+        with_value(record("/w=="), br#"{"n":2}"#)
+    ]);
+    first["next_cursor"] = "/w==".into();
+    first["snapshot_pin"] = MAX.into();
+    first["truncated"] = true.into();
+    let mut end = page();
+    end["records"] = first["records"].clone();
+    let run = invoke(
+        &["get-batch", "--select", "n"],
+        json!([prefix, range, range]),
+        vec![ok(&first), ok(&end), ok(&page())],
+        true,
+    );
+    let rows = &run.output["results"];
+    for i in [0, 1] {
+        assert_eq!(run.requests[i].json()["projection"], "records-base64/1");
+        let result = &rows[i]["result"];
+        assert_eq!(result["projection"], "records-json/1");
+        assert_eq!(result["records"][0]["value"], 1);
+        assert_eq!(result["records"][1]["value"], 2);
+        assert_eq!(result["records"][1]["key"], "/w==");
+        assert_eq!(result["snapshot_seq"], 71);
+    }
+    assert_eq!(rows[0]["result"]["next_cursor"], "/w==");
+    assert_eq!(rows[0]["result"]["snapshot_pin"], MAX);
+    assert_eq!(rows[0]["result"]["truncated"], true);
+    assert_eq!(rows[2]["result"]["records"], json!([]));
+
+    end["records"][1] = with_value(record("/w=="), b"{}");
+    let bad = invoke(&["get", "--select", "n"], range, vec![ok(&end)], false);
+    assert_eq!(bad.output["failure"]["error"], "missing_select");
+    assert!(bad.output.get("result").is_none());
+}
+
+#[test]
+fn json_options_are_read_only_and_cannot_hide_protocol_errors() {
+    for args in [
+        &["get", "--select"][..],
+        &["get-batch", "--select", "a..b"],
+        &["get", "--decode-json", "--unknown"],
+        &["health", "--decode-json"],
+        &["neighbors", "--select", "field"],
+        &["publish", "--decode-json"],
+    ] {
+        let run = invoke(args, point(), vec![], false);
+        assert_eq!(run.output["failure"]["kind"], "input");
+        assert_eq!(run.accepts, 0);
+    }
+    for (field, value) in [
+        ("projection", "records-json/1"),
+        ("key", "Yg=="),
+        ("value", "!"),
+    ] {
+        let mut bad = hit();
+        bad[field] = value.into();
+        let run = invoke(&["get", "--decode-json"], point(), vec![ok(&bad)], false);
+        assert_eq!(run.output["failure"]["kind"], "protocol");
+    }
 }
 
 #[test]

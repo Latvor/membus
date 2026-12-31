@@ -1,11 +1,13 @@
 //! Stateless command boundary for the v2 HTTP API.
 mod graph;
+mod projection;
 mod reads;
 mod transport;
 mod writes;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use membus::types::HealthStatus;
+use projection::Projection;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::{
@@ -29,7 +31,14 @@ Supply one JSON document on stdin except for health. Examples:
   put NS KEY       {"value_b64":"AA==","expected":"Absent","ack":"Flush"}
   publish          {"guards":[],"mutations":[{"mutation":{"namespace":"demo","key":[97],"op":{"Put":{"value":[0]}}}}]}
 
-Point version is an optional current-version guard. Reads use records-base64/1.
+Point version is an optional current-version guard. Reads default to records-base64/1.
+  get       [--decode-json] [--select PATH]
+  get-batch [--decode-json] [--select PATH]
+Decode each value as UTF-8 JSON in result.value or result.records[].value
+(records-json/1). Keys and cursors stay base64. --select implies --decode-json
+and selects a dotted path (items.0.name) or JSON Pointer (/items/0/name).
+Invalid UTF-8, invalid JSON or a missing path fails that read, including a
+whole scan page. A selected null succeeds. Other batch reads still run.
 Scans accept _utf8 or _b64 bounds. Each returns one page. Copy next_cursor to
 after_key_b64. To retain a snapshot use pin:true (optional retain_ms), then copy
 both snapshot_seq and snapshot_pin on continuation. A terminal page releases it.
@@ -77,9 +86,14 @@ async fn run(args: &[String]) -> Result<Value> {
     let [flag, origin, cmd, rest @ ..] = args else {
         return Err(Failure::input("usage"));
     };
-    if flag != "--origin" || (cmd != "put" && !rest.is_empty()) {
+    if flag != "--origin" {
         return Err(Failure::input("usage"));
     }
+    let projection = match cmd.as_str() {
+        "get" | "get-batch" => Projection::parse(rest)?,
+        _ if cmd == "put" || rest.is_empty() => Projection::Base64,
+        _ => return Err(Failure::input("usage")),
+    };
     let mut client = Client::new(origin, variable("MEMBUS_TOKEN")?)?;
     if cmd == "health" {
         let reply = client.send(transport::get("/v2/health")?).await?;
@@ -97,8 +111,8 @@ async fn run(args: &[String]) -> Result<Value> {
         .read_to_end(&mut data)
         .map_err(|_| Failure::input("stdin"))?;
     match cmd.as_str() {
-        "get" => reads::one(&mut client, input(&data)?).await,
-        "get-batch" => reads::batch(&mut client, input(&data)?).await,
+        "get" => reads::one(&mut client, input(&data)?, &projection).await,
+        "get-batch" => reads::batch(&mut client, input(&data)?, &projection).await,
         "neighbors" => graph::neighbors(&mut client, input(&data)?).await,
         "batch-neighbors" => graph::batch(&mut client, input(&data)?).await,
         _ => writes::forward(&mut client, cmd, rest, data).await,
