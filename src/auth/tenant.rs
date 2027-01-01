@@ -427,6 +427,17 @@ impl AuthStore {
     ) -> Result<(), MembusError> {
         self.inner.read().authorize_admin(principal, namespace)
     }
+
+    pub fn authorize_declare_index(
+        &self,
+        principal: Option<&Principal>,
+        namespace: &str,
+        index_id: &str,
+    ) -> Result<(), MembusError> {
+        self.inner
+            .read()
+            .authorize_declare_index(principal, namespace, index_id)
+    }
 }
 
 impl AuthStore {

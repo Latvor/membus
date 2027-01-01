@@ -1,12 +1,14 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::index::validate_index_id;
 use crate::storage::{MetaCasGuard, OwnedSnapshot, StorageEngine};
 use crate::types::{
-    validate_namespace, CollectionDescriptor, CompatibilityMode, ExpectedVersion, MembusError,
-    MigrationState,
+    validate_namespace, CollectionDescriptor, CompatibilityMode, ExpectedVersion, IndexSpec,
+    MembusError, MigrationState,
 };
 
 const CAT_CURRENT_PREFIX: &[u8] = b"cat:cur:";
@@ -16,6 +18,8 @@ const CAT_VERIFIED_PREFIX: &[u8] = b"cat:mig_ver:";
 
 /// Maximum permitted raw schema size in bytes (1 MiB).
 pub const MAX_SCHEMA_BYTES: usize = 1024 * 1024;
+/// Maximum permitted length in bytes for a declared index description.
+pub const MAX_INDEX_DESCRIPTION_BYTES: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingMigrationTarget {
@@ -156,6 +160,127 @@ impl CollectionCatalog {
         self.storage.meta_cas_batch(&guards, &puts, &[], true)?;
 
         Ok(descriptor)
+    }
+
+    /// Additively declare one or more secondary indexes on an existing Active collection.
+    ///
+    /// Preserves `schema_bytes`, `store_profile`, `retention_policy`, and all existing
+    /// `declared_indexes`, bumping `schema_version` atomically (archiving into `cat:ver`)
+    /// only when at least one new index is added. Identical re-declarations are idempotent;
+    /// conflicting re-declarations of an existing `index_id` fail closed with `Conflict`.
+    pub fn declare_indexes(
+        &self,
+        namespace: &str,
+        indexes: Vec<IndexSpec>,
+    ) -> Result<CollectionDescriptor, MembusError> {
+        validate_namespace(namespace)?;
+        if indexes.is_empty() {
+            return Err(MembusError::InvalidArgument(
+                "declare_indexes requires at least one index".to_owned(),
+            ));
+        }
+        let mut seen = HashSet::with_capacity(indexes.len());
+        for spec in &indexes {
+            validate_index_id(&spec.index_id)?;
+            if spec.description.len() > MAX_INDEX_DESCRIPTION_BYTES {
+                return Err(MembusError::InvalidArgument(format!(
+                    "index '{}' description length {} exceeds maximum {MAX_INDEX_DESCRIPTION_BYTES}",
+                    spec.index_id,
+                    spec.description.len()
+                )));
+            }
+            if !seen.insert(spec.index_id.clone()) {
+                return Err(MembusError::InvalidArgument(format!(
+                    "duplicate index_id '{}' in declare_indexes request",
+                    spec.index_id
+                )));
+            }
+        }
+
+        let cur_key = current_key(namespace);
+        let prev_raw = self
+            .storage
+            .meta_get(&cur_key)?
+            .ok_or_else(|| MembusError::NotFound(format!("collection '{namespace}' not found")))?;
+        let current = decode_descriptor(&prev_raw)?;
+        if current.migration_state != MigrationState::Active {
+            return Err(MembusError::InvalidArgument(format!(
+                "collection '{namespace}' has an active migration in progress"
+            )));
+        }
+
+        let mut merged = current.declared_indexes.clone();
+        let mut changed = false;
+        for spec in indexes {
+            if let Some(existing) = merged.iter().find(|item| item.index_id == spec.index_id) {
+                if existing != &spec {
+                    return Err(MembusError::Conflict {
+                        namespace: namespace.to_owned(),
+                        key: cur_key,
+                        expected: ExpectedVersion::Version(u64::from(current.schema_version)),
+                        actual: Some(u64::from(current.schema_version)),
+                    });
+                }
+            } else {
+                merged.push(spec);
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(current);
+        }
+
+        let next_version = current.schema_version.checked_add(1).ok_or_else(|| {
+            MembusError::InvalidArgument(format!(
+                "collection '{namespace}' schema_version overflow"
+            ))
+        })?;
+        let mut updated = current.clone();
+        updated.schema_version = next_version;
+        updated.declared_indexes = merged;
+        match updated.compatibility_mode {
+            CompatibilityMode::Strict => {
+                updated.compatible_versions = vec![next_version];
+            }
+            CompatibilityMode::ExpandDual => {
+                updated.compatible_versions.push(next_version);
+                updated.compatible_versions = sorted_dedup_versions(updated.compatible_versions);
+            }
+            CompatibilityMode::ReverseShadow => {
+                return Err(MembusError::InvalidArgument(format!(
+                    "collection '{namespace}' cannot declare indexes in ReverseShadow mode"
+                )));
+            }
+        }
+
+        let ver_key = version_key(namespace, next_version);
+        if let Some(raw) = self.storage.meta_get(&ver_key)? {
+            let hist = decode_descriptor(&raw)?;
+            return Err(MembusError::Conflict {
+                namespace: namespace.to_owned(),
+                key: ver_key,
+                expected: ExpectedVersion::Absent,
+                actual: Some(u64::from(hist.schema_version)),
+            });
+        }
+
+        let encoded = encode_descriptor(&updated)?;
+        self.storage.meta_cas_batch(
+            &[
+                MetaCasGuard {
+                    key: cur_key.clone(),
+                    expected: Some(prev_raw),
+                },
+                MetaCasGuard {
+                    key: ver_key.clone(),
+                    expected: None,
+                },
+            ],
+            &[(cur_key, encoded.clone()), (ver_key, encoded)],
+            &[],
+            true,
+        )?;
+        Ok(updated)
     }
 
     pub fn get_collection(

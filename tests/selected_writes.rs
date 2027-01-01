@@ -965,3 +965,268 @@ async fn admin_delete_cas_blobs_enforces_global_admin_caps_validation_and_gc() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn selected_writes_scoped_catalog_index_declaration() {
+    use sha2::{Digest, Sha256};
+
+    let config = AuthConfig::selected_writes(
+        ["locked".into(), "other".into()],
+        vec![
+            TokenBinding {
+                token: "operator".into(),
+                principal: Principal {
+                    id: "operator".into(),
+                    grants: vec![AclGrant {
+                        namespace_pattern: "*".into(),
+                        key_prefix: vec![],
+                        permissions: vec![Permission::Admin],
+                    }],
+                },
+            },
+            TokenBinding {
+                token: "index-writer".into(),
+                principal: Principal {
+                    id: "index-writer".into(),
+                    grants: vec![
+                        AclGrant {
+                            namespace_pattern: "locked".into(),
+                            key_prefix: b"records/".to_vec(),
+                            permissions: vec![Permission::Write],
+                        },
+                        AclGrant {
+                            namespace_pattern: "locked".into(),
+                            key_prefix: b"idx-alpha-v1".to_vec(),
+                            permissions: vec![Permission::WriteGraphEdges],
+                        },
+                    ],
+                },
+            },
+            TokenBinding {
+                token: "prefix-only".into(),
+                principal: Principal {
+                    id: "prefix-only".into(),
+                    grants: vec![AclGrant {
+                        namespace_pattern: "locked".into(),
+                        key_prefix: b"records/".to_vec(),
+                        permissions: vec![Permission::Write],
+                    }],
+                },
+            },
+            TokenBinding {
+                token: "ns-writer".into(),
+                principal: Principal {
+                    id: "ns-writer".into(),
+                    grants: vec![AclGrant {
+                        namespace_pattern: "other".into(),
+                        key_prefix: vec![],
+                        permissions: vec![Permission::Write],
+                    }],
+                },
+            },
+            TokenBinding {
+                token: "monitor".into(),
+                principal: Principal {
+                    id: "monitor".into(),
+                    grants: vec![],
+                },
+            },
+        ],
+    )
+    .unwrap();
+
+    let (_dir, _storage, server) = server(config);
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        unreachable!()
+    };
+
+    let schema_bytes = b"{}";
+    let schema_sha: Vec<u8> = Sha256::digest(schema_bytes).to_vec();
+    for ns in ["locked", "other", "open"] {
+        let token = if ns == "open" { None } else { Some("operator") };
+        let (st, _, _) = http_json(
+            addr,
+            Method::POST,
+            "/v2/catalog/collections",
+            token,
+            &[],
+            Some(json!({
+                "expected_version": null,
+                "descriptor": {
+                    "namespace": ns,
+                    "store_profile": "Mixed",
+                    "schema_version": 1,
+                    "schema_sha256": schema_sha,
+                    "schema_bytes": "e30=",
+                    "declared_indexes": [{
+                        "index_id": "base-footprint-v1",
+                        "kind": "Graph",
+                        "description": "Base footprint"
+                    }],
+                    "retention_policy": {"max_age_secs": null, "max_entries": null},
+                    "migration_state": "Active",
+                    "compatible_versions": [1],
+                    "compatibility_mode": "Strict"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "seed {ns}");
+    }
+
+    let alpha_req = json!({
+        "indexes": [{
+            "index_id": "idx-alpha-v1",
+            "kind": "Graph",
+            "description": "Alpha semantic graph"
+        }]
+    });
+
+    // 1. Exact WriteGraphEdges principal declares its authorized index without Admin.
+    let (st, _, body) = http_json(
+        addr,
+        Method::POST,
+        "/v2/catalog/collections/locked/indexes",
+        Some("index-writer"),
+        &[],
+        Some(alpha_req.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "declare idx-alpha-v1: {body}");
+    assert_eq!(body["schema_version"], 2);
+    assert_eq!(body["declared_indexes"].as_array().unwrap().len(), 2);
+
+    // 2. Identical re-declaration is idempotent (no version bump).
+    let (st, _, body) = http_json(
+        addr,
+        Method::POST,
+        "/v2/catalog/collections/locked/indexes",
+        Some("index-writer"),
+        &[],
+        Some(alpha_req.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["schema_version"], 2);
+
+    // 3. Conflicting re-declaration fails closed with 409 Conflict.
+    let (st, _, _) = http_json(
+        addr,
+        Method::POST,
+        "/v2/catalog/collections/locked/indexes",
+        Some("index-writer"),
+        &[],
+        Some(json!({
+            "indexes": [{
+                "index_id": "idx-alpha-v1",
+                "kind": "Ordered",
+                "description": "Conflicting kind"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // 4. Unauthorized index, foreign namespace, prefix-only writer, monitor, and anonymous fail closed.
+    for (path, token, payload) in [
+        (
+            "/v2/catalog/collections/locked/indexes",
+            Some("index-writer"),
+            json!({"indexes": [{"index_id": "idx-beta-v1", "kind": "Graph", "description": "Denied"}]}),
+        ),
+        (
+            "/v2/catalog/collections/other/indexes",
+            Some("index-writer"),
+            alpha_req.clone(),
+        ),
+        (
+            "/v2/catalog/collections/locked/indexes",
+            Some("prefix-only"),
+            alpha_req.clone(),
+        ),
+        (
+            "/v2/catalog/collections/locked/indexes",
+            Some("monitor"),
+            alpha_req.clone(),
+        ),
+        (
+            "/v2/catalog/collections/locked/indexes",
+            None,
+            alpha_req.clone(),
+        ),
+    ] {
+        let (st, _, _) =
+            http_json(addr, Method::POST, path, token, &[], Some(payload)).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{path} {token:?}");
+    }
+
+    // 5. Namespace-wide Write principal declares indexes on its protected namespace.
+    let (st, _, body) = http_json(
+        addr,
+        Method::POST,
+        "/v2/catalog/collections/other/indexes",
+        Some("ns-writer"),
+        &[],
+        Some(json!({
+            "indexes": [{
+                "index_id": "idx-other-v1",
+                "kind": "Graph",
+                "description": "Other protected graph"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "ns-writer: {body}");
+    assert_eq!(body["schema_version"], 2);
+
+    // 6. Unprotected namespace succeeds without auth, and historical v1 remains archived.
+    let (st, _, body) = http_json(
+        addr,
+        Method::POST,
+        "/v2/catalog/collections/open/indexes",
+        None,
+        &[],
+        Some(alpha_req),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "open: {body}");
+    assert_eq!(body["schema_version"], 2);
+
+    let (st, _, v1) = http_json(
+        addr,
+        Method::GET,
+        "/v2/catalog/collections/locked/versions/1",
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v1["declared_indexes"].as_array().unwrap().len(), 1);
+
+    let (st, _, list) = http_json(
+        addr,
+        Method::GET,
+        "/v2/catalog/collections",
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cols = list.as_array().unwrap();
+    let locked = cols.iter().find(|c| c["namespace"] == "locked").unwrap();
+    let ids: Vec<&str> = locked["declared_indexes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["index_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["base-footprint-v1", "idx-alpha-v1"]);
+
+    handle.shutdown().await;
+}

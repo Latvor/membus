@@ -10,7 +10,7 @@ use crate::catalog::CollectionCatalog;
 use crate::transport::http::state::{
     authenticate_http, parse_role_epoch_header, HttpError, HttpState,
 };
-use crate::types::{AuthMode, CollectionDescriptor, MembusError, Permission};
+use crate::types::{AuthMode, CollectionDescriptor, IndexSpec, MembusError, Permission};
 
 use super::request_fields::RequestFields;
 
@@ -64,6 +64,47 @@ pub(super) async fn handle_catalog_register(
         move |catalog| catalog.register_collection(req.expected_version, req.descriptor),
     )
     .await
+}
+
+#[derive(Deserialize)]
+pub(super) struct DeclareIndexesReq {
+    indexes: Vec<IndexSpec>,
+}
+
+impl RequestFields for DeclareIndexesReq {}
+
+pub(super) async fn handle_catalog_declare_indexes(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(ns): Path<String>,
+    Json(req): Json<DeclareIndexesReq>,
+) -> Result<Json<CollectionDescriptor>, HttpError> {
+    let principal = authenticate_http(&state, &headers)?;
+    if req.indexes.is_empty() {
+        return Err(MembusError::InvalidArgument(
+            "declare_indexes requires at least one index".to_owned(),
+        )
+        .into());
+    }
+    for spec in &req.indexes {
+        state
+            .ctx
+            .auth
+            .authorize_declare_index(principal.as_ref(), &ns, &spec.index_id)?;
+    }
+    let role_epoch = parse_role_epoch_header(&headers)?;
+    state.ctx.check_catalog_write_allowed(role_epoch)?;
+    let ctx = state.ctx.clone();
+    let catalog = Arc::clone(&state.ctx.catalog);
+    let ns_owned = ns.clone();
+    let indexes = req.indexes;
+    let desc = tokio::task::spawn_blocking(move || {
+        let _fence = ctx.acquire_catalog_write_fence(role_epoch)?;
+        catalog.declare_indexes(&ns_owned, indexes)
+    })
+    .await
+    .map_err(|e| MembusError::Storage(format!("declare_indexes failed: {e}")))??;
+    Ok(Json(desc))
 }
 
 pub(super) async fn handle_catalog_list(

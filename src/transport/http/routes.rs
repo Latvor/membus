@@ -18,11 +18,12 @@ use super::blobs::{
     handle_replicated_blob_put,
 };
 use super::catalog::{
-    handle_catalog_get, handle_catalog_get_version, handle_catalog_list, handle_catalog_register,
-    handle_migration_abort, handle_migration_advance, handle_migration_begin,
-    handle_migration_commit, handle_migration_contract, handle_migration_reverse_shadow,
-    handle_migration_rollback, handle_namespaces_list, AbortMigrationReq, AdvanceMigrationReq,
-    BeginMigrationReq, CommitMigrationReq, ContractMigrationReq, RegisterCollectionReq,
+    handle_catalog_declare_indexes, handle_catalog_get, handle_catalog_get_version,
+    handle_catalog_list, handle_catalog_register, handle_migration_abort,
+    handle_migration_advance, handle_migration_begin, handle_migration_commit,
+    handle_migration_contract, handle_migration_reverse_shadow, handle_migration_rollback,
+    handle_namespaces_list, AbortMigrationReq, AdvanceMigrationReq, BeginMigrationReq,
+    CommitMigrationReq, ContractMigrationReq, DeclareIndexesReq, RegisterCollectionReq,
     ReverseShadowReq, RollbackMigrationReq,
 };
 use super::graph_write::{GRAPH_OWNERS_ROUTE, GRAPH_OWNER_ROUTE};
@@ -203,6 +204,10 @@ pub(super) fn data_routes() -> Router<Arc<HttpState>> {
         .route("/v2/namespaces", get(handle_namespaces_list))
         .route("/v2/catalog/collections/{ns}", get(handle_catalog_get))
         .route(
+            "/v2/catalog/collections/{ns}/indexes",
+            post(observed!(handle_catalog_declare_indexes, DeclareIndexesReq)),
+        )
+        .route(
             "/v2/catalog/collections/{ns}/versions/{ver}",
             get(handle_catalog_get_version),
         )
@@ -327,6 +332,7 @@ mod tests {
             row!(ColdCheckpointReq),
             row!(CommitMigrationReq),
             row!(ContractMigrationReq),
+            row!(DeclareIndexesReq),
             row!(HttpBfsReq),
             row!(HttpGraphPostingsReq),
             row!(HttpKvDeleteReq),

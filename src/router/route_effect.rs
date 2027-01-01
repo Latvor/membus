@@ -98,6 +98,7 @@ pub(super) enum RouteId {
     Collections,
     Namespaces,
     Collection,
+    CollectionIndexes,
     CollectionVersion,
     MigrationBegin,
     MigrationAdvance,
@@ -163,6 +164,10 @@ const TEMPLATES: &[(RouteId, &str)] = &[
     (RouteId::Collections, "/v2/catalog/collections"),
     (RouteId::Namespaces, "/v2/namespaces"),
     (RouteId::Collection, "/v2/catalog/collections/{ns}"),
+    (
+        RouteId::CollectionIndexes,
+        "/v2/catalog/collections/{ns}/indexes",
+    ),
     (
         RouteId::CollectionVersion,
         "/v2/catalog/collections/{ns}/versions/{ver}",
@@ -316,6 +321,7 @@ const ROWS: &[Row] = {
         row(Get, R::Namespaces, Read, Always),
         row(Post, R::Collections, OtherWrite, Never),
         row(Get, R::Collection, Read, Always),
+        row(Post, R::CollectionIndexes, OtherWrite, Never),
         row(Get, R::CollectionVersion, Read, Always),
         row(Post, R::MigrationBegin, OtherWrite, Never),
         row(Post, R::MigrationAdvance, OtherWrite, Never),
@@ -513,6 +519,7 @@ mod tests {
         ("POST", "/v2/anchor/selectors", "/v2/anchor/selectors", b"", "proxied", "Read", false, false, false),
         ("POST", "/v2/blobs/ns/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/place-cold", "/v2/blobs/ns/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/place-cold", b"", "proxied", "BlobWrite", true, false, false),
         ("POST", "/v2/catalog/collections", "/v2/catalog/collections", b"", "proxied", "OtherWrite", false, false, false),
+        ("POST", "/v2/catalog/collections/ns/indexes", "/v2/catalog/collections/ns/indexes", b"", "proxied", "OtherWrite", false, false, false),
         ("POST", "/v2/catalog/collections/ns/migrations/abort", "/v2/catalog/collections/ns/migrations/abort", b"", "proxied", "OtherWrite", false, false, false),
         ("POST", "/v2/catalog/collections/ns/migrations/advance", "/v2/catalog/collections/ns/migrations/advance", b"", "proxied", "OtherWrite", false, false, false),
         ("POST", "/v2/catalog/collections/ns/migrations/begin", "/v2/catalog/collections/ns/migrations/begin", b"", "proxied", "OtherWrite", false, false, false),
@@ -947,7 +954,7 @@ mod tests {
 
     #[test]
     fn boundary_matches_the_golden_matrix() {
-        assert_eq!(REGISTERED.len(), 59);
+        assert_eq!(REGISTERED.len(), 60);
         for &(m, raw, normalized, body, disp, class, synth, without, with) in REGISTERED
             .iter()
             .chain(BODY_CASES)

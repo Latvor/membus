@@ -363,6 +363,45 @@ impl AuthConfig {
         Ok(())
     }
 
+    /// Authorize additive catalog index declaration in `(namespace, index_id)`.
+    ///
+    /// Permits namespace/global `Permission::Admin`, an exact-index `Permission::WriteGraphEdges`
+    /// grant (`key_prefix == index_id.as_bytes()`), or a namespace-wide `Permission::Write` grant
+    /// (`key_prefix.is_empty()`). Never accepts prefix-scoped KV writes or wildcard index grants.
+    pub fn authorize_declare_index(
+        &self,
+        principal: Option<&Principal>,
+        namespace: &str,
+        index_id: &str,
+    ) -> Result<(), MembusError> {
+        if !self.requires_grant(Some(namespace), Permission::Write) {
+            return Ok(());
+        }
+        validate_index_id(index_id)?;
+        let principal = principal
+            .ok_or_else(|| MembusError::Unauthorized("authentication required".to_owned()))?;
+        let index_bytes = index_id.as_bytes();
+        let allowed = principal.grants.iter().any(|grant| {
+            if !namespace_matches(&grant.namespace_pattern, namespace) {
+                return false;
+            }
+            if grant.permissions.contains(&Permission::WriteGraphEdges) {
+                return !grant.key_prefix.is_empty() && grant.key_prefix == index_bytes;
+            }
+            grant.key_prefix.is_empty()
+                && (grant.permissions.contains(&Permission::Admin)
+                    || grant.permissions.contains(&Permission::Write))
+        });
+        if allowed {
+            Ok(())
+        } else {
+            Err(MembusError::Unauthorized(format!(
+                "principal '{}' lacks index declaration access for '{index_id}' in namespace '{namespace}'",
+                principal.id
+            )))
+        }
+    }
+
     /// Authorize write permissions on all graph edges referenced by `indexes`.
     pub(crate) fn authorize_index_mutations(
         &self,
