@@ -6,6 +6,8 @@ rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/Latvor/membus"
 description = "Low-latency RocksDB-backed key/value resident, declarative indexes, embedded Tantivy search, signal ring, and multiplexed RPC/HTTP/WS/mTLS engine"
+# Link the integration suite once instead of building a test binary per file.
+autotests = false
 
 [features]
 # For the binary SDK alone, disable defaults and select only "client".
@@ -23,6 +25,10 @@ required-features = ["server"]
 name = "membus-ab-router"
 path = "src/bin/membus-ab-router.rs"
 required-features = ["server"]
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [[example]]
 name = "membus_bench"

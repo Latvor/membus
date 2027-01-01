@@ -477,7 +477,11 @@ fn interrupted_placement_reopens_at_every_publication_boundary() {
         let root = TempDir::new().unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
-            .args(["--exact", "placement_crash_worker", "--nocapture"])
+            .args([
+                "--exact",
+                "tiering_multi_drive::placement_crash_worker",
+                "--nocapture",
+            ])
             .env("MEMBUS_TIER_CRASH_FIXTURE", root.path())
             .env("MEMBUS_TIER_CRASH_PHASE", phase);
         #[cfg(windows)]

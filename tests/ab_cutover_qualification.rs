@@ -14,10 +14,11 @@
 //! - both slots end with identical KV digests and identical CAS inventories,
 //! - read-only anchor calls never mark router parity dirty.
 //!
-//! Run `cargo test --release --test ab_cutover_qualification -- --nocapture` to print the
-//! throughput report. `MEMBUS_QUAL_ARTIFACTS` sets artifacts per modality (default 6) and
-//! `MEMBUS_QUAL_RESOLVE_ROUNDS` the resolve rounds (default 20). `MEMBUS_QUAL_MIN_RESOLVE_OPS`
-//! and `MEMBUS_QUAL_MIN_SELECT_OPS` turn the report into a throughput gate.
+//! Run `cargo test --release --test integration ab_cutover_qualification:: -- --nocapture`
+//! to print the throughput report. `MEMBUS_QUAL_ARTIFACTS` sets artifacts per modality
+//! (default 6) and `MEMBUS_QUAL_RESOLVE_ROUNDS` the resolve rounds (default 20).
+//! `MEMBUS_QUAL_MIN_RESOLVE_OPS` and `MEMBUS_QUAL_MIN_SELECT_OPS` turn the report
+//! into a throughput gate.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
