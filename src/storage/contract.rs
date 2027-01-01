@@ -601,6 +601,25 @@ pub trait StorageEngine: Send + Sync {
         ))
     }
 
+    /// Flush and compact only `CF_BLOB` so RocksDB BlobDB GC reclaims deleted blob files.
+    fn compact_cas(&self) -> Result<(), MembusError> {
+        Err(MembusError::InvalidArgument(
+            "this storage engine does not support compact_cas".into(),
+        ))
+    }
+
+    /// Synchronously delete up to [`crate::reclamation::MAX_RECLAMATION_CANDIDATES`] CAS blobs
+    /// (and their `CF_META` tier placement records) in `namespace`, returning `(deleted, missing)`.
+    fn delete_cas_blobs(
+        &self,
+        _namespace: &str,
+        _digests: &[[u8; 32]],
+    ) -> Result<(usize, usize), MembusError> {
+        Err(MembusError::InvalidArgument(
+            "this storage engine does not support delete_cas_blobs".into(),
+        ))
+    }
+
     fn meta_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, MembusError>;
     /// Read metadata from the same pinned MVCC cut as snapshot KV reads.
     fn meta_get_in_snapshot(

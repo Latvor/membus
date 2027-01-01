@@ -203,6 +203,63 @@ impl RocksDbStorage {
             .is_some())
     }
 
+    /// Synchronously delete up to `MAX_RECLAMATION_CANDIDATES` CAS blobs and their `CF_META`
+    /// tier placement records in `namespace`, returning `(deleted, missing)`.
+    pub(crate) fn delete_cas_blobs_impl(
+        &self,
+        namespace: &str,
+        digests: &[[u8; 32]],
+    ) -> Result<(usize, usize), MembusError> {
+        validate_namespace(namespace)?;
+        if digests.is_empty() || digests.len() > crate::reclamation::MAX_RECLAMATION_CANDIDATES {
+            return Err(MembusError::InvalidArgument(format!(
+                "delete_cas_blobs requires 1..={} digests, got {}",
+                crate::reclamation::MAX_RECLAMATION_CANDIDATES,
+                digests.len()
+            )));
+        }
+        let mut unique = std::collections::BTreeSet::new();
+        for digest in digests {
+            if !unique.insert(*digest) {
+                return Err(MembusError::InvalidArgument(
+                    "delete_cas_blobs digests must be unique".to_owned(),
+                ));
+            }
+        }
+        let blob_cf = self.cf(CF_BLOB)?;
+        let meta_cf = self.cf(CF_META)?;
+        let mut batch = rocksdb::WriteBatchWithTransaction::<true>::default();
+        let mut deleted = 0usize;
+        let mut missing = 0usize;
+        for digest in &unique {
+            let blob_key = encode_cas_blob_key(namespace, digest)?;
+            let meta_key = crate::storage::rocksdb_kv::placement_key(namespace, digest)?;
+            let blob_present = self
+                .db
+                .get_pinned_cf(&blob_cf, &blob_key)
+                .map_err(map_rocksdb_err)?
+                .is_some();
+            let meta_present = self
+                .db
+                .get_pinned_cf(&meta_cf, &meta_key)
+                .map_err(map_rocksdb_err)?
+                .is_some();
+            if blob_present || meta_present {
+                deleted += 1;
+                batch.delete_cf(&blob_cf, blob_key);
+                batch.delete_cf(&meta_cf, meta_key);
+            } else {
+                missing += 1;
+            }
+        }
+        if deleted > 0 {
+            let mut wo = WriteOptions::default();
+            wo.set_sync(true);
+            self.db.write_opt(batch, &wo).map_err(map_rocksdb_err)?;
+        }
+        Ok((deleted, missing))
+    }
+
     fn check_log_horizon(&self, after_seq: u64) -> Result<(), MembusError> {
         // The batch installs the tombstone before the atomic horizon is published.
         let _trim_guard = self.trim_lock.read();

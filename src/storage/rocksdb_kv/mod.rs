@@ -894,6 +894,18 @@ impl StorageEngine for RocksDbStorage {
         RocksDbStorage::compact_all(self)
     }
 
+    fn compact_cas(&self) -> Result<(), MembusError> {
+        RocksDbStorage::compact_cas(self)
+    }
+
+    fn delete_cas_blobs(
+        &self,
+        namespace: &str,
+        digests: &[[u8; 32]],
+    ) -> Result<(usize, usize), MembusError> {
+        self.delete_cas_blobs_impl(namespace, digests)
+    }
+
     fn meta_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, MembusError> {
         self.meta_get_impl(key)
     }

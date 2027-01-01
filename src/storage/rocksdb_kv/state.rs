@@ -10,7 +10,7 @@ use rocksdb::{BoundColumnFamily, OptimisticTransactionDB, DEFAULT_COLUMN_FAMILY_
 
 use crate::storage::admission::AdmissionGate;
 use crate::storage::config::StorageConfig;
-use crate::storage::constants::ALL_COLUMN_FAMILIES;
+use crate::storage::constants::{ALL_COLUMN_FAMILIES, CF_BLOB};
 use crate::storage::hlc::HlcClock;
 use crate::storage::rocksdb_kv::key_directory::{self, KeyDirectoryOpen};
 use crate::storage::sequencer::PublishSequencer;
@@ -252,6 +252,17 @@ impl RocksDbStorage {
         Ok(())
     }
 
+    /// Flush and compact only `CF_BLOB` so RocksDB BlobDB GC reclaims deleted blob files.
+    pub fn compact_cas(&self) -> Result<(), MembusError> {
+        let _guard = self.compaction_lock.lock();
+        let cf = self.cf(CF_BLOB)?;
+        self.db
+            .flush_cf(&cf)
+            .map_err(|e| MembusError::Storage(e.into_string()))?;
+        self.db.compact_range_cf(&cf, None::<&[u8]>, None::<&[u8]>);
+        Ok(())
+    }
+
     pub(crate) fn cf(&self, name: &str) -> Result<Arc<BoundColumnFamily<'_>>, MembusError> {
         self.db
             .cf_handle(name)
@@ -440,6 +451,123 @@ mod tests {
         assert_eq!(
             reopened.lease_get(b"quiet:lease").unwrap().as_deref(),
             Some(b"lease-state".as_slice())
+        );
+    }
+
+    #[test]
+    fn delete_cas_blobs_and_compact_cas_reclaim_blobdb_disk_space() {
+        use std::sync::Arc;
+
+        use crate::storage::rocksdb_kv::placement_key;
+        use crate::storage::{NoopPublisher, RocksDbStorage, StorageConfig, StorageEngine};
+        use crate::types::Ack;
+
+        let dir = tempfile::tempdir().unwrap();
+        let blob_bytes = || -> u64 {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("blob"))
+                .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
+                .sum()
+        };
+
+        let cfg = StorageConfig {
+            write_buffer_size: 256 * 1024,
+            max_write_buffer_number: 2,
+            total_write_buffer_bytes: 2 * 1024 * 1024,
+            blob_min_size: 16 * 1024,
+            bg_sync_interval: None,
+            ..StorageConfig::default()
+        };
+        let storage =
+            RocksDbStorage::open(dir.path(), cfg.clone(), Arc::new(NoopPublisher)).unwrap();
+
+        // Generate incompressible pseudo-random 128 KiB blobs so BlobDB writes real .blob files.
+        let make_blob = |seed: u64| -> Vec<u8> {
+            let mut out = Vec::with_capacity(128 * 1024);
+            let mut x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            for _ in 0..(128 * 1024 / 8) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+            out
+        };
+
+        let mut doomed = Vec::new();
+        for i in 0u64..40 {
+            let payload = make_blob(i + 1);
+            let digest = storage
+                .put_cas_blob("journal", &payload, Ack::Fast)
+                .unwrap();
+            // Also seed a CF_META tier placement marker on the first blob to prove cleanup.
+            if i == 0 {
+                let mk = placement_key("journal", &digest).unwrap();
+                storage.meta_put(&mk, b"cold-ref", true).unwrap();
+            }
+            doomed.push(digest);
+        }
+        // Keep 2 blobs in "journal" and 1 copy of doomed[0] in a different namespace "other".
+        let keep_a_bytes = make_blob(1001);
+        let keep_b_bytes = make_blob(1002);
+        let keep_a = storage
+            .put_cas_blob("journal", &keep_a_bytes, Ack::Fast)
+            .unwrap();
+        let keep_b = storage
+            .put_cas_blob("journal", &keep_b_bytes, Ack::Fast)
+            .unwrap();
+        let other_bytes = make_blob(1);
+        let other_digest = storage
+            .put_cas_blob("other", &other_bytes, Ack::Fast)
+            .unwrap();
+        assert_eq!(other_digest, doomed[0]);
+
+        storage.flush_all().unwrap();
+        let before = blob_bytes();
+        assert!(
+            before > 4 * 1024 * 1024,
+            "expected >4 MiB in BlobDB .blob files before deletion, got {before}"
+        );
+
+        let (deleted, missing) = storage.delete_cas_blobs("journal", &doomed).unwrap();
+        assert_eq!((deleted, missing), (40, 0));
+        // Placement record in CF_META was also removed.
+        assert!(storage
+            .meta_get(&placement_key("journal", &doomed[0]).unwrap())
+            .unwrap()
+            .is_none());
+        // Idempotent retry deletes nothing.
+        assert_eq!(
+            storage.delete_cas_blobs("journal", &doomed).unwrap(),
+            (0, 40)
+        );
+
+        // Run BlobDB compaction (two passes guarantee L0 -> bottommost + GC rewrite).
+        storage.compact_cas().unwrap();
+        storage.compact_cas().unwrap();
+        let after = blob_bytes();
+        assert!(
+            after < before / 2,
+            "expected BlobDB GC to reclaim >50% of blob bytes (before={before}, after={after})"
+        );
+
+        // Deleted blobs are absent in "journal", while retained blobs and "other" remain intact.
+        for d in &doomed {
+            assert!(!storage.has_cas_blob("journal", d).unwrap());
+        }
+        assert_eq!(
+            storage.get_cas_blob("journal", &keep_a).unwrap(),
+            Some(keep_a_bytes)
+        );
+        assert_eq!(
+            storage.get_cas_blob("journal", &keep_b).unwrap(),
+            Some(keep_b_bytes)
+        );
+        assert_eq!(
+            storage.get_cas_blob("other", &other_digest).unwrap(),
+            Some(other_bytes)
         );
     }
 }

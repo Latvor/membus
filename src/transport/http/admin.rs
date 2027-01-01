@@ -276,6 +276,8 @@ pub(super) enum AdminMaintenanceOp {
     Flush,
     /// Flush and compact every column family to reclaim tombstones and disk space.
     Compact,
+    /// Flush and compact only `CF_BLOB` so RocksDB BlobDB GC reclaims deleted blob files.
+    CompactCas,
     /// Coordinate durable CF_LOG trim against active watermarks (`force: false` by default).
     TrimLog {
         keep_from_seq: u64,
@@ -284,6 +286,12 @@ pub(super) enum AdminMaintenanceOp {
     },
     /// Inspect active consumer watermarks and current log horizon.
     Watermarks,
+    /// Synchronously delete up to 256 validated 64-hex CAS blobs (and tier placement records)
+    /// in `namespace`, returning `deleted` and `missing` counts.
+    DeleteCasBlobs {
+        namespace: String,
+        digests: Vec<String>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -299,6 +307,27 @@ pub(super) struct AdminMaintenanceResp {
     latest_seq: u64,
     log_horizon_seq: u64,
     watermarks: Vec<LogWatermark>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deleted: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    missing: Option<usize>,
+}
+
+fn parse_lowercase_sha256_hex(raw: &str) -> Result<[u8; 32], MembusError> {
+    if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(MembusError::InvalidArgument(format!(
+            "invalid 64-hex lowercase sha256 digest: '{raw}'"
+        )));
+    }
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => b - b'0',
+        _ => b - b'a' + 10,
+    };
+    let mut out = [0u8; 32];
+    for (dst, &[hi, lo]) in out.iter_mut().zip(raw.as_bytes().as_chunks::<2>().0.iter()) {
+        *dst = (nibble(hi) << 4) | nibble(lo);
+    }
+    Ok(out)
 }
 
 pub(super) async fn handle_admin_maintenance(
@@ -308,35 +337,66 @@ pub(super) async fn handle_admin_maintenance(
 ) -> Result<Json<AdminMaintenanceResp>, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
     state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
+    // Validate bounded hex digests ahead of acquiring a control permit.
+    let validated_deletes = match &req.op {
+        AdminMaintenanceOp::DeleteCasBlobs { namespace, digests } => {
+            crate::types::validate_namespace(namespace)?;
+            if digests.is_empty() || digests.len() > crate::reclamation::MAX_RECLAMATION_CANDIDATES
+            {
+                return Err(HttpError(MembusError::InvalidArgument(format!(
+                    "delete_cas_blobs requires 1..={} digests, got {}",
+                    crate::reclamation::MAX_RECLAMATION_CANDIDATES,
+                    digests.len()
+                ))));
+            }
+            let parsed = digests
+                .iter()
+                .map(|d| parse_lowercase_sha256_hex(d))
+                .collect::<Result<Vec<_>, _>>()?;
+            Some((namespace.clone(), parsed))
+        }
+        _ => None,
+    };
     let permit = try_acquire_http_control_permit(&state)?;
     let ctx = state.ctx.clone();
     let storage = Arc::clone(&ctx.storage);
     let resp = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _policy = ctx.auth.write_policy(ctx.auth_generation)?;
-        let action = match req.op {
+        let (action, deleted, missing) = match req.op {
             AdminMaintenanceOp::Flush => {
                 storage.flush_all()?;
-                "flush"
+                ("flush", None, None)
             }
             AdminMaintenanceOp::Compact => {
                 storage.compact_all()?;
-                "compact"
+                ("compact", None, None)
+            }
+            AdminMaintenanceOp::CompactCas => {
+                storage.compact_cas()?;
+                ("compact_cas", None, None)
             }
             AdminMaintenanceOp::TrimLog {
                 keep_from_seq,
                 force,
             } => {
                 storage.safe_trim_log_before(keep_from_seq, force)?;
-                "trim_log"
+                ("trim_log", None, None)
             }
-            AdminMaintenanceOp::Watermarks => "watermarks",
+            AdminMaintenanceOp::Watermarks => ("watermarks", None, None),
+            AdminMaintenanceOp::DeleteCasBlobs { .. } => {
+                let (ns, parsed) = validated_deletes.expect("validated above");
+                let (d, m) = storage.delete_cas_blobs(&ns, &parsed)?;
+                ("delete_cas_blobs", Some(d), Some(m))
+            }
         };
         Ok::<_, MembusError>(AdminMaintenanceResp {
             action,
             latest_seq: storage.latest_seq(),
             log_horizon_seq: storage.log_horizon_seq(),
             watermarks: storage.list_log_watermarks()?,
+            deleted,
+            missing,
         })
     })
     .await

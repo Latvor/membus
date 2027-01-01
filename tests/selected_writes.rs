@@ -814,3 +814,154 @@ async fn admin_maintenance_requires_global_admin_and_executes_flush_compact_trim
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn admin_delete_cas_blobs_enforces_global_admin_caps_validation_and_gc() {
+    let hex_of = |d: &[u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+
+    let (_dir, storage, server) = server(policy());
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        unreachable!()
+    };
+
+    let d1 = storage
+        .put_cas_blob("locked", b"legacy-blob-one", Ack::Flush)
+        .unwrap();
+    let d2 = storage
+        .put_cas_blob("locked", b"legacy-blob-two", Ack::Flush)
+        .unwrap();
+    let keep = storage
+        .put_cas_blob("locked", b"retained-blob", Ack::Flush)
+        .unwrap();
+    // Same digest stored in a separate namespace must remain untouched.
+    let other_d1 = storage
+        .put_cas_blob("other", b"legacy-blob-one", Ack::Flush)
+        .unwrap();
+    assert_eq!(d1, other_d1);
+
+    let h1 = hex_of(&d1);
+    let h2 = hex_of(&d2);
+    let h_keep = hex_of(&keep);
+    let h_missing = "0".repeat(64);
+
+    // 1. Non-admin callers are refused (401 Unauthorized) for both delete_cas_blobs & compact_cas.
+    for token in [None, Some("reader"), Some("writer"), Some("unknown")] {
+        for op in [
+            json!({"op": {"action": "delete_cas_blobs", "namespace": "locked", "digests": [&h1]}}),
+            json!({"op": {"action": "compact_cas"}}),
+        ] {
+            let (status, _, _) = http_json(
+                addr,
+                Method::POST,
+                "/v2/admin/maintenance",
+                token,
+                &[],
+                Some(op),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    // 2. Malformed, empty, duplicate, and over-cap (>256) batches fail closed with 400 Bad Request.
+    let over_cap: Vec<String> = (0..257).map(|i| format!("{i:064x}")).collect();
+    for bad in [
+        json!({"op": {"action": "delete_cas_blobs", "namespace": "locked", "digests": []}}),
+        json!({"op": {"action": "delete_cas_blobs", "namespace": "locked", "digests": over_cap}}),
+        json!({"op": {"action": "delete_cas_blobs", "namespace": "locked", "digests": ["not-hex"]}}),
+        json!({"op": {"action": "delete_cas_blobs", "namespace": "locked", "digests": ["A".repeat(64)]}}),
+        json!({"op": {"action": "delete_cas_blobs", "namespace": "locked", "digests": ["a".repeat(63)]}}),
+        json!({"op": {"action": "delete_cas_blobs", "namespace": "locked", "digests": [&h1, &h1]}}),
+    ] {
+        let (status, _, _) = http_json(
+            addr,
+            Method::POST,
+            "/v2/admin/maintenance",
+            Some("operator"),
+            &[],
+            Some(bad),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    // 3. Global Admin deletes targeted digests in "locked" only, returning exact deleted/missing counts.
+    let (status, _, parsed) = http_json(
+        addr,
+        Method::POST,
+        "/v2/admin/maintenance",
+        Some("operator"),
+        &[],
+        Some(json!({
+            "op": {
+                "action": "delete_cas_blobs",
+                "namespace": "locked",
+                "digests": [&h1, &h2, &h_missing]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parsed["action"], "delete_cas_blobs");
+    assert_eq!(parsed["deleted"], 2);
+    assert_eq!(parsed["missing"], 1);
+
+    assert!(!storage.has_cas_blob("locked", &d1).unwrap());
+    assert!(!storage.has_cas_blob("locked", &d2).unwrap());
+    assert_eq!(
+        storage.get_cas_blob("locked", &keep).unwrap().as_deref(),
+        Some(b"retained-blob".as_slice())
+    );
+    assert_eq!(
+        storage.get_cas_blob("other", &other_d1).unwrap().as_deref(),
+        Some(b"legacy-blob-one".as_slice())
+    );
+
+    // 4. Idempotent repeat reports 0 deleted / 3 missing, and compact_cas runs cleanly.
+    let (status, _, parsed) = http_json(
+        addr,
+        Method::POST,
+        "/v2/admin/maintenance",
+        Some("operator"),
+        &[],
+        Some(json!({
+            "op": {
+                "action": "delete_cas_blobs",
+                "namespace": "locked",
+                "digests": [&h1, &h2, &h_missing]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parsed["deleted"], 0);
+    assert_eq!(parsed["missing"], 3);
+
+    let (status, _, parsed) = http_json(
+        addr,
+        Method::POST,
+        "/v2/admin/maintenance",
+        Some("operator"),
+        &[],
+        Some(json!({"op": {"action": "compact_cas"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parsed["action"], "compact_cas");
+    assert_eq!(
+        storage.get_cas_blob("locked", &keep).unwrap().as_deref(),
+        Some(b"retained-blob".as_slice())
+    );
+    assert_eq!(
+        storage.get_cas_blob("other", &other_d1).unwrap().as_deref(),
+        Some(b"legacy-blob-one".as_slice())
+    );
+    assert!(storage.get_cas_blob("locked", &d1).unwrap().is_none());
+    assert!(h_keep.len() == 64);
+
+    handle.shutdown().await;
+}
