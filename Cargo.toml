@@ -35,6 +35,12 @@ name = "membus_bench"
 path = "examples/membus_bench.rs"
 required-features = ["server"]
 
+[[bench]]
+name = "membus_v2_bench"
+path = "benches/membus_v2_bench.rs"
+harness = false
+required-features = ["server"]
+
 [dependencies]
 axum = { version = "0.8.8", features = ["http2", "ws"] }
 base64 = "0.22.1"
