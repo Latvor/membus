@@ -414,3 +414,71 @@ fn replication_and_local_writes_share_a_monotone_floor() {
     drop(store);
     assert_next_tick(dir.path(), floor);
 }
+
+#[test]
+fn local_burst_shares_a_reservation_and_replays_exact_timestamps() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path());
+    // Hold the HLC ahead of wall time to make the reservation boundaries deterministic.
+    let first = future_then_lower_tail(&store);
+    let saved = || {
+        let raw = store.meta_get(b"hlc_floor_ms").unwrap().unwrap();
+        u64::from_be_bytes(raw.try_into().unwrap())
+    };
+    let mut commits = Vec::new();
+    for i in 1..=300u64 {
+        let c = store
+            .put(
+                "local",
+                &i.to_be_bytes(),
+                b"value",
+                Ack::Flush,
+                ExpectedVersion::Any,
+            )
+            .unwrap();
+        assert_eq!(store.commit_timestamp(c.seq), Some(first + i));
+        assert!(saved() >= first + i);
+        if i == 1 {
+            assert!(saved() > first + i);
+        }
+        commits.push((c.seq, first + i));
+    }
+    // More entries than the bounded hot set force log fallback.
+    for &(seq, stamp) in &commits {
+        assert_eq!(store.commit_timestamp(seq), Some(stamp));
+    }
+    let (tail, stamp) = *commits.last().unwrap();
+    drop(store);
+    let store = open_store(dir.path());
+    assert_eq!(store.commit_timestamp(tail), Some(stamp));
+    assert_local_tick(&store, stamp);
+    let last = store.latest_seq();
+    store.trim_log_before(last + 1).unwrap();
+    assert_eq!(store.commit_timestamp(last), None);
+}
+
+#[test]
+fn replacing_a_partly_used_reservation_does_not_expose_unreserved_ticks() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path());
+    let first = future_then_lower_tail(&store);
+    assert_local_tick(&store, first);
+    assert!(
+        store
+            .apply_replicated_delta("local-node", &remote(3, first - 1), Ack::Flush)
+            .unwrap()
+            .applied
+    );
+    let check = || {
+        let tick = store.hlc_now_ms();
+        assert_local_tick(&store, tick);
+        let floor = store.meta_get(b"hlc_floor_ms").unwrap().unwrap();
+        assert!(u64::from_be_bytes(floor.try_into().unwrap()) >= store.hlc_now_ms());
+    };
+    check();
+    store.trim_log_before(store.latest_seq() + 1).unwrap();
+    check();
+    let last = store.hlc_now_ms();
+    drop(store);
+    assert_next_tick(dir.path(), last);
+}

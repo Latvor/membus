@@ -19,6 +19,9 @@ impl SearchEngine {
         );
         let (lock, cv) = &*self.worker_state;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if seq <= state.committed_seq {
+            return;
+        }
         state.dirty_through_seq = state.dirty_through_seq.max(seq);
         state.pending_hint_seq = state.pending_hint_seq.max(seq);
         state.pending_count = state.pending_count.saturating_add(1);
@@ -149,12 +152,15 @@ impl SearchEngine {
         let should_wait_flush = self.overlay.is_over_budget();
         let (lock, cv) = &*self.worker_state;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // A concurrent replay can cover this notification before it arrives.
+        // The overlay also rejects operations below its committed floor.
+        if seq <= state.committed_seq {
+            return Ok(());
+        }
         state.pending_hint_seq = state.pending_hint_seq.max(seq);
         state.pending_count = state.pending_count.saturating_add(1);
-        if seq > state.committed_seq {
-            if let Some(err) = state.terminal_failure() {
-                return Err(err);
-            }
+        if let Some(err) = state.terminal_failure() {
+            return Err(err);
         }
         if !should_wait_flush {
             cv.notify_all();

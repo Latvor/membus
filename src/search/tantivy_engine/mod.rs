@@ -279,7 +279,13 @@ fn replay_startup_log(
         // Flush RocksDB WAL BEFORE committing Tantivy so Tantivy never outpaces RocksDB WAL.
         storage.flush_wal(true)?;
         commit_stamped(writer, index_id, last_indexed_seq)?;
-        reader.reload().map_err(map_tantivy_err)?;
+        if replayed_any {
+            reader.reload().map_err(map_tantivy_err)?;
+        }
+    } else if read_search_checkpoint(storage)? == Some((current_epoch, last_indexed_seq)) {
+        // A clean reopen has nothing to publish. Still repair an interrupted
+        // checkpoint publication when the durable stamp leads the metadata.
+        return Ok(last_indexed_seq);
     }
     persist_search_checkpoint(storage, current_epoch, last_indexed_seq)?;
     Ok(last_indexed_seq)

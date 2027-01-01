@@ -147,7 +147,11 @@ impl RocksDbStorage {
         let (cf, seek_key, strip) = match source {
             KeysetSource::Records => {
                 read_opts.set_prefix_same_as_start(true);
-                read_opts.fill_cache(false);
+                // Admit normal interactive pages, but keep bulk scans from
+                // evicting point reads or the keys-only directory.
+                let page = ScanOptions::default();
+                read_opts
+                    .fill_cache(options.limit <= page.limit && options.max_bytes <= page.max_bytes);
                 (self.cf(CF_KV)?, enc_start, 0)
             }
             KeysetSource::KeyDirectory { upper_bound } => {

@@ -1941,3 +1941,25 @@ fn unstamped_legacy_directory_is_adopted_after_trim() {
     assert_eq!(checkpoint_hits(&engine), 1);
     assert_published(&dir, &storage, storage.latest_seq());
 }
+
+#[test]
+fn kv_only_checkpoint_survives_trim_without_refreshing_document_contents() {
+    let dir = TempDir::new().unwrap();
+    let (storage, engine) = open_engine_with(&dir, SearchConfig::default());
+    engine.index_document(checkpoint_doc(), Ack::Flush).unwrap();
+    engine.flush_sync().unwrap();
+    let seq = storage
+        .put("ns", b"plain", b"value", Ack::Fast, ExpectedVersion::Any)
+        .unwrap()
+        .seq;
+    assert_eq!(engine.flush_sync().unwrap(), seq);
+    assert_published(&dir, &storage, seq);
+    assert_eq!(checkpoint_hits(&engine), 1);
+    storage.trim_log_before(seq + 1).unwrap();
+    drop(engine);
+    let before = storage.rocksdb_latest_sequence();
+    let engine = SearchEngine::open(dir.path(), storage.clone(), SearchConfig::default()).unwrap();
+    assert_eq!(storage.rocksdb_latest_sequence(), before);
+    assert_eq!(engine.committed_seq(), seq);
+    assert_eq!(checkpoint_hits(&engine), 1);
+}

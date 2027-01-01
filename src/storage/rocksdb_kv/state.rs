@@ -189,6 +189,10 @@ pub struct RocksDbStorage {
     pub(crate) boot_instant: Instant,
     pub(crate) idempotency_entry_count: AtomicUsize,
     pub(crate) hlc: HlcClock,
+    // Shared by local ticks, exclusive for WAL reservation, replication and trim.
+    pub(super) hlc_reserved_through: RwLock<u64>,
+    pub(super) recent_timestamps: Box<[FastMutex<(u64, u64)>]>,
+    pub(super) namespace_cache: RwLock<Option<(u64, Vec<String>)>>,
     pub(crate) sequencer: Arc<PublishSequencer>,
     pub(crate) admission: AdmissionGate,
     pub(crate) snapshot_gate: SnapshotAdmissionGate,

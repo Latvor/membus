@@ -129,11 +129,12 @@ impl RocksDbStorage {
             pruning: false.into(),
             kv_hash: Default::default(),
             kv_stripes: (0..4096).map(|_| FastMutex::new(())).collect(),
-            // Lease hashes address only 0..LEASE_LOCK_STRIPES. Reserve the final
-            // mutex for the clock, always acquired after any lease or KV locks.
-            lease_stripes: (0..=LEASE_LOCK_STRIPES)
+            lease_stripes: (0..LEASE_LOCK_STRIPES)
                 .map(|_| FastMutex::new(()))
                 .collect(),
+            hlc_reserved_through: RwLock::new(metadata.initial_hlc_ms),
+            recent_timestamps: (0..256).map(|_| FastMutex::new((0, 0))).collect(),
+            namespace_cache: RwLock::new(None),
             recent_lease_writes: Default::default(),
             boot_wall_ms: crate::types::now_unix_ms(),
             boot_instant: Instant::now(),
@@ -145,10 +146,6 @@ impl RocksDbStorage {
             tiered_blobs,
             local_node_history: RwLock::new(metadata.local_node_history),
         })
-    }
-
-    fn hlc_lock(&self) -> parking_lot::MutexGuard<'_, ()> {
-        self.lease_stripes[LEASE_LOCK_STRIPES].lock()
     }
 
     // Internal metadata is independent of the configured user-value size limit.
@@ -166,22 +163,42 @@ impl RocksDbStorage {
             .map_err(helpers::map_rocksdb_err)
     }
 
-    // Reserve the tick in the same WAL before committing the local mutation.
-    // A Flush commit also flushes this reservation. An aborted local write can
-    // leave a gap, just as it can in the in-memory clock. Keeping this key out
-    // of the optimistic write set avoids conflicts between unrelated writers.
+    // Reserve a short run of ticks in the same WAL before any covered
+    // mutation commits. A Flush write syncs its reservation too. On restart
+    // any unused tail becomes a gap of at most 31 ticks, never a reused tick.
     fn durable_tick(&self) -> Result<u64, MembusError> {
-        let _guard = self.hlc_lock();
-        let tick = self.hlc.tick();
-        self.write_hlc_floor(tick, false)?;
+        let tick = {
+            let reserved = self.hlc_reserved_through.read();
+            let tick = self.hlc.tick();
+            if tick <= *reserved {
+                return Ok(tick);
+            }
+            tick
+        };
+        // Several callers can exhaust the range together. Recheck after
+        // acquiring the exclusive guard, including after a remote observation.
+        let mut reserved = self.hlc_reserved_through.write();
+        if tick > *reserved {
+            let through = tick.saturating_add(31);
+            self.write_hlc_floor(through, false)?;
+            *reserved = through;
+        }
         Ok(tick)
     }
 
     fn persist_trim_floor(&self) -> Result<(), MembusError> {
-        let _guard = self.hlc_lock();
+        let mut reserved = self.hlc_reserved_through.write();
         let floor = self.hlc.current();
         self.hlc.observe(floor);
-        self.write_hlc_floor(floor, true)
+        self.write_hlc_floor(floor, true)?;
+        *reserved = floor;
+        Ok(())
+    }
+
+    // Capture only successful local commits. A collision or an old
+    // idempotent replay falls back to the authoritative log entry.
+    fn remember_timestamp(&self, seq: u64, ts_ms: u64) {
+        *self.recent_timestamps[seq as usize % self.recent_timestamps.len()].lock() = (seq, ts_ms);
     }
 
     /// How the keys-only directory was made current when this store opened.
@@ -266,6 +283,14 @@ impl StorageEngine for RocksDbStorage {
     }
 
     fn commit_timestamp(&self, seq: u64) -> Option<u64> {
+        if seq <= self.log_horizon_seq() {
+            return None;
+        }
+        let (saved_seq, ts_ms) =
+            *self.recent_timestamps[seq as usize % self.recent_timestamps.len()].lock();
+        if saved_seq == seq {
+            return Some(ts_ms);
+        }
         // A concurrent earlier ticket may still be settling. The point lookup sees our
         // committed record even when a published-range scan cannot reach it yet.
         let cf = self.cf(crate::storage::constants::CF_LOG).ok()?;
@@ -293,7 +318,19 @@ impl StorageEngine for RocksDbStorage {
     }
 
     fn list_namespaces(&self) -> Result<Vec<String>, MembusError> {
-        key_directory::list_namespaces(&self.db)
+        // Use the physical sequence: a committed insert or last-key delete
+        // may already be visible while an earlier publication ticket stalls.
+        let before = self.db.latest_sequence_number();
+        if let Some((seq, names)) = &*self.namespace_cache.read() {
+            if *seq == before {
+                return Ok(names.clone());
+            }
+        }
+        let names = key_directory::list_namespaces(&self.db)?;
+        if before == self.db.latest_sequence_number() {
+            *self.namespace_cache.write() = Some((before, names.clone()));
+        }
+        Ok(names)
     }
 
     fn in_flight_ops(&self) -> usize {
@@ -309,7 +346,7 @@ impl StorageEngine for RocksDbStorage {
     }
 
     fn hlc_now_ms(&self) -> u64 {
-        let _guard = self.hlc_lock();
+        let _guard = self.hlc_reserved_through.read();
         self.hlc.current()
     }
 

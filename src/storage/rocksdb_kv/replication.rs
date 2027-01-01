@@ -201,7 +201,7 @@ impl RocksDbStorage {
         &self,
         tx: Transaction<'_, OptimisticTransactionDB>,
         stamp_ms: u64,
-        _clock: parking_lot::MutexGuard<'_, ()>,
+        mut reserved: parking_lot::RwLockWriteGuard<'_, u64>,
     ) -> Result<(), MembusError> {
         let floor = self.hlc.current().max(stamp_ms);
         let meta_cf = self.cf(CF_META)?;
@@ -212,6 +212,9 @@ impl RocksDbStorage {
         )
         .map_err(map_tx_err)?;
         tx.commit().map_err(map_tx_err)?;
+        // This transaction replaced the floor. Discard any unused local
+        // reservation before allowing the next local tick.
+        *reserved = floor;
         self.hlc.observe(floor);
         Ok(())
     }
@@ -251,7 +254,7 @@ impl RocksDbStorage {
             // Lock before taking the snapshot so another writer cannot invalidate
             // the floor key. Release before ticket settlement (including on error).
             let ticket;
-            let clock = self.hlc_lock();
+            let clock = self.hlc_reserved_through.write();
             let tx = self.db.transaction_opt(&write_opts, &tx_opts);
             let (lww_ord, same_origin_superseded, install_receipt) = {
                 let tx_snap = tx.snapshot();
@@ -436,7 +439,7 @@ impl RocksDbStorage {
             // Lock before taking the snapshot so another writer cannot invalidate
             // the floor key. Release before ticket settlement (including on error).
             let ticket;
-            let clock = self.hlc_lock();
+            let clock = self.hlc_reserved_through.write();
             let tx = self.db.transaction_opt(&wo, &tx_opts);
             {
                 let tx_snap = tx.snapshot();

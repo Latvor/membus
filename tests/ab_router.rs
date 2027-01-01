@@ -5237,3 +5237,59 @@ mod swap_scope {
         b.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn only_single_node_unkeyed_writes_skip_the_router_receipt() {
+    const KEY: &str = "x-membus-idempotency-key";
+    async fn echo(headers: HeaderMap) -> String {
+        headers
+            .get(KEY)
+            .map_or("", |h| h.to_str().unwrap())
+            .to_string()
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = SlotEndpointConfig::new(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move {
+        let app = AxumRouter::new()
+            .route("/v2/kv/ns/key", axum::routing::put(echo))
+            .route("/v2/tx", axum::routing::post(echo));
+        axum::serve(listener, app).await.unwrap();
+    });
+    for single_node in [true, false] {
+        let cfg = RouterConfig {
+            single_node,
+            shadow_enabled: false,
+            ..RouterConfig::default()
+        };
+        let client =
+            |slot| Arc::new(UpstreamClient::new(slot, &endpoint, cfg.max_body_bytes).unwrap());
+        let runtime =
+            RouterRuntime::new(client(SlotId::SlotA), client(SlotId::SlotB), &cfg, None).unwrap();
+        let router =
+            membus::router::proxy::build_data_router(Arc::new(runtime), cfg.max_body_bytes);
+        for (method, path) in [(Method::PUT, "/v2/kv/ns/key"), (Method::POST, "/v2/tx")] {
+            for supplied in [true, false] {
+                let mut req = AxumRequest::builder().method(method.clone()).uri(path);
+                if supplied {
+                    req = req.header(KEY, "user-key");
+                }
+                let response = router
+                    .clone()
+                    .oneshot(req.body(axum::body::Body::from("{}")).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let result = to_bytes(response.into_body(), 128).await.unwrap();
+                if supplied {
+                    assert_eq!(&result[..], b"user-key");
+                } else if single_node {
+                    assert!(result.is_empty());
+                } else {
+                    assert!(result.starts_with(b"router-"));
+                }
+            }
+        }
+    }
+    server.abort();
+}

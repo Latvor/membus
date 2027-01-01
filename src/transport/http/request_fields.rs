@@ -9,13 +9,16 @@ use std::fmt;
 use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
-use axum::extract::{MatchedPath, Request};
+use axum::extract::{FromRequest, MatchedPath, Request};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::RequestExt;
+use axum::{Json, RequestExt};
 use http_body_util::LengthLimitError;
-use serde::de::{self, DeserializeOwned, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::de::{
+    self, value::MapAccessDeserializer, DeserializeOwned, DeserializeSeed, Deserializer,
+    IgnoredAny, IntoDeserializer, MapAccess, Visitor,
+};
 
 use super::state::HttpError;
 use crate::transport::observations::{
@@ -36,7 +39,10 @@ pub(super) struct RequestFieldPolicy {
 }
 
 /// A JSON request body type whose top-level fields are observed for unknown names.
-pub(super) trait RequestFields: DeserializeOwned {
+pub(super) trait RequestFields: DeserializeOwned + Send + Sync + 'static {
+    /// Opt in only for plain structs extracted with ObservedJson.
+    const DECODE_ONCE: bool = false;
+
     /// Whether `field` is a declared top-level field of the request body.
     fn is_known(field: &str) -> bool {
         // A type that cannot be introspected never reports, so the probe cannot cause noise;
@@ -45,8 +51,79 @@ pub(super) trait RequestFields: DeserializeOwned {
     }
 }
 
-/// Validate a buffered JSON body before dispatching it. Compatible requests replay the original
-/// bytes so the handler applies its own decoding, authentication and validation.
+/// Consume the value validated in the observer. Keep Axum's normal extractor for
+/// other media types, unknown fields, malformed input, and routes without a policy.
+pub(super) struct ObservedJson<T>(pub(super) T);
+
+struct Decoded<T>(T);
+
+impl<T: RequestFields, S: Send + Sync> FromRequest<S> for ObservedJson<T> {
+    type Rejection = <Json<T> as FromRequest<S>>::Rejection;
+
+    async fn from_request(mut req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        if let Some(Ok(value)) = req
+            .extensions_mut()
+            .remove::<Arc<Decoded<T>>>()
+            .map(Arc::try_unwrap)
+        {
+            return Ok(Self(value.0));
+        }
+        Json::<T>::from_request(req, state)
+            .await
+            .map(|Json(v)| Self(v))
+    }
+}
+
+// Check names while serde decodes the values, without building a JSON tree.
+// On the first unknown name fall back to the full observer for ordered,
+// deduplicated diagnostics and the existing strict / compatible behavior.
+struct KnownFields<T, M>(std::marker::PhantomData<T>, M);
+
+impl<'de, T: RequestFields, M: MapAccess<'de>> MapAccess<'de> for KnownFields<T, M> {
+    type Error = M::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, M::Error> {
+        let Some(name) = self.1.next_key::<String>()? else {
+            return Ok(None);
+        };
+        if !T::is_known(&name) {
+            return Err(de::Error::custom("unknown request field"));
+        }
+        seed.deserialize(name.into_deserializer()).map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, M::Error> {
+        self.1.next_value_seed(seed)
+    }
+}
+
+fn decode_known<T: RequestFields>(body: &[u8]) -> Option<T> {
+    struct Object<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: RequestFields> Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(MapAccessDeserializer::new(KnownFields(self.0, map)))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(body);
+    let value = de
+        .deserialize_map(Object::<T>(std::marker::PhantomData))
+        .ok()?;
+    de.end().ok()?;
+    Some(value)
+}
+
+/// Validate a buffered JSON body before dispatching it.
 ///
 /// When `REFUSE_DEFAULT` is `true` (write routes and observed read-only JSON routes), unknown
 /// top-level fields are refused by default unless the server is not in `--strict-request-fields`
@@ -80,12 +157,25 @@ pub(super) async fn observe<
         .extensions()
         .get::<MatchedPath>()
         .map(|path| format!("{} {}", req.method(), path.as_str()));
-    let (parts, body) = req.with_limited_body().into_parts();
+    let (mut parts, body) = req.with_limited_body().into_parts();
     let bytes = match to_bytes(body, usize::MAX).await {
         Ok(bytes) => bytes,
         Err(err) if is_length_limit(&err) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
+    if T::DECODE_ONCE
+        && parts
+            .headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .is_some_and(|v| v == "application/json")
+    {
+        if let Some(value) = decode_known::<T>(&bytes) {
+            parts.extensions.insert(Arc::new(Decoded(value)));
+            return next
+                .run(Request::from_parts(parts, Body::from(bytes)))
+                .await;
+        }
+    }
     let limit = if strict {
         usize::MAX
     } else {
@@ -395,6 +485,25 @@ mod tests {
             "uninspectable types never report"
         );
         assert_eq!(struct_fields::<u64>(), None);
+    }
+
+    #[test]
+    fn typed_observation_requires_complete_known_object() {
+        let put = decode_known::<Put>(br#"{"value_\u0075tf8":"text","ack":"Flush"}"#).unwrap();
+        assert_eq!(put.value_utf8.as_deref(), Some("text"));
+        assert_eq!(put.durability.as_deref(), Some("Flush"));
+        for invalid in [
+            r#"{"unknown":true}"#,
+            r#"{"value_utf8":"a","value_utf8":"b"}"#,
+            r#"{"ack":false}"#,
+            r#"{} {}"#,
+            r#"[]"#,
+        ] {
+            assert!(
+                decode_known::<Put>(invalid.as_bytes()).is_none(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

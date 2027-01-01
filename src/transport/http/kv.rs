@@ -28,7 +28,7 @@ use crate::types::{
 };
 
 use super::graph_write::{normalize_indexes, HttpIndexes, GRAPH_OWNER_ROUTE};
-use super::request_fields::{accepted_fields, struct_fields, RequestFields};
+use super::request_fields::{accepted_fields, struct_fields, ObservedJson, RequestFields};
 use super::scan_pin::{ScanPinRequest, ScanSnapshot};
 use super::write_dispatch::WriteHeaders;
 
@@ -197,14 +197,16 @@ pub(super) struct HttpKvPutReq {
     lease_guard: Option<LeaseGuard>,
 }
 
-impl RequestFields for HttpKvPutReq {}
+impl RequestFields for HttpKvPutReq {
+    const DECODE_ONCE: bool = true;
+}
 
 pub(super) async fn handle_kv_put(
     State(state): State<HttpState>,
     path: MatchedPath,
     headers: HeaderMap,
     Path((ns, key)): Path<(String, String)>,
-    Json(req): Json<HttpKvPutReq>,
+    ObservedJson(req): ObservedJson<HttpKvPutReq>,
 ) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
     state
@@ -410,6 +412,8 @@ pub(super) struct HttpScanPrefixReq {
 }
 
 impl RequestFields for HttpScanPrefixReq {
+    const DECODE_ONCE: bool = true;
+
     fn is_known(field: &str) -> bool {
         // The handler recognizes the legacy spelling only to refuse it with migration guidance.
         field != "cursor" && struct_fields::<Self>().is_some_and(|fields| fields.contains(&field))
@@ -489,7 +493,7 @@ pub(super) async fn handle_scan_prefix(
     State(state): State<HttpState>,
     headers: HeaderMap,
     meter: Option<Extension<Meter>>,
-    Json(req): Json<HttpScanPrefixReq>,
+    ObservedJson(req): ObservedJson<HttpScanPrefixReq>,
 ) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
     let prefix = decode_bytes_field(req.prefix_utf8, req.prefix_b64, "prefix")?;

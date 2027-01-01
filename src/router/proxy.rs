@@ -210,9 +210,11 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
         let topo = state.runtime.topology_snapshot();
         let primary_slot = topo.primary_slot;
 
-        // Synthesize a deterministic per-boot idempotency key once if caller omitted one,
-        // keeping the same key across any `role_fenced` re-route.
-        if !headers.contains_key(&HEADER_IDEMPOTENCY_KEY)
+        // Single-node forwarding has no shadow receipt to transfer. With no
+        // caller key the upstream may retry only a provably unsent request.
+        // Keep one synthesized key across dual-slot attempts, including a `role_fenced` re-route.
+        if (!state.runtime.single_node || topo.shadow_enabled)
+            && !headers.contains_key(&HEADER_IDEMPOTENCY_KEY)
             && synthesized_idem.is_none()
             && class.synthesizes_idempotency_key()
         {

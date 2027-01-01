@@ -1262,3 +1262,49 @@ async fn posting_gap_counter_flags_relations_without_edges_on_put_and_tx() {
     assert_eq!(after["posting_gap_writes"]["gap-ns"].as_u64(), Some(1));
     assert_eq!(after["posting_gap_writes"]["gap-tx-ns"].as_u64(), Some(1));
 }
+
+#[tokio::test]
+async fn typed_put_preserves_rejections_and_canonical_key_replay() {
+    let dir = TempDir::new().unwrap();
+    let (handle, addr) = start(&dir, ServerConfig::default()).await;
+    let path = "/v2/kv/typed/name";
+    for body in [
+        r#"{"value_utf8":"a","value_utf8":"b"}"#,
+        r#"{"value_utf8":"a"} {}"#,
+    ] {
+        let (status, _, _) = send(
+            addr,
+            Method::PUT,
+            path,
+            Some(Bytes::from_static(body.as_bytes())),
+        )
+        .await;
+        assert!(status.is_client_error(), "{status}");
+    }
+    assert_eq!(
+        send(addr, Method::GET, path, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    for (body, replay) in [
+        (r#"{"value_utf8":"a","expected":"Absent"}"#, false),
+        (r#"{ "expected": "Absent", "value_\u0075tf8":"a" }"#, true),
+    ] {
+        let (status, headers, _) = send_raw(
+            addr,
+            Method::PUT,
+            path,
+            Some(Bytes::from_static(body.as_bytes())),
+            Some(("x-membus-idempotency-key", "typed-put")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reported(&headers), None);
+        assert_eq!(
+            headers
+                .get("x-membus-idempotent-replay")
+                .is_some_and(|v| v == "true"),
+            replay
+        );
+    }
+    handle.shutdown().await;
+}

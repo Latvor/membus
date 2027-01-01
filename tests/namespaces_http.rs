@@ -119,5 +119,17 @@ async fn namespaces_route_lists_namespaces_with_keys() {
     let (_, body) = call(addr, Method::GET, "/v2/namespaces", json!({})).await;
     assert_eq!(body["namespaces"], json!(["alpha-b", "zeta"]));
 
+    let (_, repeated) = call(addr, Method::GET, "/v2/namespaces", json!({})).await;
+    assert_eq!(repeated["namespaces"], body["namespaces"]);
+    delete(addr, "alpha-b", "k1").await;
+    let (_, one_left) = call(addr, Method::GET, "/v2/namespaces", json!({})).await;
+    assert_eq!(one_left["namespaces"], body["namespaces"]);
+    delete(addr, "alpha-b", "k2").await;
+    let (_, last_removed) = call(addr, Method::GET, "/v2/namespaces", json!({})).await;
+    assert_eq!(last_removed["namespaces"], json!(["zeta"]));
+    put(addr, "alpha-b", "new", "v").await;
+    let (_, recreated) = call(addr, Method::GET, "/v2/namespaces", json!({})).await;
+    assert_eq!(recreated["namespaces"], body["namespaces"]);
+
     handle.shutdown().await;
 }

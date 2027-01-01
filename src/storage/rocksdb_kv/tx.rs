@@ -191,6 +191,7 @@ impl RocksDbStorage {
             match tx.commit().map_err(map_tx_err) {
                 Ok(()) => {
                     drop(key_guard);
+                    self.remember_timestamp(seq, ts_ms);
                     ticket.commit(events);
                     self.record_idempotency_commit(req.idempotency.is_some());
                     return Ok((
@@ -420,6 +421,7 @@ impl RocksDbStorage {
             match tx.commit().map_err(map_tx_err) {
                 Ok(()) => {
                     drop(key_guard);
+                    self.remember_timestamp(seq, ts_ms);
                     ticket.commit(events);
                     self.record_idempotency_commit(idempotency.is_some());
                     return Ok((result, false));
@@ -617,6 +619,7 @@ impl RocksDbStorage {
             match tx.commit().map_err(map_tx_err) {
                 Ok(()) => {
                     drop(_lease_stripe_guards);
+                    self.remember_timestamp(seq, ts_ms);
                     ticket.commit(staged.events);
                     self.record_idempotency_commit(idempotency.is_some());
                     return Ok((

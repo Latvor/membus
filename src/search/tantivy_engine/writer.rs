@@ -276,7 +276,7 @@ fn wait_for_commit_trigger(
         let dirty = search_dirty.load(Ordering::Acquire);
         let has_pending = state.pending_hint_seq > state.committed_seq || dirty;
         let explicit_flush = state.flush_requested_seq > state.committed_seq;
-        let count_ready = state.pending_count >= max_buffered;
+        let count_ready = has_pending && state.pending_count >= max_buffered;
         let time_ready = has_pending && last_commit.elapsed() >= commit_interval;
         if count_ready || explicit_flush || time_ready {
             break;
@@ -296,7 +296,6 @@ fn wait_for_commit_trigger(
         && state.fatal.is_none()
         && (state.pending_hint_seq > state.committed_seq
             || state.flush_requested_seq > state.committed_seq
-            || state.pending_count > 0
             || search_dirty.load(Ordering::Acquire));
     (want, state.pause_requested, exited)
 }
@@ -339,6 +338,16 @@ fn run_commit_step(ctx: &mut CommitWorkerContext, shutting_down: bool, last_comm
     }
 
     // Drain contiguous settled `CF_LOG` records strictly in `(seq, op_idx)` order.
+    let (pending_count, checkpoint_required) = {
+        let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            state.pending_count,
+            shutting_down
+                || state.flush_requested_seq > current_committed
+                || state.pending_hint_seq <= settled_seq
+                || ctx.search_dirty.load(Ordering::Acquire),
+        )
+    };
     let batch_res = if consume_fault(&ctx.fail_commit_remaining) {
         Err(MembusError::Storage(
             "injected search commit failure".to_owned(),
@@ -348,6 +357,9 @@ fn run_commit_step(ctx: &mut CommitWorkerContext, shutting_down: bool, last_comm
             .writer
             .as_mut()
             .expect("tantivy writer must exist after initialization/rebuild");
+        // A later search hint can arrive while earlier KV writes are still
+        // settling. Do not stamp a partial, search-free prefix for that hint.
+        // Explicit flush, backup, recovery and shutdown still need exact stamps.
         commit_settled_log_batch(
             writer,
             &ctx.reader,
@@ -358,12 +370,19 @@ fn run_commit_step(ctx: &mut CommitWorkerContext, shutting_down: bool, last_comm
             ctx.index_id,
             current_committed,
             settled_seq,
+            checkpoint_required,
         )
     };
     *last_commit = Instant::now();
 
     match batch_res {
-        Ok(new_committed) => {
+        Ok(None) => {
+            // Disarm only the count that triggered this scan. The hint stays
+            // live for the next interval, new arrivals and explicit flushes.
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending_count = state.pending_count.saturating_sub(pending_count);
+        }
+        Ok(Some(new_committed)) => {
             // Prune Tier-0 ONLY AFTER `reader.reload()` & checkpoint succeed!
             ctx.committed_seq_atomic
                 .store(new_committed, Ordering::Release);
@@ -412,7 +431,8 @@ fn commit_settled_log_batch(
     index_id: u64,
     start_after_seq: u64,
     settled_seq: u64,
-) -> Result<u64, MembusError> {
+    checkpoint_required: bool,
+) -> Result<Option<u64>, MembusError> {
     let mut cursor = start_after_seq;
     let mut staged_docs: HashMap<String, StagedDoc> = HashMap::new();
     let mut applied_any = false;
@@ -444,14 +464,18 @@ fn commit_settled_log_batch(
         cursor = next_cursor;
     }
 
-    if applied_any || cursor > start_after_seq {
-        // Durability order: flush RocksDB WAL BEFORE committing Tantivy segments/stamp.
-        storage.flush_wal(true)?;
-        commit_stamped(writer, index_id, cursor)?;
+    if !applied_any && (!checkpoint_required || cursor == start_after_seq) {
+        return Ok(None);
+    }
+    // An explicit KV-only flush must still bind the checkpoint to the exact
+    // stamp before log trimming, but a metadata-only commit has no new hits.
+    storage.flush_wal(true)?;
+    commit_stamped(writer, index_id, cursor)?;
+    if applied_any {
         reader.reload().map_err(map_tantivy_err)?;
     }
     persist_search_checkpoint(storage, epoch, cursor)?;
-    Ok(cursor)
+    Ok(Some(cursor))
 }
 
 pub(super) fn apply_op_to_writer(
@@ -664,6 +688,67 @@ mod liveness_tests {
         fn watch(&self, watch_callback: WatchCallback) -> tantivy::Result<WatchHandle> {
             self.inner.watch(watch_callback)
         }
+    }
+
+    #[test]
+    fn empty_prefix_waits_for_search_work_unless_a_checkpoint_is_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = RocksDbStorage::open(
+            dir.path(),
+            StorageConfig::default(),
+            Arc::new(NoopPublisher),
+        )
+        .unwrap();
+        let (schema, fields) = build_schema();
+        let index = Index::create_in_ram(schema);
+        let mut writer = index.writer(15 * 1024 * 1024).unwrap();
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .unwrap();
+        commit_stamped(&mut writer, 42, 0).unwrap();
+        let first = index.load_metas().unwrap();
+        let seq = storage
+            .put(
+                "ns",
+                b"k",
+                b"value",
+                Ack::Fast,
+                crate::types::ExpectedVersion::Any,
+            )
+            .unwrap()
+            .seq;
+        let epoch = storage.epoch();
+        let before = storage.rocksdb_latest_sequence();
+        let mut step = |required| {
+            commit_settled_log_batch(
+                &mut writer,
+                &reader,
+                fields,
+                &storage,
+                epoch,
+                &[epoch],
+                42,
+                0,
+                seq,
+                required,
+            )
+            .unwrap()
+        };
+        assert_eq!(step(false), None);
+        assert_eq!(storage.rocksdb_latest_sequence(), before);
+        assert_eq!(index.load_metas().unwrap().opstamp, first.opstamp);
+        assert_eq!(read_search_checkpoint(&storage).unwrap(), None);
+        assert_eq!(step(true), Some(seq));
+        assert_eq!(
+            read_search_checkpoint(&storage).unwrap(),
+            Some((epoch, seq))
+        );
+        assert_eq!(
+            index.load_metas().unwrap().payload,
+            Some(format_search_commit_stamp(42, seq))
+        );
     }
 
     #[test]

@@ -37,7 +37,7 @@ use crate::types::{
 const MAX_IDLE_CONNS: usize = 128;
 /// Idle connections older than this are discarded instead of reused, so a peer-side idle timeout
 /// rarely turns into a stale-connection retry.
-const IDLE_CONN_TTL: Duration = Duration::from_secs(10);
+const IDLE_CONN_TTL: Duration = Duration::from_secs(30);
 /// How long a pooled connection may take to report itself ready before it is discarded.
 const IDLE_READY_PROBE: Duration = Duration::from_millis(100);
 
@@ -1286,6 +1286,16 @@ mod tests {
         );
         let idle = client.idle.lock().expect("lock").len();
         assert!(idle <= MAX_IDLE_CONNS);
+    }
+
+    #[tokio::test]
+    async fn healthy_connection_survives_a_pause_between_bursts() {
+        let (addr, accepts) = spawn_peer(false, false).await;
+        let client = client_for(addr);
+        assert_eq!(get(&client).await.unwrap().status, StatusCode::OK);
+        client.idle.lock().unwrap()[0].since = Instant::now() - Duration::from_secs(15);
+        assert_eq!(get(&client).await.unwrap().status, StatusCode::OK);
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

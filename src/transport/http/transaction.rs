@@ -1,7 +1,7 @@
 use axum::extract::{MatchedPath, State};
 use axum::http::HeaderMap;
 use axum::response::Response as AxumResponse;
-use axum::{Extension, Json};
+use axum::Extension;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -14,7 +14,7 @@ use crate::types::{
     OrderedIndexVersionGuard, Permission, VersionGuard,
 };
 
-use super::request_fields::RequestFields;
+use super::request_fields::{ObservedJson, RequestFields};
 use super::write_dispatch::WriteHeaders;
 
 fn tx_namespace_scope(
@@ -109,14 +109,16 @@ pub(super) struct HttpTxReq {
     mutations: Vec<HttpIndexedMutation>,
 }
 
-impl RequestFields for HttpTxReq {}
+impl RequestFields for HttpTxReq {
+    const DECODE_ONCE: bool = true;
+}
 
 pub(super) async fn handle_tx(
     State(state): State<HttpState>,
     path: MatchedPath,
     headers: HeaderMap,
     meter: Option<Extension<Meter>>,
-    Json(req): Json<HttpTxReq>,
+    ObservedJson(req): ObservedJson<HttpTxReq>,
 ) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
     state.ctx.auth.require_authenticated(principal.as_ref())?;

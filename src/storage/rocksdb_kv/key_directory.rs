@@ -107,7 +107,8 @@ fn read_seal(
 pub(crate) fn list_namespaces(db: &OptimisticTransactionDB) -> Result<Vec<String>, MembusError> {
     let meta_cf = handle(db, CF_META)?;
     let mut opts = ReadOptions::default();
-    opts.fill_cache(false);
+    // Each seek visits a directory block, even when a concurrent write
+    // prevents reusing the full namespace list. Keep those blocks hot.
     if let Some(end) = prefix_successor(KEY_DIRECTORY_PREFIX) {
         opts.set_iterate_upper_bound(end);
     }
