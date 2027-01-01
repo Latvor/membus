@@ -8,11 +8,11 @@
 
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::Json;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -36,6 +36,96 @@ const DEFAULT_RETAIN_MS: u64 = 30_000;
 const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
 const DIGEST_BYTES: usize = 32;
 const POSITION_BYTES: usize = 4 + 8 + 8 + 8;
+pub(super) const EDGES_BASE64_V1: &str = "edges-base64/1";
+pub(super) const EDGES_UTF8_V1: &str = "edges-utf8/1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GraphEdgeProjection {
+    Raw,
+    EdgesBase64V1,
+    EdgesUtf8V1,
+}
+
+impl GraphEdgeProjection {
+    pub(super) fn wire_name(self) -> Option<&'static str> {
+        match self {
+            Self::Raw => None,
+            Self::EdgesBase64V1 => Some(EDGES_BASE64_V1),
+            Self::EdgesUtf8V1 => Some(EDGES_UTF8_V1),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct GraphProjectionQuery {
+    pub(super) projection: Option<String>,
+}
+
+fn parse_projection_name(name: &str) -> Result<GraphEdgeProjection, MembusError> {
+    match name {
+        EDGES_BASE64_V1 => Ok(GraphEdgeProjection::EdgesBase64V1),
+        EDGES_UTF8_V1 => Ok(GraphEdgeProjection::EdgesUtf8V1),
+        _ => Err(MembusError::InvalidArgument(format!(
+            "projection must be one of {EDGES_BASE64_V1}, {EDGES_UTF8_V1}"
+        ))),
+    }
+}
+
+pub(super) fn parse_graph_projection(
+    body: Option<&serde_json::Value>,
+    query: Option<&str>,
+) -> Result<GraphEdgeProjection, MembusError> {
+    let body_proj = match body {
+        None => None,
+        Some(val) if val.is_null() => None,
+        Some(val) => match val.as_str() {
+            Some(s) => Some(parse_projection_name(s)?),
+            None => {
+                return Err(MembusError::InvalidArgument(format!(
+                    "projection must be one of {EDGES_BASE64_V1}, {EDGES_UTF8_V1}"
+                )));
+            }
+        },
+    };
+    let query_proj = match query {
+        None => None,
+        Some(s) => Some(parse_projection_name(s)?),
+    };
+    match (body_proj, query_proj) {
+        (Some(a), Some(b)) if a != b => Err(MembusError::InvalidArgument(
+            "conflicting projection values in request body and query parameter".to_owned(),
+        )),
+        (Some(p), _) | (_, Some(p)) => Ok(p),
+        (None, None) => Ok(GraphEdgeProjection::Raw),
+    }
+}
+
+pub(super) fn encode_graph_bytes(
+    bytes: &[u8],
+    projection: GraphEdgeProjection,
+) -> Result<String, MembusError> {
+    match projection {
+        GraphEdgeProjection::EdgesBase64V1 => Ok(STANDARD.encode(bytes)),
+        GraphEdgeProjection::EdgesUtf8V1 => std::str::from_utf8(bytes)
+            .map(ToOwned::to_owned)
+            .map_err(|_| {
+                MembusError::InvalidArgument(format!(
+                    "{EDGES_UTF8_V1} requires valid UTF-8 bytes; use {EDGES_BASE64_V1} for binary data"
+                ))
+            }),
+        GraphEdgeProjection::Raw => unreachable!("encode_graph_bytes called for Raw projection"),
+    }
+}
+
+pub(super) fn encode_graph_vec(
+    items: Vec<Vec<u8>>,
+    projection: GraphEdgeProjection,
+) -> Result<Vec<String>, MembusError> {
+    items
+        .into_iter()
+        .map(|raw| encode_graph_bytes(&raw, projection))
+        .collect()
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +157,7 @@ pub(super) struct HttpBatchNeighborsReq {
     max_bytes: Option<usize>,
     retain_ms: Option<u64>,
     min_position: Option<HttpMinPosition>,
+    projection: Option<serde_json::Value>,
 }
 
 fn default_batch_direction() -> GraphDirection {
@@ -81,6 +172,42 @@ pub(super) struct HttpBatchNeighborPage {
     duplicate_frontier: usize,
     edges: Vec<LogicalEdge>,
     views: Vec<TraversalView>,
+    redacted_views: usize,
+    next_cursor: Option<String>,
+    truncated: bool,
+    posting_bytes: usize,
+    limit: usize,
+    max_bytes: usize,
+}
+
+#[derive(Serialize)]
+struct HttpProjectedLogicalEdge {
+    src_id: String,
+    rel_label: String,
+    dst_id: String,
+    owner_key: String,
+    meta: String,
+    out_indexed: bool,
+    in_indexed: bool,
+}
+
+#[derive(Serialize)]
+struct HttpProjectedTraversalView {
+    frontier_id: String,
+    direction: GraphDirection,
+    neighbor_id: String,
+    edge: usize,
+}
+
+#[derive(Serialize)]
+struct HttpProjectedBatchNeighborPage {
+    projection: &'static str,
+    read_cut: ShardPosition,
+    frontier: Vec<String>,
+    denied_frontier: Vec<String>,
+    duplicate_frontier: usize,
+    edges: Vec<HttpProjectedLogicalEdge>,
+    views: Vec<HttpProjectedTraversalView>,
     redacted_views: usize,
     next_cursor: Option<String>,
     truncated: bool,
@@ -279,10 +406,13 @@ impl HttpBatchNeighborsReq {
 pub(super) async fn handle_batch_neighbors(
     State(state): State<HttpState>,
     headers: HeaderMap,
+    Query(query): Query<GraphProjectionQuery>,
     Json(mut req): Json<HttpBatchNeighborsReq>,
 ) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
     state.ctx.auth.require_authenticated(principal.as_ref())?;
+    let projection =
+        parse_graph_projection(req.projection.as_ref(), query.projection.as_deref())?;
     if req.frontier.len() > MAX_BATCH_FRONTIER {
         return Err(MembusError::InvalidArgument(format!(
             "batch neighbor frontier exceeds {MAX_BATCH_FRONTIER}"
@@ -329,23 +459,129 @@ pub(super) async fn handle_batch_neighbors(
         move || run_batch(storage.as_ref(), &pins, job, &can_read),
     )
     .await?;
-    let position = guard.settle(page.truncated);
-    Ok(Json(HttpBatchNeighborPage {
-        read_cut: position,
-        next_cursor: page
-            .next_cursor
-            .as_deref()
-            .map(|c| encode_cursor(&digest, &position, c)),
-        frontier: page.frontier,
-        denied_frontier,
-        duplicate_frontier,
-        edges: page.edges,
-        views: page.views,
-        redacted_views: page.redacted_views,
-        truncated: page.truncated,
-        posting_bytes: page.posting_bytes,
-        limit,
-        max_bytes,
-    })
-    .into_response())
+    let position = guard
+        .position
+        .expect("batch cut position missing before settle");
+    let next_cursor = page
+        .next_cursor
+        .as_deref()
+        .map(|c| encode_cursor(&digest, &position, c));
+    let response = match projection.wire_name() {
+        None => Json(HttpBatchNeighborPage {
+            read_cut: position,
+            next_cursor,
+            frontier: page.frontier,
+            denied_frontier,
+            duplicate_frontier,
+            edges: page.edges,
+            views: page.views,
+            redacted_views: page.redacted_views,
+            truncated: page.truncated,
+            posting_bytes: page.posting_bytes,
+            limit,
+            max_bytes,
+        })
+        .into_response(),
+        Some(proj_name) => {
+            let frontier = encode_graph_vec(page.frontier, projection)?;
+            let denied_frontier = encode_graph_vec(denied_frontier, projection)?;
+            let edges = page
+                .edges
+                .into_iter()
+                .map(|e| {
+                    Ok(HttpProjectedLogicalEdge {
+                        src_id: encode_graph_bytes(&e.src_id, projection)?,
+                        rel_label: encode_graph_bytes(&e.rel_label, projection)?,
+                        dst_id: encode_graph_bytes(&e.dst_id, projection)?,
+                        owner_key: encode_graph_bytes(&e.owner_key, projection)?,
+                        meta: encode_graph_bytes(&e.meta, projection)?,
+                        out_indexed: e.out_indexed,
+                        in_indexed: e.in_indexed,
+                    })
+                })
+                .collect::<Result<Vec<_>, MembusError>>()?;
+            let views = page
+                .views
+                .into_iter()
+                .map(|v| {
+                    Ok(HttpProjectedTraversalView {
+                        frontier_id: encode_graph_bytes(&v.frontier_id, projection)?,
+                        direction: v.direction,
+                        neighbor_id: encode_graph_bytes(&v.neighbor_id, projection)?,
+                        edge: v.edge,
+                    })
+                })
+                .collect::<Result<Vec<_>, MembusError>>()?;
+            Json(HttpProjectedBatchNeighborPage {
+                projection: proj_name,
+                read_cut: position,
+                frontier,
+                denied_frontier,
+                duplicate_frontier,
+                edges,
+                views,
+                redacted_views: page.redacted_views,
+                next_cursor,
+                truncated: page.truncated,
+                posting_bytes: page.posting_bytes,
+                limit,
+                max_bytes,
+            })
+            .into_response()
+        }
+    };
+    guard.settle(page.truncated);
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_graph_projection_modes_and_errors() {
+        assert_eq!(parse_graph_projection(None, None).unwrap(), GraphEdgeProjection::Raw);
+        assert_eq!(
+            parse_graph_projection(Some(&serde_json::Value::Null), None).unwrap(),
+            GraphEdgeProjection::Raw
+        );
+        assert_eq!(
+            parse_graph_projection(Some(&serde_json::json!(EDGES_BASE64_V1)), None).unwrap(),
+            GraphEdgeProjection::EdgesBase64V1
+        );
+        assert_eq!(
+            parse_graph_projection(None, Some(EDGES_UTF8_V1)).unwrap(),
+            GraphEdgeProjection::EdgesUtf8V1
+        );
+        assert_eq!(
+            parse_graph_projection(
+                Some(&serde_json::json!(EDGES_BASE64_V1)),
+                Some(EDGES_BASE64_V1)
+            )
+            .unwrap(),
+            GraphEdgeProjection::EdgesBase64V1
+        );
+        assert!(parse_graph_projection(
+            Some(&serde_json::json!(EDGES_BASE64_V1)),
+            Some(EDGES_UTF8_V1)
+        )
+        .is_err());
+        assert!(parse_graph_projection(Some(&serde_json::json!("unknown/1")), None).is_err());
+        assert!(parse_graph_projection(Some(&serde_json::json!(42)), None).is_err());
+        assert!(parse_graph_projection(None, Some("records-base64/1")).is_err());
+    }
+
+    #[test]
+    fn encode_graph_bytes_handles_binary_vs_utf8() {
+        let binary = &[0xff, 0x00, 0xfe];
+        assert_eq!(
+            encode_graph_bytes(binary, GraphEdgeProjection::EdgesBase64V1).unwrap(),
+            STANDARD.encode(binary)
+        );
+        assert!(encode_graph_bytes(binary, GraphEdgeProjection::EdgesUtf8V1).is_err());
+        assert_eq!(
+            encode_graph_bytes(b"records/mod-a", GraphEdgeProjection::EdgesUtf8V1).unwrap(),
+            "records/mod-a"
+        );
+    }
 }

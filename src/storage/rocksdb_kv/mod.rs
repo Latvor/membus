@@ -804,6 +804,17 @@ impl StorageEngine for RocksDbStorage {
         self.bfs_traverse_impl(snapshot, namespace, index_id, seed_node, options)
     }
 
+    fn bfs_traverse_with_owners(
+        &self,
+        snapshot: &OwnedSnapshot,
+        namespace: &str,
+        index_id: &str,
+        seed_node: &[u8],
+        options: &BfsOptions,
+    ) -> Result<(BfsResult, Vec<Vec<u8>>), MembusError> {
+        self.bfs_traverse_with_owners_impl(snapshot, namespace, index_id, seed_node, options)
+    }
+
     fn put_blob(&self, digest: &[u8], data: &[u8], ack: Ack) -> Result<(), MembusError> {
         self.put_blob_impl(digest, data, ack)
     }

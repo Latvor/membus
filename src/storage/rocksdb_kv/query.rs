@@ -638,6 +638,30 @@ impl RocksDbStorage {
         seed_node: &[u8],
         options: &BfsOptions,
     ) -> Result<BfsResult, MembusError> {
+        self.bfs_traverse_inner(snapshot, namespace, index_id, seed_node, options, false)
+            .map(|(res, _)| res)
+    }
+
+    pub(crate) fn bfs_traverse_with_owners_impl(
+        &self,
+        snapshot: &OwnedSnapshot,
+        namespace: &str,
+        index_id: &str,
+        seed_node: &[u8],
+        options: &BfsOptions,
+    ) -> Result<(BfsResult, Vec<Vec<u8>>), MembusError> {
+        self.bfs_traverse_inner(snapshot, namespace, index_id, seed_node, options, true)
+    }
+
+    fn bfs_traverse_inner(
+        &self,
+        snapshot: &OwnedSnapshot,
+        namespace: &str,
+        index_id: &str,
+        seed_node: &[u8],
+        options: &BfsOptions,
+        collect_owners: bool,
+    ) -> Result<(BfsResult, Vec<Vec<u8>>), MembusError> {
         snapshot.verify_owner(&self.db)?;
         validate_namespace(namespace)?;
         validate_index_id(index_id)?;
@@ -673,6 +697,7 @@ impl RocksDbStorage {
         type BfsEdgeKey = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
         let mut seen_edges: HashSet<BfsEdgeKey> = HashSet::new();
         let mut traversed_edges: Vec<GraphEdgeRecord> = Vec::new();
+        let mut traversed_owners: Vec<Vec<u8>> = Vec::new();
         let mut traversed_bytes: usize = 0;
         let mut frontier_set: HashSet<Vec<u8>> = HashSet::new();
         let mut frontier_nodes: Vec<Vec<u8>> = Vec::new();
@@ -684,13 +709,16 @@ impl RocksDbStorage {
 
         if options.max_hops == 0 {
             frontier_nodes.push(seed_node.to_vec());
-            return Ok(BfsResult {
-                visited_nodes,
-                traversed_edges,
-                frontier_nodes,
-                truncated: false,
-                snapshot_seq: snapshot.snapshot_seq(),
-            });
+            return Ok((
+                BfsResult {
+                    visited_nodes,
+                    traversed_edges,
+                    frontier_nodes,
+                    truncated: false,
+                    snapshot_seq: snapshot.snapshot_seq(),
+                },
+                traversed_owners,
+            ));
         }
         queue.push_back((seed_node.to_vec(), 0));
 
@@ -755,6 +783,7 @@ impl RocksDbStorage {
                         .saturating_add(rel_label.len())
                         .saturating_add(dst_id.len())
                         .saturating_add(meta.len())
+                        .saturating_add(if collect_owners { owner.len() } else { 0 })
                         .saturating_add(64);
                     let max_bfs_edges = options.max_nodes.saturating_mul(64).max(1024);
                     if traversed_bytes.saturating_add(edge_bytes) > max_bfs_bytes
@@ -791,6 +820,9 @@ impl RocksDbStorage {
                             direction,
                             meta: meta.to_vec(),
                         });
+                        if collect_owners {
+                            traversed_owners.push(owner);
+                        }
                         continue;
                     }
 
@@ -818,6 +850,9 @@ impl RocksDbStorage {
                         direction,
                         meta: meta.to_vec(),
                     });
+                    if collect_owners {
+                        traversed_owners.push(owner);
+                    }
                     if hop + 1 < options.max_hops {
                         queue.push_back((neighbor, hop + 1));
                     } else if frontier_set.insert(neighbor.clone()) {
@@ -827,13 +862,16 @@ impl RocksDbStorage {
             }
         }
 
-        Ok(BfsResult {
-            visited_nodes,
-            traversed_edges,
-            frontier_nodes,
-            truncated,
-            snapshot_seq: snapshot.snapshot_seq(),
-        })
+        Ok((
+            BfsResult {
+                visited_nodes,
+                traversed_edges,
+                frontier_nodes,
+                truncated,
+                snapshot_seq: snapshot.snapshot_seq(),
+            },
+            traversed_owners,
+        ))
     }
 }
 

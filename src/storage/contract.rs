@@ -525,6 +525,25 @@ pub trait StorageEngine: Send + Sync {
         options: &BfsOptions,
     ) -> Result<BfsResult, MembusError>;
 
+    /// Execute BFS traversal returning both the traversal result and per-edge `owner_key`s
+    /// aligned 1:1 with `result.traversed_edges`.
+    fn bfs_traverse_with_owners(
+        &self,
+        snapshot: &OwnedSnapshot,
+        namespace: &str,
+        index_id: &str,
+        seed_node: &[u8],
+        options: &BfsOptions,
+    ) -> Result<(BfsResult, Vec<Vec<u8>>), MembusError> {
+        let res = self.bfs_traverse(snapshot, namespace, index_id, seed_node, options)?;
+        if !res.traversed_edges.is_empty() {
+            return Err(MembusError::InvalidArgument(
+                "storage engine does not support bfs owner_key attribution".to_owned(),
+            ));
+        }
+        Ok((res, Vec::new()))
+    }
+
     fn put_blob(&self, digest: &[u8], data: &[u8], ack: Ack) -> Result<(), MembusError>;
     fn get_blob(&self, digest: &[u8]) -> Result<Option<Vec<u8>>, MembusError>;
 

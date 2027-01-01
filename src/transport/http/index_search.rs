@@ -8,6 +8,9 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::graph_batch::{
+    encode_graph_bytes, encode_graph_vec, parse_graph_projection, GraphProjectionQuery,
+};
 use super::graph_proof::exact_snapshot;
 use super::pressure::{Meter, Mode, ReadCost};
 
@@ -463,13 +466,57 @@ pub(super) struct HttpBfsReq {
     rel_filter_b64: Option<String>,
     max_hops: Option<u8>,
     max_nodes: Option<usize>,
+    projection: Option<serde_json::Value>,
+    #[serde(default)]
+    include_owner_key: bool,
 }
 
 impl RequestFields for HttpBfsReq {}
 
+#[derive(Serialize)]
+struct HttpRawBfsEdgeWithOwner {
+    src_id: Vec<u8>,
+    rel_label: Vec<u8>,
+    dst_id: Vec<u8>,
+    direction: GraphDirection,
+    meta: Vec<u8>,
+    owner_key: Vec<u8>,
+}
+
+#[derive(Serialize)]
+struct HttpRawBfsWithOwners {
+    visited_nodes: Vec<Vec<u8>>,
+    traversed_edges: Vec<HttpRawBfsEdgeWithOwner>,
+    frontier_nodes: Vec<Vec<u8>>,
+    truncated: bool,
+    snapshot_seq: u64,
+}
+
+#[derive(Serialize)]
+struct HttpProjectedBfsEdge {
+    src_id: String,
+    rel_label: String,
+    dst_id: String,
+    direction: GraphDirection,
+    meta: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_key: Option<String>,
+}
+
+#[derive(Serialize)]
+struct HttpProjectedBfsResult {
+    projection: &'static str,
+    visited_nodes: Vec<String>,
+    traversed_edges: Vec<HttpProjectedBfsEdge>,
+    frontier_nodes: Vec<String>,
+    truncated: bool,
+    snapshot_seq: u64,
+}
+
 pub(super) async fn handle_graph_bfs(
     State(state): State<HttpState>,
     headers: HeaderMap,
+    Query(query): Query<GraphProjectionQuery>,
     Json(req): Json<HttpBfsReq>,
 ) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
@@ -477,6 +524,8 @@ pub(super) async fn handle_graph_bfs(
         .ctx
         .auth
         .authorize(principal.as_ref(), &req.namespace, b"", Permission::Read)?;
+    let projection =
+        parse_graph_projection(req.projection.as_ref(), query.projection.as_deref())?;
     if let Some(raw) = req.seed_node_utf8.as_deref() {
         if is_readable_graph_locator(raw) {
             return Ok(HttpError::unsupported_graph_locator(
@@ -487,6 +536,7 @@ pub(super) async fn handle_graph_bfs(
         }
     }
     let seed_node = decode_bytes_field(req.seed_node_utf8, req.seed_node_b64, "seed_node")?;
+    let include_owner_key = req.include_owner_key;
     let defaults = BfsOptions::default();
     let options = BfsOptions {
         direction: req.direction,
@@ -496,12 +546,93 @@ pub(super) async fn handle_graph_bfs(
         max_bytes: None,
     };
     let storage = Arc::clone(&state.ctx.storage);
-    let res = run_blocking_query(state.ctx.config.query_timeout, "graph_bfs", move || {
-        let snap = storage.open_snapshot()?;
-        storage.bfs_traverse(&snap, &req.namespace, &req.index_id, &seed_node, &options)
-    })
-    .await?;
-    Ok(Json(res).into_response())
+    let (res, owners) =
+        run_blocking_query(state.ctx.config.query_timeout, "graph_bfs", move || {
+            let snap = storage.open_snapshot()?;
+            if include_owner_key {
+                storage.bfs_traverse_with_owners(
+                    &snap,
+                    &req.namespace,
+                    &req.index_id,
+                    &seed_node,
+                    &options,
+                )
+            } else {
+                storage
+                    .bfs_traverse(&snap, &req.namespace, &req.index_id, &seed_node, &options)
+                    .map(|r| (r, Vec::new()))
+            }
+        })
+        .await?;
+    match projection.wire_name() {
+        None if !include_owner_key => Ok(Json(res).into_response()),
+        None => {
+            let traversed_edges = res
+                .traversed_edges
+                .into_iter()
+                .zip(owners)
+                .map(|(edge, owner_key)| HttpRawBfsEdgeWithOwner {
+                    src_id: edge.src_id,
+                    rel_label: edge.rel_label,
+                    dst_id: edge.dst_id,
+                    direction: edge.direction,
+                    meta: edge.meta,
+                    owner_key,
+                })
+                .collect();
+            Ok(Json(HttpRawBfsWithOwners {
+                visited_nodes: res.visited_nodes,
+                traversed_edges,
+                frontier_nodes: res.frontier_nodes,
+                truncated: res.truncated,
+                snapshot_seq: res.snapshot_seq,
+            })
+            .into_response())
+        }
+        Some(proj_name) => {
+            let visited_nodes = encode_graph_vec(res.visited_nodes, projection)?;
+            let frontier_nodes = encode_graph_vec(res.frontier_nodes, projection)?;
+            let traversed_edges = if include_owner_key {
+                res.traversed_edges
+                    .into_iter()
+                    .zip(owners)
+                    .map(|(edge, owner_key)| {
+                        Ok(HttpProjectedBfsEdge {
+                            src_id: encode_graph_bytes(&edge.src_id, projection)?,
+                            rel_label: encode_graph_bytes(&edge.rel_label, projection)?,
+                            dst_id: encode_graph_bytes(&edge.dst_id, projection)?,
+                            direction: edge.direction,
+                            meta: encode_graph_bytes(&edge.meta, projection)?,
+                            owner_key: Some(encode_graph_bytes(&owner_key, projection)?),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, MembusError>>()?
+            } else {
+                res.traversed_edges
+                    .into_iter()
+                    .map(|edge| {
+                        Ok(HttpProjectedBfsEdge {
+                            src_id: encode_graph_bytes(&edge.src_id, projection)?,
+                            rel_label: encode_graph_bytes(&edge.rel_label, projection)?,
+                            dst_id: encode_graph_bytes(&edge.dst_id, projection)?,
+                            direction: edge.direction,
+                            meta: encode_graph_bytes(&edge.meta, projection)?,
+                            owner_key: None,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, MembusError>>()?
+            };
+            Ok(Json(HttpProjectedBfsResult {
+                projection: proj_name,
+                visited_nodes,
+                traversed_edges,
+                frontier_nodes,
+                truncated: res.truncated,
+                snapshot_seq: res.snapshot_seq,
+            })
+            .into_response())
+        }
+    }
 }
 
 #[derive(Deserialize)]

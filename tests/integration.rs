@@ -41,6 +41,8 @@ mod facade_r3_hardening;
 #[cfg(feature = "server")]
 mod facade_r4_hardening;
 #[cfg(feature = "server")]
+mod graph_compact_projection;
+#[cfg(feature = "server")]
 mod http_request_fields;
 #[cfg(feature = "server")]
 mod http_ws_tls;
