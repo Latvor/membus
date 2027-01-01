@@ -683,3 +683,134 @@ async fn graph_edge_index_grants_authorize_dynamic_endpoints_without_kv_escalati
     http.shutdown().await;
     tcp.shutdown().await;
 }
+
+#[tokio::test]
+async fn admin_maintenance_requires_global_admin_and_executes_flush_compact_trim() {
+    let (_dir, storage, server) = server(policy());
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        unreachable!()
+    };
+
+    // Seed several durable mutations so latest_seq advances past 1.
+    for i in 0..4 {
+        let (status, _, _) = http_json(
+            addr,
+            Method::PUT,
+            &format!("/v2/kv/open/k{i}"),
+            None,
+            &[],
+            Some(json!({"value_utf8": format!("v{i}"), "expected": "Absent"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let latest = storage.latest_seq();
+    assert!(latest >= 4);
+
+    // Register a search:checkpoint watermark at seq 2 so safe trim respects it.
+    let mut wm_bytes = [0u8; 16];
+    wm_bytes[..8].copy_from_slice(&storage.epoch().to_be_bytes());
+    wm_bytes[8..].copy_from_slice(&2u64.to_be_bytes());
+    storage
+        .meta_put(b"search:checkpoint", &wm_bytes, true)
+        .unwrap();
+
+    // Anonymous, reader, writer, and unknown credentials must all fail closed (401).
+    for token in [None, Some("reader"), Some("writer"), Some("unknown")] {
+        for op in [
+            json!({"op": {"action": "watermarks"}}),
+            json!({"op": {"action": "flush"}}),
+            json!({"op": {"action": "compact"}}),
+            json!({"op": {"action": "trim_log", "keep_from_seq": 2}}),
+        ] {
+            let (status, _, _) = http_json(
+                addr,
+                Method::POST,
+                "/v2/admin/maintenance",
+                token,
+                &[],
+                Some(op),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    // Global Admin can inspect watermarks, flush all CFs, and compact all CFs.
+    let (status, _, parsed) = http_json(
+        addr,
+        Method::POST,
+        "/v2/admin/maintenance",
+        Some("operator"),
+        &[],
+        Some(json!({"op": {"action": "watermarks"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parsed["action"], "watermarks");
+    assert_eq!(parsed["latest_seq"], latest);
+    assert_eq!(parsed["log_horizon_seq"], 0);
+    assert_eq!(parsed["watermarks"][0]["name"], "search:checkpoint");
+    assert_eq!(parsed["watermarks"][0]["seq"], 2);
+
+    for action in ["flush", "compact"] {
+        let (status, _, parsed) = http_json(
+            addr,
+            Method::POST,
+            "/v2/admin/maintenance",
+            Some("operator"),
+            &[],
+            Some(json!({"op": {"action": action}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{action}");
+        assert_eq!(parsed["action"], action);
+    }
+
+    // Safe trim_log (force=false) past active watermark (seq 2) fails with 409 Conflict.
+    let (status, _, _) = http_json(
+        addr,
+        Method::POST,
+        "/v2/admin/maintenance",
+        Some("operator"),
+        &[],
+        Some(json!({"op": {"action": "trim_log", "keep_from_seq": 4}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(storage.log_horizon_seq(), 0);
+
+    // Safe trim_log within active watermark (keep_from_seq=3 -> horizon=2) succeeds.
+    let (status, _, parsed) = http_json(
+        addr,
+        Method::POST,
+        "/v2/admin/maintenance",
+        Some("operator"),
+        &[],
+        Some(json!({"op": {"action": "trim_log", "keep_from_seq": 3}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parsed["action"], "trim_log");
+    assert_eq!(parsed["log_horizon_seq"], 2);
+
+    // Explicit force=true advances past the watermark when operator overrides.
+    let (status, _, parsed) = http_json(
+        addr,
+        Method::POST,
+        "/v2/admin/maintenance",
+        Some("operator"),
+        &[],
+        Some(json!({"op": {"action": "trim_log", "keep_from_seq": latest, "force": true}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parsed["action"], "trim_log");
+    assert_eq!(parsed["log_horizon_seq"], latest - 1);
+
+    handle.shutdown().await;
+}

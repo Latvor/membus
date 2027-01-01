@@ -17,6 +17,10 @@ pub struct StorageConfig {
     pub max_signal_hint_bytes: usize,
     pub wal_ttl_seconds: u64,
     pub wal_size_limit_mb: u64,
+    /// Total live WAL size cap across all column families in bytes (`DBOptions::max_total_wal_size`).
+    /// When exceeded, RocksDB flushes lagging quiet column families so obsolete WAL `.log` files
+    /// are retired instead of pinned indefinitely. Defaults to 256 MiB (`0` uses RocksDB's default).
+    pub max_total_wal_size_bytes: u64,
     pub bg_sync_interval: Option<Duration>,
     pub admission: AdmissionConfig,
     /// Global maximum number of concurrently pinned MVCC [`crate::storage::OwnedSnapshot`] handles.
@@ -47,6 +51,7 @@ impl Default for StorageConfig {
             max_signal_hint_bytes: 4096,
             wal_ttl_seconds: 3600,
             wal_size_limit_mb: 256,
+            max_total_wal_size_bytes: 256 * 1024 * 1024,
             bg_sync_interval: Some(Duration::from_millis(250)),
             admission: AdmissionConfig::default(),
             max_active_snapshots: 1024,

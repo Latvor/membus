@@ -587,6 +587,20 @@ pub trait StorageEngine: Send + Sync {
     /// Coordinate log trimming against active search, backup, and mesh watermarks unless `force == true`.
     fn safe_trim_log_before(&self, keep_from_seq: u64, force: bool) -> Result<(), MembusError>;
 
+    /// Flush all column family memtables (including quiet CFs) so obsolete WAL files can be retired.
+    fn flush_all(&self) -> Result<(), MembusError> {
+        Err(MembusError::InvalidArgument(
+            "this storage engine does not support flush_all".into(),
+        ))
+    }
+
+    /// Flush and compact all column families to reclaim tombstones and disk space.
+    fn compact_all(&self) -> Result<(), MembusError> {
+        Err(MembusError::InvalidArgument(
+            "this storage engine does not support compact_all".into(),
+        ))
+    }
+
     fn meta_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, MembusError>;
     /// Read metadata from the same pinned MVCC cut as snapshot KV reads.
     fn meta_get_in_snapshot(

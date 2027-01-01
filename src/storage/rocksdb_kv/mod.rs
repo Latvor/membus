@@ -886,6 +886,14 @@ impl StorageEngine for RocksDbStorage {
         self.safe_trim_log_before_impl(keep_from_seq, force)
     }
 
+    fn flush_all(&self) -> Result<(), MembusError> {
+        RocksDbStorage::flush_all(self)
+    }
+
+    fn compact_all(&self) -> Result<(), MembusError> {
+        RocksDbStorage::compact_all(self)
+    }
+
     fn meta_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, MembusError> {
         self.meta_get_impl(key)
     }

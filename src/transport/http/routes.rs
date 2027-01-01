@@ -8,9 +8,10 @@ use axum::Router;
 use crate::types::SearchQuery;
 
 use super::admin::{
-    handle_admin_auth, handle_admin_role_transition, handle_checkpoint, handle_cold_checkpoint,
-    handle_health, handle_namespace_digest, AdminAuthReq, AdminRoleTransitionReq, CheckpointReq,
-    ColdCheckpointReq, HttpNamespaceDigestReq,
+    handle_admin_auth, handle_admin_maintenance, handle_admin_role_transition, handle_checkpoint,
+    handle_cold_checkpoint, handle_health, handle_namespace_digest, AdminAuthReq,
+    AdminMaintenanceReq, AdminRoleTransitionReq, CheckpointReq, ColdCheckpointReq,
+    HttpNamespaceDigestReq,
 };
 use super::blobs::{
     handle_blob_get, handle_blob_head, handle_blob_list, handle_blob_place, handle_blob_put,
@@ -242,6 +243,10 @@ pub(super) fn data_routes() -> Router<Arc<HttpState>> {
             post(observed!(handle_admin_auth, AdminAuthReq)),
         )
         .route(
+            "/v2/admin/maintenance",
+            post(observed!(handle_admin_maintenance, AdminMaintenanceReq)),
+        )
+        .route(
             "/v2/replication/apply",
             post(observed!(handle_replication_apply, HttpReplicationApplyReq)),
         )
@@ -314,6 +319,7 @@ mod tests {
         vec![
             row!(AbortMigrationReq),
             row!(AdminAuthReq),
+            row!(AdminMaintenanceReq),
             row!(AdminRoleTransitionReq),
             row!(AdvanceMigrationReq),
             row!(BeginMigrationReq),

@@ -63,6 +63,7 @@ pub(super) fn open(
     db_opts.set_write_buffer_manager(&write_buffer_manager);
     db_opts.set_wal_ttl_seconds(config.wal_ttl_seconds);
     db_opts.set_wal_size_limit_mb(config.wal_size_limit_mb);
+    db_opts.set_max_total_wal_size(config.max_total_wal_size_bytes);
     db_opts.increase_parallelism(
         thread::available_parallelism()
             .map(|n| n.get().clamp(2, 16) as i32)

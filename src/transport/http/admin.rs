@@ -16,8 +16,8 @@ use crate::transport::http::state::{
 };
 use crate::transport::role_policy::DEFAULT_ROLE_DRAIN_TIMEOUT;
 use crate::types::{
-    AuthMode, HealthStatus, MembusError, NamespaceParityDigest, ParityDigestMode, Permission,
-    SlotRole, SlotRoleState,
+    AuthMode, HealthStatus, LogWatermark, MembusError, NamespaceParityDigest, ParityDigestMode,
+    Permission, SlotRole, SlotRoleState,
 };
 
 use super::request_fields::RequestFields;
@@ -267,4 +267,79 @@ pub(super) async fn handle_admin_auth(
     })
     .await
     .map_err(|e| MembusError::Storage(format!("auth update failed: {e}")))?
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum AdminMaintenanceOp {
+    /// Flush every column family (including quiet CFs) so obsolete WAL files can be retired.
+    Flush,
+    /// Flush and compact every column family to reclaim tombstones and disk space.
+    Compact,
+    /// Coordinate durable CF_LOG trim against active watermarks (`force: false` by default).
+    TrimLog {
+        keep_from_seq: u64,
+        #[serde(default)]
+        force: bool,
+    },
+    /// Inspect active consumer watermarks and current log horizon.
+    Watermarks,
+}
+
+#[derive(Deserialize)]
+pub(super) struct AdminMaintenanceReq {
+    op: AdminMaintenanceOp,
+}
+
+impl RequestFields for AdminMaintenanceReq {}
+
+#[derive(Serialize)]
+pub(super) struct AdminMaintenanceResp {
+    action: &'static str,
+    latest_seq: u64,
+    log_horizon_seq: u64,
+    watermarks: Vec<LogWatermark>,
+}
+
+pub(super) async fn handle_admin_maintenance(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminMaintenanceReq>,
+) -> Result<Json<AdminMaintenanceResp>, HttpError> {
+    let principal = authenticate_http(&state, &headers)?;
+    state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
+    let permit = try_acquire_http_control_permit(&state)?;
+    let ctx = state.ctx.clone();
+    let storage = Arc::clone(&ctx.storage);
+    let resp = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _policy = ctx.auth.write_policy(ctx.auth_generation)?;
+        let action = match req.op {
+            AdminMaintenanceOp::Flush => {
+                storage.flush_all()?;
+                "flush"
+            }
+            AdminMaintenanceOp::Compact => {
+                storage.compact_all()?;
+                "compact"
+            }
+            AdminMaintenanceOp::TrimLog {
+                keep_from_seq,
+                force,
+            } => {
+                storage.safe_trim_log_before(keep_from_seq, force)?;
+                "trim_log"
+            }
+            AdminMaintenanceOp::Watermarks => "watermarks",
+        };
+        Ok::<_, MembusError>(AdminMaintenanceResp {
+            action,
+            latest_seq: storage.latest_seq(),
+            log_horizon_seq: storage.log_horizon_seq(),
+            watermarks: storage.list_log_watermarks()?,
+        })
+    })
+    .await
+    .map_err(|e| MembusError::Storage(format!("maintenance task failed: {e}")))??;
+    Ok(Json(resp))
 }

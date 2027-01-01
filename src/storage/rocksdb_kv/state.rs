@@ -6,13 +6,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use parking_lot::{Mutex as FastMutex, MutexGuard as FastMutexGuard, RwLock};
-use rocksdb::{BoundColumnFamily, OptimisticTransactionDB};
+use rocksdb::{BoundColumnFamily, OptimisticTransactionDB, DEFAULT_COLUMN_FAMILY_NAME};
 
 use crate::storage::admission::AdmissionGate;
 use crate::storage::config::StorageConfig;
-use crate::storage::constants::{
-    ALL_COLUMN_FAMILIES, CF_IDX_EDGE, CF_IDX_ORD, CF_IDX_REV, CF_KV, CF_LOG,
-};
+use crate::storage::constants::ALL_COLUMN_FAMILIES;
 use crate::storage::hlc::HlcClock;
 use crate::storage::rocksdb_kv::key_directory::{self, KeyDirectoryOpen};
 use crate::storage::sequencer::PublishSequencer;
@@ -225,14 +223,30 @@ impl RocksDbStorage {
             .map_or(0, BackgroundWalSync::error_count)
     }
 
-    /// Trigger manual RocksDB flush and full range compaction for KV, log and indexes.
-    pub fn compact_all(&self) -> Result<(), MembusError> {
+    /// Flush every column family (including quiet CFs like `meta`, `lease`, and `default`)
+    /// so RocksDB can immediately retire obsolete WAL `.log` files.
+    pub fn flush_all(&self) -> Result<(), MembusError> {
         let _guard = self.compaction_lock.lock();
-        for cf_name in [CF_KV, CF_LOG, CF_IDX_ORD, CF_IDX_EDGE, CF_IDX_REV] {
+        for cf_name in std::iter::once(DEFAULT_COLUMN_FAMILY_NAME).chain(ALL_COLUMN_FAMILIES) {
             let cf = self.cf(cf_name)?;
             self.db
                 .flush_cf(&cf)
                 .map_err(|e| MembusError::Storage(e.into_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Trigger manual RocksDB flush across all column families and full range compaction.
+    pub fn compact_all(&self) -> Result<(), MembusError> {
+        let _guard = self.compaction_lock.lock();
+        for cf_name in std::iter::once(DEFAULT_COLUMN_FAMILY_NAME).chain(ALL_COLUMN_FAMILIES) {
+            let cf = self.cf(cf_name)?;
+            self.db
+                .flush_cf(&cf)
+                .map_err(|e| MembusError::Storage(e.into_string()))?;
+        }
+        for cf_name in ALL_COLUMN_FAMILIES {
+            let cf = self.cf(cf_name)?;
             self.db.compact_range_cf(&cf, None::<&[u8]>, None::<&[u8]>);
         }
         Ok(())
@@ -361,5 +375,71 @@ mod tests {
         assert!(!writes.covers("left", 8, 10));
         assert!(!writes.covers("reader", 8, 11));
         assert!(!writes.covers("reader", 10, 8));
+    }
+
+    #[test]
+    fn max_total_wal_size_flushes_quiet_cfs_and_reclaims_wal_files() {
+        use std::sync::Arc;
+
+        use crate::storage::{NoopPublisher, RocksDbStorage, StorageConfig, StorageEngine};
+        use crate::types::Ack;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wal_bytes = || -> u64 {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("log"))
+                .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
+                .sum()
+        };
+
+        let cfg = StorageConfig {
+            write_buffer_size: 256 * 1024,
+            max_write_buffer_number: 2,
+            total_write_buffer_bytes: 2 * 1024 * 1024,
+            wal_size_limit_mb: 1,
+            wal_ttl_seconds: 1,
+            max_total_wal_size_bytes: 1024 * 1024,
+            bg_sync_interval: None,
+            ..StorageConfig::default()
+        };
+        let storage =
+            RocksDbStorage::open(dir.path(), cfg.clone(), Arc::new(NoopPublisher)).unwrap();
+
+        // Seed quiet column families (meta + lease) once so their memtables pin early WAL seqs.
+        storage.meta_put(b"quiet:marker", b"alive", true).unwrap();
+        storage
+            .lease_cas(b"quiet:lease", None, b"lease-state")
+            .unwrap();
+
+        // Churn ~6 MiB through CF_BLOB (well above the 1 MiB max_total_wal_size cap).
+        for i in 0u32..48 {
+            let mut blob = vec![(i & 0xff) as u8; 128 * 1024];
+            blob[0..4].copy_from_slice(&i.to_le_bytes());
+            storage.put_cas_blob("hot", &blob, Ack::Fast).unwrap();
+        }
+
+        // RocksDB must have automatically flushed the quiet CFs and reclaimed old WAL files
+        // rather than pinning all ~6 MiB of WAL.
+        let after_churn = wal_bytes();
+        assert!(
+            after_churn < 4 * 1024 * 1024,
+            "expected max_total_wal_size to bound live WAL bytes, got {after_churn}"
+        );
+
+        // Explicit flush_all flushes every CF cleanly and preserves all quiet & hot data.
+        storage.flush_all().unwrap();
+        drop(storage);
+
+        let reopened = RocksDbStorage::open(dir.path(), cfg, Arc::new(NoopPublisher)).unwrap();
+        assert_eq!(
+            reopened.meta_get(b"quiet:marker").unwrap().as_deref(),
+            Some(b"alive".as_slice())
+        );
+        assert_eq!(
+            reopened.lease_get(b"quiet:lease").unwrap().as_deref(),
+            Some(b"lease-state".as_slice())
+        );
     }
 }
