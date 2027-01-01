@@ -361,3 +361,325 @@ async fn replication_checks_secondary_targets_before_apply() {
     assert_eq!(storage.get("open", b"k").unwrap().unwrap().value, b"v");
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn graph_edge_index_grants_authorize_dynamic_endpoints_without_kv_escalation() {
+    use membus::{GraphEdgeEntry, IndexMutations};
+
+    let pin_a = "1".repeat(64);
+    let pin_b = "2".repeat(64);
+    let fresh_src = "a".repeat(64);
+    let fresh_dst = "b".repeat(64);
+
+    let tokens = vec![
+        TokenBinding {
+            token: "domain-writer".into(),
+            principal: Principal {
+                id: "domain-writer".into(),
+                grants: vec![
+                    AclGrant {
+                        namespace_pattern: "locked".into(),
+                        key_prefix: b"records/mv-main-".to_vec(),
+                        permissions: vec![Permission::Write],
+                    },
+                    AclGrant {
+                        namespace_pattern: "locked".into(),
+                        key_prefix: b"code-incidence/v2/".to_vec(),
+                        permissions: vec![Permission::Write],
+                    },
+                    AclGrant {
+                        namespace_pattern: "locked".into(),
+                        key_prefix: b"managed-ai-footprint-v1".to_vec(),
+                        permissions: vec![Permission::WriteGraphEdges],
+                    },
+                    AclGrant {
+                        namespace_pattern: "locked".into(),
+                        key_prefix: b"managed-ai-footprint-v1-code-semantic".to_vec(),
+                        permissions: vec![Permission::WriteGraphEdges],
+                    },
+                ],
+            },
+        },
+        TokenBinding {
+            token: "pinned-research".into(),
+            principal: Principal {
+                id: "pinned-research".into(),
+                grants: vec![
+                    AclGrant {
+                        namespace_pattern: "other".into(),
+                        key_prefix: b"records/".to_vec(),
+                        permissions: vec![Permission::Write],
+                    },
+                    AclGrant {
+                        namespace_pattern: "other".into(),
+                        key_prefix: pin_a.as_bytes().to_vec(),
+                        permissions: vec![Permission::Write],
+                    },
+                    AclGrant {
+                        namespace_pattern: "other".into(),
+                        key_prefix: pin_b.as_bytes().to_vec(),
+                        permissions: vec![Permission::Write],
+                    },
+                ],
+            },
+        },
+        TokenBinding {
+            token: "operator".into(),
+            principal: Principal {
+                id: "operator".into(),
+                grants: vec![AclGrant {
+                    namespace_pattern: "*".into(),
+                    key_prefix: vec![],
+                    permissions: vec![Permission::Admin],
+                }],
+            },
+        },
+    ];
+
+    let config = AuthConfig::selected_writes(["locked".into(), "other".into()], tokens).unwrap();
+    let (_dir, storage, server) = server(config);
+    let http = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let tcp = server
+        .bind_tcp("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let Endpoint::Http(addr) = *http.endpoint() else {
+        unreachable!()
+    };
+
+    let tx_body = |ns: &str, key: &str, index_id: &str, src: &str, dst: &str| {
+        json!({
+            "mutations": [{
+                "mutation": {
+                    "namespace": ns,
+                    "key": key.as_bytes().to_vec(),
+                    "op": {"Put": {"value": b"payload".to_vec()}}
+                },
+                "indexes": {
+                    "ordered": [],
+                    "edges": [{
+                        "index_id": index_id,
+                        "src_id": src.as_bytes().to_vec(),
+                        "rel_label": b"contains".to_vec(),
+                        "dst_id": dst.as_bytes().to_vec(),
+                        "meta": []
+                    }]
+                }
+            }]
+        })
+    };
+
+    // 1. Dynamic unpinned 64-hex endpoints succeed on newly minted shard & incidence keys
+    //    within authorized (namespace, index_id) over HTTP /v2/tx and /v2/index/graph/owners.
+    for (path, key, idx) in [
+        (
+            "/v2/tx",
+            "records/mv-main-gen42-shard",
+            "managed-ai-footprint-v1",
+        ),
+        (
+            "/v2/index/graph/owners",
+            "code-incidence/v2/posting/fresh",
+            "managed-ai-footprint-v1-code-semantic",
+        ),
+    ] {
+        let (status, _, _) = http_json(
+            addr,
+            Method::POST,
+            path,
+            Some("domain-writer"),
+            &[],
+            Some(tx_body("locked", key, idx, &fresh_src, &fresh_dst)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path} {idx}");
+    }
+
+    // 2. Binary TCP PutIndexed also admits newly minted endpoints within authorized index_id
+    //    and denies unauthorized index_id (including prefix-sharing suffix).
+    let client = Client::connect(tcp.endpoint()).await.unwrap();
+    client.authenticate("domain-writer").await.unwrap();
+    let ok_idx = IndexMutations {
+        ordered: vec![],
+        edges: vec![GraphEdgeEntry {
+            index_id: "managed-ai-footprint-v1".into(),
+            src_id: fresh_src.as_bytes().to_vec(),
+            rel_label: b"observes".to_vec(),
+            dst_id: fresh_dst.as_bytes().to_vec(),
+            meta: vec![],
+        }],
+    };
+    client
+        .put_indexed(
+            "locked",
+            b"records/mv-main-gen43-tcp",
+            b"tcp-payload",
+            Ack::Fast,
+            membus::ExpectedVersion::Absent,
+            Some(ok_idx),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let bad_idx = IndexMutations {
+        ordered: vec![],
+        edges: vec![GraphEdgeEntry {
+            index_id: "managed-ai-footprint-v1-products-semantic".into(),
+            src_id: fresh_src.as_bytes().to_vec(),
+            rel_label: b"observes".to_vec(),
+            dst_id: fresh_dst.as_bytes().to_vec(),
+            meta: vec![],
+        }],
+    };
+    assert!(matches!(
+        client
+            .put_indexed(
+                "locked",
+                b"records/mv-main-gen44-denied",
+                b"denied",
+                Ack::Fast,
+                membus::ExpectedVersion::Absent,
+                Some(bad_idx),
+                None,
+            )
+            .await,
+        Err(MembusError::Unauthorized(_))
+    ));
+    assert!(storage
+        .get("locked", b"records/mv-main-gen44-denied")
+        .unwrap()
+        .is_none());
+
+    // 3. Fail-closed denials over HTTP: unauthorized index_id, foreign namespace,
+    //    and zero KV/lease/blob escalation from WriteGraphEdges.
+    for (method, path, body) in [
+        (
+            Method::POST,
+            "/v2/tx",
+            tx_body(
+                "locked",
+                "records/mv-main-gen45",
+                "managed-ai-footprint-v1-extra",
+                &fresh_src,
+                &fresh_dst,
+            ),
+        ),
+        (
+            Method::POST,
+            "/v2/tx",
+            tx_body(
+                "locked",
+                "footprint-inbound/spoof",
+                "managed-ai-footprint-v1",
+                &fresh_src,
+                &fresh_dst,
+            ),
+        ),
+        (
+            Method::POST,
+            "/v2/tx",
+            tx_body(
+                "other",
+                "records/mv-main-gen45",
+                "managed-ai-footprint-v1",
+                &fresh_src,
+                &fresh_dst,
+            ),
+        ),
+        (
+            Method::PUT,
+            "/v2/kv/locked/managed-ai-footprint-v1",
+            json!({"value_utf8": "denied", "expected": "Absent"}),
+        ),
+        (
+            Method::PUT,
+            "/v2/kv/locked/unrelated",
+            json!({"value_utf8": "denied", "expected": "Absent"}),
+        ),
+        (
+            Method::POST,
+            "/v2/leases/acquire",
+            json!({"namespace": "locked", "resource": "managed-ai-footprint-v1", "holder": "h", "ttl_ms": 1000}),
+        ),
+        (Method::PUT, "/v2/blobs/locked", json!({})),
+    ] {
+        let (status, _, _) =
+            http_json(addr, method, path, Some("domain-writer"), &[], Some(body)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+
+    // 4. Legacy static endpoint pinning (e.g. research) stays 100% backwards-compatible.
+    let (status, _, _) = http_json(
+        addr,
+        Method::POST,
+        "/v2/tx",
+        Some("pinned-research"),
+        &[],
+        Some(tx_body(
+            "other",
+            "records/research-note",
+            "managed-ai-footprint-v1",
+            &pin_a,
+            &pin_b,
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = http_json(
+        addr,
+        Method::POST,
+        "/v2/tx",
+        Some("pinned-research"),
+        &[],
+        Some(tx_body(
+            "other",
+            "records/research-note-2",
+            "managed-ai-footprint-v1",
+            &pin_a,
+            &fresh_dst,
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 5. Admin reload rejects malformed wildcard WriteGraphEdges grants fail-closed.
+    let bad_reload = json!({
+        "expected_generation": 1,
+        "op": {
+            "action": "reload",
+            "config": {
+                "mode": "SelectedWrites",
+                "protected_namespaces": ["locked"],
+                "tokens": [{
+                    "token": "w".repeat(20),
+                    "principal": {
+                        "id": "wild",
+                        "grants": [{
+                            "namespace_pattern": "locked",
+                            "key_prefix": [],
+                            "permissions": ["WriteGraphEdges"]
+                        }]
+                    }
+                }]
+            }
+        }
+    });
+    let (status, _, _) = http_json(
+        addr,
+        Method::POST,
+        "/v2/admin/auth",
+        Some("operator"),
+        &[],
+        Some(bad_reload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    drop(client);
+    http.shutdown().await;
+    tcp.shutdown().await;
+}

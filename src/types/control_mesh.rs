@@ -188,6 +188,10 @@ pub enum Permission {
     Read,
     Write,
     Admin,
+    /// Authorize graph edge mutations strictly within an exact `index_id`
+    /// (carried in `AclGrant::key_prefix`) inside matching namespaces, without
+    /// conferring KV/lease/blob write authority or requiring static endpoint pins.
+    WriteGraphEdges,
 }
 
 /// One namespace/prefix grant assigned to a [`Principal`].

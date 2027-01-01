@@ -97,6 +97,11 @@ pub fn tenant_grant(
             "tenant_grant requires at least one permission".to_owned(),
         ));
     }
+    if permissions.contains(&Permission::WriteGraphEdges) {
+        return Err(MembusError::InvalidArgument(
+            "tenant_grant does not accept WriteGraphEdges; use an exact index_id grant".to_owned(),
+        ));
+    }
     Ok(AclGrant {
         namespace_pattern: tenant_namespace_pattern(tenant_id)?,
         key_prefix: Vec::new(),
@@ -300,6 +305,9 @@ impl AuthStore {
                 "token binding must have a non-empty principal_id".to_owned(),
             ));
         }
+        for grant in &binding.principal.grants {
+            crate::auth::validate_grant(grant)?;
+        }
         let mut guard = self.inner.write();
         let current = self.check_expected_generation(expected_generation)?;
         guard
@@ -452,14 +460,9 @@ impl AuthStore {
         namespace: &str,
         indexes: &IndexMutations,
     ) -> Result<(), MembusError> {
-        if self.mode() == AuthMode::Disabled {
-            return Ok(());
-        }
-        for edge in &indexes.edges {
-            self.authorize(principal, namespace, &edge.src_id, Permission::Write)?;
-            self.authorize(principal, namespace, &edge.dst_id, Permission::Write)?;
-        }
-        Ok(())
+        self.inner
+            .read()
+            .authorize_index_mutations(principal, namespace, indexes)
     }
 
     pub(crate) fn authorize_search_op(
@@ -577,5 +580,182 @@ mod selected_writes {
             .reload_if_generation(Some(active), AuthConfig::disabled())
             .unwrap();
         assert!(store.write_policy(active).is_err());
+    }
+
+    #[test]
+    fn write_graph_edges_grants_are_exact_index_and_namespace_scoped() {
+        use crate::types::GraphEdgeEntry;
+
+        let index_writer = Principal {
+            id: "code-writer".into(),
+            grants: vec![
+                AclGrant {
+                    namespace_pattern: "repo-code".into(),
+                    key_prefix: b"records/mv-main-".to_vec(),
+                    permissions: vec![Permission::Write],
+                },
+                AclGrant {
+                    namespace_pattern: "repo-code".into(),
+                    key_prefix: b"managed-ai-footprint-v1".to_vec(),
+                    permissions: vec![Permission::WriteGraphEdges],
+                },
+            ],
+        };
+        let pinned_research = Principal {
+            id: "research-writer".into(),
+            grants: vec![
+                AclGrant {
+                    namespace_pattern: "research".into(),
+                    key_prefix: b"records/".to_vec(),
+                    permissions: vec![Permission::Write],
+                },
+                AclGrant {
+                    namespace_pattern: "research".into(),
+                    key_prefix: b"aaaaaaaaaaaaaaaa".to_vec(),
+                    permissions: vec![Permission::Write],
+                },
+                AclGrant {
+                    namespace_pattern: "research".into(),
+                    key_prefix: b"bbbbbbbbbbbbbbbb".to_vec(),
+                    permissions: vec![Permission::Write],
+                },
+            ],
+        };
+        let config = AuthConfig::selected_writes(
+            ["repo-code".into(), "repo-other".into(), "research".into()],
+            vec![
+                TokenBinding {
+                    token: "a".repeat(20),
+                    principal: index_writer.clone(),
+                },
+                TokenBinding {
+                    token: "b".repeat(20),
+                    principal: pinned_research.clone(),
+                },
+            ],
+        )
+        .unwrap();
+
+        let edge = |index_id: &str, src: &[u8], dst: &[u8]| IndexMutations {
+            ordered: vec![],
+            edges: vec![GraphEdgeEntry {
+                index_id: index_id.into(),
+                src_id: src.to_vec(),
+                rel_label: b"contains".to_vec(),
+                dst_id: dst.to_vec(),
+                meta: vec![],
+            }],
+        };
+
+        // Dynamic unpinned endpoints succeed ONLY in exact authorized (namespace, index_id).
+        config
+            .authorize_index_mutations(
+                Some(&index_writer),
+                "repo-code",
+                &edge(
+                    "managed-ai-footprint-v1",
+                    b"fresh-src-digest",
+                    b"fresh-dst-digest",
+                ),
+            )
+            .unwrap();
+        // Prefix-sharing index_id is rejected (exact match only, never prefix).
+        assert!(config
+            .authorize_index_mutations(
+                Some(&index_writer),
+                "repo-code",
+                &edge("managed-ai-footprint-v1-other", b"fresh-src", b"fresh-dst"),
+            )
+            .is_err());
+        // Foreign protected namespace is rejected.
+        assert!(config
+            .authorize_index_mutations(
+                Some(&index_writer),
+                "repo-other",
+                &edge("managed-ai-footprint-v1", b"fresh-src", b"fresh-dst"),
+            )
+            .is_err());
+        // WriteGraphEdges NEVER grants KV write, range, or admin access.
+        assert!(config
+            .authorize(
+                Some(&index_writer),
+                "repo-code",
+                b"managed-ai-footprint-v1",
+                Permission::Write,
+            )
+            .is_err());
+        assert!(config
+            .authorize(
+                Some(&index_writer),
+                "repo-code",
+                b"footprint-inbound/x",
+                Permission::Write,
+            )
+            .is_err());
+        assert!(config
+            .authorize_admin(Some(&index_writer), Some("repo-code"))
+            .is_err());
+
+        // Legacy static endpoint pinning remains 100% backwards-compatible.
+        config
+            .authorize_index_mutations(
+                Some(&pinned_research),
+                "research",
+                &edge(
+                    "managed-ai-footprint-v1",
+                    b"aaaaaaaaaaaaaaaa",
+                    b"bbbbbbbbbbbbbbbb",
+                ),
+            )
+            .unwrap();
+        assert!(config
+            .authorize_index_mutations(
+                Some(&pinned_research),
+                "research",
+                &edge("managed-ai-footprint-v1", b"aaaaaaaaaaaaaaaa", b"unpinned"),
+            )
+            .is_err());
+
+        // Invalid WriteGraphEdges grants fail closed on validate() and upsert_token().
+        for bad in [
+            AclGrant {
+                namespace_pattern: "repo-code".into(),
+                key_prefix: vec![],
+                permissions: vec![Permission::WriteGraphEdges],
+            },
+            AclGrant {
+                namespace_pattern: "repo-code".into(),
+                key_prefix: b"managed-ai-*".to_vec(),
+                permissions: vec![Permission::WriteGraphEdges],
+            },
+            AclGrant {
+                namespace_pattern: "*".into(),
+                key_prefix: b"managed-ai-footprint-v1".to_vec(),
+                permissions: vec![Permission::WriteGraphEdges],
+            },
+            AclGrant {
+                namespace_pattern: "repo-code".into(),
+                key_prefix: b"managed-ai-footprint-v1".to_vec(),
+                permissions: vec![Permission::Write, Permission::WriteGraphEdges],
+            },
+            AclGrant {
+                namespace_pattern: "repo-code".into(),
+                key_prefix: vec![0xff, 0xfe],
+                permissions: vec![Permission::WriteGraphEdges],
+            },
+        ] {
+            let binding = TokenBinding {
+                token: "c".repeat(20),
+                principal: Principal {
+                    id: "bad".into(),
+                    grants: vec![bad],
+                },
+            };
+            assert!(
+                AuthConfig::selected_writes(["repo-code".into()], vec![binding.clone()]).is_err()
+            );
+            let store = AuthStore::try_new(config.clone()).unwrap();
+            assert!(store.upsert_token(binding).is_err());
+        }
     }
 }

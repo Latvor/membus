@@ -14,14 +14,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::index::validate_index_id;
 use crate::storage::codec::encode_kv_key;
 use crate::storage::rocksdb_kv::helpers::{
     decode_lease_record, encode_lease_record, lease_matches_active, LeaseRecord,
 };
 use crate::storage::StorageEngine;
 use crate::types::{
-    validate_key, validate_namespace, AuthMode, LeaseGrant, LeaseInfo, MembusError, Permission,
-    Principal,
+    validate_key, validate_namespace, AclGrant, AuthMode, IndexMutations, LeaseGrant, LeaseInfo,
+    MembusError, Permission, Principal,
 };
 
 /// Maximum permitted lease TTL (24 hours).
@@ -115,6 +116,9 @@ impl AuthConfig {
                     "auth config token binding has an empty principal_id".to_owned(),
                 ));
             }
+            for grant in &binding.principal.grants {
+                validate_grant(grant)?;
+            }
             let digest: [u8; 32] = Sha256::digest(binding.token.as_bytes()).into();
             if !seen.insert(digest) {
                 return Err(MembusError::InvalidArgument(
@@ -186,6 +190,9 @@ impl AuthConfig {
         let principal = principal
             .ok_or_else(|| MembusError::Unauthorized("authentication required".to_owned()))?;
         for grant in &principal.grants {
+            if grant.permissions.contains(&Permission::WriteGraphEdges) {
+                continue;
+            }
             if !namespace_matches(&grant.namespace_pattern, namespace) {
                 continue;
             }
@@ -271,6 +278,9 @@ impl AuthConfig {
         let principal = principal
             .ok_or_else(|| MembusError::Unauthorized("authentication required".to_owned()))?;
         for grant in &principal.grants {
+            if grant.permissions.contains(&Permission::WriteGraphEdges) {
+                continue;
+            }
             if !namespace_matches(&grant.namespace_pattern, namespace) {
                 continue;
             }
@@ -300,6 +310,9 @@ impl AuthConfig {
             MembusError::Unauthorized("authentication required for admin operation".to_owned())
         })?;
         for grant in &principal.grants {
+            if grant.permissions.contains(&Permission::WriteGraphEdges) {
+                continue;
+            }
             let ns_ok = match namespace {
                 Some(ns) => namespace_matches(&grant.namespace_pattern, ns),
                 None => grant.namespace_pattern == "*",
@@ -316,6 +329,98 @@ impl AuthConfig {
             principal.id
         )))
     }
+
+    /// Authorize a single graph edge mutation in `(namespace, index_id)`.
+    ///
+    /// Permits either an explicit `Permission::WriteGraphEdges` grant matching `namespace`
+    /// with exact `key_prefix == index_id.as_bytes()`, or legacy `Permission::Write`/`Admin`
+    /// authorization on both `src_id` and `dst_id` (backwards-compatible static endpoint pins).
+    pub fn authorize_graph_edge(
+        &self,
+        principal: Option<&Principal>,
+        namespace: &str,
+        index_id: &str,
+        src_id: &[u8],
+        dst_id: &[u8],
+    ) -> Result<(), MembusError> {
+        if !self.requires_grant(Some(namespace), Permission::Write) {
+            return Ok(());
+        }
+        validate_index_id(index_id)?;
+        let principal = principal
+            .ok_or_else(|| MembusError::Unauthorized("authentication required".to_owned()))?;
+        let index_bytes = index_id.as_bytes();
+        if principal.grants.iter().any(|grant| {
+            namespace_matches(&grant.namespace_pattern, namespace)
+                && grant.permissions.contains(&Permission::WriteGraphEdges)
+                && !grant.key_prefix.is_empty()
+                && grant.key_prefix == index_bytes
+        }) {
+            return Ok(());
+        }
+        self.authorize(Some(principal), namespace, src_id, Permission::Write)?;
+        self.authorize(Some(principal), namespace, dst_id, Permission::Write)?;
+        Ok(())
+    }
+
+    /// Authorize write permissions on all graph edges referenced by `indexes`.
+    pub(crate) fn authorize_index_mutations(
+        &self,
+        principal: Option<&Principal>,
+        namespace: &str,
+        indexes: &IndexMutations,
+    ) -> Result<(), MembusError> {
+        if !self.requires_grant(Some(namespace), Permission::Write) {
+            return Ok(());
+        }
+        for edge in &indexes.edges {
+            self.authorize_graph_edge(
+                principal,
+                namespace,
+                &edge.index_id,
+                &edge.src_id,
+                &edge.dst_id,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Validate a single ACL grant, enforcing strict exact-index scoping for `WriteGraphEdges`.
+pub(crate) fn validate_grant(grant: &AclGrant) -> Result<(), MembusError> {
+    if !grant.permissions.contains(&Permission::WriteGraphEdges) {
+        return Ok(());
+    }
+    if !grant
+        .permissions
+        .iter()
+        .all(|p| *p == Permission::WriteGraphEdges)
+    {
+        return Err(MembusError::InvalidArgument(
+            "WriteGraphEdges grants must not be combined with Read, Write, or Admin".to_owned(),
+        ));
+    }
+    if grant.namespace_pattern.trim().is_empty() || grant.namespace_pattern == "*" {
+        return Err(MembusError::InvalidArgument(
+            "WriteGraphEdges grants require a scoped namespace_pattern".to_owned(),
+        ));
+    }
+    let index_id = std::str::from_utf8(&grant.key_prefix).map_err(|_| {
+        MembusError::InvalidArgument(
+            "WriteGraphEdges grant key_prefix must be a valid UTF-8 index_id".to_owned(),
+        )
+    })?;
+    validate_index_id(index_id)?;
+    if index_id.contains('*')
+        || index_id
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(MembusError::InvalidArgument(format!(
+            "WriteGraphEdges grant requires an exact index_id without wildcards or whitespace: '{index_id}'"
+        )));
+    }
+    Ok(())
 }
 
 /// Match a namespace against an ACL grant pattern.
