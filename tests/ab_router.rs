@@ -529,7 +529,7 @@ async fn connect_loopback(addr: SocketAddr) -> TcpStream {
     unreachable!()
 }
 
-async fn http_json(
+pub(super) async fn http_json(
     addr: SocketAddr,
     method: Method,
     path: &str,
@@ -707,6 +707,43 @@ fn cli_help_config_validation_and_fail_closed_ipv4_ipv6_bind_guard() {
         ..RouterConfig::default()
     };
     assert!(validate_router_config(&query_url).is_err());
+}
+
+#[tokio::test]
+async fn selected_writes_router_forwards_only_caller_authority() {
+    let policy = AuthConfig::selected_writes(["orders".into()], test_slot_auth().tokens).unwrap();
+    let a = EphemeralSlot::start("slot-a", SlotRole::Active, policy.clone()).await;
+    let b = EphemeralSlot::start("slot-b", SlotRole::Shadow, policy).await;
+    let router = start_router(a.http_addr, b.http_addr, "adm-selected").await;
+    for (path, token, expected) in [
+        ("/v2/kv/orders/key", None, StatusCode::UNAUTHORIZED),
+        (
+            "/v2/kv/orders/key",
+            Some("unknown"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        ("/v2/kv/orders-public/key", None, StatusCode::OK),
+        ("/v2/kv/orders/key", Some("tok-client"), StatusCode::OK),
+    ] {
+        let (status, _, _) = http_json(
+            router.data_addr(),
+            Method::PUT,
+            path,
+            token,
+            &[],
+            Some(serde_json::json!({"value_utf8":"item"})),
+        )
+        .await;
+        assert_eq!(status, expected, "{path}");
+        if expected == StatusCode::UNAUTHORIZED {
+            for slot in [&a, &b] {
+                assert!(slot.storage.get("orders", b"key").unwrap().is_none());
+            }
+        }
+    }
+    router.shutdown().await;
+    a.shutdown().await;
+    b.shutdown().await;
 }
 
 #[tokio::test]

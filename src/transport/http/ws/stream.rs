@@ -328,6 +328,7 @@ pub(super) fn apply_ws_authenticate_inline(conn: &WsConnState, id: u64, token: &
             )
         }
         Ok(None) => {
+            table.authenticated = None;
             table.token_digest = None;
             ws_ok_msg(
                 id,

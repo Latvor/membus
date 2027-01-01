@@ -170,7 +170,7 @@ async fn handle_ws_text_frame(
     };
     // Bind the frame to the principal in effect when the reader admitted it (re-resolved against
     // current AuthStore generation) so a pipelined re-authenticate cannot re-authorize it.
-    let admitted_auth = conn.snapshot_auth();
+    let admitted_auth = (conn.http.ctx.auth.generation(), conn.snapshot_auth());
     let conn_ref = Arc::clone(conn);
     let conn_shutdown = shutdown_rx.clone();
     tokio::spawn(async move {
@@ -196,12 +196,12 @@ async fn send_ws_op_result(
 async fn handle_ws_envelope(
     conn: Arc<WsConnState>,
     env: WsEnvelope,
-    admitted_auth: (Option<Principal>, u64),
+    admitted_auth: (u64, (Option<Principal>, u64)),
     slot: Option<WsStreamSlot>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let id = env.id;
-    let (principal, captured_auth_epoch) = admitted_auth;
+    let (generation, (principal, captured_auth_epoch)) = admitted_auth;
     match env.op {
         WsOp::Ping => {
             let _ = send_ws_or_shutdown(
@@ -218,7 +218,7 @@ async fn handle_ws_envelope(
             send_ws_op_result(&conn, id, res, &mut shutdown_rx).await;
         }
         WsOp::Get { .. } | WsOp::Put { .. } | WsOp::Remove { .. } => {
-            let res = handle_ws_kv(&conn, principal.as_ref(), env.op).await;
+            let res = handle_ws_kv(&conn, generation, principal.as_ref(), env.op).await;
             send_ws_op_result(&conn, id, res, &mut shutdown_rx).await;
         }
         WsOp::Search { query } => {
@@ -253,6 +253,7 @@ fn handle_ws_health(
 
 async fn handle_ws_kv(
     conn: &WsConnState,
+    generation: u64,
     principal: Option<&Principal>,
     op: WsOp,
 ) -> Result<(&'static str, serde_json::Value), MembusError> {
@@ -305,7 +306,8 @@ async fn handle_ws_kv(
             if let Some(op) = &search_op {
                 conn.http.ctx.auth.authorize_search_op(principal, op)?;
             }
-            let ctx = conn.http.ctx.clone();
+            let mut ctx = conn.http.ctx.clone();
+            ctx.auth_generation = generation;
             let storage = Arc::clone(&conn.http.ctx.storage);
             let search = conn.http.ctx.search.clone();
             let coord = tokio::task::spawn_blocking(move || {
@@ -353,7 +355,8 @@ async fn handle_ws_kv(
             if let Some(op) = &search_op {
                 conn.http.ctx.auth.authorize_search_op(principal, op)?;
             }
-            let ctx = conn.http.ctx.clone();
+            let mut ctx = conn.http.ctx.clone();
+            ctx.auth_generation = generation;
             let storage = Arc::clone(&conn.http.ctx.storage);
             let search = conn.http.ctx.search.clone();
             let coord = tokio::task::spawn_blocking(move || {

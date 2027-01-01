@@ -78,6 +78,7 @@ impl Drop for SnapshotReservationGuard {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct ConnectionState {
     pub(super) ctx: ServerContext,
     pub(super) credit_window: Arc<Semaphore>,
@@ -243,6 +244,7 @@ pub(super) fn apply_authenticate_inline(conn: &ConnectionState, token: &str) -> 
             Response::Authenticated { principal_id }
         }
         Ok(None) => {
+            table.authenticated = None;
             table.token_digest = None;
             Response::Authenticated {
                 principal_id: "anonymous".to_owned(),

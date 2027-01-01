@@ -427,6 +427,31 @@ mod tests {
     }
 
     #[test]
+    fn selected_writes_reload_fences_previously_admitted_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            RocksDbStorage::open(
+                dir.path(),
+                StorageConfig::default(),
+                Arc::new(NoopPublisher),
+            )
+            .unwrap(),
+        );
+        let ctx = make_ctx(storage, SlotRole::Active);
+        let policy = crate::auth::AuthConfig::selected_writes(["locked".into()], vec![]).unwrap();
+        ctx.auth
+            .reload_if_generation(Some(ctx.auth_generation), policy)
+            .unwrap();
+        for result in [
+            ctx.acquire_client_write_fence(None),
+            ctx.acquire_catalog_write_fence(None),
+            ctx.acquire_replicated_apply_fence(None),
+        ] {
+            assert!(matches!(result, Err(MembusError::Unauthorized(_))));
+        }
+    }
+
+    #[test]
     fn drain_until_aborts_on_deadline_and_restores_admission() {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(

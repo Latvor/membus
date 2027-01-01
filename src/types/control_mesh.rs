@@ -211,6 +211,8 @@ pub enum AuthMode {
     #[default]
     Disabled,
     Enforced,
+    /// Public reads and default access outside the exact namespaces in AuthConfig.
+    SelectedWrites,
 }
 
 /// Granted fenced resource lease stored atomically in `lease` CF (includes secret `token`).

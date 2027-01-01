@@ -18,7 +18,7 @@ use crate::types::{
 };
 
 fn idem_principal_id(conn: &ConnectionState, principal: Option<&Principal>) -> Option<String> {
-    if conn.ctx.auth.mode() == AuthMode::Enforced {
+    if conn.ctx.auth.mode() != AuthMode::Disabled {
         principal.map(|p| p.id.clone())
     } else {
         None

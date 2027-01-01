@@ -14,6 +14,7 @@ use parking_lot::Mutex as FastMutex;
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
+use crate::auth::AuthStore;
 use crate::mesh::protocol::MeshPeerWatermark;
 use crate::search::SearchEngine;
 use crate::storage::StorageEngine;
@@ -66,6 +67,7 @@ pub struct MeshNode {
     max_mesh_payload_bytes: usize,
     max_deltas_per_envelope: usize,
     max_catchup_rounds: usize,
+    auth: Arc<AuthStore>,
     storage: Arc<dyn StorageEngine>,
     search: Option<Arc<SearchEngine>>,
     session: zenoh::Session,
@@ -94,6 +96,7 @@ impl MeshNode {
 }
 
 struct MeshTaskHandles {
+    auth: Arc<AuthStore>,
     storage: Arc<dyn StorageEngine>,
     search: Option<Arc<SearchEngine>>,
     published_seq: Arc<AtomicU64>,
@@ -111,6 +114,16 @@ impl MeshNode {
         storage: Arc<dyn StorageEngine>,
         search: Option<Arc<SearchEngine>>,
     ) -> Result<Self, MembusError> {
+        Self::start_with_auth(config, storage, search, Arc::new(AuthStore::disabled())).await
+    }
+
+    /// Share the resident policy with bearerless live delivery and peer catch-up.
+    pub async fn start_with_auth(
+        config: MeshConfig,
+        storage: Arc<dyn StorageEngine>,
+        search: Option<Arc<SearchEngine>>,
+        auth: Arc<AuthStore>,
+    ) -> Result<Self, MembusError> {
         validate_mesh_config(&config)?;
 
         let zenoh_cfg = build_zenoh_config(&config)?;
@@ -121,6 +134,7 @@ impl MeshNode {
         let initial_pub_seq = read_or_init_published_seq(storage.as_ref())?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handles = MeshTaskHandles {
+            auth,
             storage,
             search,
             published_seq: Arc::new(AtomicU64::new(initial_pub_seq)),
@@ -146,6 +160,7 @@ impl MeshNode {
             max_mesh_payload_bytes: config.max_mesh_payload_bytes,
             max_deltas_per_envelope: config.max_deltas_per_envelope,
             max_catchup_rounds: config.max_catchup_rounds,
+            auth: handles.auth,
             storage: handles.storage,
             search: handles.search,
             session,
@@ -205,6 +220,7 @@ async fn spawn_mesh_tasks(
     let sub_task = spawn_subscriber_task(
         subscriber,
         SubscriberContext {
+            auth: Arc::clone(&handles.auth),
             node_id: config.node_id.clone(),
             delta_prefix: format!("{}/delta/", config.cluster_prefix),
             max_payload: config.max_mesh_payload_bytes,

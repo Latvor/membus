@@ -47,6 +47,15 @@ pub(crate) struct HttpState {
     pub(crate) shutdown_rx: watch::Receiver<bool>,
 }
 
+// Axum extracts fresh state for each request, including renewals and admin routes.
+impl axum::extract::FromRef<Arc<HttpState>> for HttpState {
+    fn from_ref(shared: &Arc<HttpState>) -> Self {
+        let mut state = (**shared).clone();
+        state.ctx.auth_generation = state.ctx.auth.generation();
+        state
+    }
+}
+
 pub(super) async fn enforce_http_concurrency_limit(
     State(state): State<HttpState>,
     req: AxumRequest,
@@ -469,7 +478,7 @@ pub(super) fn authenticate_http(
     headers: &HeaderMap,
 ) -> Result<Option<Principal>, HttpError> {
     let token = extract_bearer_token(headers);
-    Ok(state.ctx.auth.authenticate_token(token)?)
+    Ok(state.ctx.auth.http_principal(token)?)
 }
 
 pub(super) struct WsUpgradeAuth {
@@ -478,17 +487,17 @@ pub(super) struct WsUpgradeAuth {
     pub(super) auth_generation: u64,
 }
 
-impl FromRequestParts<HttpState> for WsUpgradeAuth {
+impl FromRequestParts<Arc<HttpState>> for WsUpgradeAuth {
     type Rejection = HttpError;
 
     async fn from_request_parts(
         parts: &mut Parts,
-        state: &HttpState,
+        state: &Arc<HttpState>,
     ) -> Result<Self, Self::Rejection> {
         use sha2::{Digest, Sha256};
         let auth_generation = state.ctx.auth.generation();
         let token = extract_bearer_token(&parts.headers);
-        let principal = state.ctx.auth.authenticate_token(token)?;
+        let principal = state.ctx.auth.http_principal(token)?;
         let token_digest = token
             .filter(|t| !t.is_empty())
             .map(|t| Sha256::digest(t.as_bytes()).into());

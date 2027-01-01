@@ -6,7 +6,7 @@ pub use tenant::{
     MAX_TENANT_ID_LEN, MAX_WORKSPACE_SLUG_LEN, MIN_TENANT_TOKEN_LEN, TENANT_NAMESPACE_PREFIX,
 };
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use ring::rand::{SecureRandom, SystemRandom};
@@ -35,25 +35,47 @@ pub struct TokenBinding {
 }
 
 /// Authentication & ACL configuration shared across binary sockets and HTTP/WS/SSE.
+///
+/// With `mode: "SelectedWrites"`, set `protected_namespaces` to a nonempty array
+/// of exact names. Reads stay public. Every protected mutation needs a matching
+/// Write or Admin grant, including secondary targets in other namespaces.
+/// Namespace administration requires Admin. Include an unprefixed global Admin
+/// binding for future control changes. A reload replaces names and tokens together
+/// via `POST /v2/admin/auth` with the current `expected_generation` (initially 1).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthConfig {
     pub mode: AuthMode,
     pub tokens: Vec<TokenBinding>,
+    /// Exact names, never ACL patterns. The list and token bindings reload together.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub protected_namespaces: BTreeSet<String>,
 }
 
 impl AuthConfig {
     pub fn disabled() -> Self {
-        Self {
-            mode: AuthMode::Disabled,
-            tokens: Vec::new(),
-        }
+        Self::default()
     }
 
     pub fn enforced(tokens: Vec<TokenBinding>) -> Self {
         Self {
             mode: AuthMode::Enforced,
             tokens,
+            ..Self::default()
         }
+    }
+
+    /// Enforce write grants on exact namespaces and require global Admin for control changes.
+    pub fn selected_writes(
+        protected_namespaces: impl IntoIterator<Item = String>,
+        tokens: Vec<TokenBinding>,
+    ) -> Result<Self, MembusError> {
+        let config = Self {
+            mode: AuthMode::SelectedWrites,
+            protected_namespaces: protected_namespaces.into_iter().collect(),
+            tokens,
+        };
+        config.validate()?;
+        Ok(config)
     }
 
     /// Construct an enforced [`AuthConfig`] after verifying token uniqueness and non-empty fields.
@@ -66,6 +88,21 @@ impl AuthConfig {
     /// Validate that every token binding has a non-empty token and principal ID and that
     /// no two bindings share the same SHA-256 token digest.
     pub fn validate(&self) -> Result<(), MembusError> {
+        let selected = self.mode == AuthMode::SelectedWrites;
+        let has_targets = !self.protected_namespaces.is_empty();
+        if selected != has_targets {
+            return Err(MembusError::InvalidArgument(
+                "protected_namespaces must be nonempty only in SelectedWrites mode".into(),
+            ));
+        }
+        for namespace in &self.protected_namespaces {
+            validate_namespace(namespace)?;
+            if namespace.contains('*') || namespace.trim().is_empty() {
+                return Err(MembusError::InvalidArgument(
+                    "protected_namespaces requires exact namespace names".into(),
+                ));
+            }
+        }
         let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(self.tokens.len());
         for binding in &self.tokens {
             if binding.token.is_empty() {
@@ -92,9 +129,37 @@ impl AuthConfig {
         self.mode
     }
 
+    fn requires_grant(&self, namespace: Option<&str>, permission: Permission) -> bool {
+        match self.mode {
+            AuthMode::Disabled => false,
+            AuthMode::Enforced => true,
+            AuthMode::SelectedWrites => {
+                permission != Permission::Read
+                    && (self.protected_namespaces.is_empty()
+                        || namespace.is_none_or(|ns| self.protected_namespaces.contains(ns)))
+            }
+        }
+    }
+
+    /// Replication normally needs global Admin. In selected mode, an operation
+    /// confined to open namespaces retains the disabled-mode behavior. Opaque
+    /// receipts and operations spanning the resident remain global.
+    pub(crate) fn authorize_replication<'a>(
+        &self,
+        principal: Option<&Principal>,
+        mut targets: impl Iterator<Item = &'a str>,
+    ) -> Result<(), MembusError> {
+        if self.mode == AuthMode::SelectedWrites
+            && targets.all(|ns| !self.requires_grant(Some(ns), Permission::Admin))
+        {
+            return Ok(());
+        }
+        self.authorize_admin(principal, None)
+    }
+
     /// Require that a principal is authenticated when `AuthMode::Enforced`.
     pub fn require_authenticated(&self, principal: Option<&Principal>) -> Result<(), MembusError> {
-        if self.mode == AuthMode::Disabled {
+        if self.mode != AuthMode::Enforced {
             return Ok(());
         }
         if principal.is_some() {
@@ -115,7 +180,7 @@ impl AuthConfig {
         end_key: &[u8],
         required: Permission,
     ) -> Result<(), MembusError> {
-        if self.mode == AuthMode::Disabled {
+        if !self.requires_grant(Some(namespace), required) {
             return Ok(());
         }
         let principal = principal
@@ -150,7 +215,8 @@ impl AuthConfig {
     ) -> Result<Option<Principal>, MembusError> {
         match self.mode {
             AuthMode::Disabled => Ok(None),
-            AuthMode::Enforced => {
+            AuthMode::SelectedWrites if token.is_none() => Ok(None),
+            AuthMode::SelectedWrites | AuthMode::Enforced => {
                 let candidate = token
                     .ok_or_else(|| MembusError::Unauthorized("missing bearer token".to_owned()))?;
                 if candidate.is_empty() {
@@ -176,7 +242,7 @@ impl AuthConfig {
     pub fn authenticate_digest(&self, digest: &[u8; 32]) -> Result<Option<Principal>, MembusError> {
         match self.mode {
             AuthMode::Disabled => Ok(None),
-            AuthMode::Enforced => {
+            AuthMode::SelectedWrites | AuthMode::Enforced => {
                 let mut matched: Option<Principal> = None;
                 for binding in &self.tokens {
                     let expected_hash: [u8; 32] = Sha256::digest(binding.token.as_bytes()).into();
@@ -199,7 +265,7 @@ impl AuthConfig {
         key: &[u8],
         required: Permission,
     ) -> Result<(), MembusError> {
-        if self.mode == AuthMode::Disabled {
+        if !self.requires_grant(Some(namespace), required) {
             return Ok(());
         }
         let principal = principal
@@ -227,7 +293,7 @@ impl AuthConfig {
         principal: Option<&Principal>,
         namespace: Option<&str>,
     ) -> Result<(), MembusError> {
-        if self.mode == AuthMode::Disabled {
+        if !self.requires_grant(namespace, Permission::Admin) {
             return Ok(());
         }
         let principal = principal.ok_or_else(|| {

@@ -199,6 +199,7 @@ pub async fn spawn_http_tls_listener(
 }
 
 fn build_router(state: HttpState) -> Router {
+    let state = Arc::new(state);
     let max_body = state.ctx.config.max_frame_body;
     let unknown_fields = Extension(RequestFieldPolicy {
         counters: Arc::clone(&state.ctx.unknown_request_fields),

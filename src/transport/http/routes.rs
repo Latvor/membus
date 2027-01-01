@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::handler::Handler;
 use axum::middleware::from_fn;
 use axum::routing::{delete, get, post, put};
@@ -83,18 +85,18 @@ macro_rules! observed_query {
     };
 }
 
-pub(super) fn health_routes() -> Router<HttpState> {
+pub(super) fn health_routes() -> Router<Arc<HttpState>> {
     Router::new().route("/v2/health", get(handle_health))
 }
 
-pub(super) fn renewal_routes() -> Router<HttpState> {
+pub(super) fn renewal_routes() -> Router<Arc<HttpState>> {
     Router::new().route(
         "/v2/leases/renew",
         post(observed!(handle_lease_renew, LeaseRenewReq)),
     )
 }
 
-pub(super) fn control_routes() -> Router<HttpState> {
+pub(super) fn control_routes() -> Router<Arc<HttpState>> {
     Router::new().route(
         "/v2/admin/role",
         post(observed!(
@@ -104,7 +106,7 @@ pub(super) fn control_routes() -> Router<HttpState> {
     )
 }
 
-pub(super) fn data_routes() -> Router<HttpState> {
+pub(super) fn data_routes() -> Router<Arc<HttpState>> {
     Router::new()
         .route(
             "/v2/checkpoint",

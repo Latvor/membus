@@ -1,7 +1,7 @@
 //! Multi-tenant namespace scoping (`t:<tenant_id>:<workspace>`) and hot-reloadable `AuthStore`.
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockReadGuard};
 use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 
@@ -178,7 +178,7 @@ impl AuthStore {
 
     fn publish_generation(&self, next: u64) {
         self.generation.store(next, Ordering::Release);
-        let _ = self.gen_tx.send(next);
+        self.gen_tx.send_replace(next);
     }
 
     /// Construct an [`AuthStore`] after verifying `config.validate()` (rejects duplicate token digests).
@@ -195,12 +195,45 @@ impl AuthStore {
         self.inner.read().mode()
     }
 
+    /// Keep the admitted policy in force through the blocking storage commit.
+    /// A queued request that crossed a reload must authenticate again.
+    pub(crate) fn write_policy(
+        &self,
+        generation: u64,
+    ) -> Result<RwLockReadGuard<'_, AuthConfig>, MembusError> {
+        let policy = self.inner.read();
+        if self.generation() != generation {
+            return Err(MembusError::Unauthorized(
+                "authorization changed before commit".into(),
+            ));
+        }
+        Ok(policy)
+    }
+
+    /// HTTP clients can carry unrelated credentials on public operations.
+    /// Unrecognized credentials confer no grants. Explicit socket login remains strict.
+    pub(crate) fn http_principal(
+        &self,
+        token: Option<&str>,
+    ) -> Result<Option<Principal>, MembusError> {
+        let config = self.inner.read();
+        match config.authenticate_token(token) {
+            Err(MembusError::Unauthorized(_)) if config.mode == AuthMode::SelectedWrites => {
+                Ok(None)
+            }
+            result => result,
+        }
+    }
+
     /// Snapshot the current [`AuthConfig`].
     pub fn snapshot(&self) -> AuthConfig {
         self.inner.read().clone()
     }
 
-    fn check_expected_generation(&self, expected: Option<u64>) -> Result<u64, MembusError> {
+    pub(crate) fn check_expected_generation(
+        &self,
+        expected: Option<u64>,
+    ) -> Result<u64, MembusError> {
         let current = self.generation.load(Ordering::Acquire);
         if let Some(exp) = expected {
             if exp != current {
@@ -217,10 +250,12 @@ impl AuthStore {
 
     /// Atomically replace the active [`AuthConfig`] after validating token uniqueness.
     pub fn try_reload(&self, new_config: AuthConfig) -> Result<(), MembusError> {
-        self.reload_if_generation(None, new_config).map(|_| ())
+        self.reload_if_generation(Some(self.generation()), new_config)
+            .map(|_| ())
     }
 
     /// Atomically replace the active [`AuthConfig`] when `expected_generation` matches.
+    /// Transitions into, out of, or within selected enforcement require a generation.
     pub fn reload_if_generation(
         &self,
         expected_generation: Option<u64>,
@@ -229,6 +264,14 @@ impl AuthStore {
         new_config.validate()?;
         let mut guard = self.inner.write();
         let current = self.check_expected_generation(expected_generation)?;
+        if expected_generation.is_none()
+            && (guard.mode == AuthMode::SelectedWrites
+                || new_config.mode == AuthMode::SelectedWrites)
+        {
+            return Err(MembusError::InvalidArgument(
+                "expected_generation is required for SelectedWrites".into(),
+            ));
+        }
         *guard = new_config;
         let next = current.saturating_add(1);
         self.publish_generation(next);
@@ -379,6 +422,29 @@ impl AuthStore {
 }
 
 impl AuthStore {
+    pub(crate) fn authorize_replication<'a>(
+        &self,
+        principal: Option<&Principal>,
+        targets: impl Iterator<Item = &'a str>,
+    ) -> Result<(), MembusError> {
+        self.inner.read().authorize_replication(principal, targets)
+    }
+
+    pub(crate) fn authorize_delta(
+        &self,
+        principal: Option<&Principal>,
+        delta: &crate::types::ReplicatedDelta,
+    ) -> Result<(), MembusError> {
+        if delta.idempotency_receipt.is_some() {
+            return self.authorize_admin(principal, None);
+        }
+        self.authorize_replication(
+            principal,
+            std::iter::once(delta.namespace.as_str())
+                .chain(delta.search_op.iter().map(SearchLogOp::namespace)),
+        )
+    }
+
     /// Authorize write permissions on all graph edge endpoints referenced by `indexes`.
     pub(crate) fn authorize_index_mutations(
         &self,
@@ -396,6 +462,16 @@ impl AuthStore {
         Ok(())
     }
 
+    pub(crate) fn authorize_search_op(
+        &self,
+        principal: Option<&Principal>,
+        op: &SearchLogOp,
+    ) -> Result<(), MembusError> {
+        self.inner.read().authorize_search_op(principal, op)
+    }
+}
+
+impl AuthConfig {
     /// Authorize write/admin permissions required for a secondary search log operation.
     pub(crate) fn authorize_search_op(
         &self,
@@ -416,5 +492,90 @@ impl AuthStore {
                 self.authorize_admin(principal, Some(namespace))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod selected_writes {
+    use super::*;
+
+    #[test]
+    fn public_reads_exact_names_prefix_grants_and_global_admin() {
+        let config = AuthConfig::selected_writes(["private".into()], vec![]).unwrap();
+        let writer = Principal {
+            id: "writer".into(),
+            grants: vec![AclGrant {
+                namespace_pattern: "priv*".into(),
+                key_prefix: b"ok/".to_vec(),
+                permissions: vec![Permission::Write],
+            }],
+        };
+        assert!(config.authenticate_token(None).unwrap().is_none());
+        config
+            .authorize(None, "private", b"k", Permission::Read)
+            .unwrap();
+        config
+            .authorize_range(None, "private", b"a", b"z", Permission::Read)
+            .unwrap();
+        config
+            .authorize(None, "private2", b"k", Permission::Write)
+            .unwrap();
+        config.authorize_admin(None, Some("private2")).unwrap();
+        assert!(config
+            .authorize(None, "private", b"ok/k", Permission::Write)
+            .is_err());
+        config
+            .authorize(Some(&writer), "private", b"ok/k", Permission::Write)
+            .unwrap();
+        assert!(config
+            .authorize(Some(&writer), "private", b"k", Permission::Write)
+            .is_err());
+        assert!(config
+            .authorize_admin(Some(&writer), Some("private"))
+            .is_err());
+        assert!(config.authorize_admin(None, None).is_err());
+        assert!(config
+            .authorize_replication(None, ["open", "private"].into_iter())
+            .is_err());
+        config
+            .authorize_replication(None, ["open", "open2"].into_iter())
+            .unwrap();
+    }
+
+    #[test]
+    fn invalid_or_stale_reload_cannot_publish_and_old_work_cannot_commit() {
+        let store = AuthStore::disabled();
+        let initial = store.generation();
+        let policy = AuthConfig::selected_writes(["private".into()], vec![]).unwrap();
+        for name in ["", "bad\0name", "*", "private*"] {
+            assert!(AuthConfig::selected_writes([name.into()], vec![]).is_err());
+        }
+        assert!(store.reload_if_generation(None, policy.clone()).is_err());
+        let mut invalid = policy.clone();
+        invalid.protected_namespaces.clear();
+        assert!(store.reload_if_generation(Some(initial), invalid).is_err());
+        assert_eq!(store.generation(), initial);
+        let active = store
+            .reload_if_generation(Some(initial), policy.clone())
+            .unwrap();
+        assert!(matches!(
+            store.write_policy(initial),
+            Err(MembusError::Unauthorized(_))
+        ));
+        assert!(store
+            .reload_if_generation(Some(initial), AuthConfig::disabled())
+            .is_err());
+        assert!(store
+            .reload_if_generation(None, AuthConfig::disabled())
+            .is_err());
+        assert_eq!(store.snapshot(), policy);
+        assert_eq!(store.generation(), active);
+        let guard = store.write_policy(active).unwrap();
+        assert!(store.inner.try_write().is_none());
+        drop(guard);
+        store
+            .reload_if_generation(Some(active), AuthConfig::disabled())
+            .unwrap();
+        assert!(store.write_policy(active).is_err());
     }
 }

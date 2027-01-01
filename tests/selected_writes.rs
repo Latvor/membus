@@ -1,0 +1,363 @@
+use std::sync::Arc;
+
+use futures_util::{SinkExt, StreamExt};
+use hyper::{Method, StatusCode};
+use membus::{
+    Ack, AclGrant, AuthConfig, Client, Endpoint, MembusError, MembusServer, Permission, Principal,
+    RocksDbStorage, ServerConfig, SignalBroker, SignalConfig, SignalRing, StorageConfig,
+    StorageEngine, TokenBinding,
+};
+use serde_json::{json, Value};
+use tokio_tungstenite::tungstenite::Message;
+
+use super::ab_router::http_json;
+
+fn server(config: AuthConfig) -> (tempfile::TempDir, Arc<RocksDbStorage>, MembusServer) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = SignalConfig::default();
+    let ring = Arc::new(SignalRing::new(cfg));
+    let storage =
+        Arc::new(RocksDbStorage::open(dir.path(), StorageConfig::default(), ring.clone()).unwrap());
+    let broker = Arc::new(SignalBroker::new(storage.clone(), ring, cfg));
+    let server =
+        MembusServer::new(storage.clone(), broker, ServerConfig::default()).with_auth(config);
+    (dir, storage, server)
+}
+
+fn policy() -> AuthConfig {
+    let tokens = [
+        ("writer", "locked", Permission::Write),
+        ("reader", "locked", Permission::Read),
+        ("operator", "*", Permission::Admin),
+    ]
+    .into_iter()
+    .map(|(id, ns, permission)| TokenBinding {
+        token: id.into(),
+        principal: Principal {
+            id: id.into(),
+            grants: vec![AclGrant {
+                namespace_pattern: ns.into(),
+                key_prefix: vec![],
+                permissions: vec![permission],
+            }],
+        },
+    })
+    .collect();
+    AuthConfig::selected_writes(["locked".into(), "other".into()], tokens).unwrap()
+}
+
+#[tokio::test]
+async fn http_mutations_check_all_targets_before_commit() {
+    let (_dir, storage, server) = server(policy());
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        unreachable!()
+    };
+    let put = json!({"value_utf8":"v","expected":"Absent"});
+    let mutation =
+        |ns: &str| json!({"mutation":{"namespace":ns,"key":[107],"op":{"Put":{"value":[118]}}}});
+    let mixed = json!({"mutations":[mutation("open"),mutation("locked")]});
+    let nested =
+        json!({"value_utf8":"v","search_op":{"Delete":{"namespace":"locked","doc_id":"k"}}});
+    for (method, path, body) in [
+        (Method::PUT, "/v2/kv/locked/k", put.clone()),
+        (
+            Method::POST,
+            "/v2/kv/locked/k",
+            json!({"op":"swap","value_utf8":"v"}),
+        ),
+        (Method::DELETE, "/v2/kv/locked/k", json!({})),
+        (Method::PUT, "/v2/kv/open/k", nested),
+        (Method::POST, "/v2/tx", mixed.clone()),
+        (Method::POST, "/v2/index/graph/owners", mixed.clone()),
+        (Method::PUT, "/v2/index/graph/owner/locked/k", put.clone()),
+        (
+            Method::POST,
+            "/v2/anchor/revision",
+            json!({"namespace":"locked",
+            "revision":{"artifact":"item","revision":"r1","modality":"text","chunks":[],"units":[]}}),
+        ),
+        (Method::PUT, "/v2/blobs/locked", json!({})),
+        (Method::PUT, "/v2/replication/blobs/locked", json!({})),
+        (
+            Method::POST,
+            "/v2/leases/acquire",
+            json!({"namespace":"locked","resource":"k","holder":"h","ttl_ms":1000}),
+        ),
+        (
+            Method::POST,
+            "/v2/record/patch",
+            json!({"namespace":"locked","key_utf8":"k","ops":[{"op":"set","pointer":"/x","value":1}]}),
+        ),
+        (
+            Method::POST,
+            "/v2/search/documents",
+            json!({"doc":{"namespace":"locked","doc_id":"k","kind":"item","title":"x","tags":[],"body":"x","visibility":"Public"}}),
+        ),
+        (Method::DELETE, "/v2/search/documents/locked/k", json!({})),
+        (
+            Method::POST,
+            "/v2/search/revoke-prefix",
+            json!({"namespace":"locked","prefix":"k"}),
+        ),
+        (
+            Method::POST,
+            "/v2/catalog/collections/locked/migrations/abort",
+            json!({"target_version":2}),
+        ),
+        (
+            Method::POST,
+            "/v2/replication/apply",
+            json!({"delta":{
+                "namespace":"locked","key":[107],"op":"Remove",
+                "stamp":{"timestamp_ms":1,"origin_node_id":"source","origin_seq":1,"value_sha256":vec![0;32]}
+            }}),
+        ),
+        (
+            Method::POST,
+            "/v2/admin/auth",
+            json!({"expected_generation":1,"op":{"action":"reload","config":AuthConfig::disabled()}}),
+        ),
+    ] {
+        let (status, _, _) = http_json(addr, method, path, None, &[], Some(body)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    let chain = json!({
+        "capability":"graph-plan/1","namespace":"locked","storage_epoch":storage.epoch(),
+        "heads":[{"key_b64":"aw=="}],"mutations":[mutation("locked")],
+        "fields":["/x"],"max_stored_bytes":4096,"max_proof_bytes":4096
+    });
+    let (status, _, _) = http_json(
+        addr,
+        Method::POST,
+        "/v2/graph/chain",
+        None,
+        &[("X-Membus-Idempotency-Key", "chain")],
+        Some(chain),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    for token in ["reader", "unknown"] {
+        let (status, _, _) = http_json(
+            addr,
+            Method::PUT,
+            "/v2/kv/locked/k",
+            Some(token),
+            &[],
+            Some(put.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let two = json!({"mutations":[mutation("locked"), mutation("other")]});
+    let (status, _, _) =
+        http_json(addr, Method::POST, "/v2/tx", Some("writer"), &[], Some(two)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    for ns in ["open", "locked", "other"] {
+        assert!(storage.get(ns, b"k").unwrap().is_none());
+    }
+
+    for (method, path, token, body) in [
+        (
+            Method::PUT,
+            "/v2/kv/locked-public/k",
+            None,
+            Some(put.clone()),
+        ),
+        (
+            Method::PUT,
+            "/v2/kv/open/legacy",
+            Some("unrelated"),
+            Some(put.clone()),
+        ),
+        (Method::PUT, "/v2/kv/locked/k", Some("writer"), Some(put)),
+        (Method::GET, "/v2/kv/locked/k", None, None),
+        (Method::DELETE, "/v2/kv/locked/k", Some("writer"), None),
+        (Method::POST, "/v2/tx", Some("writer"), Some(mixed)),
+    ] {
+        let (status, _, _) = http_json(addr, method, path, token, &[], body).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+    }
+    for ns in ["locked-public", "locked", "open"] {
+        assert_eq!(storage.get(ns, b"k").unwrap().unwrap().value, b"v");
+    }
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn guarded_reload_changes_live_http_binary_and_websocket_writes() {
+    let (_dir, storage, server) = server(AuthConfig::disabled());
+    let http = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let tcp = server
+        .bind_tcp("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let Endpoint::Http(addr) = *http.endpoint() else {
+        unreachable!()
+    };
+    let client = Client::connect(tcp.endpoint()).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v2/ws"))
+        .await
+        .unwrap();
+    client
+        .put("locked", b"k", b"before", Ack::Fast)
+        .await
+        .unwrap();
+
+    let reload = |generation: u64, config: AuthConfig| {
+        json!({
+            "expected_generation": generation, "op": {"action":"reload","config":config}
+        })
+    };
+    for (token, body, expected) in [
+        (None, reload(1, policy()), StatusCode::OK),
+        (
+            None,
+            reload(2, AuthConfig::disabled()),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            Some("writer"),
+            reload(2, AuthConfig::disabled()),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            Some("operator"),
+            reload(1, AuthConfig::disabled()),
+            StatusCode::CONFLICT,
+        ),
+        (
+            Some("operator"),
+            json!({"op":{"action":"reload","config":AuthConfig::disabled()}}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, _, _) =
+            http_json(addr, Method::POST, "/v2/admin/auth", token, &[], Some(body)).await;
+        assert_eq!(status, expected);
+    }
+    assert_eq!(server.auth_store().generation(), 2);
+    assert!(matches!(
+        client.put("locked", b"k", b"denied", Ack::Fast).await,
+        Err(MembusError::Unauthorized(_))
+    ));
+    client.put("open", b"k", b"ok", Ack::Fast).await.unwrap();
+    client.authenticate("writer").await.unwrap();
+    client.put("locked", b"k", b"ok", Ack::Fast).await.unwrap();
+
+    let write = json!({"id":1,"op":"put","namespace":"locked","key_utf8":"k","value_utf8":"ws"});
+    for (request, allowed) in [
+        (write.clone(), false),
+        (json!({"id":2,"op":"authenticate","token":"writer"}), true),
+        (write.clone(), true),
+    ] {
+        ws.send(Message::Text(request.to_string().into()))
+            .await
+            .unwrap();
+        let reply: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(reply["ok"], allowed);
+    }
+    let mut rotated = policy();
+    rotated.tokens.retain(|t| t.principal.id != "writer");
+    rotated.protected_namespaces.remove("other");
+    rotated.protected_namespaces.insert("open".into());
+    let (status, _, _) = http_json(
+        addr,
+        Method::POST,
+        "/v2/admin/auth",
+        Some("operator"),
+        &[],
+        Some(reload(2, rotated)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(matches!(
+        client.put("locked", b"k", b"revoked", Ack::Fast).await,
+        Err(MembusError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        client.put("open", b"k", b"new", Ack::Fast).await,
+        Err(MembusError::Unauthorized(_))
+    ));
+    client
+        .put("other", b"k", b"released", Ack::Fast)
+        .await
+        .unwrap();
+    ws.send(Message::Text(write.to_string().into()))
+        .await
+        .unwrap();
+    let reply: Value =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(reply["ok"], false);
+    assert_eq!(storage.get("locked", b"k").unwrap().unwrap().value, b"ws");
+    ws.close(None).await.unwrap();
+    drop(client);
+    http.shutdown().await;
+    tcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn replication_checks_secondary_targets_before_apply() {
+    use sha2::{Digest, Sha256};
+
+    let (_dir, storage, server) = server(policy());
+    let handle = server
+        .bind_http("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let Endpoint::Http(addr) = *handle.endpoint() else {
+        unreachable!()
+    };
+    let stamp = json!({"origin_node_id":"source","origin_seq":1,"timestamp_ms":1700000000001u64,
+        "value_sha256":Sha256::digest(b"v").to_vec()});
+    let delta = json!({"namespace":"open","key":[107],"op":{"Put":{"value":[118]}},"stamp":stamp});
+    let mut nested = delta.clone();
+    let delete = |ns: &str| json!({"Delete":{"namespace":ns,"doc_id":"k"}});
+    nested["search_op"] = delete("locked");
+    for (path, body) in [
+        ("/v2/replication/apply", json!({"delta":nested})),
+        (
+            "/v2/replication/search_ops",
+            json!({"stamp":stamp,"ops":[delete("open"), delete("locked")]}),
+        ),
+        (
+            "/v2/replication/catalog/locked",
+            json!({"namespace":"locked","versions":[]}),
+        ),
+        (
+            "/v2/replication/leases",
+            json!({"entries":[
+                {"key_b64":"AAAABG9wZW5r","record_b64":""},
+                {"key_b64":"AAAABmxvY2tlZGs=","record_b64":""}
+            ]}),
+        ),
+    ] {
+        let method = if path.contains("catalog") {
+            Method::PUT
+        } else {
+            Method::POST
+        };
+        let (status, _, _) = http_json(addr, method, path, None, &[], Some(body)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    assert!(storage.get("open", b"k").unwrap().is_none());
+    let (status, _, _) = http_json(
+        addr,
+        Method::POST,
+        "/v2/replication/apply",
+        None,
+        &[],
+        Some(json!({"delta":delta})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(storage.get("open", b"k").unwrap().unwrap().value, b"v");
+    handle.shutdown().await;
+}

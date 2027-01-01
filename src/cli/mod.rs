@@ -600,10 +600,11 @@ async fn run_serve(args: ServeArgs) -> Result<(), MembusError> {
         if let Some(cluster) = args.mesh_cluster {
             mesh_cfg.cluster_prefix = cluster;
         }
-        let node = MeshNode::start(
+        let node = MeshNode::start_with_auth(
             mesh_cfg,
             Arc::clone(&storage) as Arc<dyn StorageEngine>,
             Some(Arc::clone(&search)),
+            server.auth_store(),
         )
         .await?;
         println!("mesh node_id={}", node.node_id());

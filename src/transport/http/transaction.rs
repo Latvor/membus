@@ -160,6 +160,8 @@ pub(super) async fn handle_tx(
         if let Some(op) = &m.search_op {
             state.ctx.auth.authorize_search_op(principal.as_ref(), op)?;
         }
+    }
+    for m in &mutations {
         state.ctx.posting_gap_writes.observe_mutation(m);
     }
     let write = WriteHeaders::parse(&state, &headers)?;

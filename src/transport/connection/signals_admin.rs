@@ -25,9 +25,13 @@ pub(super) async fn dispatch_admin(conn: &Arc<ConnectionState>, req: Request) ->
                 Ok(path) => path,
                 Err(e) => return Response::Error(e),
             };
-            let result = tokio::task::spawn_blocking(move || storage.create_checkpoint(&safe_dest))
-                .await
-                .unwrap_or_else(|e| Err(MembusError::Storage(format!("checkpoint failed: {e}"))));
+            let ctx = conn.ctx.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let _policy = ctx.auth.write_policy(ctx.auth_generation)?;
+                storage.create_checkpoint(&safe_dest)
+            })
+            .await
+            .unwrap_or_else(|e| Err(MembusError::Storage(format!("checkpoint failed: {e}"))));
             match result {
                 Ok(seq) => Response::Checkpoint { seq },
                 Err(e) => Response::Error(e),
@@ -67,6 +71,7 @@ pub(super) async fn dispatch_admin(conn: &Arc<ConnectionState>, req: Request) ->
         } => {
             let ctx = conn.ctx.clone();
             let result = tokio::task::spawn_blocking(move || {
+                let _policy = ctx.auth.write_policy(ctx.auth_generation)?;
                 ctx.transition_slot_role(expected_role, expected_role_epoch, new_role)
             })
             .await

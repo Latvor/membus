@@ -12,6 +12,7 @@ use super::receiver::apply_envelope_blocking;
 use super::wait_shutdown;
 
 pub(super) struct SubscriberContext {
+    pub(super) auth: Arc<crate::auth::AuthStore>,
     pub(super) node_id: String,
     pub(super) delta_prefix: String,
     pub(super) max_payload: usize,
@@ -53,12 +54,14 @@ pub(super) fn spawn_subscriber_task(
                     {
                         continue;
                     }
+                    let auth = Arc::clone(&ctx.auth);
                     let st = Arc::clone(&ctx.storage);
                     let sr = ctx.search.clone();
                     let nid = ctx.node_id.clone();
                     let wml = Arc::clone(&ctx.watermark_lock);
                     let _ = tokio::task::spawn_blocking(move || {
                         apply_envelope_blocking(
+                            &auth,
                             st.as_ref(),
                             sr.as_deref(),
                             &nid,

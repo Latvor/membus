@@ -410,6 +410,7 @@ impl MeshNode {
         envelopes: Vec<MeshDeltaEnvelope>,
         scanned_through_seq: u64,
     ) -> Result<(usize, usize), MembusError> {
+        let auth = Arc::clone(&self.auth);
         let st = Arc::clone(&self.storage);
         let sr = self.search.clone();
         let nid = self.node_id.clone();
@@ -419,6 +420,7 @@ impl MeshNode {
             let mut skipped = 0usize;
             for env in &envelopes {
                 let (a, s) = apply_envelope_blocking(
+                    &auth,
                     st.as_ref(),
                     sr.as_deref(),
                     &nid,

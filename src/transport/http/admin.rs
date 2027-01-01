@@ -16,8 +16,8 @@ use crate::transport::http::state::{
 };
 use crate::transport::role_policy::DEFAULT_ROLE_DRAIN_TIMEOUT;
 use crate::types::{
-    HealthStatus, MembusError, NamespaceParityDigest, ParityDigestMode, Permission, SlotRole,
-    SlotRoleState,
+    AuthMode, HealthStatus, MembusError, NamespaceParityDigest, ParityDigestMode, Permission,
+    SlotRole, SlotRoleState,
 };
 
 use super::request_fields::RequestFields;
@@ -55,9 +55,13 @@ pub(super) async fn handle_checkpoint(
     let safe_dest =
         resolve_checkpoint_path(state.ctx.config.checkpoint_root.as_deref(), &req.dest_dir)?;
     let storage = Arc::clone(&state.ctx.storage);
-    let seq = tokio::task::spawn_blocking(move || storage.create_checkpoint(&safe_dest))
-        .await
-        .map_err(|e| MembusError::Storage(format!("checkpoint task failed: {e}")))??;
+    let ctx = state.ctx;
+    let seq = tokio::task::spawn_blocking(move || {
+        let _policy = ctx.auth.write_policy(ctx.auth_generation)?;
+        storage.create_checkpoint(&safe_dest)
+    })
+    .await
+    .map_err(|e| MembusError::Storage(format!("checkpoint task failed: {e}")))??;
     Ok(Json(CheckpointResp { seq }))
 }
 
@@ -179,6 +183,7 @@ pub(super) async fn handle_admin_role_transition(
     let next = tokio::task::spawn_blocking(move || {
         // Disconnecting drops the HTTP future but cannot cancel a running transition.
         let _permit = permit;
+        let _policy = ctx.auth.write_policy(ctx.auth_generation)?;
         ctx.transition_slot_role_until(
             req.expected_role,
             req.expected_role_epoch,
@@ -222,36 +227,44 @@ pub(super) async fn handle_admin_auth(
 ) -> Result<Json<AdminAuthResp>, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
     state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
-    let (changed, generation) = match req.op {
-        AdminAuthOp::Upsert { binding } => {
-            let generation = state
-                .ctx
-                .auth
-                .upsert_token_if_generation(req.expected_generation, binding)?;
-            (1, generation)
-        }
-        AdminAuthOp::RevokeToken { token } => {
-            let (removed, generation) = state
-                .ctx
-                .auth
-                .revoke_token_if_generation(req.expected_generation, &token)?;
-            (usize::from(removed), generation)
-        }
-        AdminAuthOp::RevokePrincipal { principal_id } => state
-            .ctx
-            .auth
-            .revoke_principal_if_generation(req.expected_generation, &principal_id)?,
-        AdminAuthOp::Reload { config } => {
-            let tokens = config.tokens.len();
-            let generation = state
-                .ctx
-                .auth
-                .reload_if_generation(req.expected_generation, config)?;
-            (tokens, generation)
-        }
-    };
-    Ok(Json(AdminAuthResp {
-        generation,
-        changed,
-    }))
+    let auth = state.ctx.auth;
+    let admitted = state.ctx.auth_generation;
+    if req.expected_generation.is_none()
+        && (auth.mode() == AuthMode::SelectedWrites
+            || matches!(&req.op, AdminAuthOp::Reload { config } if config.mode == AuthMode::SelectedWrites))
+    {
+        return Err(HttpError(MembusError::InvalidArgument(
+            "expected_generation is required for SelectedWrites".into(),
+        )));
+    }
+    // Bind admin authority to the generation that authenticated it. A caller
+    // cannot preselect a later generation to carry old grants across a reload.
+    auth.check_expected_generation(req.expected_generation)?;
+    tokio::task::spawn_blocking(move || {
+        let expected = Some(admitted);
+        let (changed, generation) = match req.op {
+            AdminAuthOp::Upsert { binding } => {
+                let generation = auth.upsert_token_if_generation(expected, binding)?;
+                (1, generation)
+            }
+            AdminAuthOp::RevokeToken { token } => {
+                let (removed, generation) = auth.revoke_token_if_generation(expected, &token)?;
+                (usize::from(removed), generation)
+            }
+            AdminAuthOp::RevokePrincipal { principal_id } => {
+                auth.revoke_principal_if_generation(expected, &principal_id)?
+            }
+            AdminAuthOp::Reload { config } => {
+                let tokens = config.tokens.len();
+                let generation = auth.reload_if_generation(expected, config)?;
+                (tokens, generation)
+            }
+        };
+        Ok(Json(AdminAuthResp {
+            generation,
+            changed,
+        }))
+    })
+    .await
+    .map_err(|e| MembusError::Storage(format!("auth update failed: {e}")))?
 }

@@ -51,7 +51,7 @@ impl WriteHeaders {
         let idempotency = self
             .key
             .map(|key| {
-                let principal_id = if state.ctx.auth.mode() == AuthMode::Enforced {
+                let principal_id = if state.ctx.auth.mode() != AuthMode::Disabled {
                     principal.map(|p| p.id)
                 } else {
                     None

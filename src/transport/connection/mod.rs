@@ -53,7 +53,7 @@ pub async fn serve_connection<S>(
         run_batched_frame_writer(&mut writer, &mut outbound_rx, max_frame_body).await;
     });
 
-    let conn = Arc::new(ConnectionState::new(ctx, outbound_tx));
+    let mut conn = Arc::new(ConnectionState::new(ctx, outbound_tx));
     let mut read_buf = BytesMut::with_capacity(64 * 1024);
     let snapshot_ttl = conn.ctx.config.snapshot_ttl;
     let reap_period = if snapshot_ttl.is_zero() {
@@ -63,13 +63,12 @@ pub async fn serve_connection<S>(
     };
     let mut reap_interval = tokio::time::interval(reap_period);
     reap_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let auth_enforced = conn.ctx.auth.mode() == AuthMode::Enforced;
     let preauth_deadline = tokio::time::Instant::now() + conn.ctx.config.preauth_timeout;
 
     let writer_completed = {
         let ingress = async {
             loop {
-                let authed = !auth_enforced || conn.is_authenticated();
+                let authed = conn.ctx.auth.mode() != AuthMode::Enforced || conn.is_authenticated();
                 let frame_cap = if authed {
                     max_frame_body
                 } else {
@@ -102,6 +101,12 @@ pub async fn serve_connection<S>(
                     break;
                 };
 
+                // Keep the old generation on frames already dispatched. Connection
+                // resources and the stream table remain shared across generations.
+                let generation = conn.ctx.auth.generation();
+                if generation != conn.ctx.auth_generation {
+                    Arc::make_mut(&mut conn).ctx.auth_generation = generation;
+                }
                 if !handle_inbound_frame(&conn, frame, max_frame_body, &mut shutdown_rx).await {
                     break;
                 }

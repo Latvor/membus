@@ -143,7 +143,7 @@ pub(super) async fn handle_atomic_kv(
             Some(IdempotencyContext {
                 scope_namespace: ns.clone(),
                 principal_id: principal
-                    .filter(|_| state.ctx.auth.mode() == AuthMode::Enforced)
+                    .filter(|_| state.ctx.auth.mode() != AuthMode::Disabled)
                     .map(|p| p.id.clone()),
                 is_tx: false,
                 key: token,

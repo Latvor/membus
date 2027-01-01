@@ -85,7 +85,6 @@ pub(super) async fn handle_replication_apply(
     Json(req): Json<HttpReplicationApplyReq>,
 ) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
-    state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
     let delta = match (req.wire_delta, req.delta) {
         (Some(wire), None) => ReplicatedDelta::from(wire),
         (None, Some(legacy)) => legacy,
@@ -100,6 +99,7 @@ pub(super) async fn handle_replication_apply(
             )));
         }
     };
+    state.ctx.auth.authorize_delta(principal.as_ref(), &delta)?;
     if let Some(idx) = &delta.indexes {
         state
             .ctx
@@ -413,14 +413,12 @@ pub(super) async fn handle_replication_leases_apply(
     use base64::Engine as _;
 
     let principal = authenticate_http(&state, &headers)?;
-    state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
     if req.entries.len() > 1024 {
         return Err(HttpError(MembusError::InvalidArgument(
             "replicated lease batch exceeds 1024 entries".to_owned(),
         )));
     }
     let role_epoch = parse_role_epoch_header(&headers)?;
-    state.ctx.check_replicated_apply_allowed(role_epoch)?;
     let mut decoded = Vec::with_capacity(req.entries.len());
     for item in req.entries {
         let key = B64
@@ -431,6 +429,19 @@ pub(super) async fn handle_replication_leases_apply(
         })?;
         decoded.push((key, record));
     }
+    let namespaces = decoded
+        .iter()
+        .map(|(key, _)| {
+            crate::storage::codec::decode_kv_key(key)
+                .map(|(ns, _)| ns)
+                .map_err(|_| MembusError::InvalidArgument("invalid replicated lease key".into()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    state
+        .ctx
+        .auth
+        .authorize_replication(principal.as_ref(), namespaces.into_iter())?;
+    state.ctx.check_replicated_apply_allowed(role_epoch)?;
     let total = decoded.len();
     let ctx = state.ctx.clone();
     let storage = Arc::clone(&state.ctx.storage);
@@ -465,7 +476,10 @@ pub(super) async fn handle_replication_catalog_export(
     Path(ns): Path<String>,
 ) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
-    state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
+    state
+        .ctx
+        .auth
+        .authorize_replication(principal.as_ref(), std::iter::once(ns.as_str()))?;
     let catalog = Arc::clone(&state.ctx.catalog);
     let snap = run_blocking_query(
         state.ctx.config.query_timeout,
@@ -483,7 +497,10 @@ pub(super) async fn handle_replication_catalog_install(
     Json(snap): Json<crate::catalog::ReplicatedCatalogSnapshot>,
 ) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
-    state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
+    state
+        .ctx
+        .auth
+        .authorize_replication(principal.as_ref(), std::iter::once(ns.as_str()))?;
     if snap.namespace != ns {
         return Err(HttpError(MembusError::InvalidArgument(format!(
             "replicated catalog path namespace '{ns}' differs from body namespace '{}'",
@@ -536,7 +553,10 @@ pub(super) async fn handle_replication_search_ops(
     Json(req): Json<HttpReplicatedSearchOpsReq>,
 ) -> Result<AxumResponse, HttpError> {
     let principal = authenticate_http(&state, &headers)?;
-    state.ctx.auth.authorize_admin(principal.as_ref(), None)?;
+    state.ctx.auth.authorize_replication(
+        principal.as_ref(),
+        req.ops.iter().map(crate::types::SearchLogOp::namespace),
+    )?;
     let role_epoch = parse_role_epoch_header(&headers)?;
     state.ctx.check_replicated_apply_allowed(role_epoch)?;
     let ctx = state.ctx.clone();

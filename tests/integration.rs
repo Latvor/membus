@@ -87,6 +87,8 @@ mod search_backup_point_in_time;
 #[cfg(feature = "server")]
 mod search_tantivy;
 #[cfg(feature = "server")]
+mod selected_writes;
+#[cfg(feature = "server")]
 mod serve_graph_owner_factoring;
 #[cfg(feature = "server")]
 mod signals_delivery;

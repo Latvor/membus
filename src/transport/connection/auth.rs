@@ -349,7 +349,7 @@ fn authorize_domain_request(
             ..
         } => auth.authorize(principal, namespace, key_prefix, Permission::Read),
         Request::ApplyReplicatedDelta { delta, .. } => {
-            auth.authorize_admin(principal, None)?;
+            auth.authorize_delta(principal, delta)?;
             if let Some(idx) = &delta.indexes {
                 auth.authorize_index_mutations(principal, &delta.namespace, idx)?;
             }

@@ -107,6 +107,8 @@ pub struct ServerContext {
     pub(crate) storage: Arc<dyn StorageEngine>,
     pub(crate) broker: Arc<SignalBroker>,
     pub(crate) auth: Arc<AuthStore>,
+    /// Captured before resolving the caller, carried into queued blocking work.
+    pub(super) auth_generation: u64,
     pub(crate) leases: Arc<LeaseManager>,
     pub(crate) catalog: Arc<CollectionCatalog>,
     pub(crate) search: Option<Arc<SearchEngine>>,
@@ -133,7 +135,24 @@ pub struct ServerContext {
     pub(crate) next_snapshot_id: Arc<AtomicU64>,
 }
 
+/// Both guards live through the storage operation, even after a client disconnects.
+pub(crate) struct MutationPermit<'a> {
+    _policy: parking_lot::RwLockReadGuard<'a, AuthConfig>,
+    _role: WritePermit<'a>,
+}
+
 impl ServerContext {
+    fn acquire_mutation(
+        &self,
+        kind: WriteKind,
+        epoch: Option<u64>,
+    ) -> Result<MutationPermit<'_>, MembusError> {
+        Ok(MutationPermit {
+            _policy: self.auth.write_policy(self.auth_generation)?,
+            _role: self.role_policy.acquire(kind, epoch)?,
+        })
+    }
+
     pub fn new(
         storage: Arc<dyn StorageEngine>,
         broker: Arc<SignalBroker>,
@@ -157,6 +176,7 @@ impl ServerContext {
             storage,
             broker,
             auth: Arc::new(AuthStore::disabled()),
+            auth_generation: 1,
             leases,
             catalog,
             search: None,
@@ -181,10 +201,12 @@ impl ServerContext {
 
     pub fn with_auth(mut self, auth: AuthConfig) -> Self {
         self.auth = Arc::new(AuthStore::new(auth));
+        self.auth_generation = self.auth.generation();
         self
     }
 
     pub fn with_auth_store(mut self, auth: Arc<AuthStore>) -> Self {
+        self.auth_generation = auth.generation();
         self.auth = auth;
         self
     }
@@ -362,9 +384,8 @@ impl ServerContext {
     pub(crate) fn acquire_client_write_fence(
         &self,
         supplied_role_epoch: Option<u64>,
-    ) -> Result<WritePermit<'_>, MembusError> {
-        self.role_policy
-            .acquire(WriteKind::Client, supplied_role_epoch)
+    ) -> Result<MutationPermit<'_>, MembusError> {
+        self.acquire_mutation(WriteKind::Client, supplied_role_epoch)
     }
 
     /// Enforce slot-role fencing for authenticated replicated delta application.
@@ -380,9 +401,8 @@ impl ServerContext {
     pub(crate) fn acquire_replicated_apply_fence(
         &self,
         supplied_role_epoch: Option<u64>,
-    ) -> Result<WritePermit<'_>, MembusError> {
-        self.role_policy
-            .acquire(WriteKind::Replication, supplied_role_epoch)
+    ) -> Result<MutationPermit<'_>, MembusError> {
+        self.acquire_mutation(WriteKind::Replication, supplied_role_epoch)
     }
 
     /// Enforce slot-role fencing for catalog registration and migration metadata writes.
@@ -399,8 +419,7 @@ impl ServerContext {
     pub(crate) fn acquire_catalog_write_fence(
         &self,
         supplied_role_epoch: Option<u64>,
-    ) -> Result<WritePermit<'_>, MembusError> {
-        self.role_policy
-            .acquire(WriteKind::Catalog, supplied_role_epoch)
+    ) -> Result<MutationPermit<'_>, MembusError> {
+        self.acquire_mutation(WriteKind::Catalog, supplied_role_epoch)
     }
 }

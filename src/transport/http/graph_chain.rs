@@ -136,7 +136,7 @@ impl Plan {
             .collect();
         let idempotency = IdempotencyContext {
             scope_namespace: digest(&encode(&(CAPABILITY, &request.namespace))?),
-            principal_id: if ctx.auth.mode() == AuthMode::Enforced {
+            principal_id: if ctx.auth.mode() != AuthMode::Disabled {
                 principal.map(|p| p.id.clone())
             } else {
                 None

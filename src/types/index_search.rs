@@ -252,6 +252,16 @@ pub enum SearchLogOp {
 }
 
 #[cfg(feature = "server")]
+impl SearchLogOp {
+    pub(crate) fn namespace(&self) -> &str {
+        match self {
+            Self::Index(doc) => &doc.namespace,
+            Self::Delete { namespace, .. } | Self::RevokePrefix { namespace, .. } => namespace,
+        }
+    }
+}
+
+#[cfg(feature = "server")]
 impl super::core::MutationOp {
     /// The overlay and log replay must project the same ordered stream. A plain
     /// removal retires the document identified by the exact namespace and key.

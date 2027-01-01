@@ -4,15 +4,42 @@ use std::sync::Arc;
 
 use parking_lot::Mutex as FastMutex;
 
+use crate::auth::{AuthConfig, AuthStore};
 use crate::mesh::protocol::{validate_node_id, MeshDeltaEnvelope};
 use crate::search::SearchEngine;
 use crate::storage::StorageEngine;
-use crate::types::{sanitize_search_log_op, Ack, MembusError, ReplicatedDelta};
+use crate::types::{
+    sanitize_search_log_op, Ack, AuthMode, MembusError, Permission, ReplicatedDelta,
+};
 
 use self::search_ops::apply_standalone_search_ops;
 use super::watermarks::update_peer_inbound_watermark;
 
+// The mesh carries no caller credentials. Validate the entire envelope before
+// the first write, including search targets independent of the primary key.
+fn authorize_envelope(
+    policy: &AuthConfig,
+    envelope: &MeshDeltaEnvelope,
+) -> Result<(), MembusError> {
+    if policy.mode() == AuthMode::SelectedWrites {
+        for delta in &envelope.deltas {
+            if delta.idempotency_receipt.is_some() {
+                policy.authorize_admin(None, None)?;
+            }
+            policy.authorize(None, &delta.namespace, &delta.key, Permission::Write)?;
+            if let Some(op) = &delta.search_op {
+                policy.authorize_search_op(None, op)?;
+            }
+        }
+        for op in &envelope.standalone_search_ops {
+            policy.authorize_search_op(None, op)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn apply_envelope_blocking(
+    auth: &AuthStore,
     storage: &dyn StorageEngine,
     search: Option<&SearchEngine>,
     local_node_id: &str,
@@ -24,6 +51,8 @@ pub(super) fn apply_envelope_blocking(
         return Ok((0, envelope.deltas.len()));
     }
     validate_node_id(&envelope.origin_node_id)?;
+    let policy = auth.write_policy(auth.generation())?;
+    authorize_envelope(&policy, envelope)?;
 
     let mut applied = 0usize;
     let mut skipped = 0usize;
@@ -83,4 +112,35 @@ pub(super) fn apply_envelope_blocking(
     )?;
 
     Ok((applied, skipped))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::SearchLogOp;
+
+    #[test]
+    fn selected_writes_checks_whole_mesh_envelope_including_search() {
+        let policy = AuthConfig::selected_writes(["locked".into()], vec![]).unwrap();
+        let mut envelope: MeshDeltaEnvelope = serde_json::from_value(serde_json::json!({
+            "origin_node_id":"source","origin_epoch":1,"origin_seq":1,
+            "deltas":[{"namespace":"open","key":"aw==","op":"Remove",
+                "stamp":{"timestamp_ms":1,"origin_node_id":"source","origin_seq":1,"value_sha256":vec![0;32]}}]
+        })).unwrap();
+        authorize_envelope(&policy, &envelope).unwrap();
+        let mut later = envelope.deltas[0].clone();
+        later.namespace = "locked".into();
+        envelope.deltas.push(later);
+        assert!(authorize_envelope(&policy, &envelope).is_err());
+        envelope.deltas.pop();
+        let op = SearchLogOp::Delete {
+            namespace: "locked".into(),
+            doc_id: "k".into(),
+        };
+        envelope.deltas[0].search_op = Some(op.clone());
+        assert!(authorize_envelope(&policy, &envelope).is_err());
+        envelope.deltas[0].search_op = None;
+        envelope.standalone_search_ops.push(op);
+        assert!(authorize_envelope(&policy, &envelope).is_err());
+    }
 }
