@@ -355,7 +355,13 @@ async fn handle_metrics(State(state): State<AdminState>) -> Response {
          membus_router_fan_in_requests_total {}\n\
          # HELP membus_router_fan_in_rejected_busy_total Total data-plane requests rejected with 503 busy by the fan-in gate.\n\
          # TYPE membus_router_fan_in_rejected_busy_total counter\n\
-         membus_router_fan_in_rejected_busy_total {}",
+         membus_router_fan_in_rejected_busy_total {}\n\
+         # HELP membus_router_caller_auth_passthrough Whether caller Authorization headers are forwarded to upstreams (1=enabled, 0=stripped).\n\
+         # TYPE membus_router_caller_auth_passthrough gauge\n\
+         membus_router_caller_auth_passthrough {}\n\
+         # HELP membus_router_reject_cross_shard_tx Whether cross-shard transactions are rejected fail-closed (1=enabled, 0=fallback).\n\
+         # TYPE membus_router_reject_cross_shard_tx gauge\n\
+         membus_router_reject_cross_shard_tx {}",
         u8::from(state.runtime.is_ready()),
         u8::from(coalesce.enabled),
         coalesce.window_ms,
@@ -387,6 +393,8 @@ async fn handle_metrics(State(state): State<AdminState>) -> Response {
         fan_in.max_in_flight,
         fan_in.requests_total,
         fan_in.rejected_busy_total,
+        u8::from(state.runtime.caller_auth_passthrough),
+        u8::from(state.runtime.reject_cross_shard_tx),
     );
 
     let _ = writeln!(
@@ -1512,8 +1520,187 @@ mod tests {
             "membus_router_shadow_queue_depth",
             "membus_router_shard_routes_configured",
             "membus_router_fan_in_max_in_flight",
+            "membus_router_caller_auth_passthrough 1",
+            "membus_router_reject_cross_shard_tx 1",
         ] {
             assert!(text.contains(metric), "missing metric {metric} in:\n{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn router_metrics_and_data_plane_enforce_latvor_env_config() {
+        use crate::router::config::{parse_router_args_with_env, RouterCliCommand};
+        use crate::router::proxy::build_data_router_full;
+        use crate::router::shard_map::parse_shard_map_entries;
+
+        let RouterCliCommand::Run(cfg) = parse_router_args_with_env(
+            [
+                "--edge-gateway",
+                "--upstream-url",
+                "http://127.0.0.1:18080",
+                "--admin-listen",
+                "127.0.0.1:18422",
+            ],
+            |k| match k {
+                "LATVOR_H2_LANES" => Some("12".to_owned()),
+                "LATVOR_COALESCE_WINDOW_MS" => Some("22".to_owned()),
+                "LATVOR_CALLER_AUTH_PASSTHROUGH" => Some("false".to_owned()),
+                "LATVOR_REJECT_CROSS_SHARD_TX" => Some("true".to_owned()),
+                _ => None,
+            },
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+
+        let slot_a = Arc::new(
+            crate::router::upstream::UpstreamClient::new_with_h2_lanes(
+                SlotId::SlotA,
+                &cfg.slot_a,
+                cfg.max_body_bytes,
+                cfg.h2_lanes,
+            )
+            .unwrap(),
+        );
+        let slot_b = Arc::new(
+            crate::router::upstream::UpstreamClient::new_with_h2_lanes(
+                SlotId::SlotB,
+                &cfg.slot_b,
+                cfg.max_body_bytes,
+                cfg.h2_lanes,
+            )
+            .unwrap(),
+        );
+        let runtime = Arc::new(RouterRuntime::new(slot_a, slot_b, &cfg, None).unwrap());
+        let coalescer = Arc::new(ReadCoalescer::new(cfg.coalesce_enabled, cfg.coalesce_window_ms));
+        let shard_entries =
+            parse_shard_map_entries("repo-=http://127.0.0.1:19101,task-=http://127.0.0.1:19102")
+                .unwrap();
+        let shard_router = Arc::new(
+            ShardRouter::new_with_options(
+                &shard_entries,
+                cfg.max_body_bytes,
+                cfg.h2_lanes,
+                cfg.reject_cross_shard_tx,
+            )
+            .unwrap(),
+        );
+
+        let admin_app = build_admin_router_with_telemetry(
+            Arc::clone(&runtime),
+            Arc::clone(&coalescer),
+            Arc::clone(&shard_router),
+        );
+        let metrics_resp = admin_app
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(metrics_resp.status(), StatusCode::OK);
+        let bytes = metrics_resp.into_body().collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        for metric in [
+            "membus_router_h2_lanes_configured{slot=\"slot-a\"} 12",
+            "membus_router_coalesce_window_ms 22",
+            "membus_router_caller_auth_passthrough 0",
+            "membus_router_reject_cross_shard_tx 1",
+        ] {
+            assert!(text.contains(metric), "missing metric {metric} in:\n{text}");
+        }
+
+        // Cross-shard /v2/tx is rejected fail-closed with 400 cross_shard_tx_unsupported.
+        let data_app = build_data_router_full(
+            runtime,
+            cfg.max_body_bytes,
+            None,
+            coalescer,
+            shard_router,
+        );
+        let cross_tx = r#"{"guards":[],"mutations":[{"mutation":{"namespace":"repo-a","key":[1],"op":{"Put":{"value":[1]}}}},{"mutation":{"namespace":"task-b","key":[2],"op":{"Put":{"value":[2]}}}}]}"#;
+        let tx_resp = data_app
+            .oneshot(
+                Request::post("/v2/tx")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(cross_tx))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tx_resp.status(), StatusCode::BAD_REQUEST);
+        let tx_body = tx_resp.into_body().collect().await.unwrap().to_bytes();
+        let tx_text = std::str::from_utf8(&tx_body).unwrap();
+        assert!(
+            tx_text.contains("cross_shard_tx_unsupported"),
+            "unexpected body: {tx_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn caller_auth_passthrough_controls_authorization_header_forwarding() {
+        use crate::router::proxy::build_data_router_full;
+        use axum::routing::get;
+
+        let echo_app = Router::new().route(
+            "/v2/kv/ns/k",
+            get(|headers: HeaderMap| async move {
+                headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("none")
+                    .to_owned()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, echo_app).await;
+        });
+
+        for (passthrough, expected) in [(true, "Bearer caller-secret"), (false, "none")] {
+            let mut cfg = crate::router::config::RouterConfig::default();
+            cfg.edge_gateway = true;
+            cfg.shadow_enabled = false;
+            cfg.slot_a.url = format!("http://{addr}");
+            cfg.caller_auth_passthrough = passthrough;
+            let slot_a = Arc::new(
+                crate::router::upstream::UpstreamClient::new_with_h2_lanes(
+                    SlotId::SlotA,
+                    &cfg.slot_a,
+                    cfg.max_body_bytes,
+                    cfg.h2_lanes,
+                )
+                .unwrap(),
+            );
+            let slot_b = Arc::new(
+                crate::router::upstream::UpstreamClient::new_with_h2_lanes(
+                    SlotId::SlotB,
+                    &cfg.slot_b,
+                    cfg.max_body_bytes,
+                    cfg.h2_lanes,
+                )
+                .unwrap(),
+            );
+            let runtime = Arc::new(RouterRuntime::new(slot_a, slot_b, &cfg, None).unwrap());
+            let coalescer = Arc::new(ReadCoalescer::new(false, 0));
+            let shard_router = Arc::new(
+                ShardRouter::new_with_options(&[], cfg.max_body_bytes, cfg.h2_lanes, true).unwrap(),
+            );
+            let data_app =
+                build_data_router_full(runtime, cfg.max_body_bytes, None, coalescer, shard_router);
+
+            let resp = data_app
+                .oneshot(
+                    Request::get("/v2/kv/ns/k")
+                        .header(header::AUTHORIZATION, "Bearer caller-secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(std::str::from_utf8(&body).unwrap(), expected);
+        }
+
+        server.abort();
     }
 }

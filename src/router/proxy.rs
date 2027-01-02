@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
-use axum::http::header::{HeaderName, HeaderValue};
+use axum::http::header::{self, HeaderName, HeaderValue};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
@@ -162,6 +162,10 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
     // Strip standard and RFC 9110 `Connection`-nominated hop-by-hop headers BEFORE security
     // checks and proxy header injection.
     let mut headers = strip_hop_by_hop_headers(req.headers());
+    if !state.runtime.caller_auth_passthrough {
+        headers.remove(header::AUTHORIZATION);
+        headers.remove(header::PROXY_AUTHORIZATION);
+    }
 
     let body = match to_bytes(req.into_body(), state.max_body_bytes).await {
         Ok(b) => b,
@@ -624,6 +628,10 @@ async fn route_unproxied(
         Disposition::SignalStream => forward_signal_stream(state, req, path_and_query).await,
         Disposition::UpdatesRead if req.method() == Method::GET => {
             let mut headers = strip_hop_by_hop_headers(req.headers());
+            if !state.runtime.caller_auth_passthrough {
+                headers.remove(header::AUTHORIZATION);
+                headers.remove(header::PROXY_AUTHORIZATION);
+            }
             if let Some(err_resp) = validate_and_strip_route_origin(&mut headers, false) {
                 return err_resp;
             }
@@ -668,6 +676,10 @@ async fn forward_signal_stream(state: &ProxyState, req: Request, path_and_query:
         );
     }
     let mut headers = strip_hop_by_hop_headers(req.headers());
+    if !state.runtime.caller_auth_passthrough {
+        headers.remove(header::AUTHORIZATION);
+        headers.remove(header::PROXY_AUTHORIZATION);
+    }
     if let Some(err_resp) = validate_and_strip_route_origin(&mut headers, false) {
         return err_resp;
     }

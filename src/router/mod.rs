@@ -31,10 +31,10 @@ use crate::types::MembusError;
 
 pub use coalesce::{CoalesceMetrics, DEFAULT_COALESCE_WINDOW_MS, MAX_COALESCE_WINDOW_MS};
 pub use config::{
-    load_secret_file, parse_router_args, router_usage_text, validate_router_bind_security,
-    validate_router_config, CutoverHoldConfig, RouterCliCommand, RouterConfig, ShadowQueueConfig,
-    ShardRouteConfig, SlotEndpointConfig, SlotId, DEFAULT_MAX_IN_FLIGHT,
-    DEFAULT_ROUTER_DRAIN_TIMEOUT,
+    load_secret_file, parse_router_args, parse_router_args_with_env, router_usage_text,
+    validate_router_bind_security, validate_router_config, CutoverHoldConfig, RouterCliCommand,
+    RouterConfig, ShadowQueueConfig, ShardRouteConfig, SlotEndpointConfig, SlotId,
+    DEFAULT_H2_LANES, DEFAULT_MAX_IN_FLIGHT, DEFAULT_ROUTER_DRAIN_TIMEOUT, MAX_H2_LANES,
 };
 pub use cutover_hold::{CutoverHoldError, CutoverHoldGate, CutoverHoldGuard, CutoverHoldMetrics};
 pub use shadow_queue::{
@@ -252,15 +252,17 @@ impl AbRouterServer {
     pub async fn start(cfg: RouterConfig) -> Result<RouterHandle, MembusError> {
         validate_router_config(&cfg)?;
 
-        let slot_a = Arc::new(UpstreamClient::new(
+        let slot_a = Arc::new(UpstreamClient::new_with_h2_lanes(
             SlotId::SlotA,
             &cfg.slot_a,
             cfg.max_body_bytes,
+            cfg.h2_lanes,
         )?);
-        let slot_b = Arc::new(UpstreamClient::new(
+        let slot_b = Arc::new(UpstreamClient::new_with_h2_lanes(
             SlotId::SlotB,
             &cfg.slot_b,
             cfg.max_body_bytes,
+            cfg.h2_lanes,
         )?);
 
         let admin_token = match (&cfg.admin_inline_token, &cfg.admin_token_file) {
@@ -291,9 +293,11 @@ impl AbRouterServer {
             cfg.coalesce_enabled,
             cfg.coalesce_window_ms,
         ));
-        let shard_router = Arc::new(shard_map::ShardRouter::new(
+        let shard_router = Arc::new(shard_map::ShardRouter::new_with_options(
             &cfg.shard_map,
             cfg.max_body_bytes,
+            cfg.h2_lanes,
+            cfg.reject_cross_shard_tx,
         )?);
 
         let data_app = proxy::build_data_router_full(

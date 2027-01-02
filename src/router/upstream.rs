@@ -37,10 +37,12 @@ use crate::types::{
 
 /// Upper bound on idle HTTP/1.1 keep-alive connections retained per upstream slot (fallback path).
 const MAX_IDLE_CONNS: usize = 512;
-/// Persistent multiplexed HTTP/2 (`h2` / `h2c`) connection lanes per upstream slot.
+/// Default persistent multiplexed HTTP/2 (`h2` / `h2c`) connection lanes per upstream slot.
 /// 8 lanes eliminate single-TCP-socket HOL blocking while capping upstream sockets at 8 total
 /// (0 `TIME_WAIT` churn even under 10,000+ concurrent agents).
-const H2_LANES: usize = 8;
+pub const DEFAULT_H2_LANES: usize = 8;
+/// Hard upper bound on persistent HTTP/2 lanes per upstream slot.
+pub const MAX_H2_LANES: usize = 256;
 /// Bounded retries for transient pre-send TCP connect errors (`AddrInUse` / reset) before
 /// any request bytes leave the router.
 const MAX_TRANSIENT_CONNECT_RETRIES: usize = 2;
@@ -291,7 +293,7 @@ pub struct UpstreamClient {
     /// Protocol capability state: switches to multiplexed HTTP/2 once the slot advertises
     /// `x-membus-h2: 1` (plaintext `h2c`) or negotiates ALPN `h2` (TLS).
     h2_mode: AtomicU8,
-    /// Fixed pool of persistent multiplexed HTTP/2 connections (`H2_LANES` TCP sockets total).
+    /// Fixed pool of persistent multiplexed HTTP/2 connections (`h2_lanes` TCP sockets total).
     h2_lanes: Box<[H2Lane]>,
     h2_next_lane: AtomicUsize,
     /// Bounded LIFO pool of idle HTTP/1.1 keep-alive connections for legacy/HTTP1-only peers.
@@ -304,6 +306,20 @@ impl UpstreamClient {
         cfg: &SlotEndpointConfig,
         max_body_bytes: usize,
     ) -> Result<Self, MembusError> {
+        Self::new_with_h2_lanes(slot, cfg, max_body_bytes, DEFAULT_H2_LANES)
+    }
+
+    pub fn new_with_h2_lanes(
+        slot: SlotId,
+        cfg: &SlotEndpointConfig,
+        max_body_bytes: usize,
+        h2_lanes: usize,
+    ) -> Result<Self, MembusError> {
+        if h2_lanes == 0 || h2_lanes > MAX_H2_LANES {
+            return Err(MembusError::InvalidArgument(format!(
+                "h2_lanes ({h2_lanes}) must be within 1..={MAX_H2_LANES}"
+            )));
+        }
         let url = ParsedUpstreamUrl::parse(&cfg.url)?;
         let control_bearer_token = match (&cfg.inline_token, &cfg.token_file) {
             (Some(inline), _) if !inline.trim().is_empty() => Some(inline.trim().to_owned()),
@@ -355,7 +371,7 @@ impl UpstreamClient {
             tls,
             max_body_bytes: max_body_bytes.max(1024),
             h2_mode: AtomicU8::new(H2_MODE_UNKNOWN),
-            h2_lanes: (0..H2_LANES).map(|_| H2Lane::new()).collect(),
+            h2_lanes: (0..h2_lanes).map(|_| H2Lane::new()).collect(),
             h2_next_lane: AtomicUsize::new(0),
             idle: Mutex::new(Vec::new()),
         })
@@ -1895,9 +1911,9 @@ mod tests {
         }
         let total_accepts = accepts.load(Ordering::SeqCst);
         assert!(
-            total_accepts <= 1 + H2_LANES,
+            total_accepts <= 1 + DEFAULT_H2_LANES,
             "expected <= {} TCP sockets for 202 requests via H2 multiplexing, got {total_accepts}",
-            1 + H2_LANES
+            1 + DEFAULT_H2_LANES
         );
         server_task.abort();
     }

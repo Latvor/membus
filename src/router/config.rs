@@ -16,6 +16,7 @@ pub use super::endpoint::{load_secret_file, SlotEndpointConfig};
 pub use super::local_ipc::{validate_pipe_name, validate_uds_path};
 pub use super::shard_map::{parse_shard_map_entries, ShardRouteConfig};
 pub use super::slot::SlotId;
+pub use super::upstream::{DEFAULT_H2_LANES, MAX_H2_LANES};
 
 impl SlotId {
     pub fn parse(raw: &str) -> Result<Self, MembusError> {
@@ -93,6 +94,12 @@ pub struct RouterConfig {
     pub coalesce_enabled: bool,
     /// Single-flight read coalescing join window in milliseconds (0–15ms default; max 50ms).
     pub coalesce_window_ms: u64,
+    /// Number of persistent multiplexed HTTP/2 lanes per upstream slot/shard (default: 8, max: 256).
+    pub h2_lanes: usize,
+    /// Forward caller `Authorization` headers to upstream slots/shards on data-plane requests (default: `true`).
+    pub caller_auth_passthrough: bool,
+    /// Reject cross-shard `/v2/tx` transactions fail-closed when shard routing is configured (default: `true`).
+    pub reject_cross_shard_tx: bool,
     pub slot_a: SlotEndpointConfig,
     pub slot_b: SlotEndpointConfig,
     pub initial_primary: SlotId,
@@ -138,6 +145,9 @@ impl Default for RouterConfig {
             shard_map: Vec::new(),
             coalesce_enabled: true,
             coalesce_window_ms: DEFAULT_COALESCE_WINDOW_MS,
+            h2_lanes: DEFAULT_H2_LANES,
+            caller_auth_passthrough: true,
+            reject_cross_shard_tx: true,
             slot_a: SlotEndpointConfig::new("http://127.0.0.1:18080"),
             slot_b: SlotEndpointConfig::new("http://127.0.0.1:18081"),
             initial_primary: SlotId::SlotA,
@@ -197,6 +207,9 @@ OPTIONS:
     --upstream-url <URL>                Single upstream gateway URL (used with --edge-gateway)
     --coalesce-disabled                 Disable single-flight in-flight read coalescing
     --coalesce-window-ms <MS>           Single-flight read join window in ms (default: 15, max: 50)
+    --h2-lanes <N>                      Persistent HTTP/2 lanes per upstream slot/shard (default: 8, max: 256)
+    --caller-auth-passthrough[=<bool>]  Forward caller Authorization headers on data-plane requests (default: true)
+    --reject-cross-shard-tx[=<bool>]    Reject cross-shard transactions fail-closed (default: true)
     --admin-listen <ADDR>               Admin control-plane listen address (default: 127.0.0.1:8081)
     --slot-a-url <URL>                  Upstream Slot A base URL (http:// or https://)
     --slot-b-url <URL>                  Upstream Slot B base URL (http:// or https://)
@@ -243,6 +256,19 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    parse_router_args_with_env(args, |key| std::env::var(key).ok())
+}
+
+/// Parse CLI arguments with an explicit environment lookup function (CLI flags take precedence).
+pub fn parse_router_args_with_env<I, S, F>(
+    args: I,
+    get_env: F,
+) -> Result<RouterCliCommand, MembusError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+    F: Fn(&str) -> Option<String>,
+{
     let raw: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
     if raw
         .first()
@@ -255,13 +281,23 @@ where
     let mut cfg = RouterConfig::default();
     let mut slot_a_set = false;
     let mut slot_b_set = false;
-    apply_env_defaults(&mut cfg, &mut slot_a_set, &mut slot_b_set)?;
+    apply_env_defaults(&mut cfg, &mut slot_a_set, &mut slot_b_set, &get_env)?;
 
     let mut idx = 0;
     while idx < raw.len() {
         let arg = raw[idx].as_str();
         if let Some(val) = arg.strip_prefix("--shadow-enabled=") {
             cfg.shadow_enabled = parse_bool_flag(val, "--shadow-enabled")?;
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--caller-auth-passthrough=") {
+            cfg.caller_auth_passthrough = parse_bool_flag(val, "--caller-auth-passthrough")?;
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--reject-cross-shard-tx=") {
+            cfg.reject_cross_shard_tx = parse_bool_flag(val, "--reject-cross-shard-tx")?;
             idx += 1;
             continue;
         }
@@ -321,6 +357,37 @@ where
                             "--coalesce-window-ms must be a non-negative integer".to_owned(),
                         )
                     })?;
+            }
+            "--h2-lanes" => {
+                idx += 1;
+                cfg.h2_lanes =
+                    parse_positive_usize(require_val(&raw, idx, "--h2-lanes")?, "--h2-lanes")?;
+            }
+            "--caller-auth-passthrough" => {
+                if let Some(next) = raw.get(idx + 1) {
+                    if !next.starts_with("--") {
+                        cfg.caller_auth_passthrough =
+                            parse_bool_flag(next, "--caller-auth-passthrough")?;
+                        idx += 1;
+                    } else {
+                        cfg.caller_auth_passthrough = true;
+                    }
+                } else {
+                    cfg.caller_auth_passthrough = true;
+                }
+            }
+            "--reject-cross-shard-tx" => {
+                if let Some(next) = raw.get(idx + 1) {
+                    if !next.starts_with("--") {
+                        cfg.reject_cross_shard_tx =
+                            parse_bool_flag(next, "--reject-cross-shard-tx")?;
+                        idx += 1;
+                    } else {
+                        cfg.reject_cross_shard_tx = true;
+                    }
+                } else {
+                    cfg.reject_cross_shard_tx = true;
+                }
             }
             "--admin-listen" => {
                 idx += 1;
@@ -635,6 +702,12 @@ pub fn validate_router_config(cfg: &RouterConfig) -> Result<(), MembusError> {
             cfg.coalesce_window_ms
         )));
     }
+    if cfg.h2_lanes == 0 || cfg.h2_lanes > MAX_H2_LANES {
+        return Err(MembusError::InvalidArgument(format!(
+            "--h2-lanes ({}) must be within 1..={MAX_H2_LANES}",
+            cfg.h2_lanes
+        )));
+    }
     if let Some(pipe) = &cfg.data_pipe {
         validate_pipe_name(pipe)?;
     }
@@ -766,33 +839,37 @@ fn validate_tls_pair(label: &str, ep: &SlotEndpointConfig) -> Result<(), MembusE
     Ok(())
 }
 
-fn apply_env_defaults(
+fn apply_env_defaults<F>(
     cfg: &mut RouterConfig,
     slot_a_set: &mut bool,
     slot_b_set: &mut bool,
-) -> Result<(), MembusError> {
-    if let Ok(v) = std::env::var("AB_DATA_LISTEN") {
+    get_env: &F,
+) -> Result<(), MembusError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(v) = get_env("AB_DATA_LISTEN") {
         if !v.trim().is_empty() {
             cfg.data_listen = parse_addr(v.trim(), "AB_DATA_LISTEN")?;
         }
     }
-    if let Ok(v) = std::env::var("AB_DATA_PIPE") {
+    if let Some(v) = get_env("AB_DATA_PIPE") {
         cfg.data_pipe = opt_string(&v);
     }
-    if let Ok(v) = std::env::var("AB_DATA_UDS") {
+    if let Some(v) = get_env("AB_DATA_UDS") {
         cfg.data_uds = opt_path(&v);
     }
-    if let Ok(v) = std::env::var("AB_SHARD_MAP") {
+    if let Some(v) = get_env("AB_SHARD_MAP") {
         if !v.trim().is_empty() {
             cfg.shard_map.extend(parse_shard_map_entries(v.trim())?);
         }
     }
-    if let Ok(v) = std::env::var("AB_COALESCE_ENABLED") {
+    if let Some(v) = get_env("AB_COALESCE_ENABLED") {
         if !v.trim().is_empty() {
             cfg.coalesce_enabled = parse_bool_flag(v.trim(), "AB_COALESCE_ENABLED")?;
         }
     }
-    if let Ok(v) = std::env::var("AB_COALESCE_WINDOW_MS") {
+    if let Some(v) = get_env("AB_COALESCE_WINDOW_MS") {
         if !v.trim().is_empty() {
             cfg.coalesce_window_ms = v.trim().parse::<u64>().map_err(|_| {
                 MembusError::InvalidArgument(
@@ -801,90 +878,116 @@ fn apply_env_defaults(
             })?;
         }
     }
-    if let Ok(v) = std::env::var("AB_ADMIN_LISTEN") {
+    if let Some(v) = get_env("LATVOR_COALESCE_WINDOW_MS") {
+        if !v.trim().is_empty() {
+            cfg.coalesce_window_ms = v.trim().parse::<u64>().map_err(|_| {
+                MembusError::InvalidArgument(
+                    "LATVOR_COALESCE_WINDOW_MS must be a non-negative integer".to_owned(),
+                )
+            })?;
+        }
+    }
+    if let Some(v) = get_env("LATVOR_H2_LANES") {
+        if !v.trim().is_empty() {
+            cfg.h2_lanes = parse_positive_usize(v.trim(), "LATVOR_H2_LANES")?;
+        }
+    }
+    if let Some(v) = get_env("LATVOR_CALLER_AUTH_PASSTHROUGH") {
+        if !v.trim().is_empty() {
+            cfg.caller_auth_passthrough =
+                parse_bool_flag(v.trim(), "LATVOR_CALLER_AUTH_PASSTHROUGH")?;
+        }
+    }
+    if let Some(v) = get_env("LATVOR_REJECT_CROSS_SHARD_TX") {
+        if !v.trim().is_empty() {
+            cfg.reject_cross_shard_tx =
+                parse_bool_flag(v.trim(), "LATVOR_REJECT_CROSS_SHARD_TX")?;
+        }
+    }
+    if let Some(v) = get_env("AB_ADMIN_LISTEN") {
         if !v.trim().is_empty() {
             cfg.admin_listen = parse_addr(v.trim(), "AB_ADMIN_LISTEN")?;
         }
     }
-    if let Ok(v) = std::env::var("AB_SLOT_A_URL") {
+    if let Some(v) = get_env("AB_SLOT_A_URL") {
         if !v.trim().is_empty() {
             cfg.slot_a.url = v.trim().to_owned();
             *slot_a_set = true;
         }
     }
-    if let Ok(v) = std::env::var("AB_UPSTREAM_URL") {
+    if let Some(v) = get_env("AB_UPSTREAM_URL") {
         if !v.trim().is_empty() {
             cfg.slot_a.url = v.trim().to_owned();
             *slot_a_set = true;
         }
     }
-    if let Ok(v) = std::env::var("AB_EDGE_GATEWAY") {
+    if let Some(v) = get_env("AB_EDGE_GATEWAY") {
         if !v.trim().is_empty() {
             cfg.edge_gateway = parse_bool_flag(v.trim(), "AB_EDGE_GATEWAY")?;
         }
     }
-    if let Ok(v) = std::env::var("AB_SLOT_B_URL") {
+    if let Some(v) = get_env("AB_SLOT_B_URL") {
         if !v.trim().is_empty() {
             cfg.slot_b.url = v.trim().to_owned();
             *slot_b_set = true;
         }
     }
-    if let Ok(v) = std::env::var("AB_PRIMARY_SLOT") {
+    if let Some(v) = get_env("AB_PRIMARY_SLOT") {
         if !v.trim().is_empty() {
             parse_primary_setting(v.trim(), cfg)?;
         }
     }
-    if let Ok(v) = std::env::var("AB_SHADOW_ENABLED") {
+    if let Some(v) = get_env("AB_SHADOW_ENABLED") {
         if !v.trim().is_empty() {
             cfg.shadow_enabled = parse_bool_flag(v.trim(), "AB_SHADOW_ENABLED")?;
         }
     }
-    if let Ok(v) = std::env::var("AB_SLOT_A_TOKEN_FILE") {
+    if let Some(v) = get_env("AB_SLOT_A_TOKEN_FILE") {
         cfg.slot_a.token_file = opt_path(&v);
     }
-    if let Ok(v) = std::env::var("AB_SLOT_B_TOKEN_FILE") {
+    if let Some(v) = get_env("AB_SLOT_B_TOKEN_FILE") {
         cfg.slot_b.token_file = opt_path(&v);
     }
-    if let Ok(v) = std::env::var("AB_ADMIN_TOKEN_FILE") {
+    if let Some(v) = get_env("AB_ADMIN_TOKEN_FILE") {
         cfg.admin_token_file = opt_path(&v);
     }
-    if let Ok(v) = std::env::var("AB_SHADOW_MAX_QUEUE_OPS") {
+    if let Some(v) = get_env("AB_SHADOW_MAX_QUEUE_OPS") {
         if !v.trim().is_empty() {
             cfg.shadow.max_ops = parse_positive_usize(v.trim(), "AB_SHADOW_MAX_QUEUE_OPS")?;
         }
     }
-    if let Ok(v) = std::env::var("AB_SHADOW_MAX_QUEUE_BYTES") {
+    if let Some(v) = get_env("AB_SHADOW_MAX_QUEUE_BYTES") {
         if !v.trim().is_empty() {
             cfg.shadow.max_bytes = parse_positive_usize(v.trim(), "AB_SHADOW_MAX_QUEUE_BYTES")?;
         }
     }
-    if let Ok(v) = std::env::var("AB_SHADOW_TIMEOUT_MS") {
+    if let Some(v) = get_env("AB_SHADOW_TIMEOUT_MS") {
         if !v.trim().is_empty() {
             cfg.shadow.timeout_ms = parse_positive_u64(v.trim(), "AB_SHADOW_TIMEOUT_MS")?;
         }
     }
-    if let Ok(v) = std::env::var("AB_SHADOW_CATCHUP_INTERVAL_MS") {
+    if let Some(v) = get_env("AB_SHADOW_CATCHUP_INTERVAL_MS") {
         if !v.trim().is_empty() {
             cfg.shadow.catchup_interval_ms =
                 parse_positive_u64(v.trim(), "AB_SHADOW_CATCHUP_INTERVAL_MS")?;
         }
     }
-    if let Ok(v) = std::env::var("AB_SHADOW_MAX_BACKOFF_MS") {
+    if let Some(v) = get_env("AB_SHADOW_MAX_BACKOFF_MS") {
         if !v.trim().is_empty() {
             cfg.shadow.max_backoff_ms = parse_positive_u64(v.trim(), "AB_SHADOW_MAX_BACKOFF_MS")?;
         }
     }
-    if let Ok(v) = std::env::var("AB_PRIMARY_TIMEOUT_MS") {
+    if let Some(v) = get_env("AB_PRIMARY_TIMEOUT_MS") {
         if !v.trim().is_empty() {
             cfg.primary_timeout_ms = parse_positive_u64(v.trim(), "AB_PRIMARY_TIMEOUT_MS")?;
         }
     }
-    if let Ok(v) = std::env::var("AB_MAX_BODY_BYTES") {
+    if let Some(v) = get_env("AB_MAX_BODY_BYTES") {
         if !v.trim().is_empty() {
             cfg.max_body_bytes = parse_positive_usize(v.trim(), "AB_MAX_BODY_BYTES")?;
         }
     }
-    if let Ok(v) = std::env::var("AB_SHUTDOWN_DRAIN_TIMEOUT_MS") {
+    if let Some(v) = get_env("AB_SHUTDOWN_DRAIN_TIMEOUT_MS") {
         if !v.trim().is_empty() {
             cfg.shutdown_drain_timeout = Duration::from_millis(parse_positive_u64(
                 v.trim(),
@@ -892,40 +995,40 @@ fn apply_env_defaults(
             )?);
         }
     }
-    if let Ok(v) = std::env::var("AB_MAX_IN_FLIGHT") {
+    if let Some(v) = get_env("AB_MAX_IN_FLIGHT") {
         if !v.trim().is_empty() {
             cfg.max_in_flight = parse_positive_usize(v.trim(), "AB_MAX_IN_FLIGHT")?;
         }
     }
-    if let Ok(v) = std::env::var("AB_SLOT_A_TLS_SERVER_NAME") {
+    if let Some(v) = get_env("AB_SLOT_A_TLS_SERVER_NAME") {
         cfg.slot_a.tls_server_name = opt_string(&v);
     }
-    if let Ok(v) = std::env::var("AB_SLOT_B_TLS_SERVER_NAME") {
+    if let Some(v) = get_env("AB_SLOT_B_TLS_SERVER_NAME") {
         cfg.slot_b.tls_server_name = opt_string(&v);
     }
-    if let Ok(v) = std::env::var("AB_ACCEPT_UNVERIFIED_CAS") {
+    if let Some(v) = get_env("AB_ACCEPT_UNVERIFIED_CAS") {
         if !v.trim().is_empty() {
             cfg.accept_unverified_cas = parse_bool_flag(v.trim(), "AB_ACCEPT_UNVERIFIED_CAS")?;
         }
     }
-    if let Ok(v) = std::env::var("AB_TLS_TERMINATED_BY_PROXY") {
+    if let Some(v) = get_env("AB_TLS_TERMINATED_BY_PROXY") {
         if !v.trim().is_empty() {
             cfg.tls_terminated_by_proxy = parse_bool_flag(v.trim(), "AB_TLS_TERMINATED_BY_PROXY")?;
         }
     }
-    if let Ok(v) = std::env::var("AB_ALLOW_INSECURE_DATA_NON_LOOPBACK") {
+    if let Some(v) = get_env("AB_ALLOW_INSECURE_DATA_NON_LOOPBACK") {
         if !v.trim().is_empty() {
             cfg.allow_insecure_data_non_loopback =
                 parse_bool_flag(v.trim(), "AB_ALLOW_INSECURE_DATA_NON_LOOPBACK")?;
         }
     }
-    if let Ok(v) = std::env::var("AB_ALLOW_INSECURE_ADMIN_NON_LOOPBACK") {
+    if let Some(v) = get_env("AB_ALLOW_INSECURE_ADMIN_NON_LOOPBACK") {
         if !v.trim().is_empty() {
             cfg.allow_insecure_admin_non_loopback =
                 parse_bool_flag(v.trim(), "AB_ALLOW_INSECURE_ADMIN_NON_LOOPBACK")?;
         }
     }
-    if let Ok(v) = std::env::var("AB_ALLOW_INSECURE_NON_LOOPBACK") {
+    if let Some(v) = get_env("AB_ALLOW_INSECURE_NON_LOOPBACK") {
         if !v.trim().is_empty() {
             let legacy = parse_bool_flag(v.trim(), "AB_ALLOW_INSECURE_NON_LOOPBACK")?;
             cfg.allow_insecure_non_loopback = legacy;
@@ -1080,5 +1183,85 @@ mod single_node_tests {
 
         let _ = std::fs::remove_file(&map_path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn latvor_env_vars_parse_validate_and_yield_to_cli_flags() {
+        let base_args = [
+            "--edge-gateway",
+            "--upstream-url",
+            "http://127.0.0.1:18080",
+            "--admin-listen",
+            "127.0.0.1:18422",
+        ];
+
+        // 1. Safe defaults when unset.
+        let RouterCliCommand::Run(defaults) =
+            parse_router_args_with_env(base_args, |_| None).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(defaults.h2_lanes, DEFAULT_H2_LANES);
+        assert_eq!(defaults.coalesce_window_ms, DEFAULT_COALESCE_WINDOW_MS);
+        assert!(defaults.caller_auth_passthrough);
+        assert!(defaults.reject_cross_shard_tx);
+
+        // 2. All 4 LATVOR_* env vars parsed when set.
+        let env_map = |k: &str| match k {
+            "LATVOR_H2_LANES" => Some("16".to_owned()),
+            "LATVOR_COALESCE_WINDOW_MS" => Some("25".to_owned()),
+            "LATVOR_CALLER_AUTH_PASSTHROUGH" => Some("false".to_owned()),
+            "LATVOR_REJECT_CROSS_SHARD_TX" => Some("false".to_owned()),
+            _ => None,
+        };
+        let RouterCliCommand::Run(from_env) =
+            parse_router_args_with_env(base_args, env_map).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(from_env.h2_lanes, 16);
+        assert_eq!(from_env.coalesce_window_ms, 25);
+        assert!(!from_env.caller_auth_passthrough);
+        assert!(!from_env.reject_cross_shard_tx);
+
+        // 3. CLI flags take precedence over LATVOR_* env vars.
+        let cli_override_args = [
+            "--edge-gateway",
+            "--upstream-url",
+            "http://127.0.0.1:18080",
+            "--admin-listen",
+            "127.0.0.1:18422",
+            "--h2-lanes",
+            "4",
+            "--coalesce-window-ms",
+            "5",
+            "--caller-auth-passthrough=true",
+            "--reject-cross-shard-tx=true",
+        ];
+        let RouterCliCommand::Run(from_cli) =
+            parse_router_args_with_env(cli_override_args, env_map).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(from_cli.h2_lanes, 4);
+        assert_eq!(from_cli.coalesce_window_ms, 5);
+        assert!(from_cli.caller_auth_passthrough);
+        assert!(from_cli.reject_cross_shard_tx);
+
+        // 4. Invalid env var values fail closed.
+        for (bad_k, bad_v) in [
+            ("LATVOR_H2_LANES", "0"),
+            ("LATVOR_H2_LANES", "999"),
+            ("LATVOR_H2_LANES", "abc"),
+            ("LATVOR_COALESCE_WINDOW_MS", "51"),
+            ("LATVOR_COALESCE_WINDOW_MS", "-1"),
+            ("LATVOR_CALLER_AUTH_PASSTHROUGH", "maybe"),
+            ("LATVOR_REJECT_CROSS_SHARD_TX", "nope"),
+        ] {
+            let err = parse_router_args_with_env(base_args, |k| {
+                (k == bad_k).then(|| bad_v.to_owned())
+            });
+            assert!(err.is_err(), "expected error for {bad_k}={bad_v}");
+        }
     }
 }

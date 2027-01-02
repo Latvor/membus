@@ -15,7 +15,7 @@ use serde::Serialize;
 use crate::router::endpoint::SlotEndpointConfig;
 use crate::router::route_effect::{RouteId, RouteMatch};
 use crate::router::slot::SlotId;
-use crate::router::upstream::UpstreamClient;
+use crate::router::upstream::{UpstreamClient, DEFAULT_H2_LANES};
 use crate::types::MembusError;
 
 /// One `--shard-map` namespace-prefix routing rule.
@@ -198,6 +198,7 @@ pub(crate) enum ShardTarget {
 pub(crate) struct ShardRouter {
     /// Sorted by descending `prefix.len()`, then lexicographically by `prefix`.
     rules: Vec<CompiledShardRule>,
+    reject_cross_shard_tx: bool,
     default_total: AtomicU64,
     mapped_total: AtomicU64,
     cross_shard_rejected_total: AtomicU64,
@@ -207,6 +208,15 @@ impl ShardRouter {
     pub(crate) fn new(
         entries: &[ShardRouteConfig],
         max_body_bytes: usize,
+    ) -> Result<Self, MembusError> {
+        Self::new_with_options(entries, max_body_bytes, DEFAULT_H2_LANES, true)
+    }
+
+    pub(crate) fn new_with_options(
+        entries: &[ShardRouteConfig],
+        max_body_bytes: usize,
+        h2_lanes: usize,
+        reject_cross_shard_tx: bool,
     ) -> Result<Self, MembusError> {
         let mut by_url: HashMap<String, Arc<UpstreamClient>> = HashMap::new();
         let mut rules = Vec::with_capacity(entries.len());
@@ -224,7 +234,12 @@ impl ShardRouter {
                 Some(existing) => Arc::clone(existing),
                 None => {
                     let ep = SlotEndpointConfig::new(entry.url.clone());
-                    let created = Arc::new(UpstreamClient::new(SlotId::SlotA, &ep, max_body_bytes)?);
+                    let created = Arc::new(UpstreamClient::new_with_h2_lanes(
+                        SlotId::SlotA,
+                        &ep,
+                        max_body_bytes,
+                        h2_lanes,
+                    )?);
                     by_url.insert(normalized_url.clone(), Arc::clone(&created));
                     created
                 }
@@ -246,6 +261,7 @@ impl ShardRouter {
 
         Ok(Self {
             rules,
+            reject_cross_shard_tx,
             default_total: AtomicU64::new(0),
             mapped_total: AtomicU64::new(0),
             cross_shard_rejected_total: AtomicU64::new(0),
@@ -305,12 +321,16 @@ impl ShardRouter {
         }
 
         if distinct_ids.len() > 1 {
-            self.cross_shard_rejected_total
-                .fetch_add(1, Ordering::Relaxed);
-            return ShardTarget::CrossShard(format!(
-                "cross-shard request rejected fail-closed (spans shards: {})",
-                distinct_ids.join(", ")
-            ));
+            if self.reject_cross_shard_tx {
+                self.cross_shard_rejected_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return ShardTarget::CrossShard(format!(
+                    "cross-shard request rejected fail-closed (spans shards: {})",
+                    distinct_ids.join(", ")
+                ));
+            }
+            self.default_total.fetch_add(1, Ordering::Relaxed);
+            return ShardTarget::Default;
         }
 
         match target_rule {
@@ -469,5 +489,15 @@ mod tests {
         let cross_tx = br#"{"guards":[],"mutations":[{"mutation":{"namespace":"repo-a","key":[1],"op":{"Put":{"value":[1]}}}},{"mutation":{"namespace":"other-b","key":[2],"op":{"Put":{"value":[2]}}}}]}"#;
         let resolved = router.resolve(route_effect::lookup("/v2/tx"), &Method::POST, cross_tx);
         assert!(matches!(resolved, ShardTarget::CrossShard(_)));
+        assert_eq!(router.metrics().cross_shard_rejected_total, 1);
+
+        // When reject_cross_shard_tx is disabled, cross-shard tx falls back to default upstream.
+        let permissive =
+            ShardRouter::new_with_options(&entries, 1024 * 1024, 4, false).unwrap();
+        let fallback =
+            permissive.resolve(route_effect::lookup("/v2/tx"), &Method::POST, cross_tx);
+        assert!(matches!(fallback, ShardTarget::Default));
+        assert_eq!(permissive.metrics().cross_shard_rejected_total, 0);
+        assert_eq!(permissive.metrics().default_total, 1);
     }
 }
