@@ -5,9 +5,12 @@
 //! when no prefix matches. Cross-shard `/v2/tx` transactions are rejected fail-closed.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::http::Method;
+use serde::Serialize;
 
 use crate::router::endpoint::SlotEndpointConfig;
 use crate::router::route_effect::{RouteId, RouteMatch};
@@ -22,8 +25,19 @@ pub struct ShardRouteConfig {
     pub url: String,
 }
 
-/// Parse one or more comma-separated `PREFIX=URL` shard-map entries.
+/// Parse one or more comma-separated `PREFIX=URL` shard-map entries, OR load a `.json` shard map file.
 pub fn parse_shard_map_entries(raw: &str) -> Result<Vec<ShardRouteConfig>, MembusError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(MembusError::InvalidArgument(
+            "--shard-map requires at least one PREFIX=URL entry or a .json file path".to_owned(),
+        ));
+    }
+    if !trimmed.contains('=')
+        && (trimmed.to_ascii_lowercase().ends_with(".json") || Path::new(trimmed).is_file())
+    {
+        return parse_shard_map_json_file(Path::new(trimmed));
+    }
     let mut entries = Vec::new();
     for part in raw.split(',') {
         let trimmed = part.trim();
@@ -32,30 +46,10 @@ pub fn parse_shard_map_entries(raw: &str) -> Result<Vec<ShardRouteConfig>, Membu
         }
         let Some((prefix, url)) = trimmed.split_once('=') else {
             return Err(MembusError::InvalidArgument(format!(
-                "invalid --shard-map entry '{trimmed}' (expected PREFIX=URL)"
+                "invalid --shard-map entry '{trimmed}' (expected PREFIX=URL or .json file path)"
             )));
         };
-        let prefix = prefix.trim();
-        let url = url.trim();
-        if prefix.is_empty() {
-            return Err(MembusError::InvalidArgument(format!(
-                "invalid --shard-map entry '{trimmed}': prefix must not be empty"
-            )));
-        }
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return Err(MembusError::InvalidArgument(format!(
-                "invalid --shard-map URL '{url}' for prefix '{prefix}' (must start with http:// or https://)"
-            )));
-        }
-        if url.contains('?') || url.contains('#') {
-            return Err(MembusError::InvalidArgument(format!(
-                "invalid --shard-map URL '{url}' for prefix '{prefix}': must not contain query or fragment"
-            )));
-        }
-        entries.push(ShardRouteConfig {
-            prefix: prefix.to_owned(),
-            url: url.to_owned(),
-        });
+        entries.push(validate_shard_route(prefix, url)?);
     }
     if entries.is_empty() {
         return Err(MembusError::InvalidArgument(
@@ -63,6 +57,122 @@ pub fn parse_shard_map_entries(raw: &str) -> Result<Vec<ShardRouteConfig>, Membu
         ));
     }
     Ok(entries)
+}
+
+fn validate_shard_route(prefix: &str, url: &str) -> Result<ShardRouteConfig, MembusError> {
+    let prefix = prefix.trim();
+    let url = url.trim();
+    if prefix.is_empty() {
+        return Err(MembusError::InvalidArgument(
+            "invalid --shard-map entry: prefix must not be empty".to_owned(),
+        ));
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(MembusError::InvalidArgument(format!(
+            "invalid --shard-map URL '{url}' for prefix '{prefix}' (must start with http:// or https://)"
+        )));
+    }
+    if url.contains('?') || url.contains('#') {
+        return Err(MembusError::InvalidArgument(format!(
+            "invalid --shard-map URL '{url}' for prefix '{prefix}': must not contain query or fragment"
+        )));
+    }
+    Ok(ShardRouteConfig {
+        prefix: prefix.to_owned(),
+        url: url.to_owned(),
+    })
+}
+
+fn parse_shard_map_json_file(path: &Path) -> Result<Vec<ShardRouteConfig>, MembusError> {
+    let content = std::fs::read_to_string(path).map_err(|err| {
+        MembusError::InvalidArgument(format!(
+            "failed to read --shard-map JSON file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let value: serde_json::Value = serde_json::from_str(&content).map_err(|err| {
+        MembusError::InvalidArgument(format!(
+            "invalid --shard-map JSON file '{}': {err}",
+            path.display()
+        ))
+    })?;
+
+    let mut entries = Vec::new();
+    let parse_array = |arr: &[serde_json::Value],
+                       out: &mut Vec<ShardRouteConfig>|
+     -> Result<(), MembusError> {
+        for item in arr {
+            let obj = item.as_object().ok_or_else(|| {
+                MembusError::InvalidArgument(
+                    "--shard-map JSON array entries must be objects with prefix and url".to_owned(),
+                )
+            })?;
+            let prefix = obj
+                .get("prefix")
+                .or_else(|| obj.get("namespace_prefix"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    MembusError::InvalidArgument(
+                        "--shard-map JSON entry missing string 'prefix'".to_owned(),
+                    )
+                })?;
+            let url = obj
+                .get("url")
+                .or_else(|| obj.get("upstream_url"))
+                .or_else(|| obj.get("endpoint"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    MembusError::InvalidArgument(format!(
+                        "--shard-map JSON entry for prefix '{prefix}' missing string 'url'"
+                    ))
+                })?;
+            out.push(validate_shard_route(prefix, url)?);
+        }
+        Ok(())
+    };
+
+    match &value {
+        serde_json::Value::Array(arr) => parse_array(arr, &mut entries)?,
+        serde_json::Value::Object(map) => {
+            if let Some(arr) = map
+                .get("shards")
+                .or_else(|| map.get("routes"))
+                .or_else(|| map.get("entries"))
+                .and_then(serde_json::Value::as_array)
+            {
+                parse_array(arr, &mut entries)?;
+            } else {
+                for (prefix, val) in map {
+                    if let Some(url) = val.as_str() {
+                        entries.push(validate_shard_route(prefix, url)?);
+                    }
+                }
+            }
+        }
+        _ => {
+            return Err(MembusError::InvalidArgument(format!(
+                "--shard-map JSON file '{}' must be a JSON object or array",
+                path.display()
+            )));
+        }
+    }
+
+    if entries.is_empty() {
+        return Err(MembusError::InvalidArgument(format!(
+            "--shard-map JSON file '{}' contained no shard routes",
+            path.display()
+        )));
+    }
+    Ok(entries)
+}
+
+/// Live shard-routing counters exposed on Prometheus `/metrics`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ShardRouteMetrics {
+    pub routes_configured: usize,
+    pub default_total: u64,
+    pub mapped_total: u64,
+    pub cross_shard_rejected_total: u64,
 }
 
 struct CompiledShardRule {
@@ -88,6 +198,9 @@ pub(crate) enum ShardTarget {
 pub(crate) struct ShardRouter {
     /// Sorted by descending `prefix.len()`, then lexicographically by `prefix`.
     rules: Vec<CompiledShardRule>,
+    default_total: AtomicU64,
+    mapped_total: AtomicU64,
+    cross_shard_rejected_total: AtomicU64,
 }
 
 impl ShardRouter {
@@ -131,7 +244,21 @@ impl ShardRouter {
                 .then_with(|| a.prefix.cmp(&b.prefix))
         });
 
-        Ok(Self { rules })
+        Ok(Self {
+            rules,
+            default_total: AtomicU64::new(0),
+            mapped_total: AtomicU64::new(0),
+            cross_shard_rejected_total: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn metrics(&self) -> ShardRouteMetrics {
+        ShardRouteMetrics {
+            routes_configured: self.rules.len(),
+            default_total: self.default_total.load(Ordering::Relaxed),
+            mapped_total: self.mapped_total.load(Ordering::Relaxed),
+            cross_shard_rejected_total: self.cross_shard_rejected_total.load(Ordering::Relaxed),
+        }
     }
 
     fn match_namespace(&self, ns: &str) -> Option<&CompiledShardRule> {
@@ -146,10 +273,12 @@ impl ShardRouter {
         body: &[u8],
     ) -> ShardTarget {
         if self.rules.is_empty() {
+            self.default_total.fetch_add(1, Ordering::Relaxed);
             return ShardTarget::Default;
         }
         let namespaces = extract_namespaces(route, method, body);
         if namespaces.is_empty() {
+            self.default_total.fetch_add(1, Ordering::Relaxed);
             return ShardTarget::Default;
         }
 
@@ -176,6 +305,8 @@ impl ShardRouter {
         }
 
         if distinct_ids.len() > 1 {
+            self.cross_shard_rejected_total
+                .fetch_add(1, Ordering::Relaxed);
             return ShardTarget::CrossShard(format!(
                 "cross-shard request rejected fail-closed (spans shards: {})",
                 distinct_ids.join(", ")
@@ -183,11 +314,17 @@ impl ShardRouter {
         }
 
         match target_rule {
-            Some(rule) => ShardTarget::Mapped {
-                shard_id: rule.shard_id.clone(),
-                client: Arc::clone(&rule.client),
-            },
-            None => ShardTarget::Default,
+            Some(rule) => {
+                self.mapped_total.fetch_add(1, Ordering::Relaxed);
+                ShardTarget::Mapped {
+                    shard_id: rule.shard_id.clone(),
+                    client: Arc::clone(&rule.client),
+                }
+            }
+            None => {
+                self.default_total.fetch_add(1, Ordering::Relaxed);
+                ShardTarget::Default
+            }
         }
     }
 }

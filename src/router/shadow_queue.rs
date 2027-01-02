@@ -481,6 +481,15 @@ impl PrimaryMark {
     }
 }
 
+/// Live fan-in admission metrics exposed on Prometheus `/metrics`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FanInMetrics {
+    pub in_flight: usize,
+    pub max_in_flight: usize,
+    pub requests_total: u64,
+    pub rejected_busy_total: u64,
+}
+
 /// Shared runtime state coordinating data-plane routing, shadow delivery, and admin control.
 pub struct RouterRuntime {
     slot_a: Arc<UpstreamClient>,
@@ -492,6 +501,9 @@ pub struct RouterRuntime {
     admin_token: Option<String>,
     boot_nonce: [u8; 16],
     data_concurrency_sem: Arc<Semaphore>,
+    max_in_flight: usize,
+    fan_in_requests_total: AtomicU64,
+    fan_in_rejected_busy_total: AtomicU64,
     topology: RwLock<RouteTopologyState>,
     primary_mark_tx: watch::Sender<PrimaryMark>,
     queue: Mutex<BoundedShadowQueue>,
@@ -509,6 +521,7 @@ pub struct RouterRuntime {
     shadow_unapplied_total: AtomicU64,
     request_counter: AtomicU64,
     pub(crate) single_node: bool,
+    pub(crate) edge_gateway: bool,
     cutover_lock: tokio::sync::Mutex<()>,
     cutover_hold: Arc<CutoverHoldGate>,
     admin_swaps: Mutex<AdminSwapTracker>,
@@ -532,6 +545,7 @@ impl RouterRuntime {
             generation: 0,
         });
 
+        let max_in_flight = cfg.max_in_flight.max(1);
         Ok(Self {
             slot_a,
             slot_b,
@@ -540,7 +554,10 @@ impl RouterRuntime {
             primary_timeout: Duration::from_millis(cfg.primary_timeout_ms),
             admin_token,
             boot_nonce,
-            data_concurrency_sem: Arc::new(Semaphore::new(cfg.max_in_flight.max(1))),
+            data_concurrency_sem: Arc::new(Semaphore::new(max_in_flight)),
+            max_in_flight,
+            fan_in_requests_total: AtomicU64::new(0),
+            fan_in_rejected_busy_total: AtomicU64::new(0),
             topology: RwLock::new(RouteTopologyState {
                 primary_slot: cfg.initial_primary,
                 shadow_enabled: cfg.shadow_enabled,
@@ -572,6 +589,7 @@ impl RouterRuntime {
             shadow_unapplied_total: AtomicU64::new(0),
             request_counter: AtomicU64::new(1),
             single_node: cfg.single_node,
+            edge_gateway: cfg.edge_gateway,
             cutover_lock: tokio::sync::Mutex::new(()),
             cutover_hold: Arc::new(CutoverHoldGate::new(cfg.cutover_hold)),
             admin_swaps: Mutex::new(AdminSwapTracker::default()),
@@ -778,6 +796,9 @@ impl RouterRuntime {
     ///   reconciles to whichever slot is actually `Active` if roles swapped before restart,
     ///   and marks `parity_dirty = true` if both slots are reachable with divergent `latest_seq`.
     pub async fn reconcile_startup_slots(&self, auto_discover: bool) -> Result<(), MembusError> {
+        if self.edge_gateway {
+            return Ok(());
+        }
         let probe_timeout = Duration::from_millis(self.shadow_cfg.timeout_ms.min(2000));
         if self.single_node {
             let health = self.slot_health(SlotId::SlotA, probe_timeout).await?;
@@ -962,6 +983,29 @@ impl RouterRuntime {
     }
 
     /// Return a consistent snapshot of all router operational metrics.
+    pub(crate) fn record_fan_in_admitted(&self) {
+        self.fan_in_requests_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_fan_in_rejected(&self) {
+        self.fan_in_rejected_busy_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn fan_in_metrics(&self) -> FanInMetrics {
+        let available = self.data_concurrency_sem.available_permits();
+        FanInMetrics {
+            in_flight: self.max_in_flight.saturating_sub(available),
+            max_in_flight: self.max_in_flight,
+            requests_total: self.fan_in_requests_total.load(Ordering::Relaxed),
+            rejected_busy_total: self.fan_in_rejected_busy_total.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        !self.is_swap_admission_closing()
+    }
+
     pub fn metrics_snapshot(&self) -> RouterMetricsSnapshot {
         let topo = self.topology.read().clone();
         let (depth, bytes) = {

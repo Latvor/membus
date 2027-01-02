@@ -1,6 +1,6 @@
 //! Local zero-TCP downstream listeners for `membus-ab-router`:
 //! - Windows IOCP Named Pipe (`--data-pipe`, local-only via `reject_remote_clients(true)`)
-//! - Unix Domain Socket (`--data-uds`, `0o600` local-user permissions with stale-file cleanup)
+//! - Unix Domain Socket (`--data-uds`, `0o660` group-shared permissions matching `a2s-gateway-plane.json` with stale-file cleanup)
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -111,7 +111,7 @@ impl axum::serve::Listener for LocalPipeListener {
     }
 }
 
-/// Unix Domain Socket [`axum::serve::Listener`] with `0o600` permissions and stale-file cleanup.
+/// Unix Domain Socket [`axum::serve::Listener`] with `0o660` permissions and stale-file cleanup.
 #[cfg(unix)]
 pub struct LocalUdsListener {
     path: PathBuf,
@@ -142,7 +142,7 @@ impl LocalUdsListener {
                 validated.display()
             ))
         })?;
-        let _ = std::fs::set_permissions(&validated, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&validated, std::fs::Permissions::from_mode(0o660));
         Ok(Self {
             path: validated,
             inner,

@@ -100,6 +100,9 @@ pub struct RouterConfig {
     /// on both slots (failing closed if 0 or 2 slots report `Active`).
     pub primary_auto: bool,
     pub single_node: bool,
+    /// Per-node edge gateway mode (`--edge-gateway --upstream-url <URL>`): forwards over
+    /// persistent H2 lanes to a single upstream gateway with shadow write-teeing disabled.
+    pub edge_gateway: bool,
     pub shadow_enabled: bool,
     pub admin_token_file: Option<PathBuf>,
     pub admin_inline_token: Option<String>,
@@ -140,6 +143,7 @@ impl Default for RouterConfig {
             initial_primary: SlotId::SlotA,
             primary_auto: false,
             single_node: false,
+            edge_gateway: false,
             shadow_enabled: true,
             admin_token_file: None,
             admin_inline_token: None,
@@ -188,7 +192,9 @@ OPTIONS:
     --data-listen <ADDR>                Data-plane listen address (default: 127.0.0.1:8080)
     --data-pipe <PIPE>                  Optional Windows Named Pipe data listener (\\\\.\\pipe\\<name>)
     --data-uds <PATH>                   Optional Unix Domain Socket data listener path
-    --shard-map <PREFIX=URL[,...]>      Namespace-prefix shard routing map (repeatable)
+    --shard-map <SPEC|PATH.json>        Namespace-prefix shard map (PREFIX=URL,... or .json file, repeatable)
+    --edge-gateway                      Run as a per-node edge gateway forwarding to --upstream-url
+    --upstream-url <URL>                Single upstream gateway URL (used with --edge-gateway)
     --coalesce-disabled                 Disable single-flight in-flight read coalescing
     --coalesce-window-ms <MS>           Single-flight read join window in ms (default: 15, max: 50)
     --admin-listen <ADDR>               Admin control-plane listen address (default: 127.0.0.1:8081)
@@ -261,6 +267,29 @@ where
         }
         match arg {
             "--single-node" => cfg.single_node = true,
+            "--edge-gateway" => {
+                cfg.edge_gateway = true;
+                cfg.shadow_enabled = false;
+                cfg.primary_auto = false;
+                cfg.initial_primary = SlotId::SlotA;
+            }
+            "--upstream-url" => {
+                idx += 1;
+                cfg.slot_a.url = require_val(&raw, idx, "--upstream-url")?.to_owned();
+                slot_a_set = true;
+            }
+            "--upstream-tls-ca" => {
+                idx += 1;
+                cfg.slot_a.tls_ca_file = opt_path(require_val(&raw, idx, "--upstream-tls-ca")?);
+            }
+            "--upstream-tls-cert" => {
+                idx += 1;
+                cfg.slot_a.tls_cert_file = opt_path(require_val(&raw, idx, "--upstream-tls-cert")?);
+            }
+            "--upstream-tls-key" => {
+                idx += 1;
+                cfg.slot_a.tls_key_file = opt_path(require_val(&raw, idx, "--upstream-tls-key")?);
+            }
             "--data-listen" => {
                 idx += 1;
                 cfg.data_listen =
@@ -492,9 +521,42 @@ where
         idx += 1;
     }
 
+    if cfg.edge_gateway {
+        cfg.shadow_enabled = false;
+        cfg.primary_auto = false;
+        cfg.initial_primary = SlotId::SlotA;
+        if cfg.slot_a.url.trim().starts_with("https://") && cfg.slot_a.tls_ca_file.is_none() {
+            let default_ca = PathBuf::from("/etc/latvor/tls/ca.crt");
+            if default_ca.is_file() {
+                cfg.slot_a.tls_ca_file = Some(default_ca);
+            }
+            let default_cert = PathBuf::from("/etc/latvor/tls/tls.crt");
+            let default_key = PathBuf::from("/etc/latvor/tls/tls.key");
+            if cfg.slot_a.tls_cert_file.is_none()
+                && cfg.slot_a.tls_key_file.is_none()
+                && default_cert.is_file()
+                && default_key.is_file()
+            {
+                cfg.slot_a.tls_cert_file = Some(default_cert);
+                cfg.slot_a.tls_key_file = Some(default_key);
+            }
+        }
+    }
+
+    if !slot_a_set && !cfg.shard_map.is_empty() {
+        cfg.slot_a.url = cfg.shard_map[0].url.clone();
+        slot_a_set = true;
+        if !slot_b_set {
+            cfg.edge_gateway = true;
+            cfg.shadow_enabled = false;
+            cfg.primary_auto = false;
+            cfg.initial_primary = SlotId::SlotA;
+        }
+    }
+
     if !slot_a_set {
         return Err(MembusError::InvalidArgument(
-            "missing required --slot-a-url <URL> (or AB_SLOT_A_URL)".to_owned(),
+            "missing required --slot-a-url <URL> (or --upstream-url / AB_SLOT_A_URL)".to_owned(),
         ));
     }
     if cfg.single_node && slot_b_set {
@@ -502,7 +564,7 @@ where
             "--single-node does not accept a second upstream".to_owned(),
         ));
     }
-    if !cfg.single_node && !slot_b_set {
+    if !cfg.single_node && !cfg.edge_gateway && !slot_b_set {
         return Err(MembusError::InvalidArgument(
             "missing required --slot-b-url <URL> (or AB_SLOT_B_URL)".to_owned(),
         ));
@@ -580,8 +642,11 @@ pub fn validate_router_config(cfg: &RouterConfig) -> Result<(), MembusError> {
         validate_uds_path(uds)?;
     }
     validate_base_url_syntax("slot-a", &cfg.slot_a.url)?;
-    validate_base_url_syntax("slot-b", &cfg.slot_b.url)?;
+    if !cfg.edge_gateway {
+        validate_base_url_syntax("slot-b", &cfg.slot_b.url)?;
+    }
     if !cfg.single_node
+        && !cfg.edge_gateway
         && normalize_url_for_equality(&cfg.slot_a.url)
             == normalize_url_for_equality(&cfg.slot_b.url)
     {
@@ -590,8 +655,12 @@ pub fn validate_router_config(cfg: &RouterConfig) -> Result<(), MembusError> {
             cfg.slot_a.url
         )));
     }
-    validate_tls_pair("slot-a", &cfg.slot_a)?;
-    validate_tls_pair("slot-b", &cfg.slot_b)?;
+    if !cfg.edge_gateway || cfg.slot_a.tls_ca_file.is_some() || !cfg.slot_a.url.trim().starts_with("https://") {
+        validate_tls_pair("slot-a", &cfg.slot_a)?;
+    }
+    if !cfg.edge_gateway {
+        validate_tls_pair("slot-b", &cfg.slot_b)?;
+    }
     validate_router_bind_security(cfg)
 }
 
@@ -602,8 +671,8 @@ pub fn validate_router_config(cfg: &RouterConfig) -> Result<(), MembusError> {
 ///   or `--allow-insecure-data-non-loopback` (or deprecated `--allow-insecure-non-loopback`).
 pub fn validate_router_bind_security(cfg: &RouterConfig) -> Result<(), MembusError> {
     let admin_auth = cfg.has_admin_auth_configured();
-    let slots_auth =
-        cfg.slot_a.has_auth_configured() && (cfg.single_node || cfg.slot_b.has_auth_configured());
+    let slots_auth = cfg.slot_a.has_auth_configured()
+        && (cfg.single_node || cfg.edge_gateway || cfg.slot_b.has_auth_configured());
     let allow_data_insecure =
         cfg.allow_insecure_data_non_loopback || cfg.allow_insecure_non_loopback;
 
@@ -741,6 +810,17 @@ fn apply_env_defaults(
         if !v.trim().is_empty() {
             cfg.slot_a.url = v.trim().to_owned();
             *slot_a_set = true;
+        }
+    }
+    if let Ok(v) = std::env::var("AB_UPSTREAM_URL") {
+        if !v.trim().is_empty() {
+            cfg.slot_a.url = v.trim().to_owned();
+            *slot_a_set = true;
+        }
+    }
+    if let Ok(v) = std::env::var("AB_EDGE_GATEWAY") {
+        if !v.trim().is_empty() {
+            cfg.edge_gateway = parse_bool_flag(v.trim(), "AB_EDGE_GATEWAY")?;
         }
     }
     if let Ok(v) = std::env::var("AB_SLOT_B_URL") {
@@ -953,5 +1033,52 @@ mod single_node_tests {
         ] {
             assert!(parse_router_args(options.into_iter().chain(pair)).is_err());
         }
+    }
+
+    #[test]
+    fn edge_gateway_and_json_shard_map_parse_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "membus-shard-map-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let map_path = dir.join("shard-map.json");
+        std::fs::write(
+            &map_path,
+            r#"{"shards":[{"prefix":"repo-","url":"http://127.0.0.1:19101"},{"prefix":"task-","url":"http://127.0.0.1:19102"}]}"#,
+        )
+        .unwrap();
+
+        let RouterCliCommand::Run(edge_cfg) = parse_router_args([
+            "--edge-gateway",
+            "--upstream-url",
+            "http://127.0.0.1:18080",
+            "--admin-listen",
+            "127.0.0.1:18422",
+        ])
+        .unwrap() else {
+            panic!("expected edge gateway config");
+        };
+        assert!(edge_cfg.edge_gateway);
+        assert!(!edge_cfg.shadow_enabled);
+        assert_eq!(edge_cfg.slot_a.url, "http://127.0.0.1:18080");
+
+        let RouterCliCommand::Run(shard_cfg) = parse_router_args([
+            "--data-listen",
+            "127.0.0.1:18080",
+            "--admin-listen",
+            "127.0.0.1:18081",
+            "--shard-map",
+            map_path.to_str().unwrap(),
+        ])
+        .unwrap() else {
+            panic!("expected shard-map config");
+        };
+        assert_eq!(shard_cfg.shard_map.len(), 2);
+        assert_eq!(shard_cfg.shard_map[0].prefix, "repo-");
+        assert_eq!(shard_cfg.shard_map[1].prefix, "task-");
+
+        let _ = std::fs::remove_file(&map_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

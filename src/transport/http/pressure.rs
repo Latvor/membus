@@ -121,11 +121,17 @@ struct Pressure<'a> {
     cost: Option<&'a ReadCost>,
 }
 
-pub(super) async fn measure(max_body: usize, req: Request, next: Next) -> Response {
+pub(super) async fn measure(
+    max_body: usize,
+    metrics: Arc<super::metrics::HttpMetrics>,
+    req: Request,
+    next: Next,
+) -> Response {
     let Some((operation, class)) = operation(req.method(), req.uri().path()) else {
         return next.run(req).await;
     };
-    if req.headers().get(&HEADER).is_none_or(|v| v != "1") {
+    let explicit_header = req.headers().get(&HEADER).is_some_and(|v| v == "1");
+    if !explicit_header && !metrics.should_sample_pressure() {
         return next.run(req).await;
     }
 
@@ -142,27 +148,40 @@ pub(super) async fn measure(max_body: usize, req: Request, next: Next) -> Respon
         .run(Request::from_parts(parts, Body::from(bytes)))
         .await;
     let timing = timing.lock();
-    let pressure = Pressure {
-        version: 1,
-        operation,
-        class,
-        status: response.status().as_u16(),
-        mode: timing.mode,
+    let response_body_bytes = response.body().size_hint().exact();
+    let service_ns = timing
+        .enqueued_at
+        .is_none()
+        .then(|| elapsed_ns(start).saturating_sub(timing.queue_ns.unwrap_or(0)));
+    metrics.record_pressure_sample(
+        timing.queue_ns,
+        service_ns,
+        timing.phases.snapshot_ns,
+        timing.phases.storage_ns,
+        timing.phases.encode_ns,
         request_body_bytes,
-        response_body_bytes: response.body().size_hint().exact(),
-        queue_ns: timing.queue_ns,
-        service_ns: timing
-            .enqueued_at
-            .is_none()
-            .then(|| elapsed_ns(start).saturating_sub(timing.queue_ns.unwrap_or(0))),
-        snapshot_ns: timing.phases.snapshot_ns,
-        storage_ns: timing.phases.storage_ns,
-        encode_ns: timing.phases.encode_ns,
-        cost: timing.cost.as_ref(),
-    };
-    if let Ok(value) = serde_json::to_string(&pressure) {
-        if let Ok(header) = HeaderValue::from_str(&value) {
-            response.headers_mut().insert(HEADER, header);
+        response_body_bytes,
+    );
+    if explicit_header {
+        let pressure = Pressure {
+            version: 1,
+            operation,
+            class,
+            status: response.status().as_u16(),
+            mode: timing.mode,
+            request_body_bytes,
+            response_body_bytes,
+            queue_ns: timing.queue_ns,
+            service_ns,
+            snapshot_ns: timing.phases.snapshot_ns,
+            storage_ns: timing.phases.storage_ns,
+            encode_ns: timing.phases.encode_ns,
+            cost: timing.cost.as_ref(),
+        };
+        if let Ok(value) = serde_json::to_string(&pressure) {
+            if let Ok(header) = HeaderValue::from_str(&value) {
+                response.headers_mut().insert(HEADER, header);
+            }
         }
     }
     response

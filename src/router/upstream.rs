@@ -87,6 +87,15 @@ mod response;
 use response::UpstreamSender;
 pub use response::{ClientStream, UpstreamResponse};
 
+/// Snapshot of persistent HTTP/2 lane and fallback HTTP/1.1 pool health for one upstream client.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct H2LaneMetrics {
+    pub configured_lanes: usize,
+    pub active_lanes: usize,
+    pub h2_mode: u8,
+    pub idle_http1_conns: usize,
+}
+
 struct IdleConn {
     sender: UpstreamSender,
     since: Instant,
@@ -358,6 +367,26 @@ impl UpstreamClient {
 
     pub fn authority(&self) -> &str {
         &self.url.authority
+    }
+
+    pub(crate) fn h2_metrics(&self) -> H2LaneMetrics {
+        let active_lanes = self
+            .h2_lanes
+            .iter()
+            .filter(|lane| {
+                lane.sender
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|s| s.is_ready())
+            })
+            .count();
+        let idle_http1_conns = self.idle.lock().map_or(0, |v| v.len());
+        H2LaneMetrics {
+            configured_lanes: self.h2_lanes.len(),
+            active_lanes,
+            h2_mode: self.h2_mode.load(Ordering::Relaxed),
+            idle_http1_conns,
+        }
     }
 
     /// Forward an untrusted client data-plane HTTP request to this slot within `timeout`.

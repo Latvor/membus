@@ -11,6 +11,7 @@ pub(crate) mod graph_write;
 mod index_search;
 mod kv;
 mod leases;
+pub(crate) mod metrics;
 mod posting_gap;
 mod pressure;
 mod record_patch;
@@ -213,48 +214,65 @@ async fn advertise_h2_capability(
     resp
 }
 
+async fn observe_http_conflicts(
+    axum::extract::State(state): axum::extract::State<HttpState>,
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let resp = next.run(req).await;
+    if let Some(kind) = resp.extensions().get::<metrics::ConflictKind>().copied() {
+        state.ctx.http_metrics.record_conflict(kind);
+    }
+    resp
+}
+
 fn build_router(state: HttpState) -> Router {
     let state = Arc::new(state);
     let max_body = state.ctx.config.max_frame_body;
+    let http_metrics = Arc::clone(&state.ctx.http_metrics);
     let unknown_fields = Extension(RequestFieldPolicy {
         counters: Arc::clone(&state.ctx.unknown_request_fields),
         strict: state.ctx.config.strict_request_fields,
     });
-    // Keep `/v2/health` outside the data-plane concurrency gate so liveness/readiness probes
-    // and live saturation metrics remain observable even while data-plane traffic is saturated.
+    // Keep `/v2/health` and `/metrics` outside the data-plane concurrency gate so liveness/readiness
+    // probes and Prometheus scrapes remain observable even while data-plane traffic is saturated.
     let health_router = routes::health_routes().with_state(state.clone());
 
+    let metrics_renewal = Arc::clone(&http_metrics);
     let renewal_router = routes::renewal_routes()
         .layer(unknown_fields.clone())
         .layer(middleware::from_fn(move |req, next| {
-            pressure::measure(max_body, req, next)
+            pressure::measure(max_body, Arc::clone(&metrics_renewal), req, next)
         }))
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state.clone());
 
+    let metrics_control = Arc::clone(&http_metrics);
     let control_router = routes::control_routes()
         .layer(unknown_fields.clone())
         .layer(middleware::from_fn(move |req, next| {
-            pressure::measure(max_body, req, next)
+            pressure::measure(max_body, Arc::clone(&metrics_control), req, next)
         }))
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state.clone());
 
+    let metrics_data = Arc::clone(&http_metrics);
     let data_router = routes::data_routes()
         .layer(unknown_fields)
         .layer(middleware::from_fn(move |req, next| {
-            pressure::measure(max_body, req, next)
+            pressure::measure(max_body, Arc::clone(&metrics_data), req, next)
         }))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             enforce_http_concurrency_limit,
         ))
         .layer(DefaultBodyLimit::max(max_body))
-        .with_state(state);
+        .with_state(state.clone());
 
     health_router
         .merge(renewal_router)
         .merge(control_router)
         .merge(data_router)
+        .layer(middleware::from_fn_with_state(state, observe_http_conflicts))
         .layer(middleware::from_fn(advertise_h2_capability))
 }

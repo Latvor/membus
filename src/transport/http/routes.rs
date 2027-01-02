@@ -88,7 +88,9 @@ macro_rules! observed_query {
 }
 
 pub(super) fn health_routes() -> Router<Arc<HttpState>> {
-    Router::new().route("/v2/health", get(handle_health))
+    Router::new()
+        .route("/v2/health", get(handle_health))
+        .route("/metrics", get(super::metrics::handle_metrics))
 }
 
 pub(super) fn renewal_routes() -> Router<Arc<HttpState>> {

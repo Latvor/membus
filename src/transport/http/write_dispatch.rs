@@ -89,8 +89,27 @@ impl PreparedWrite {
         let ctx = state.ctx.clone();
         let (coord, ts, receipt) =
             dispatch_write(&state.ctx.http_write_sem, operation, meter, move || {
+                let acl_start = std::time::Instant::now();
                 let _fence = ctx.acquire_client_write_fence(self.role_epoch)?;
-                let coord = write(&ctx, self.idempotency.as_ref())?;
+                if ctx.auth.mode() == AuthMode::SelectedWrites {
+                    let acl_ns = u64::try_from(acl_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    ctx.http_metrics.record_selected_writes_acl(acl_ns);
+                }
+                let commit_start = std::time::Instant::now();
+                let coord = match write(&ctx, self.idempotency.as_ref()) {
+                    Ok(c) => {
+                        let commit_ns =
+                            u64::try_from(commit_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        ctx.http_metrics.record_write_commit(commit_ns);
+                        c
+                    }
+                    Err(err) => {
+                        if matches!(err, MembusError::Busy { .. }) {
+                            ctx.http_metrics.record_rocksdb_stall();
+                        }
+                        return Err(err);
+                    }
+                };
                 let ts = lookup_commit_ts_ms(ctx.storage.as_ref(), coord.commit.seq);
                 let receipt = self
                     .idempotency

@@ -129,12 +129,14 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
     let Ok(_in_flight_permit) =
         Arc::clone(state.runtime.data_concurrency_sem()).try_acquire_owned()
     else {
+        state.runtime.record_fan_in_rejected();
         return proxy_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "busy",
             "data-plane concurrency limit reached".to_owned(),
         );
     };
+    state.runtime.record_fan_in_admitted();
 
     let method = req.method().clone();
     let uri = req.uri().clone();

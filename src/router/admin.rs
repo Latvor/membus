@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::router::coalesce::{CoalesceMetrics, ReadCoalescer};
 use crate::router::shadow_queue::{AdminSwapGuard, RouterRuntime, VerificationScope};
+use crate::router::shard_map::{ShardRouteMetrics, ShardRouter};
 use crate::router::slot::SlotId;
 use crate::types::{MembusError, ParityDigestMode, SlotRole};
 
@@ -37,6 +39,8 @@ const PRE_FENCE_DISPATCH_DRAIN_MAX_MS: u64 = 250;
 struct AdminState {
     runtime: Arc<RouterRuntime>,
     pause: Arc<tokio::sync::Mutex<Option<RestartHold>>>,
+    coalescer: Option<Arc<ReadCoalescer>>,
+    shard_router: Option<Arc<ShardRouter>>,
 }
 
 struct RestartHold {
@@ -170,13 +174,34 @@ struct RollbackResp {
 
 /// Build the admin control-plane Axum router bound to `--admin-listen`.
 pub fn build_admin_router(runtime: Arc<RouterRuntime>) -> Router {
+    build_admin_router_inner(runtime, None, None)
+}
+
+pub(crate) fn build_admin_router_with_telemetry(
+    runtime: Arc<RouterRuntime>,
+    coalescer: Arc<ReadCoalescer>,
+    shard_router: Arc<ShardRouter>,
+) -> Router {
+    build_admin_router_inner(runtime, Some(coalescer), Some(shard_router))
+}
+
+fn build_admin_router_inner(
+    runtime: Arc<RouterRuntime>,
+    coalescer: Option<Arc<ReadCoalescer>>,
+    shard_router: Option<Arc<ShardRouter>>,
+) -> Router {
     let routes = Router::new()
+        .route("/healthz", get(handle_healthz))
+        .route("/readyz", get(handle_readyz))
+        .route("/metrics", get(handle_metrics))
         .route("/admin/health", get(handle_admin_health))
         .route("/admin/status", get(handle_admin_status));
     let routes = if runtime.single_node {
         routes
             .route("/admin/pause", post(handle_pause))
             .route("/admin/resume", post(handle_resume))
+    } else if runtime.edge_gateway {
+        routes
     } else {
         routes
             .route("/admin/parity", post(handle_admin_parity))
@@ -189,7 +214,217 @@ pub fn build_admin_router(runtime: Arc<RouterRuntime>) -> Router {
         .with_state(AdminState {
             runtime,
             pause: Arc::default(),
+            coalescer,
+            shard_router,
         })
+}
+
+async fn handle_healthz(State(state): State<AdminState>) -> Json<AdminHealthResp> {
+    handle_admin_health(State(state)).await
+}
+
+async fn handle_readyz(State(state): State<AdminState>) -> Response {
+    let snap = state.runtime.metrics_snapshot();
+    let ready = state.runtime.is_ready();
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(AdminHealthResp {
+            ok: ready,
+            primary_slot: snap.primary_slot,
+            shadow_slot: snap.shadow_slot,
+            parity_dirty: snap.parity_dirty,
+        }),
+    )
+        .into_response()
+}
+
+async fn handle_metrics(State(state): State<AdminState>) -> Response {
+    use std::fmt::Write;
+
+    let snap = state.runtime.metrics_snapshot();
+    let fan_in = state.runtime.fan_in_metrics();
+    let coalesce = state
+        .coalescer
+        .as_ref()
+        .map_or_else(CoalesceMetrics::default, |c| c.metrics());
+    let shard = state
+        .shard_router
+        .as_ref()
+        .map_or_else(ShardRouteMetrics::default, |s| s.metrics());
+    let h2_a = state.runtime.client_for(SlotId::SlotA).h2_metrics();
+    let h2_b = (!state.runtime.single_node && !state.runtime.edge_gateway)
+        .then(|| state.runtime.client_for(SlotId::SlotB).h2_metrics());
+
+    let mut out = String::with_capacity(3072);
+    let _ = writeln!(
+        out,
+        "# HELP membus_router_ready Whether the router is ready to serve traffic (1=ready, 0=draining).\n\
+         # TYPE membus_router_ready gauge\n\
+         membus_router_ready {}\n\
+         # HELP membus_router_coalesce_enabled Whether single-flight read coalescing is enabled.\n\
+         # TYPE membus_router_coalesce_enabled gauge\n\
+         membus_router_coalesce_enabled {}\n\
+         # HELP membus_router_coalesce_window_ms Single-flight read coalescing join window in milliseconds.\n\
+         # TYPE membus_router_coalesce_window_ms gauge\n\
+         membus_router_coalesce_window_ms {}\n\
+         # HELP membus_router_coalesce_hits_total Single-flight read coalescing follower hits.\n\
+         # TYPE membus_router_coalesce_hits_total counter\n\
+         membus_router_coalesce_hits_total {}\n\
+         # HELP membus_router_coalesce_misses_total Single-flight read coalescing leader misses.\n\
+         # TYPE membus_router_coalesce_misses_total counter\n\
+         membus_router_coalesce_misses_total {}\n\
+         # HELP membus_router_coalesce_bypasses_total Requests bypassing single-flight read coalescing.\n\
+         # TYPE membus_router_coalesce_bypasses_total counter\n\
+         membus_router_coalesce_bypasses_total {}\n\
+         # HELP membus_router_cutover_hold_active Whether the cutover hold gate is currently holding writes.\n\
+         # TYPE membus_router_cutover_hold_active gauge\n\
+         membus_router_cutover_hold_active {}\n\
+         # HELP membus_router_cutover_hold_waiting_ops Current writes waiting in the cutover hold gate.\n\
+         # TYPE membus_router_cutover_hold_waiting_ops gauge\n\
+         membus_router_cutover_hold_waiting_ops {}\n\
+         # HELP membus_router_cutover_hold_waiting_bytes Current payload bytes retained in the cutover hold gate.\n\
+         # TYPE membus_router_cutover_hold_waiting_bytes gauge\n\
+         membus_router_cutover_hold_waiting_bytes {}\n\
+         # HELP membus_router_cutover_hold_in_flight_dispatches In-flight data-plane write dispatches tracked by cutover hold.\n\
+         # TYPE membus_router_cutover_hold_in_flight_dispatches gauge\n\
+         membus_router_cutover_hold_in_flight_dispatches {}\n\
+         # HELP membus_router_cutover_hold_admitted_total Total writes admitted into the cutover hold gate.\n\
+         # TYPE membus_router_cutover_hold_admitted_total counter\n\
+         membus_router_cutover_hold_admitted_total {}\n\
+         # HELP membus_router_cutover_hold_released_total Total writes released from the cutover hold gate.\n\
+         # TYPE membus_router_cutover_hold_released_total counter\n\
+         membus_router_cutover_hold_released_total {}\n\
+         # HELP membus_router_cutover_hold_rejected_total Total writes rejected by a saturated cutover hold gate.\n\
+         # TYPE membus_router_cutover_hold_rejected_total counter\n\
+         membus_router_cutover_hold_rejected_total {}\n\
+         # HELP membus_router_cutover_hold_expired_total Total writes expired while waiting in the cutover hold gate.\n\
+         # TYPE membus_router_cutover_hold_expired_total counter\n\
+         membus_router_cutover_hold_expired_total {}\n\
+         # HELP membus_router_cutover_hold_rerouted_total Total writes rerouted across a slot swap.\n\
+         # TYPE membus_router_cutover_hold_rerouted_total counter\n\
+         membus_router_cutover_hold_rerouted_total {}\n\
+         # HELP membus_router_shadow_queue_depth Current queued operations in the shadow write-tee queue.\n\
+         # TYPE membus_router_shadow_queue_depth gauge\n\
+         membus_router_shadow_queue_depth {}\n\
+         # HELP membus_router_shadow_queue_bytes Current queued payload bytes in the shadow write-tee queue.\n\
+         # TYPE membus_router_shadow_queue_bytes gauge\n\
+         membus_router_shadow_queue_bytes {}\n\
+         # HELP membus_router_shadow_lag_ops Shadow replication lag in operations.\n\
+         # TYPE membus_router_shadow_lag_ops gauge\n\
+         membus_router_shadow_lag_ops {}\n\
+         # HELP membus_router_shadow_applied_total Total shadow batches applied.\n\
+         # TYPE membus_router_shadow_applied_total counter\n\
+         membus_router_shadow_applied_total {}\n\
+         # HELP membus_router_shadow_dropped_total Total shadow batches dropped due to queue saturation.\n\
+         # TYPE membus_router_shadow_dropped_total counter\n\
+         membus_router_shadow_dropped_total {}\n\
+         # HELP membus_router_shadow_errors_total Total shadow delivery errors.\n\
+         # TYPE membus_router_shadow_errors_total counter\n\
+         membus_router_shadow_errors_total {}\n\
+         # HELP membus_router_shadow_unapplied_total Total shadow batches left unapplied.\n\
+         # TYPE membus_router_shadow_unapplied_total counter\n\
+         membus_router_shadow_unapplied_total {}\n\
+         # HELP membus_router_parity_dirty Whether slot parity is currently dirty (1=dirty, 0=clean).\n\
+         # TYPE membus_router_parity_dirty gauge\n\
+         membus_router_parity_dirty {}\n\
+         # HELP membus_router_shard_routes_configured Number of namespace-prefix shard routing rules configured.\n\
+         # TYPE membus_router_shard_routes_configured gauge\n\
+         membus_router_shard_routes_configured {}\n\
+         # HELP membus_router_shard_route_default_total Requests routed to the default upstream slot.\n\
+         # TYPE membus_router_shard_route_default_total counter\n\
+         membus_router_shard_route_default_total {}\n\
+         # HELP membus_router_shard_route_mapped_total Requests routed to a namespace-prefix shard upstream.\n\
+         # TYPE membus_router_shard_route_mapped_total counter\n\
+         membus_router_shard_route_mapped_total {}\n\
+         # HELP membus_router_shard_route_cross_shard_rejected_total Cross-shard transactions rejected fail-closed.\n\
+         # TYPE membus_router_shard_route_cross_shard_rejected_total counter\n\
+         membus_router_shard_route_cross_shard_rejected_total {}\n\
+         # HELP membus_router_fan_in_in_flight Current concurrent data-plane requests in flight.\n\
+         # TYPE membus_router_fan_in_in_flight gauge\n\
+         membus_router_fan_in_in_flight {}\n\
+         # HELP membus_router_fan_in_max_in_flight Configured maximum concurrent data-plane requests.\n\
+         # TYPE membus_router_fan_in_max_in_flight gauge\n\
+         membus_router_fan_in_max_in_flight {}\n\
+         # HELP membus_router_fan_in_requests_total Total data-plane requests admitted by the fan-in gate.\n\
+         # TYPE membus_router_fan_in_requests_total counter\n\
+         membus_router_fan_in_requests_total {}\n\
+         # HELP membus_router_fan_in_rejected_busy_total Total data-plane requests rejected with 503 busy by the fan-in gate.\n\
+         # TYPE membus_router_fan_in_rejected_busy_total counter\n\
+         membus_router_fan_in_rejected_busy_total {}",
+        u8::from(state.runtime.is_ready()),
+        u8::from(coalesce.enabled),
+        coalesce.window_ms,
+        coalesce.hits_total,
+        coalesce.misses_total,
+        coalesce.bypasses_total,
+        u8::from(snap.cutover_hold.active),
+        snap.cutover_hold.waiting_ops,
+        snap.cutover_hold.waiting_bytes,
+        snap.cutover_hold.in_flight_dispatches,
+        snap.cutover_hold.admitted_total,
+        snap.cutover_hold.released_total,
+        snap.cutover_hold.rejected_total,
+        snap.cutover_hold.expired_total,
+        snap.cutover_hold.rerouted_total,
+        snap.shadow_queue_depth,
+        snap.shadow_queue_bytes,
+        snap.shadow_lag_ops,
+        snap.shadow_applied_total,
+        snap.shadow_dropped_total,
+        snap.shadow_errors_total,
+        snap.shadow_unapplied_total,
+        u8::from(snap.parity_dirty),
+        shard.routes_configured,
+        shard.default_total,
+        shard.mapped_total,
+        shard.cross_shard_rejected_total,
+        fan_in.in_flight,
+        fan_in.max_in_flight,
+        fan_in.requests_total,
+        fan_in.rejected_busy_total,
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP membus_router_h2_lanes_configured Configured persistent HTTP/2 lanes per upstream slot.\n\
+         # TYPE membus_router_h2_lanes_configured gauge\n\
+         membus_router_h2_lanes_configured{{slot=\"slot-a\"}} {}\n\
+         # HELP membus_router_h2_lanes_active Ready persistent HTTP/2 lanes per upstream slot.\n\
+         # TYPE membus_router_h2_lanes_active gauge\n\
+         membus_router_h2_lanes_active{{slot=\"slot-a\"}} {}\n\
+         # HELP membus_router_h2_mode Negotiated HTTP/2 mode per upstream slot (0=unknown,1=enabled,2=disabled,3=probing).\n\
+         # TYPE membus_router_h2_mode gauge\n\
+         membus_router_h2_mode{{slot=\"slot-a\"}} {}\n\
+         # HELP membus_router_idle_http1_conns Idle HTTP/1.1 fallback connections per upstream slot.\n\
+         # TYPE membus_router_idle_http1_conns gauge\n\
+         membus_router_idle_http1_conns{{slot=\"slot-a\"}} {}",
+        h2_a.configured_lanes, h2_a.active_lanes, h2_a.h2_mode, h2_a.idle_http1_conns
+    );
+    if let Some(h2_b) = h2_b {
+        let _ = writeln!(
+            out,
+            "membus_router_h2_lanes_configured{{slot=\"slot-b\"}} {}\n\
+             membus_router_h2_lanes_active{{slot=\"slot-b\"}} {}\n\
+             membus_router_h2_mode{{slot=\"slot-b\"}} {}\n\
+             membus_router_idle_http1_conns{{slot=\"slot-b\"}} {}",
+            h2_b.configured_lanes, h2_b.active_lanes, h2_b.h2_mode, h2_b.idle_http1_conns
+        );
+    }
+
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        out,
+    )
+        .into_response()
 }
 
 async fn active_resident(rt: &RouterRuntime) -> Result<crate::types::HealthStatus, AdminError> {
@@ -1205,5 +1440,80 @@ fn admin_error(status: StatusCode, code: &'static str, message: String) -> Admin
         code,
         message,
         current_primary: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn router_admin_exposes_healthz_readyz_and_prometheus_metrics() {
+        let mut cfg = crate::router::config::RouterConfig::default();
+        cfg.edge_gateway = true;
+        cfg.shadow_enabled = false;
+        let slot_a = Arc::new(
+            crate::router::upstream::UpstreamClient::new(
+                SlotId::SlotA,
+                &cfg.slot_a,
+                cfg.max_body_bytes,
+            )
+            .unwrap(),
+        );
+        let slot_b = Arc::new(
+            crate::router::upstream::UpstreamClient::new(
+                SlotId::SlotB,
+                &cfg.slot_b,
+                cfg.max_body_bytes,
+            )
+            .unwrap(),
+        );
+        let runtime = Arc::new(RouterRuntime::new(slot_a, slot_b, &cfg, None).unwrap());
+        let coalescer = Arc::new(ReadCoalescer::new(true, 15));
+        let shard_router = Arc::new(ShardRouter::new(&[], cfg.max_body_bytes).unwrap());
+        let app = build_admin_router_with_telemetry(runtime, coalescer, shard_router);
+
+        let health_resp = app
+            .clone()
+            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), StatusCode::OK);
+
+        let ready_resp = app
+            .clone()
+            .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ready_resp.status(), StatusCode::OK);
+
+        let metrics_resp = app
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(metrics_resp.status(), StatusCode::OK);
+        assert_eq!(
+            metrics_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; version=0.0.4; charset=utf-8")
+        );
+        let bytes = metrics_resp.into_body().collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        for metric in [
+            "membus_router_coalesce_hits_total",
+            "membus_router_cutover_hold_waiting_ops",
+            "membus_router_h2_lanes_configured{slot=\"slot-a\"} 8",
+            "membus_router_shadow_queue_depth",
+            "membus_router_shard_routes_configured",
+            "membus_router_fan_in_max_in_flight",
+        ] {
+            assert!(text.contains(metric), "missing metric {metric} in:\n{text}");
+        }
     }
 }

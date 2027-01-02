@@ -301,7 +301,7 @@ impl AbRouterServer {
             cfg.max_body_bytes,
             Some(listener_shutdown_rx.clone()),
             Arc::clone(&coalescer),
-            shard_router,
+            Arc::clone(&shard_router),
         );
 
         let (data_pipe, pipe_task) = match &cfg.data_pipe {
@@ -378,7 +378,11 @@ impl AbRouterServer {
             }
         });
 
-        let admin_app = admin::build_admin_router(Arc::clone(&runtime));
+        let admin_app = admin::build_admin_router_with_telemetry(
+            Arc::clone(&runtime),
+            Arc::clone(&coalescer),
+            shard_router,
+        );
         let mut admin_shutdown = listener_shutdown_rx;
         let admin_task = tokio::spawn(async move {
             if let Err(err) = axum::serve(admin_listener, admin_app)

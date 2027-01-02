@@ -65,6 +65,7 @@ enum Replay {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RouteId {
     Health,
+    Metrics,
     LeasesRenew,
     Checkpoint,
     CheckpointCold,
@@ -128,6 +129,7 @@ pub(super) enum RouteId {
 /// Template of each route, in the server's `{param}` / `{*rest}` syntax.
 const TEMPLATES: &[(RouteId, &str)] = &[
     (RouteId::Health, "/v2/health"),
+    (RouteId::Metrics, "/metrics"),
     (RouteId::LeasesRenew, "/v2/leases/renew"),
     (RouteId::Checkpoint, "/v2/checkpoint"),
     (RouteId::CheckpointCold, "/v2/checkpoint/cold"),
@@ -276,6 +278,7 @@ const ROWS: &[Row] = {
     use Verb::{Delete, Get, Head, Post, Put};
     &[
         row(Get, R::Health, Read, Always),
+        row(Get, R::Metrics, Read, Always),
         row(Post, R::LeasesRenew, OtherWrite, Never),
         row(Post, R::Checkpoint, OtherWrite, Never),
         row(Post, R::CheckpointCold, OtherWrite, Never),
@@ -497,6 +500,7 @@ mod tests {
     const REGISTERED: &[Case] = &[
         ("DELETE", "/v2/kv/ns/dir/k", "/v2/kv/ns/dir/k", b"", "proxied", "KvDelete", true, false, true),
         ("DELETE", "/v2/search/documents/ns/doc/1", "/v2/search/documents/ns/doc/1", b"", "proxied", "OtherWrite", false, false, false),
+        ("GET", "/metrics", "/metrics", b"", "proxied", "Read", false, true, true),
         ("GET", "/v2/blobs/ns", "/v2/blobs/ns", b"", "proxied", "Read", false, true, true),
         ("GET", "/v2/blobs/ns/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "/v2/blobs/ns/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", b"", "proxied", "Read", false, true, true),
         ("GET", "/v2/catalog/collections", "/v2/catalog/collections", b"", "proxied", "Read", false, true, true),
@@ -954,7 +958,7 @@ mod tests {
 
     #[test]
     fn boundary_matches_the_golden_matrix() {
-        assert_eq!(REGISTERED.len(), 60);
+        assert_eq!(REGISTERED.len(), 61);
         for &(m, raw, normalized, body, disp, class, synth, without, with) in REGISTERED
             .iter()
             .chain(BODY_CASES)

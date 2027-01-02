@@ -143,6 +143,8 @@ pub struct ServerContext {
     pub(crate) renewals: Arc<LeaseRenewals>,
     /// Resident-wide monotonic snapshot ID allocator preventing cross-connection ID aliasing.
     pub(crate) next_snapshot_id: Arc<AtomicU64>,
+    /// Lock-free Prometheus metrics for the HTTP server (`/metrics`).
+    pub(crate) http_metrics: Arc<crate::transport::http::metrics::HttpMetrics>,
 }
 
 /// Both guards live through the storage operation, even after a client disconnects.
@@ -207,6 +209,7 @@ impl ServerContext {
             record_patch_locks: Arc::default(),
             renewals: Arc::new(LeaseRenewals::new()),
             next_snapshot_id: Arc::new(AtomicU64::new(1)),
+            http_metrics: Arc::default(),
         }
     }
 

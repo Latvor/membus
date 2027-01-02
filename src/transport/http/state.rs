@@ -388,6 +388,18 @@ impl IntoResponse for HttpError {
             }
             MembusError::PointerConflict { .. } => (StatusCode::CONFLICT, "pointer_conflict"),
         };
+        let conflict_kind = match &self.0 {
+            MembusError::Conflict { .. } => Some(super::metrics::ConflictKind::Cas),
+            MembusError::TxConflict(_) => Some(super::metrics::ConflictKind::Tx),
+            MembusError::LeaseHeld { .. } => Some(super::metrics::ConflictKind::LeaseHeld),
+            MembusError::IdempotencyConflict(_) => Some(super::metrics::ConflictKind::Idempotency),
+            MembusError::PointerConflict { .. } => Some(super::metrics::ConflictKind::Pointer),
+            MembusError::RoleFenced { role, .. } if *role != SlotRole::Draining => {
+                Some(super::metrics::ConflictKind::RoleFenced)
+            }
+            MembusError::StaleRoute { .. } => Some(super::metrics::ConflictKind::StaleRoute),
+            _ => None,
+        };
         let mut response = (
             status,
             Json(ErrorBody {
@@ -397,6 +409,9 @@ impl IntoResponse for HttpError {
             }),
         )
             .into_response();
+        if let Some(kind) = conflict_kind {
+            response.extensions_mut().insert(kind);
+        }
         if let MembusError::Busy { retry_after_ms, .. } = self.0 {
             response.headers_mut().insert(
                 header::RETRY_AFTER,
@@ -478,7 +493,12 @@ pub(super) fn authenticate_http(
     headers: &HeaderMap,
 ) -> Result<Option<Principal>, HttpError> {
     let token = extract_bearer_token(headers);
-    Ok(state.ctx.auth.http_principal(token)?)
+    let start = std::time::Instant::now();
+    let mode = state.ctx.auth.mode();
+    let res = state.ctx.auth.http_principal(token);
+    let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    state.ctx.http_metrics.record_auth_verify(mode, elapsed_ns);
+    Ok(res?)
 }
 
 pub(super) fn authenticate_http_arc(
@@ -486,7 +506,12 @@ pub(super) fn authenticate_http_arc(
     headers: &HeaderMap,
 ) -> Result<Option<Arc<Principal>>, HttpError> {
     let token = extract_bearer_token(headers);
-    Ok(state.ctx.auth.http_principal_arc(token)?)
+    let start = std::time::Instant::now();
+    let mode = state.ctx.auth.mode();
+    let res = state.ctx.auth.http_principal_arc(token);
+    let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    state.ctx.http_metrics.record_auth_verify(mode, elapsed_ns);
+    Ok(res?)
 }
 
 pub(super) struct WsUpgradeAuth {
