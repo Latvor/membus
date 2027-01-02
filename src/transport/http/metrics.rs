@@ -32,6 +32,35 @@ pub(super) enum ConflictKind {
     StaleRoute,
 }
 
+const AUTH_VERIFY_RING_CAP: usize = 1024;
+
+#[derive(Default)]
+struct AuthVerifyRing {
+    samples: Vec<u64>,
+    next_idx: usize,
+}
+
+impl AuthVerifyRing {
+    fn record(&mut self, ns: u64) {
+        if self.samples.len() < AUTH_VERIFY_RING_CAP {
+            self.samples.push(ns);
+        } else {
+            self.samples[self.next_idx] = ns;
+            self.next_idx = (self.next_idx + 1) % AUTH_VERIFY_RING_CAP;
+        }
+    }
+
+    fn p99_ns(&self) -> Option<u64> {
+        if self.samples.is_empty() {
+            return None;
+        }
+        let mut sorted = self.samples.clone();
+        sorted.sort_unstable();
+        let idx = ((sorted.len() - 1) as f64 * 0.99).ceil() as usize;
+        Some(sorted[idx.min(sorted.len() - 1)])
+    }
+}
+
 /// Lock-free atomic metrics collected across the Membus HTTP server.
 #[derive(Default)]
 pub(crate) struct HttpMetrics {
@@ -48,6 +77,7 @@ pub(crate) struct HttpMetrics {
     auth_verify_total: AtomicU64,
     auth_verify_ns_sum: AtomicU64,
     auth_verify_ns_max: AtomicU64,
+    auth_verify_ring: parking_lot::Mutex<AuthVerifyRing>,
     selected_writes_auth_verify_total: AtomicU64,
     selected_writes_auth_verify_ns_sum: AtomicU64,
     selected_writes_auth_verify_ns_max: AtomicU64,
@@ -103,6 +133,7 @@ impl HttpMetrics {
         self.auth_verify_ns_sum
             .fetch_add(elapsed_ns, Ordering::Relaxed);
         update_max(&self.auth_verify_ns_max, elapsed_ns);
+        self.auth_verify_ring.lock().record(elapsed_ns);
         if mode == AuthMode::SelectedWrites {
             self.selected_writes_auth_verify_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -200,6 +231,11 @@ impl HttpMetrics {
         let auth_total = self.auth_verify_total.load(Ordering::Relaxed);
         let auth_sum_s = self.auth_verify_ns_sum.load(Ordering::Relaxed) as f64 / 1e9;
         let auth_max_s = self.auth_verify_ns_max.load(Ordering::Relaxed) as f64 / 1e9;
+        let auth_p99_us = self
+            .auth_verify_ring
+            .lock()
+            .p99_ns()
+            .map(|ns| ns as f64 / 1_000.0);
         let sw_auth_total = self
             .selected_writes_auth_verify_total
             .load(Ordering::Relaxed);
@@ -319,6 +355,14 @@ impl HttpMetrics {
              membus_pressure_response_bytes_sum {p_resp_bytes}",
             health.latest_seq, health.role_epoch,
         );
+        if let Some(p99_us) = auth_p99_us {
+            let _ = writeln!(
+                out,
+                "# HELP membus_auth_token_verify_p99_us Real p99 HTTP bearer token verification duration in microseconds.\n\
+                 # TYPE membus_auth_token_verify_p99_us gauge\n\
+                 membus_auth_token_verify_p99_us {p99_us:.3}"
+            );
+        }
         out
     }
 }
@@ -385,6 +429,7 @@ mod tests {
         assert!(text.contains("membus_http_409_conflicts_total{kind=\"tx\"} 1"));
         assert!(text.contains("membus_cas_409_conflicts_total 2"));
         assert!(text.contains("membus_selected_writes_auth_verify_total 1"));
+        assert!(text.contains("membus_auth_token_verify_p99_us 120.000"));
         assert!(text.contains("membus_selected_writes_acl_check_total 1"));
         assert!(text.contains("membus_wal_fsync_writes_total 1"));
         assert!(text.contains("membus_wal_fsync_stalls_total 1"));

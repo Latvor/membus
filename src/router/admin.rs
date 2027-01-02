@@ -410,18 +410,52 @@ async fn handle_metrics(State(state): State<AdminState>) -> Response {
          membus_router_h2_mode{{slot=\"slot-a\"}} {}\n\
          # HELP membus_router_idle_http1_conns Idle HTTP/1.1 fallback connections per upstream slot.\n\
          # TYPE membus_router_idle_http1_conns gauge\n\
-         membus_router_idle_http1_conns{{slot=\"slot-a\"}} {}",
-        h2_a.configured_lanes, h2_a.active_lanes, h2_a.h2_mode, h2_a.idle_http1_conns
+         membus_router_idle_http1_conns{{slot=\"slot-a\"}} {}\n\
+         # HELP membus_router_h2_stream_wait_samples_total Real HTTP/2 stream-ready wait samples per upstream slot.\n\
+         # TYPE membus_router_h2_stream_wait_samples_total counter\n\
+         membus_router_h2_stream_wait_samples_total{{slot=\"slot-a\"}} {}",
+        h2_a.configured_lanes,
+        h2_a.active_lanes,
+        h2_a.h2_mode,
+        h2_a.idle_http1_conns,
+        h2_a.stream_wait_samples_total
     );
+    if h2_a.stream_wait_samples_total > 0 {
+        let _ = writeln!(
+            out,
+            "# HELP membus_router_h2_stream_wait_p99_ms Real p99 HTTP/2 stream-ready wait in milliseconds.\n\
+             # TYPE membus_router_h2_stream_wait_p99_ms gauge\n\
+             membus_router_h2_stream_wait_p99_ms{{slot=\"slot-a\"}} {:.6}\n\
+             # HELP membus_router_h2_stream_wait_max_ms Real max HTTP/2 stream-ready wait in milliseconds.\n\
+             # TYPE membus_router_h2_stream_wait_max_ms gauge\n\
+             membus_router_h2_stream_wait_max_ms{{slot=\"slot-a\"}} {:.6}",
+            h2_a.stream_wait_p99_ns as f64 / 1_000_000.0,
+            h2_a.stream_wait_max_ns as f64 / 1_000_000.0
+        );
+    }
     if let Some(h2_b) = h2_b {
         let _ = writeln!(
             out,
             "membus_router_h2_lanes_configured{{slot=\"slot-b\"}} {}\n\
              membus_router_h2_lanes_active{{slot=\"slot-b\"}} {}\n\
              membus_router_h2_mode{{slot=\"slot-b\"}} {}\n\
-             membus_router_idle_http1_conns{{slot=\"slot-b\"}} {}",
-            h2_b.configured_lanes, h2_b.active_lanes, h2_b.h2_mode, h2_b.idle_http1_conns
+             membus_router_idle_http1_conns{{slot=\"slot-b\"}} {}\n\
+             membus_router_h2_stream_wait_samples_total{{slot=\"slot-b\"}} {}",
+            h2_b.configured_lanes,
+            h2_b.active_lanes,
+            h2_b.h2_mode,
+            h2_b.idle_http1_conns,
+            h2_b.stream_wait_samples_total
         );
+        if h2_b.stream_wait_samples_total > 0 {
+            let _ = writeln!(
+                out,
+                "membus_router_h2_stream_wait_p99_ms{{slot=\"slot-b\"}} {:.6}\n\
+                 membus_router_h2_stream_wait_max_ms{{slot=\"slot-b\"}} {:.6}",
+                h2_b.stream_wait_p99_ns as f64 / 1_000_000.0,
+                h2_b.stream_wait_max_ns as f64 / 1_000_000.0
+            );
+        }
     }
 
     (

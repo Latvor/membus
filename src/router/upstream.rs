@@ -89,6 +89,42 @@ mod response;
 use response::UpstreamSender;
 pub use response::{ClientStream, UpstreamResponse};
 
+const H2_WAIT_RING_CAP: usize = 1024;
+
+#[derive(Default)]
+struct H2StreamWaitRing {
+    samples: Vec<u64>,
+    next_idx: usize,
+    total: u64,
+    max_ns: u64,
+}
+
+impl H2StreamWaitRing {
+    fn record(&mut self, ns: u64) {
+        self.total = self.total.saturating_add(1);
+        if ns > self.max_ns {
+            self.max_ns = ns;
+        }
+        if self.samples.len() < H2_WAIT_RING_CAP {
+            self.samples.push(ns);
+        } else {
+            self.samples[self.next_idx] = ns;
+            self.next_idx = (self.next_idx + 1) % H2_WAIT_RING_CAP;
+        }
+    }
+
+    fn snapshot(&self) -> (u64, u64, u64) {
+        if self.samples.is_empty() {
+            return (0, 0, 0);
+        }
+        let mut sorted = self.samples.clone();
+        sorted.sort_unstable();
+        let idx = ((sorted.len() - 1) as f64 * 0.99).ceil() as usize;
+        let p99_ns = sorted[idx.min(sorted.len() - 1)];
+        (self.total, p99_ns, self.max_ns)
+    }
+}
+
 /// Snapshot of persistent HTTP/2 lane and fallback HTTP/1.1 pool health for one upstream client.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct H2LaneMetrics {
@@ -96,6 +132,9 @@ pub struct H2LaneMetrics {
     pub active_lanes: usize,
     pub h2_mode: u8,
     pub idle_http1_conns: usize,
+    pub stream_wait_samples_total: u64,
+    pub stream_wait_p99_ns: u64,
+    pub stream_wait_max_ns: u64,
 }
 
 struct IdleConn {
@@ -296,6 +335,7 @@ pub struct UpstreamClient {
     /// Fixed pool of persistent multiplexed HTTP/2 connections (`h2_lanes` TCP sockets total).
     h2_lanes: Box<[H2Lane]>,
     h2_next_lane: AtomicUsize,
+    h2_stream_wait: parking_lot::Mutex<H2StreamWaitRing>,
     /// Bounded LIFO pool of idle HTTP/1.1 keep-alive connections for legacy/HTTP1-only peers.
     idle: Mutex<Vec<IdleConn>>,
 }
@@ -373,6 +413,7 @@ impl UpstreamClient {
             h2_mode: AtomicU8::new(H2_MODE_UNKNOWN),
             h2_lanes: (0..h2_lanes).map(|_| H2Lane::new()).collect(),
             h2_next_lane: AtomicUsize::new(0),
+            h2_stream_wait: parking_lot::Mutex::new(H2StreamWaitRing::default()),
             idle: Mutex::new(Vec::new()),
         })
     }
@@ -397,11 +438,16 @@ impl UpstreamClient {
             })
             .count();
         let idle_http1_conns = self.idle.lock().map_or(0, |v| v.len());
+        let (stream_wait_samples_total, stream_wait_p99_ns, stream_wait_max_ns) =
+            self.h2_stream_wait.lock().snapshot();
         H2LaneMetrics {
             configured_lanes: self.h2_lanes.len(),
             active_lanes,
             h2_mode: self.h2_mode.load(Ordering::Relaxed),
             idle_http1_conns,
+            stream_wait_samples_total,
+            stream_wait_p99_ns,
+            stream_wait_max_ns,
         }
     }
 
@@ -706,7 +752,14 @@ impl UpstreamClient {
         let mut retried = false;
         loop {
             let mut sender = self.get_h2_sender(lane_idx).await?;
-            if sender.ready().await.is_err() {
+            let wait_started = Instant::now();
+            let ready_res = sender.ready().await;
+            let wait_ns = wait_started
+                .elapsed()
+                .as_nanos()
+                .min(u128::from(u64::MAX)) as u64;
+            self.h2_stream_wait.lock().record(wait_ns);
+            if ready_res.is_err() {
                 *self.h2_lanes[lane_idx].sender.lock() = None;
                 if !args.probing && !retried {
                     retried = true;
