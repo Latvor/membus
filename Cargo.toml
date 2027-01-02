@@ -88,3 +88,6 @@ missing_safety_doc = "warn"
 dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
+
+[profile.dev.package."*"]
+opt-level = 2
