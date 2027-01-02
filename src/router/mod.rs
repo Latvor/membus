@@ -245,9 +245,13 @@ impl AbRouterServer {
         let runtime = Arc::new(RouterRuntime::new(slot_a, slot_b, &cfg, admin_token)?);
         runtime.reconcile_startup_slots(cfg.primary_auto).await?;
 
-        let data_listener = crate::transport::tcp::bind_tcp_listener(cfg.data_listen)?;
+        let data_listener = crate::transport::tcp::ConfiguredTcpListener::new(
+            crate::transport::tcp::bind_tcp_listener(cfg.data_listen)?,
+        );
         let data_addr = data_listener.local_addr()?;
-        let admin_listener = crate::transport::tcp::bind_tcp_listener(cfg.admin_listen)?;
+        let admin_listener = crate::transport::tcp::ConfiguredTcpListener::new(
+            crate::transport::tcp::bind_tcp_listener(cfg.admin_listen)?,
+        );
         let admin_addr = admin_listener.local_addr()?;
 
         let (listener_shutdown_tx, listener_shutdown_rx) = watch::channel(false);

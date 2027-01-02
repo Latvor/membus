@@ -84,7 +84,7 @@ impl Default for ServerConfig {
             max_http_in_flight: 1024,
             max_http_control_in_flight: 4,
             strict_request_fields: false,
-            max_http_write_workers: 128,
+            max_http_write_workers: 512,
             max_active_streams: 1024,
             query_timeout: Some(Duration::from_secs(30)),
             preauth_timeout: Duration::from_secs(10),
@@ -147,7 +147,7 @@ pub struct ServerContext {
 
 /// Both guards live through the storage operation, even after a client disconnects.
 pub(crate) struct MutationPermit<'a> {
-    _policy: parking_lot::RwLockReadGuard<'a, AuthConfig>,
+    _policy: crate::auth::tenant::AuthPolicyGuard<'a>,
     _role: WritePermit<'a>,
 }
 

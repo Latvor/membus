@@ -55,6 +55,48 @@ pub fn configure_tcp_stream(stream: &TcpStream) {
     let _ = sock_ref.set_tcp_keepalive(&keepalive);
 }
 
+/// [`axum::serve::Listener`] wrapper around [`tokio::net::TcpListener`] that applies
+/// [`configure_tcp_stream`] (`TCP_NODELAY` + `SO_KEEPALIVE`) to every accepted HTTP socket.
+#[cfg(feature = "server")]
+pub(crate) struct ConfiguredTcpListener {
+    inner: TcpListener,
+}
+
+#[cfg(feature = "server")]
+impl ConfiguredTcpListener {
+    pub(crate) fn new(inner: TcpListener) -> Self {
+        Self { inner }
+    }
+
+    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+}
+
+#[cfg(feature = "server")]
+impl axum::serve::Listener for ConfiguredTcpListener {
+    type Io = TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((stream, addr)) => {
+                    configure_tcp_stream(&stream);
+                    return (stream, addr);
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
 #[cfg(feature = "server")]
 /// Bind a TCP listener and run an async accept loop with `TCP_NODELAY` and `SO_KEEPALIVE`.
 pub async fn spawn_tcp_listener(

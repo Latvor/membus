@@ -66,6 +66,7 @@ struct ValidatedTxBatch {
 struct KvStageCtx<'a> {
     tx: &'a Transaction<'a, OptimisticTransactionDB>,
     kv_cf: &'a Arc<BoundColumnFamily<'a>>,
+    log_cf: &'a Arc<BoundColumnFamily<'a>>,
     meta_cf: &'a Arc<BoundColumnFamily<'a>>,
     flags: u8,
     seq: u64,
@@ -87,11 +88,22 @@ impl RocksDbStorage {
         let _permit = self.admission.try_acquire(validated.estimated_bytes)?;
 
         let kv_cf = self.cf(CF_KV)?;
-        let lease_cf = self.cf(CF_LEASE)?;
+        let log_cf = self.cf(CF_LOG)?;
+        let lease_cf = if req.lease_guard.is_some() {
+            Some(self.cf(CF_LEASE)?)
+        } else {
+            None
+        };
         let meta_cf = self.cf(CF_META)?;
-        let idx_ord_cf = self.cf(CF_IDX_ORD)?;
-        let idx_edge_cf = self.cf(CF_IDX_EDGE)?;
-        let idx_rev_cf = self.cf(CF_IDX_REV)?;
+        let idx_cfs_owned = if !req.preserve_indexes {
+            Some((
+                self.cf(CF_IDX_ORD)?,
+                self.cf(CF_IDX_EDGE)?,
+                self.cf(CF_IDX_REV)?,
+            ))
+        } else {
+            None
+        };
         let enc_key = encode_kv_key(req.namespace, req.key);
         let idem_lookup_key = req.idempotency.map(encode_idempotency_key);
         let encoded_lease_key = req
@@ -161,10 +173,14 @@ impl RocksDbStorage {
                     return Ok((replayed.into_commit(), true));
                 }
 
-                if let (Some(lg), Some(enc_lk)) = (req.lease_guard, encoded_lease_key.as_deref()) {
+                if let (Some(lg), Some(enc_lk), Some(lease_cf)) = (
+                    req.lease_guard,
+                    encoded_lease_key.as_deref(),
+                    lease_cf.as_ref(),
+                ) {
                     let lease_now_ms = self.monotonic_now_ms_impl();
                     let current_lease = tx
-                        .get_pinned_for_update_cf_opt(&lease_cf, enc_lk, true, &read_opts)
+                        .get_pinned_for_update_cf_opt(lease_cf, enc_lk, true, &read_opts)
                         .map_err(map_tx_err)?;
                     verify_lease_guard_bytes(current_lease.as_deref(), lg, lease_now_ms)?;
                 }
@@ -182,15 +198,15 @@ impl RocksDbStorage {
 
                 // Stage secondary index reads/writes BEFORE reserving a PublishSequencer ticket
                 // so slow graph/ordered index maintenance never holds a sequence hole open.
-                if !req.preserve_indexes {
+                if let Some((idx_ord_cf, idx_edge_cf, idx_rev_cf)) = idx_cfs_owned.as_ref() {
                     let applied_indexes = match &req.op {
                         MutationOp::Put { .. } => req.indexes,
                         MutationOp::Remove => None,
                     };
                     let idx_cfs = IndexCfHandles {
-                        ord: &idx_ord_cf,
-                        edge: &idx_edge_cf,
-                        rev: &idx_rev_cf,
+                        ord: idx_ord_cf,
+                        edge: idx_edge_cf,
+                        rev: idx_rev_cf,
                         meta: &meta_cf,
                     };
                     let target = IndexTarget {
@@ -216,6 +232,7 @@ impl RocksDbStorage {
             let write_ctx = KvStageCtx {
                 tx: &tx,
                 kv_cf: &kv_cf,
+                log_cf: &log_cf,
                 meta_cf: &meta_cf,
                 flags: req.flags,
                 seq,
@@ -330,7 +347,7 @@ impl RocksDbStorage {
             receipt,
         );
         ctx.tx
-            .put_cf(&self.cf(CF_LOG)?, encode_log_seq(seq), &encoded_log)
+            .put_cf(ctx.log_cf, encode_log_seq(seq), &encoded_log)
             .map_err(map_tx_err)?;
 
         Ok(events)
@@ -355,6 +372,7 @@ impl RocksDbStorage {
             .admission
             .try_acquire(enc_key.len() + input_bytes + 64)?;
         let kv_cf = self.cf(CF_KV)?;
+        let log_cf = self.cf(CF_LOG)?;
         let meta_cf = self.cf(CF_META)?;
         let idem_key = idempotency.map(encode_idempotency_key);
         let mut writes = WriteOptions::default();
@@ -434,6 +452,7 @@ impl RocksDbStorage {
             let ctx = KvStageCtx {
                 tx: &tx,
                 kv_cf: &kv_cf,
+                log_cf: &log_cf,
                 meta_cf: &meta_cf,
                 flags: 0,
                 seq,
@@ -640,6 +659,7 @@ impl RocksDbStorage {
             let write_ctx = KvStageCtx {
                 tx: &tx,
                 kv_cf: &kv_cf,
+                log_cf: &log_cf,
                 meta_cf: &meta_cf,
                 flags: 0,
                 seq,

@@ -166,9 +166,9 @@ impl RocksDbStorage {
             .map_err(helpers::map_rocksdb_err)
     }
 
-    // Reserve a short run of ticks in the same WAL before any covered
-    // mutation commits. A Flush write syncs its reservation too. On restart
-    // any unused tail becomes a gap of at most 31 ticks, never a reused tick.
+    // Reserve a run of ticks in the same WAL before any covered mutation
+    // commits. A Flush write syncs its reservation too. On restart any unused
+    // tail becomes a gap of at most 1023 ticks, never a reused tick.
     fn durable_tick(&self) -> Result<u64, MembusError> {
         let tick = {
             let reserved = self.hlc_reserved_through.read();
@@ -182,7 +182,7 @@ impl RocksDbStorage {
         // acquiring the exclusive guard, including after a remote observation.
         let mut reserved = self.hlc_reserved_through.write();
         if tick > *reserved {
-            let through = tick.saturating_add(31);
+            let through = tick.saturating_add(1023);
             self.write_hlc_floor(through, false)?;
             *reserved = through;
         }

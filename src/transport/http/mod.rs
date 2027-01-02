@@ -82,7 +82,9 @@ pub async fn spawn_http_listener(
     addr: SocketAddr,
     ctx: ServerContext,
 ) -> Result<ServerHandle, MembusError> {
-    let listener = crate::transport::tcp::bind_tcp_listener(addr)?;
+    let listener = crate::transport::tcp::ConfiguredTcpListener::new(
+        crate::transport::tcp::bind_tcp_listener(addr)?,
+    );
     let local_addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let active_connections = Arc::clone(&ctx.active_connections);

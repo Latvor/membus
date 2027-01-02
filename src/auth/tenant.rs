@@ -1,7 +1,11 @@
 //! Multi-tenant namespace scoping (`t:<tenant_id>:<workspace>`) and hot-reloadable `AuthStore`.
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
 
 use parking_lot::{RwLock, RwLockReadGuard};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 
@@ -149,23 +153,101 @@ pub fn tenant_token_binding(
     })
 }
 
+fn encode_auth_mode(mode: AuthMode) -> u8 {
+    match mode {
+        AuthMode::Disabled => 0,
+        AuthMode::Enforced => 1,
+        AuthMode::SelectedWrites => 2,
+    }
+}
+
+fn decode_auth_mode(raw: u8) -> AuthMode {
+    match raw {
+        1 => AuthMode::Enforced,
+        2 => AuthMode::SelectedWrites,
+        _ => AuthMode::Disabled,
+    }
+}
+
+#[derive(Debug)]
+struct AuthState {
+    config: AuthConfig,
+    /// Precomputed SHA-256 token digest -> shared `Principal` for O(1) hot-path authentication
+    /// without re-hashing every configured token or deep-cloning `Principal` grants per request.
+    token_by_digest: HashMap<[u8; 32], Arc<Principal>>,
+    /// O(1) exact-namespace protection lookup mirroring `config.protected_namespaces`.
+    protected_namespaces: HashSet<String>,
+}
+
+impl AuthState {
+    fn from_config(config: AuthConfig) -> Self {
+        let mut token_by_digest = HashMap::with_capacity(config.tokens.len());
+        for binding in &config.tokens {
+            let digest: [u8; 32] = Sha256::digest(binding.token.as_bytes()).into();
+            token_by_digest.insert(digest, Arc::new(binding.principal.clone()));
+        }
+        let protected_namespaces = config.protected_namespaces.iter().cloned().collect();
+        Self {
+            config,
+            token_by_digest,
+            protected_namespaces,
+        }
+    }
+
+    fn requires_grant(&self, namespace: Option<&str>, permission: Permission) -> bool {
+        match self.config.mode {
+            AuthMode::Disabled => false,
+            AuthMode::Enforced => true,
+            AuthMode::SelectedWrites => {
+                permission != Permission::Read
+                    && (self.protected_namespaces.is_empty()
+                        || namespace.is_none_or(|ns| self.protected_namespaces.contains(ns)))
+            }
+        }
+    }
+
+    fn lookup_digest(&self, digest: &[u8; 32]) -> Option<Arc<Principal>> {
+        let (stored_digest, principal) = self.token_by_digest.get_key_value(digest)?;
+        if bool::from(stored_digest.ct_eq(digest)) {
+            Some(Arc::clone(principal))
+        } else {
+            None
+        }
+    }
+}
+
+/// RAII read guard holding the admitted [`AuthConfig`] policy across a blocking storage commit.
+#[derive(Debug)]
+pub(crate) struct AuthPolicyGuard<'a>(RwLockReadGuard<'a, AuthState>);
+
+impl Deref for AuthPolicyGuard<'_> {
+    type Target = AuthConfig;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.config
+    }
+}
+
 /// Thread-safe, hot-reloadable authentication and ACL store for live token rotation and revocation.
 ///
-/// Supports lock-free-friendly concurrent reads via `parking_lot::RwLock` while allowing
-/// control planes (e.g. a cloud control plane) to atomically upsert, rotate, revoke, or reload
-/// tenant tokens without restarting the resident or dropping active connections.
+/// Supports lock-free-friendly concurrent reads via `parking_lot::RwLock` and precomputed
+/// SHA-256 token-digest indexing while allowing control planes to atomically upsert, rotate,
+/// revoke, or reload tenant tokens without restarting the resident or dropping active connections.
 #[derive(Debug)]
 pub struct AuthStore {
-    inner: RwLock<AuthConfig>,
+    inner: RwLock<AuthState>,
+    mode: AtomicU8,
     generation: AtomicU64,
     gen_tx: watch::Sender<u64>,
 }
 
 impl AuthStore {
     pub fn new(config: AuthConfig) -> Self {
+        let mode = encode_auth_mode(config.mode);
         let (gen_tx, _gen_rx) = watch::channel(1u64);
         Self {
-            inner: RwLock::new(config),
+            inner: RwLock::new(AuthState::from_config(config)),
+            mode: AtomicU8::new(mode),
             generation: AtomicU64::new(1),
             gen_tx,
         }
@@ -197,22 +279,19 @@ impl AuthStore {
     }
 
     pub fn mode(&self) -> AuthMode {
-        self.inner.read().mode()
+        decode_auth_mode(self.mode.load(Ordering::Acquire))
     }
 
     /// Keep the admitted policy in force through the blocking storage commit.
     /// A queued request that crossed a reload must authenticate again.
-    pub(crate) fn write_policy(
-        &self,
-        generation: u64,
-    ) -> Result<RwLockReadGuard<'_, AuthConfig>, MembusError> {
+    pub(crate) fn write_policy(&self, generation: u64) -> Result<AuthPolicyGuard<'_>, MembusError> {
         let policy = self.inner.read();
         if self.generation() != generation {
             return Err(MembusError::Unauthorized(
                 "authorization changed before commit".into(),
             ));
         }
-        Ok(policy)
+        Ok(AuthPolicyGuard(policy))
     }
 
     /// HTTP clients can carry unrelated credentials on public operations.
@@ -221,18 +300,54 @@ impl AuthStore {
         &self,
         token: Option<&str>,
     ) -> Result<Option<Principal>, MembusError> {
-        let config = self.inner.read();
-        match config.authenticate_token(token) {
-            Err(MembusError::Unauthorized(_)) if config.mode == AuthMode::SelectedWrites => {
-                Ok(None)
+        self.http_principal_arc(token)
+            .map(|opt| opt.map(|arc| (*arc).clone()))
+    }
+
+    /// Zero-clone HTTP principal resolution sharing `Arc<Principal>` from the precompiled index.
+    pub(crate) fn http_principal_arc(
+        &self,
+        token: Option<&str>,
+    ) -> Result<Option<Arc<Principal>>, MembusError> {
+        match self.mode() {
+            AuthMode::Disabled => return Ok(None),
+            AuthMode::SelectedWrites if token.is_none() => return Ok(None),
+            _ => {}
+        }
+        let candidate_hash = token
+            .filter(|c| !c.is_empty())
+            .map(|c| -> [u8; 32] { Sha256::digest(c.as_bytes()).into() });
+        let state = self.inner.read();
+        match state.config.mode {
+            AuthMode::Disabled => Ok(None),
+            AuthMode::SelectedWrites => {
+                let Some(digest) = candidate_hash else {
+                    return Ok(None);
+                };
+                Ok(state.lookup_digest(&digest))
             }
-            result => result,
+            AuthMode::Enforced => {
+                let Some(candidate) = token else {
+                    return Err(MembusError::Unauthorized(
+                        "missing bearer token".to_owned(),
+                    ));
+                };
+                if candidate.is_empty() {
+                    return Err(MembusError::Unauthorized("empty bearer token".to_owned()));
+                }
+                let digest =
+                    candidate_hash.unwrap_or_else(|| Sha256::digest(candidate.as_bytes()).into());
+                state
+                    .lookup_digest(&digest)
+                    .map(Some)
+                    .ok_or_else(|| MembusError::Unauthorized("invalid bearer token".to_owned()))
+            }
         }
     }
 
     /// Snapshot the current [`AuthConfig`].
     pub fn snapshot(&self) -> AuthConfig {
-        self.inner.read().clone()
+        self.inner.read().config.clone()
     }
 
     pub(crate) fn check_expected_generation(
@@ -267,17 +382,20 @@ impl AuthStore {
         new_config: AuthConfig,
     ) -> Result<u64, MembusError> {
         new_config.validate()?;
+        let next_mode = encode_auth_mode(new_config.mode);
+        let next_state = AuthState::from_config(new_config);
         let mut guard = self.inner.write();
         let current = self.check_expected_generation(expected_generation)?;
         if expected_generation.is_none()
-            && (guard.mode == AuthMode::SelectedWrites
-                || new_config.mode == AuthMode::SelectedWrites)
+            && (guard.config.mode == AuthMode::SelectedWrites
+                || next_state.config.mode == AuthMode::SelectedWrites)
         {
             return Err(MembusError::InvalidArgument(
                 "expected_generation is required for SelectedWrites".into(),
             ));
         }
-        *guard = new_config;
+        *guard = next_state;
+        self.mode.store(next_mode, Ordering::Release);
         let next = current.saturating_add(1);
         self.publish_generation(next);
         Ok(next)
@@ -308,12 +426,16 @@ impl AuthStore {
         for grant in &binding.principal.grants {
             crate::auth::validate_grant(grant)?;
         }
+        let digest: [u8; 32] = Sha256::digest(binding.token.as_bytes()).into();
+        let principal_arc = Arc::new(binding.principal.clone());
         let mut guard = self.inner.write();
         let current = self.check_expected_generation(expected_generation)?;
         guard
+            .config
             .tokens
             .retain(|b| !bool::from(b.token.as_bytes().ct_eq(binding.token.as_bytes())));
-        guard.tokens.push(binding);
+        guard.config.tokens.push(binding);
+        guard.token_by_digest.insert(digest, principal_arc);
         let next = current.saturating_add(1);
         self.publish_generation(next);
         Ok(next)
@@ -332,17 +454,20 @@ impl AuthStore {
         expected_generation: Option<u64>,
         token: &str,
     ) -> Result<(bool, u64), MembusError> {
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         let mut guard = self.inner.write();
         let current = self.check_expected_generation(expected_generation)?;
         if token.is_empty() {
             return Ok((false, current));
         }
-        let before = guard.tokens.len();
+        let before = guard.config.tokens.len();
         guard
+            .config
             .tokens
             .retain(|b| !bool::from(b.token.as_bytes().ct_eq(token.as_bytes())));
-        let removed = guard.tokens.len() < before;
+        let removed = guard.config.tokens.len() < before;
         let next = if removed {
+            guard.token_by_digest.remove(&digest);
             let g = current.saturating_add(1);
             self.publish_generation(g);
             g
@@ -367,10 +492,16 @@ impl AuthStore {
     ) -> Result<(usize, u64), MembusError> {
         let mut guard = self.inner.write();
         let current = self.check_expected_generation(expected_generation)?;
-        let before = guard.tokens.len();
-        guard.tokens.retain(|b| b.principal.id != principal_id);
-        let removed = before - guard.tokens.len();
+        let before = guard.config.tokens.len();
+        guard
+            .config
+            .tokens
+            .retain(|b| b.principal.id != principal_id);
+        let removed = before - guard.config.tokens.len();
         let next = if removed > 0 {
+            guard
+                .token_by_digest
+                .retain(|_, principal| principal.id != principal_id);
             let g = current.saturating_add(1);
             self.publish_generation(g);
             g
@@ -381,18 +512,59 @@ impl AuthStore {
     }
 
     pub fn require_authenticated(&self, principal: Option<&Principal>) -> Result<(), MembusError> {
-        self.inner.read().require_authenticated(principal)
+        if self.mode() != AuthMode::Enforced {
+            return Ok(());
+        }
+        self.inner.read().config.require_authenticated(principal)
     }
 
     pub fn authenticate_token(
         &self,
         token: Option<&str>,
     ) -> Result<Option<Principal>, MembusError> {
-        self.inner.read().authenticate_token(token)
+        match self.mode() {
+            AuthMode::Disabled => return Ok(None),
+            AuthMode::SelectedWrites if token.is_none() => return Ok(None),
+            _ => {}
+        }
+        let candidate_hash = token
+            .filter(|c| !c.is_empty())
+            .map(|c| -> [u8; 32] { Sha256::digest(c.as_bytes()).into() });
+        let state = self.inner.read();
+        match state.config.mode {
+            AuthMode::Disabled => Ok(None),
+            AuthMode::SelectedWrites if token.is_none() => Ok(None),
+            AuthMode::SelectedWrites | AuthMode::Enforced => {
+                let candidate = token.ok_or_else(|| {
+                    MembusError::Unauthorized("missing bearer token".to_owned())
+                })?;
+                if candidate.is_empty() {
+                    return Err(MembusError::Unauthorized("empty bearer token".to_owned()));
+                }
+                let digest =
+                    candidate_hash.unwrap_or_else(|| Sha256::digest(candidate.as_bytes()).into());
+                state
+                    .lookup_digest(&digest)
+                    .map(|p| Some((*p).clone()))
+                    .ok_or_else(|| MembusError::Unauthorized("invalid bearer token".to_owned()))
+            }
+        }
     }
 
     pub fn authenticate_digest(&self, digest: &[u8; 32]) -> Result<Option<Principal>, MembusError> {
-        self.inner.read().authenticate_digest(digest)
+        if self.mode() == AuthMode::Disabled {
+            return Ok(None);
+        }
+        let state = self.inner.read();
+        match state.config.mode {
+            AuthMode::Disabled => Ok(None),
+            AuthMode::SelectedWrites | AuthMode::Enforced => state
+                .lookup_digest(digest)
+                .map(|p| Some((*p).clone()))
+                .ok_or_else(|| {
+                    MembusError::Unauthorized("revoked or unknown bearer token".to_owned())
+                }),
+        }
     }
 
     pub fn authorize(
@@ -402,9 +574,16 @@ impl AuthStore {
         key: &[u8],
         required: Permission,
     ) -> Result<(), MembusError> {
-        self.inner
-            .read()
-            .authorize(principal, namespace, key, required)
+        match self.mode() {
+            AuthMode::Disabled => return Ok(()),
+            AuthMode::SelectedWrites if required == Permission::Read => return Ok(()),
+            _ => {}
+        }
+        let state = self.inner.read();
+        if !state.requires_grant(Some(namespace), required) {
+            return Ok(());
+        }
+        state.config.authorize(principal, namespace, key, required)
     }
 
     pub fn authorize_range(
@@ -415,8 +594,17 @@ impl AuthStore {
         end_key: &[u8],
         required: Permission,
     ) -> Result<(), MembusError> {
-        self.inner
-            .read()
+        match self.mode() {
+            AuthMode::Disabled => return Ok(()),
+            AuthMode::SelectedWrites if required == Permission::Read => return Ok(()),
+            _ => {}
+        }
+        let state = self.inner.read();
+        if !state.requires_grant(Some(namespace), required) {
+            return Ok(());
+        }
+        state
+            .config
             .authorize_range(principal, namespace, start_key, end_key, required)
     }
 
@@ -425,7 +613,14 @@ impl AuthStore {
         principal: Option<&Principal>,
         namespace: Option<&str>,
     ) -> Result<(), MembusError> {
-        self.inner.read().authorize_admin(principal, namespace)
+        if self.mode() == AuthMode::Disabled {
+            return Ok(());
+        }
+        let state = self.inner.read();
+        if !state.requires_grant(namespace, Permission::Admin) {
+            return Ok(());
+        }
+        state.config.authorize_admin(principal, namespace)
     }
 
     pub fn authorize_declare_index(
@@ -434,8 +629,15 @@ impl AuthStore {
         namespace: &str,
         index_id: &str,
     ) -> Result<(), MembusError> {
-        self.inner
-            .read()
+        if self.mode() == AuthMode::Disabled {
+            return Ok(());
+        }
+        let state = self.inner.read();
+        if !state.requires_grant(Some(namespace), Permission::Write) {
+            return Ok(());
+        }
+        state
+            .config
             .authorize_declare_index(principal, namespace, index_id)
     }
 }
@@ -446,7 +648,13 @@ impl AuthStore {
         principal: Option<&Principal>,
         targets: impl Iterator<Item = &'a str>,
     ) -> Result<(), MembusError> {
-        self.inner.read().authorize_replication(principal, targets)
+        if self.mode() == AuthMode::Disabled {
+            return Ok(());
+        }
+        self.inner
+            .read()
+            .config
+            .authorize_replication(principal, targets)
     }
 
     pub(crate) fn authorize_delta(
@@ -454,6 +662,9 @@ impl AuthStore {
         principal: Option<&Principal>,
         delta: &crate::types::ReplicatedDelta,
     ) -> Result<(), MembusError> {
+        if self.mode() == AuthMode::Disabled {
+            return Ok(());
+        }
         if delta.idempotency_receipt.is_some() {
             return self.authorize_admin(principal, None);
         }
@@ -471,8 +682,12 @@ impl AuthStore {
         namespace: &str,
         indexes: &IndexMutations,
     ) -> Result<(), MembusError> {
+        if self.mode() == AuthMode::Disabled {
+            return Ok(());
+        }
         self.inner
             .read()
+            .config
             .authorize_index_mutations(principal, namespace, indexes)
     }
 
@@ -481,7 +696,10 @@ impl AuthStore {
         principal: Option<&Principal>,
         op: &SearchLogOp,
     ) -> Result<(), MembusError> {
-        self.inner.read().authorize_search_op(principal, op)
+        if self.mode() == AuthMode::Disabled {
+            return Ok(());
+        }
+        self.inner.read().config.authorize_search_op(principal, op)
     }
 }
 

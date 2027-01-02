@@ -45,14 +45,14 @@ impl WriteHeaders {
     pub(super) fn prepare(
         self,
         state: &HttpState,
-        principal: Option<Principal>,
+        principal: Option<&Principal>,
         identity: impl FnOnce(String, Option<String>) -> Result<IdempotencyContext, MembusError>,
     ) -> Result<PreparedWrite, MembusError> {
         let idempotency = self
             .key
             .map(|key| {
                 let principal_id = if state.ctx.auth.mode() != AuthMode::Disabled {
-                    principal.map(|p| p.id)
+                    principal.map(|p| p.id.clone())
                 } else {
                     None
                 };

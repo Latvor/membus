@@ -481,6 +481,14 @@ pub(super) fn authenticate_http(
     Ok(state.ctx.auth.http_principal(token)?)
 }
 
+pub(super) fn authenticate_http_arc(
+    state: &HttpState,
+    headers: &HeaderMap,
+) -> Result<Option<Arc<Principal>>, HttpError> {
+    let token = extract_bearer_token(headers);
+    Ok(state.ctx.auth.http_principal_arc(token)?)
+}
+
 pub(super) struct WsUpgradeAuth {
     pub(super) principal: Option<Principal>,
     pub(super) token_digest: Option<[u8; 32]>,

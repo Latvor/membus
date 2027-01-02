@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use super::graph_write::{normalize_mutations, HttpIndexedMutation, GRAPH_OWNERS_ROUTE};
 use super::pressure::{Meter, Mode};
-use super::state::{authenticate_http, default_ack, HttpError, HttpState};
+use super::state::{authenticate_http_arc, default_ack, HttpError, HttpState};
 use crate::transport::write_coord::coordinated_commit_indexed_tx_idempotent_with_guards;
 use crate::types::{
     encode_sha256_hex, Ack, IdempotencyContext, IndexedMutation, LeaseGuard, MembusError,
@@ -120,17 +120,17 @@ pub(super) async fn handle_tx(
     meter: Option<Extension<Meter>>,
     ObservedJson(req): ObservedJson<HttpTxReq>,
 ) -> Result<AxumResponse, HttpError> {
-    let principal = authenticate_http(&state, &headers)?;
-    state.ctx.auth.require_authenticated(principal.as_ref())?;
+    let principal = authenticate_http_arc(&state, &headers)?;
+    state.ctx.auth.require_authenticated(principal.as_deref())?;
     for g in &req.guards {
         state
             .ctx
             .auth
-            .authorize(principal.as_ref(), &g.namespace, &g.key, Permission::Read)?;
+            .authorize(principal.as_deref(), &g.namespace, &g.key, Permission::Read)?;
     }
     for lg in &req.lease_guards {
         state.ctx.auth.authorize(
-            principal.as_ref(),
+            principal.as_deref(),
             &lg.namespace,
             lg.resource.as_bytes(),
             Permission::Write,
@@ -140,32 +140,32 @@ pub(super) async fn handle_tx(
         state
             .ctx
             .auth
-            .authorize(principal.as_ref(), &og.namespace, b"", Permission::Read)?;
+            .authorize(principal.as_deref(), &og.namespace, b"", Permission::Read)?;
     }
     let mutations = normalize_mutations(req.mutations, path.as_str() == GRAPH_OWNERS_ROUTE)?;
     for m in &mutations {
         state.ctx.auth.authorize(
-            principal.as_ref(),
+            principal.as_deref(),
             &m.mutation.namespace,
             &m.mutation.key,
             Permission::Write,
         )?;
         if let Some(idx) = &m.indexes {
             state.ctx.auth.authorize_index_mutations(
-                principal.as_ref(),
+                principal.as_deref(),
                 &m.mutation.namespace,
                 idx,
             )?;
         }
         if let Some(op) = &m.search_op {
-            state.ctx.auth.authorize_search_op(principal.as_ref(), op)?;
+            state.ctx.auth.authorize_search_op(principal.as_deref(), op)?;
         }
     }
     for m in &mutations {
         state.ctx.posting_gap_writes.observe_mutation(m);
     }
     let write = WriteHeaders::parse(&state, &headers)?;
-    let write = write.prepare(&state, principal, |k, principal_id| {
+    let write = write.prepare(&state, principal.as_deref(), |k, principal_id| {
         Ok(IdempotencyContext {
             scope_namespace: tx_namespace_scope(
                 &req.guards,

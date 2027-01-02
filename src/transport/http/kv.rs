@@ -16,8 +16,8 @@ use super::pressure::{elapsed_ns, Meter, Mode, ReadCost};
 use crate::storage::{OwnedSnapshot, StorageEngine};
 use crate::transport::helpers::run_blocking_query;
 use crate::transport::http::state::{
-    authenticate_http, decode_bytes_field, decode_opt_bytes_field, default_ack, default_expected,
-    HttpError, HttpState,
+    authenticate_http, authenticate_http_arc, decode_bytes_field, decode_opt_bytes_field,
+    default_ack, default_expected, HttpError, HttpState,
 };
 use crate::transport::write_coord::{
     coordinated_put_indexed, coordinated_remove_indexed, CoordinatedPutArgs, CoordinatedRemoveArgs,
@@ -126,11 +126,11 @@ pub(super) async fn handle_kv_get(
     Query(query): Query<KvGetQuery>,
     meter: Option<Extension<Meter>>,
 ) -> Result<AxumResponse, HttpError> {
-    let principal = authenticate_http(&state, &headers)?;
+    let principal = authenticate_http_arc(&state, &headers)?;
     state
         .ctx
         .auth
-        .authorize(principal.as_ref(), &ns, key.as_bytes(), Permission::Read)?;
+        .authorize(principal.as_deref(), &ns, key.as_bytes(), Permission::Read)?;
     let storage = Arc::clone(&state.ctx.storage);
     let meter = meter.map(|Extension(meter)| meter).unwrap_or_default();
     let mode = match query.projection.as_deref() {
@@ -208,30 +208,30 @@ pub(super) async fn handle_kv_put(
     Path((ns, key)): Path<(String, String)>,
     ObservedJson(req): ObservedJson<HttpKvPutReq>,
 ) -> Result<AxumResponse, HttpError> {
-    let principal = authenticate_http(&state, &headers)?;
+    let principal = authenticate_http_arc(&state, &headers)?;
     state
         .ctx
         .auth
-        .authorize(principal.as_ref(), &ns, key.as_bytes(), Permission::Write)?;
+        .authorize(principal.as_deref(), &ns, key.as_bytes(), Permission::Write)?;
     if !matches!(req.expected, ExpectedVersion::Any) {
         state
             .ctx
             .auth
-            .authorize(principal.as_ref(), &ns, key.as_bytes(), Permission::Read)?;
+            .authorize(principal.as_deref(), &ns, key.as_bytes(), Permission::Read)?;
     }
     let indexes = normalize_indexes(req.indexes, path.as_str() == GRAPH_OWNER_ROUTE)?;
     if let Some(idx) = &indexes {
         state
             .ctx
             .auth
-            .authorize_index_mutations(principal.as_ref(), &ns, idx)?;
+            .authorize_index_mutations(principal.as_deref(), &ns, idx)?;
     }
     if let Some(op) = &req.search_op {
-        state.ctx.auth.authorize_search_op(principal.as_ref(), op)?;
+        state.ctx.auth.authorize_search_op(principal.as_deref(), op)?;
     }
     if let Some(lg) = &req.lease_guard {
         state.ctx.auth.authorize(
-            principal.as_ref(),
+            principal.as_deref(),
             &lg.namespace,
             lg.resource.as_bytes(),
             Permission::Write,
@@ -248,7 +248,7 @@ pub(super) async fn handle_kv_put(
         &value,
         indexes.as_ref().is_some_and(|idx| !idx.edges.is_empty()),
     );
-    let write = write.prepare(&state, principal, |k, principal_id| {
+    let write = write.prepare(&state, principal.as_deref(), |k, principal_id| {
         Ok(IdempotencyContext {
             scope_namespace: ns.clone(),
             principal_id,
@@ -322,11 +322,11 @@ pub(super) async fn handle_kv_delete(
     Path((ns, key)): Path<(String, String)>,
     body: Bytes,
 ) -> Result<AxumResponse, HttpError> {
-    let principal = authenticate_http(&state, &headers)?;
+    let principal = authenticate_http_arc(&state, &headers)?;
     state
         .ctx
         .auth
-        .authorize(principal.as_ref(), &ns, key.as_bytes(), Permission::Write)?;
+        .authorize(principal.as_deref(), &ns, key.as_bytes(), Permission::Write)?;
     let req: HttpKvDeleteReq = if body.is_empty() {
         HttpKvDeleteReq::default()
     } else {
@@ -338,21 +338,21 @@ pub(super) async fn handle_kv_delete(
         state
             .ctx
             .auth
-            .authorize(principal.as_ref(), &ns, key.as_bytes(), Permission::Read)?;
+            .authorize(principal.as_deref(), &ns, key.as_bytes(), Permission::Read)?;
     }
     if let Some(op) = &req.search_op {
-        state.ctx.auth.authorize_search_op(principal.as_ref(), op)?;
+        state.ctx.auth.authorize_search_op(principal.as_deref(), op)?;
     }
     if let Some(lg) = &req.lease_guard {
         state.ctx.auth.authorize(
-            principal.as_ref(),
+            principal.as_deref(),
             &lg.namespace,
             lg.resource.as_bytes(),
             Permission::Write,
         )?;
     }
     let write = WriteHeaders::parse(&state, &headers)?;
-    let write = write.prepare(&state, principal, |k, principal_id| {
+    let write = write.prepare(&state, principal.as_deref(), |k, principal_id| {
         Ok(IdempotencyContext {
             scope_namespace: ns.clone(),
             principal_id,
