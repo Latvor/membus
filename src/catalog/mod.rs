@@ -226,7 +226,8 @@ impl CollectionCatalog {
                 changed = true;
             }
         }
-        if !changed {
+        let synced_schema = sync_json_schema_declared_indexes(&current.schema_bytes, &merged);
+        if !changed && synced_schema.is_none() {
             return Ok(current);
         }
 
@@ -238,6 +239,10 @@ impl CollectionCatalog {
         let mut updated = current.clone();
         updated.schema_version = next_version;
         updated.declared_indexes = merged;
+        if let Some((new_bytes, new_sha)) = synced_schema {
+            updated.schema_bytes = new_bytes;
+            updated.schema_sha256 = new_sha;
+        }
         match updated.compatibility_mode {
             CompatibilityMode::Strict => {
                 updated.compatible_versions = vec![next_version];
@@ -1091,6 +1096,40 @@ fn same_registered_unit(a: &CollectionDescriptor, b: &CollectionDescriptor) -> b
         && a.store_profile == b.store_profile
         && a.declared_indexes == b.declared_indexes
         && a.retention_policy == b.retention_policy
+}
+
+/// If `schema_bytes` is a UTF-8 JSON object already carrying a string array under
+/// `"declared_indexes"`, return updated `(schema_bytes, schema_sha256)` whenever its
+/// list differs from `merged` (preserving all other JSON fields). Opaque or non-matching
+/// `schema_bytes` are left untouched (`None`).
+fn sync_json_schema_declared_indexes(
+    schema_bytes: &[u8],
+    merged: &[IndexSpec],
+) -> Option<(Vec<u8>, [u8; 32])> {
+    let mut doc: serde_json::Value = serde_json::from_slice(schema_bytes).ok()?;
+    let obj = doc.as_object_mut()?;
+    let cur_arr = obj.get("declared_indexes")?.as_array()?;
+    if !cur_arr.iter().all(|v| v.is_string()) {
+        return None;
+    }
+    let desired: Vec<serde_json::Value> = merged
+        .iter()
+        .map(|spec| serde_json::Value::String(spec.index_id.clone()))
+        .collect();
+    if *cur_arr == desired {
+        return None;
+    }
+    obj.insert(
+        "declared_indexes".to_owned(),
+        serde_json::Value::Array(desired),
+    );
+    let mut encoded = serde_json::to_vec_pretty(&doc).ok()?;
+    encoded.push(b'\n');
+    if encoded.len() > MAX_SCHEMA_BYTES {
+        return None;
+    }
+    let sha: [u8; 32] = Sha256::digest(&encoded).into();
+    Some((encoded, sha))
 }
 
 fn sorted_dedup_versions(mut versions: Vec<u32>) -> Vec<u32> {

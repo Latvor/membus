@@ -968,6 +968,7 @@ async fn admin_delete_cas_blobs_enforces_global_admin_caps_validation_and_gc() {
 
 #[tokio::test]
 async fn selected_writes_scoped_catalog_index_declaration() {
+    use base64::Engine as _;
     use sha2::{Digest, Sha256};
 
     let config = AuthConfig::selected_writes(
@@ -1044,7 +1045,8 @@ async fn selected_writes_scoped_catalog_index_declaration() {
         unreachable!()
     };
 
-    let schema_bytes = b"{}";
+    let schema_bytes = br#"{"declared_indexes":["base-footprint-v1"],"format":"demo/1"}"#;
+    let schema_b64 = base64::engine::general_purpose::STANDARD.encode(schema_bytes);
     let schema_sha: Vec<u8> = Sha256::digest(schema_bytes).to_vec();
     for ns in ["locked", "other", "open"] {
         let token = if ns == "open" { None } else { Some("operator") };
@@ -1061,7 +1063,7 @@ async fn selected_writes_scoped_catalog_index_declaration() {
                     "store_profile": "Mixed",
                     "schema_version": 1,
                     "schema_sha256": schema_sha,
-                    "schema_bytes": "e30=",
+                    "schema_bytes": schema_b64,
                     "declared_indexes": [{
                         "index_id": "base-footprint-v1",
                         "kind": "Graph",
@@ -1099,6 +1101,22 @@ async fn selected_writes_scoped_catalog_index_declaration() {
     assert_eq!(st, StatusCode::OK, "declare idx-alpha-v1: {body}");
     assert_eq!(body["schema_version"], 2);
     assert_eq!(body["declared_indexes"].as_array().unwrap().len(), 2);
+    let synced_schema_raw = base64::engine::general_purpose::STANDARD
+        .decode(body["schema_bytes"].as_str().unwrap())
+        .unwrap();
+    let synced_schema: Value = serde_json::from_slice(&synced_schema_raw).unwrap();
+    assert_eq!(
+        synced_schema["declared_indexes"],
+        json!(["base-footprint-v1", "idx-alpha-v1"])
+    );
+    let expected_sha: Vec<u8> = Sha256::digest(&synced_schema_raw).to_vec();
+    let actual_sha: Vec<u8> = body["schema_sha256"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u8)
+        .collect();
+    assert_eq!(actual_sha, expected_sha);
 
     // 2. Identical re-declaration is idempotent (no version bump).
     let (st, _, body) = http_json(
