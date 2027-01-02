@@ -1,12 +1,34 @@
+use std::io;
 use std::net::SocketAddr;
 #[cfg(feature = "server")]
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "server")]
+use socket2::{Domain, Protocol, Socket, Type};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
 #[cfg(feature = "server")]
 use tokio::{net::TcpListener, sync::watch, task::JoinSet};
+
+/// TCP listen backlog sized above typical multi-agent burst concurrency (182–600+ workers)
+/// so Windows does not drop SYNs past Rust std's hardcoded 128 backlog into 500ms retransmits.
+#[cfg(feature = "server")]
+pub(crate) const TCP_LISTEN_BACKLOG: i32 = 1024;
+
+#[cfg(feature = "server")]
+/// Bind a non-blocking TCP listener with a burst-safe listen backlog (`1024`).
+/// On Unix this enables `SO_REUSEADDR` (matching `std::net::TcpListener::bind`);
+/// on Windows `SO_REUSEADDR` is deliberately left unset to prevent port hijacking.
+pub(crate) fn bind_tcp_listener(addr: SocketAddr) -> io::Result<TcpListener> {
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(TCP_LISTEN_BACKLOG)?;
+    socket.set_nonblocking(true)?;
+    TcpListener::from_std(socket.into())
+}
 
 #[cfg(feature = "server")]
 use super::{
@@ -39,7 +61,7 @@ pub async fn spawn_tcp_listener(
     addr: SocketAddr,
     ctx: ServerContext,
 ) -> Result<ServerHandle, MembusError> {
-    let listener = TcpListener::bind(addr).await?;
+    let listener = bind_tcp_listener(addr)?;
     let local_addr = listener.local_addr()?;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let active_connections = Arc::clone(&ctx.active_connections);

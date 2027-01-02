@@ -20,7 +20,12 @@ use crate::types::{MembusError, ReplicationStamp};
 
 /// Number of lock stripes serializing per-resource `CF_LEASE` mutations against
 /// lease-guarded transactions (`T_L`) in canonical ascending stripe order.
-pub(crate) const LEASE_LOCK_STRIPES: usize = 64;
+pub(crate) const LEASE_LOCK_STRIPES: usize = 512;
+
+/// Number of lock stripes serializing per-`(namespace, index_id)` ordered-index version
+/// counter (`ordver:`) updates so disjoint keys sharing an ordered index never suffer
+/// optimistic `TxConflict` aborts, `SeqTicket` holes, or `503 Busy` retry exhaustion.
+pub(crate) const ORDERED_INDEX_LOCK_STRIPES: usize = 256;
 
 /// Each successful lease CAS consumes exactly one RocksDB sequence. Concurrent
 /// commits can widen its observed interval, so only count intervals wholly
@@ -182,6 +187,7 @@ pub struct RocksDbStorage {
     pub(crate) kv_hash: RandomState,
     pub(crate) kv_stripes: Box<[FastMutex<()>]>,
     pub(crate) lease_stripes: Vec<FastMutex<()>>,
+    pub(crate) ordered_index_stripes: Box<[FastMutex<()>]>,
     pub(super) recent_lease_writes: FastMutex<RecentLeaseWrites>,
     pub(crate) boot_wall_ms: u64,
     pub(crate) boot_instant: Instant,
@@ -336,6 +342,69 @@ impl RocksDbStorage {
             .into_iter()
             .map(|idx| self.lease_stripes[idx].lock())
             .collect()
+    }
+
+    pub(crate) fn ordered_index_stripe_index(namespace: &str, index_id: &str) -> usize {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in namespace
+            .as_bytes()
+            .iter()
+            .chain(&[0u8])
+            .chain(index_id.as_bytes())
+        {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        (h as usize) % ORDERED_INDEX_LOCK_STRIPES
+    }
+
+    /// Acquire ordered-index serialization locks in canonical ascending stripe order
+    /// (deadlock-free for multi-index transactions). Lock hierarchy:
+    /// `kv_stripes` -> `lease_stripes` -> `ordered_index_stripes` -> `hlc_reserved_through`.
+    pub(crate) fn lock_ordered_index_stripes<'a, I>(
+        &self,
+        targets: I,
+    ) -> Vec<FastMutexGuard<'_, ()>>
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
+        let mut indices = BTreeSet::new();
+        for (ns, idx) in targets {
+            indices.insert(Self::ordered_index_stripe_index(ns, idx));
+        }
+        indices
+            .into_iter()
+            .map(|idx| self.ordered_index_stripes[idx].lock())
+            .collect()
+    }
+
+    /// Peek `CF_IDX_REV` for existing ordered `index_id`s owned by `enc_key` so callers can
+    /// pre-lock the corresponding ordered-index stripes before taking a transaction snapshot.
+    pub(crate) fn existing_ordered_index_ids(
+        &self,
+        namespace: &str,
+        enc_key: &[u8],
+    ) -> Vec<String> {
+        let Ok(rev_cf) = self.cf(crate::storage::constants::CF_IDX_REV) else {
+            return Vec::new();
+        };
+        let Ok(Some(raw)) = self.db.get_pinned_cf(&rev_cf, enc_key) else {
+            return Vec::new();
+        };
+        let Ok(prev) = crate::index::ReversePostings::decode(raw.as_ref()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for ord_key in &prev.ord_keys {
+            if let Ok(id) =
+                crate::storage::rocksdb_kv::helpers::extract_ordered_index_id(namespace, ord_key)
+            {
+                if !out.iter().any(|existing: &String| existing == id) {
+                    out.push(id.to_owned());
+                }
+            }
+        }
+        out
     }
 }
 

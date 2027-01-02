@@ -89,6 +89,9 @@ impl RocksDbStorage {
         let kv_cf = self.cf(CF_KV)?;
         let lease_cf = self.cf(CF_LEASE)?;
         let meta_cf = self.cf(CF_META)?;
+        let idx_ord_cf = self.cf(CF_IDX_ORD)?;
+        let idx_edge_cf = self.cf(CF_IDX_EDGE)?;
+        let idx_rev_cf = self.cf(CF_IDX_REV)?;
         let enc_key = encode_kv_key(req.namespace, req.key);
         let idem_lookup_key = req.idempotency.map(encode_idempotency_key);
         let encoded_lease_key = req
@@ -101,9 +104,25 @@ impl RocksDbStorage {
         tx_opts.set_snapshot(true);
 
         let needs_check = !matches!(req.expected, ExpectedVersion::Any);
-        let touches_ordered = !req.preserve_indexes
-            && (matches!(&req.op, MutationOp::Remove)
-                || req.indexes.is_some_and(|i| !i.ordered.is_empty()));
+        let mut ord_index_ids: Vec<String> = Vec::new();
+        if !req.preserve_indexes {
+            if let Some(idx) = req.indexes {
+                for ord in &idx.ordered {
+                    if !ord_index_ids.iter().any(|id| id == &ord.index_id) {
+                        ord_index_ids.push(ord.index_id.clone());
+                    }
+                }
+            }
+            for existing in self.existing_ordered_index_ids(req.namespace, &enc_key) {
+                if !ord_index_ids.iter().any(|id| id == &existing) {
+                    ord_index_ids.push(existing);
+                }
+            }
+        }
+        let touches_ordered = !ord_index_ids.is_empty()
+            || (!req.preserve_indexes
+                && (matches!(&req.op, MutationOp::Remove)
+                    || req.indexes.is_some_and(|i| !i.ordered.is_empty())));
         let max_attempts = if !needs_check || req.idempotency.is_some() || touches_ordered {
             32
         } else {
@@ -115,6 +134,15 @@ impl RocksDbStorage {
             let _lease_stripe_guard = encoded_lease_key
                 .as_deref()
                 .map(|k| self.lock_lease_stripe(k));
+            let _ord_stripe_guards = if ord_index_ids.is_empty() {
+                Vec::new()
+            } else {
+                self.lock_ordered_index_stripes(
+                    ord_index_ids
+                        .iter()
+                        .map(|id| (req.namespace, id.as_str())),
+                )
+            };
             let tx = self.db.transaction_opt(&write_opts, &tx_opts);
             {
                 let tx_snap = tx.snapshot();
@@ -151,11 +179,39 @@ impl RocksDbStorage {
                     };
                     verify_expected_version(req.namespace, req.key, req.expected, actual_version)?;
                 }
+
+                // Stage secondary index reads/writes BEFORE reserving a PublishSequencer ticket
+                // so slow graph/ordered index maintenance never holds a sequence hole open.
+                if !req.preserve_indexes {
+                    let applied_indexes = match &req.op {
+                        MutationOp::Put { .. } => req.indexes,
+                        MutationOp::Remove => None,
+                    };
+                    let idx_cfs = IndexCfHandles {
+                        ord: &idx_ord_cf,
+                        edge: &idx_edge_cf,
+                        rev: &idx_rev_cf,
+                        meta: &meta_cf,
+                    };
+                    let target = IndexTarget {
+                        namespace: req.namespace,
+                        pk: req.key,
+                        enc_pk: &enc_key,
+                    };
+                    apply_index_mutations_in_tx(
+                        &tx,
+                        &read_opts,
+                        &idx_cfs,
+                        &target,
+                        applied_indexes,
+                        self.config.graph_owner_factoring,
+                    )?;
+                }
             }
 
+            let ts_ms = self.durable_tick()?;
             let ticket = self.sequencer.reserve();
             let seq = ticket.seq();
-            let ts_ms = self.durable_tick()?;
 
             let write_ctx = KvStageCtx {
                 tx: &tx,
@@ -190,6 +246,8 @@ impl RocksDbStorage {
 
             match tx.commit().map_err(map_tx_err) {
                 Ok(()) => {
+                    drop(_ord_stripe_guards);
+                    drop(_lease_stripe_guard);
                     drop(key_guard);
                     self.remember_timestamp(seq, ts_ms);
                     ticket.commit(events);
@@ -204,6 +262,13 @@ impl RocksDbStorage {
                     ));
                 }
                 Err(MembusError::TxConflict(_)) if max_attempts > 1 => {
+                    if !req.preserve_indexes {
+                        for existing in self.existing_ordered_index_ids(req.namespace, &enc_key) {
+                            if !ord_index_ids.iter().any(|id| id == &existing) {
+                                ord_index_ids.push(existing);
+                            }
+                        }
+                    }
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -227,34 +292,6 @@ impl RocksDbStorage {
     ) -> Result<Vec<SignalEvent>, MembusError> {
         let seq = ctx.seq;
         let ts_ms = ctx.ts_ms;
-        let snapshot = ctx.tx.snapshot();
-        let mut read_opts = ReadOptions::default();
-        read_opts.set_snapshot(&snapshot);
-        if !req.preserve_indexes {
-            let applied_indexes = match &req.op {
-                MutationOp::Put { .. } => req.indexes,
-                MutationOp::Remove => None,
-            };
-            let idx_cfs = IndexCfHandles {
-                ord: &self.cf(CF_IDX_ORD)?,
-                edge: &self.cf(CF_IDX_EDGE)?,
-                rev: &self.cf(CF_IDX_REV)?,
-                meta: ctx.meta_cf,
-            };
-            let target = IndexTarget {
-                namespace: req.namespace,
-                pk: req.key,
-                enc_pk: enc_key,
-            };
-            apply_index_mutations_in_tx(
-                ctx.tx,
-                &read_opts,
-                &idx_cfs,
-                &target,
-                applied_indexes,
-                self.config.graph_owner_factoring,
-            )?;
-        }
         let (kind, value_hint) = self.stage_kv_mutation(ctx, enc_key, &req.op)?;
 
         let event = SignalEvent {
@@ -370,9 +407,9 @@ impl RocksDbStorage {
                 ));
             };
             validate_value(&value, self.config.max_value_bytes)?;
+            let ts_ms = self.durable_tick()?;
             let ticket = self.sequencer.reserve();
             let seq = ticket.seq();
-            let ts_ms = self.durable_tick()?;
             let result = AtomicKvResult {
                 swapped: true,
                 actual,
@@ -501,7 +538,23 @@ impl RocksDbStorage {
         let mut tx_opts = OptimisticTransactionOptions::default();
         tx_opts.set_snapshot(true);
 
-        let touches_ordered = !ordered_index_guards.is_empty()
+        let mut ord_targets: Vec<(String, String)> = Vec::new();
+        for og in ordered_index_guards {
+            ord_targets.push((og.namespace.clone(), og.index_id.clone()));
+        }
+        for item in mutations {
+            if let Some(idx) = &item.indexes {
+                for ord in &idx.ordered {
+                    ord_targets.push((item.mutation.namespace.clone(), ord.index_id.clone()));
+                }
+            }
+            let enc_k = encode_kv_key(&item.mutation.namespace, &item.mutation.key);
+            for existing in self.existing_ordered_index_ids(&item.mutation.namespace, &enc_k) {
+                ord_targets.push((item.mutation.namespace.clone(), existing));
+            }
+        }
+        let touches_ordered = !ord_targets.is_empty()
+            || !ordered_index_guards.is_empty()
             || mutations.iter().any(|m| {
                 matches!(&m.mutation.op, MutationOp::Remove)
                     || m.indexes.as_ref().is_some_and(|i| !i.ordered.is_empty())
@@ -512,12 +565,21 @@ impl RocksDbStorage {
             1
         };
         for _ in 0..max_attempts {
-            // Serialize lease-guarded transactions against concurrent acquire/renew/release
+            // Serialize lease-guarded transactions and ordered-index version counter updates
             // in canonical ascending stripe order, held through commit or abort.
             let _lease_stripe_guards = if encoded_lease_keys.is_empty() {
                 Vec::new()
             } else {
                 self.lock_lease_stripes(&encoded_lease_keys)
+            };
+            let _ord_stripe_guards = if ord_targets.is_empty() {
+                Vec::new()
+            } else {
+                self.lock_ordered_index_stripes(
+                    ord_targets
+                        .iter()
+                        .map(|(ns, id)| (ns.as_str(), id.as_str())),
+                )
             };
 
             let tx = self.db.transaction_opt(&write_opts, &tx_opts);
@@ -571,9 +633,9 @@ impl RocksDbStorage {
                 )?;
             }
 
+            let ts_ms = self.durable_tick()?;
             let ticket = self.sequencer.reserve();
             let seq = ticket.seq();
-            let ts_ms = self.durable_tick()?;
 
             let write_ctx = KvStageCtx {
                 tx: &tx,
@@ -618,6 +680,7 @@ impl RocksDbStorage {
 
             match tx.commit().map_err(map_tx_err) {
                 Ok(()) => {
+                    drop(_ord_stripe_guards);
                     drop(_lease_stripe_guards);
                     self.remember_timestamp(seq, ts_ms);
                     ticket.commit(staged.events);
@@ -632,6 +695,17 @@ impl RocksDbStorage {
                     ));
                 }
                 Err(MembusError::TxConflict(_)) if max_attempts > 1 => {
+                    for item in mutations {
+                        let enc_k = encode_kv_key(&item.mutation.namespace, &item.mutation.key);
+                        for existing in
+                            self.existing_ordered_index_ids(&item.mutation.namespace, &enc_k)
+                        {
+                            let pair = (item.mutation.namespace.clone(), existing);
+                            if !ord_targets.contains(&pair) {
+                                ord_targets.push(pair);
+                            }
+                        }
+                    }
                     continue;
                 }
                 Err(err) => return Err(err),

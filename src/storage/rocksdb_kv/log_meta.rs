@@ -352,12 +352,13 @@ impl RocksDbStorage {
             .db
             .transaction_opt(&wo, &OptimisticTransactionOptions::default());
 
+        let ts_ms = self.durable_tick()?;
         let ticket = self.sequencer.reserve();
         let seq = ticket.seq();
         let encoded_log = encode_log_entry_v4(
             self.epoch,
             seq,
-            self.durable_tick()?,
+            ts_ms,
             false,
             &[],
             &[sanitized],

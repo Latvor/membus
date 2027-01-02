@@ -105,6 +105,20 @@ pub fn build_http_tls_acceptor(cfg: &TlsServerConfig) -> Result<TlsAcceptor, Mem
 pub fn build_tls_connector(
     cfg: &TlsClientConfig,
 ) -> Result<(TlsConnector, ServerName<'static>), MembusError> {
+    build_tls_connector_with_alpn(cfg, &[])
+}
+
+/// Build a `tokio_rustls::TlsConnector` advertising HTTP/2 (`h2`) and HTTP/1.1 (`http/1.1`) ALPN.
+pub fn build_http_tls_connector(
+    cfg: &TlsClientConfig,
+) -> Result<(TlsConnector, ServerName<'static>), MembusError> {
+    build_tls_connector_with_alpn(cfg, &[b"h2", b"http/1.1"])
+}
+
+fn build_tls_connector_with_alpn(
+    cfg: &TlsClientConfig,
+    alpn_protocols: &[&[u8]],
+) -> Result<(TlsConnector, ServerName<'static>), MembusError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let roots = load_root_store(&cfg.ca_pem_path)?;
     let server_name = ServerName::try_from(cfg.server_name.clone()).map_err(|err| {
@@ -119,7 +133,7 @@ pub fn build_tls_connector(
         .map_err(|err| MembusError::InvalidArgument(format!("tls client protocol error: {err}")))?
         .with_root_certificates(roots);
 
-    let client_cfg = match (&cfg.client_cert_pem_path, &cfg.client_key_pem_path) {
+    let mut client_cfg = match (&cfg.client_cert_pem_path, &cfg.client_key_pem_path) {
         (Some(cert_path), Some(key_path)) => {
             let certs = load_certs(cert_path)?;
             let key = load_private_key(key_path)?;
@@ -136,6 +150,9 @@ pub fn build_tls_connector(
         }
     };
 
+    if !alpn_protocols.is_empty() {
+        client_cfg.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
+    }
     Ok((TlsConnector::from(Arc::new(client_cfg)), server_name))
 }
 

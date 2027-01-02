@@ -48,7 +48,7 @@ pub const DEFAULT_SHADOW_CATCHUP_INTERVAL_MS: u64 = 5000;
 pub const DEFAULT_SHADOW_MAX_BACKOFF_MS: u64 = 5000;
 
 /// Default synchronous timeout for primary slot forwarding in milliseconds.
-pub const DEFAULT_PRIMARY_TIMEOUT_MS: u64 = 15_000;
+pub const DEFAULT_PRIMARY_TIMEOUT_MS: u64 = 30_000;
 
 /// Default maximum concurrent in-flight data-plane requests handled by the router.
 pub const DEFAULT_MAX_IN_FLIGHT: usize = 1024;
@@ -192,7 +192,7 @@ OPTIONS:
     --cutover-hold-max-ops <N>          Max writes held during planned cutover (default: 256)
     --cutover-hold-max-bytes <N>        Max retained bytes held during cutover (default: 16777216)
     --cutover-hold-timeout-ms <MS>      Max cutover hold wait per write in ms (default: 5000)
-    --primary-timeout-ms <MS>           Synchronous primary slot timeout in ms (default: 15000)
+    --primary-timeout-ms <MS>           Synchronous primary slot timeout in ms (default: 30000)
     --max-body-bytes <BYTES>            Maximum HTTP request body size in bytes (default: 33554432)
     --shutdown-drain-timeout-ms <MS>    Graceful shutdown drain timeout in ms (default: 25000)
     --slot-a-tls-server-name <NAME>     Optional TLS SNI server name override for Slot A

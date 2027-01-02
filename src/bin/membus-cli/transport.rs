@@ -10,7 +10,11 @@ use hyper_util::rt::TokioIo;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt::Write;
+use std::time::Duration;
 use tokio::net::TcpStream;
+
+/// Maximum automatic retries for idempotent read commands on transient HTTP 502/503 responses.
+const MAX_IDEMPOTENT_READ_RETRIES: usize = 2;
 
 pub type Result<T> = std::result::Result<T, Failure>;
 pub type Message = Request<Full<Bytes>>;
@@ -81,17 +85,55 @@ pub fn kv_path(ns: &str, key: &str) -> Result<String> {
     Ok(path)
 }
 
+/// Reusable HTTP request template for idempotent read commands that may retry on transient 502/503.
+pub struct ReadRequest {
+    method: Method,
+    path: String,
+    body: Option<Bytes>,
+}
+
+impl ReadRequest {
+    pub fn get(path: &str) -> Result<Self> {
+        // Validate path syntax eagerly before contacting the peer.
+        let _ = get(path)?;
+        Ok(Self {
+            method: Method::GET,
+            path: path.to_owned(),
+            body: None,
+        })
+    }
+
+    pub fn post(path: &str, body: &impl Serialize) -> Result<Self> {
+        let data = serde_json::to_vec(body).map_err(|_| Failure::input("json"))?;
+        let _ = body_request(Method::POST, path, Vec::new())?;
+        Ok(Self {
+            method: Method::POST,
+            path: path.to_owned(),
+            body: Some(Bytes::from(data)),
+        })
+    }
+
+    fn build(&self) -> Result<Message> {
+        match &self.body {
+            Some(bytes) => Request::builder()
+                .method(self.method.clone())
+                .uri(&self.path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(bytes.clone()))
+                .map_err(|_| Failure::input("path")),
+            None => Request::builder()
+                .method(self.method.clone())
+                .uri(&self.path)
+                .body(Full::new(Bytes::new()))
+                .map_err(|_| Failure::input("path")),
+        }
+    }
+}
+
 pub fn get(path: &str) -> Result<Message> {
     Request::get(path)
         .body(Full::new(Bytes::new()))
         .map_err(|_| Failure::input("path"))
-}
-pub fn post(path: &str, body: &impl Serialize) -> Result<Message> {
-    body_request(
-        Method::POST,
-        path,
-        serde_json::to_vec(body).map_err(|_| Failure::input("json"))?,
-    )
 }
 pub fn body_request(method: Method, path: &str, data: Vec<u8>) -> Result<Message> {
     Request::builder()
@@ -157,6 +199,30 @@ impl Client {
 
     pub fn discard(&mut self) {
         self.connection = None;
+    }
+
+    /// Execute an idempotent read request with bounded retry (up to 2 retries) on transient
+    /// HTTP `502 Bad Gateway` or `503 Service Unavailable` responses. Never call for writes.
+    pub async fn send_idempotent(&mut self, request: &ReadRequest) -> Result<Reply> {
+        let mut attempt = 0usize;
+        loop {
+            match self.send(request.build()?).await {
+                Ok(reply) => return Ok(reply),
+                Err(err)
+                    if attempt < MAX_IDEMPOTENT_READ_RETRIES
+                        && err.kind == "http"
+                        && matches!(err.status, Some(502 | 503)) =>
+                {
+                    if err.status == Some(502) {
+                        self.discard();
+                    }
+                    attempt += 1;
+                    let backoff_ms = 25u64.saturating_mul(attempt as u64);
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     pub async fn send(&mut self, mut request: Message) -> Result<Reply> {

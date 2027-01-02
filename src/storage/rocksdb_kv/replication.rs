@@ -90,6 +90,16 @@ struct LwwLineageUpdate<'a> {
     logical_value_sha256: [u8; 32],
 }
 
+enum ReplicatedClockGuard<'a> {
+    /// Incoming stamp is already <= both `hlc.current()` and persisted `hlc_reserved_through`:
+    /// safe to commit concurrently with other replicated deltas and local writes without writing
+    /// `META_KEY_HLC_FLOOR`.
+    Shared(parking_lot::RwLockReadGuard<'a, u64>),
+    /// Incoming stamp advances the local clock or persisted floor: hold exclusive lock so floor
+    /// update and mutation commit atomically before any local tick observes the commit.
+    Exclusive(parking_lot::RwLockWriteGuard<'a, u64>),
+}
+
 impl RocksDbStorage {
     pub(crate) fn tier_swap_record_impl(
         &self,
@@ -194,29 +204,46 @@ impl RocksDbStorage {
         })
     }
 
-    // Keep the floor and winning mutation atomic. Until observation completes,
-    // neither a local tick nor hlc_now_ms can see the pre-commit clock. A failed
-    // commit (including a retry that later loses LWW) advances neither clock.
+    // Keep the floor and winning mutation atomic whenever the replicated stamp advances
+    // the local HLC or persisted floor. When the stamp is already at or below both, a
+    // shared guard avoids false serialization and `META_KEY_HLC_FLOOR` write conflicts.
+    fn acquire_replicated_clock_guard(&self, stamp_ms: u64) -> ReplicatedClockGuard<'_> {
+        let read = self.hlc_reserved_through.read();
+        if stamp_ms <= self.hlc.current() && stamp_ms <= *read {
+            return ReplicatedClockGuard::Shared(read);
+        }
+        drop(read);
+        ReplicatedClockGuard::Exclusive(self.hlc_reserved_through.write())
+    }
+
     fn commit_replicated(
         &self,
         tx: Transaction<'_, OptimisticTransactionDB>,
         stamp_ms: u64,
-        mut reserved: parking_lot::RwLockWriteGuard<'_, u64>,
+        clock: ReplicatedClockGuard<'_>,
     ) -> Result<(), MembusError> {
-        let floor = self.hlc.current().max(stamp_ms);
-        let meta_cf = self.cf(CF_META)?;
-        tx.put_cf(
-            &meta_cf,
-            super::helpers::META_KEY_HLC_FLOOR,
-            floor.to_be_bytes(),
-        )
-        .map_err(map_tx_err)?;
-        tx.commit().map_err(map_tx_err)?;
-        // This transaction replaced the floor. Discard any unused local
-        // reservation before allowing the next local tick.
-        *reserved = floor;
-        self.hlc.observe(floor);
-        Ok(())
+        match clock {
+            ReplicatedClockGuard::Shared(_read) => {
+                tx.commit().map_err(map_tx_err)?;
+                Ok(())
+            }
+            ReplicatedClockGuard::Exclusive(mut reserved) => {
+                let floor = self.hlc.current().max(stamp_ms);
+                let meta_cf = self.cf(CF_META)?;
+                tx.put_cf(
+                    &meta_cf,
+                    super::helpers::META_KEY_HLC_FLOOR,
+                    floor.to_be_bytes(),
+                )
+                .map_err(map_tx_err)?;
+                tx.commit().map_err(map_tx_err)?;
+                // This transaction replaced the floor. Discard any unused local
+                // reservation before allowing the next local tick.
+                *reserved = floor;
+                self.hlc.observe(floor);
+                Ok(())
+            }
+        }
     }
 
     pub(crate) fn apply_replicated_delta_impl(
@@ -250,11 +277,36 @@ impl RocksDbStorage {
         let mut tx_opts = OptimisticTransactionOptions::default();
         tx_opts.set_snapshot(true);
 
+        let mut ord_index_ids: Vec<String> = Vec::new();
+        if !(delta.preserve_indexes && matches!(&delta.op, MutationOp::Put { .. })) {
+            if let Some(idx) = &delta.indexes {
+                for ord in &idx.ordered {
+                    if !ord_index_ids.iter().any(|id| id == &ord.index_id) {
+                        ord_index_ids.push(ord.index_id.clone());
+                    }
+                }
+            }
+            for existing in self.existing_ordered_index_ids(&delta.namespace, &keys.enc_key) {
+                if !ord_index_ids.iter().any(|id| id == &existing) {
+                    ord_index_ids.push(existing);
+                }
+            }
+        }
+
         for _ in 0..32 {
+            let _ord_stripe_guards = if ord_index_ids.is_empty() {
+                Vec::new()
+            } else {
+                self.lock_ordered_index_stripes(
+                    ord_index_ids
+                        .iter()
+                        .map(|id| (delta.namespace.as_str(), id.as_str())),
+                )
+            };
             // Lock before taking the snapshot so another writer cannot invalidate
             // the floor key. Release before ticket settlement (including on error).
             let ticket;
-            let clock = self.hlc_reserved_through.write();
+            let clock = self.acquire_replicated_clock_guard(delta.stamp.timestamp_ms);
             let tx = self.db.transaction_opt(&write_opts, &tx_opts);
             let (lww_ord, same_origin_superseded, install_receipt) = {
                 let tx_snap = tx.snapshot();
@@ -363,6 +415,7 @@ impl RocksDbStorage {
 
             match self.commit_replicated(tx, delta.stamp.timestamp_ms, clock) {
                 Ok(()) => {
+                    drop(_ord_stripe_guards);
                     ticket.commit(events);
                     self.record_idempotency_commit(install_receipt);
                     return Ok(ReplicatedApplyResult {
@@ -439,7 +492,7 @@ impl RocksDbStorage {
             // Lock before taking the snapshot so another writer cannot invalidate
             // the floor key. Release before ticket settlement (including on error).
             let ticket;
-            let clock = self.hlc_reserved_through.write();
+            let clock = self.acquire_replicated_clock_guard(origin_stamp.timestamp_ms);
             let tx = self.db.transaction_opt(&wo, &tx_opts);
             {
                 let tx_snap = tx.snapshot();

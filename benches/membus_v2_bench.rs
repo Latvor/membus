@@ -666,6 +666,7 @@ async fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--bench" => {}
             "--json" => json_out = true,
             "--quick" => cfg = BenchConfig::quick(),
             "--scratch-dir" => match args.next() {

@@ -98,7 +98,8 @@ async fn run(args: &[String]) -> Result<Value> {
     };
     let mut client = Client::new(origin, variable("MEMBUS_TOKEN")?)?;
     if cmd == "health" {
-        let reply = client.send(transport::get("/v2/health")?).await?;
+        let req = transport::ReadRequest::get("/v2/health")?;
+        let reply = client.send_idempotent(&req).await?;
         let health: HealthStatus = reply.json()?;
         return Ok(json!({"ok":true,"result":health}));
     }

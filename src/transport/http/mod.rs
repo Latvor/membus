@@ -30,8 +30,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::DefaultBodyLimit;
+use axum::http::{HeaderName, HeaderValue};
 use axum::{middleware, Extension, Router};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio_rustls::server::TlsStream;
 
@@ -81,7 +82,7 @@ pub async fn spawn_http_listener(
     addr: SocketAddr,
     ctx: ServerContext,
 ) -> Result<ServerHandle, MembusError> {
-    let listener = TcpListener::bind(addr).await?;
+    let listener = crate::transport::tcp::bind_tcp_listener(addr)?;
     let local_addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let active_connections = Arc::clone(&ctx.active_connections);
@@ -116,7 +117,7 @@ pub async fn spawn_http_tls_listener(
     ctx: ServerContext,
 ) -> Result<ServerHandle, MembusError> {
     let acceptor = build_http_tls_acceptor(tls_cfg)?;
-    let listener = TcpListener::bind(addr).await?;
+    let listener = crate::transport::tcp::bind_tcp_listener(addr)?;
     let local_addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let active_connections = Arc::clone(&ctx.active_connections);
@@ -198,6 +199,18 @@ pub async fn spawn_http_tls_listener(
     ))
 }
 
+pub(crate) const HEADER_MEMBUS_H2: HeaderName = HeaderName::from_static("x-membus-h2");
+
+async fn advertise_h2_capability(
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let mut resp = next.run(req).await;
+    resp.headers_mut()
+        .insert(HEADER_MEMBUS_H2, HeaderValue::from_static("1"));
+    resp
+}
+
 fn build_router(state: HttpState) -> Router {
     let state = Arc::new(state);
     let max_body = state.ctx.config.max_frame_body;
@@ -241,4 +254,5 @@ fn build_router(state: HttpState) -> Router {
         .merge(renewal_router)
         .merge(control_router)
         .merge(data_router)
+        .layer(middleware::from_fn(advertise_h2_capability))
 }

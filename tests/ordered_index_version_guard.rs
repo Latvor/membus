@@ -748,3 +748,67 @@ fn concurrent_native_put_and_guarded_tx_are_linearizable() {
         }
     }
 }
+
+#[test]
+fn disjoint_keys_sharing_ordered_index_never_suffer_false_busy_or_ticket_aborts() {
+    let dir = TempDir::new().unwrap();
+    let storage = Arc::new(
+        RocksDbStorage::open_observed(
+            dir.path(),
+            StorageConfig {
+                bg_sync_interval: None,
+                ..Default::default()
+            },
+            Arc::new(membus::NoopPublisher),
+        )
+        .unwrap(),
+    );
+
+    let workers = 32usize;
+    let ops_per_worker = 10usize;
+    let barrier = Arc::new(std::sync::Barrier::new(workers));
+    let mut handles = Vec::with_capacity(workers);
+    for w in 0..workers {
+        let st = Arc::clone(&storage);
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            for i in 0..ops_per_worker {
+                let idx = IndexMutations {
+                    ordered: vec![OrderedIndexEntry {
+                        index_id: "ts:raw".into(),
+                        sort_key: ((w * 1000 + i) as u64).to_be_bytes().to_vec(),
+                        summary: b"s".to_vec(),
+                    }],
+                    edges: vec![],
+                };
+                st.commit_indexed_tx(
+                    &[],
+                    &[IndexedMutation {
+                        mutation: WriteMutation {
+                            namespace: "ord".into(),
+                            key: format!("w{w:02}/k{i:03}").into_bytes(),
+                            op: MutationOp::Put {
+                                value: b"v".to_vec(),
+                            },
+                        },
+                        indexes: Some(idx),
+                        search_op: None,
+                    }],
+                    Ack::Fast,
+                )
+                .expect("disjoint keys sharing ordered index must never fail with Busy");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let obs = storage.publication_observation().unwrap();
+    assert_eq!(obs.totals.aborted, 0, "expected zero aborted seq tickets");
+    let snap = storage.open_snapshot().unwrap();
+    let page = storage
+        .query_ordered_index(&snap, "ord", "ts:raw", &OrderedQueryOptions::default())
+        .unwrap();
+    assert_eq!(page.index_version, (workers * ops_per_worker) as u64);
+}

@@ -113,13 +113,93 @@ pub struct WireGraphEdgeEntry {
     pub meta: Vec<u8>,
 }
 
+/// Optional compact base64 encoding for `Option<Vec<u8>>`.
+mod opt_base64_bytes {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &Option<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(bytes) => serializer.serialize_str(&STANDARD.encode(bytes)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        opt.map(|s| STANDARD.decode(s).map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
+
 /// Compact base64 wire representation of [`IndexMutations`].
+///
+/// Supports optional `shared_edge_meta` factoring on decode so all edges sharing an identical
+/// owner pin can avoid N-way metadata duplication once all peers run a factored-aware binary.
+/// Default `From<&IndexMutations>` preserves legacy inline per-edge metadata for rolling
+/// compatibility with pre-factoring peers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireIndexMutations {
     #[serde(default)]
     pub ordered: Vec<WireOrderedIndexEntry>,
     #[serde(default)]
     pub edges: Vec<WireGraphEdgeEntry>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_base64_bytes"
+    )]
+    pub shared_edge_meta: Option<Vec<u8>>,
+}
+
+impl WireIndexMutations {
+    /// Encode `IndexMutations` factoring identical non-empty edge metadata into a single
+    /// `shared_edge_meta` payload when `edges.len() > 1`.
+    pub fn from_factored(src: &IndexMutations) -> Self {
+        let shared = src
+            .edges
+            .first()
+            .map(|e| e.meta.as_slice())
+            .filter(|meta| {
+                src.edges.len() > 1
+                    && !meta.is_empty()
+                    && src.edges.iter().all(|e| e.meta.as_slice() == *meta)
+            });
+        Self {
+            ordered: src
+                .ordered
+                .iter()
+                .map(|o| WireOrderedIndexEntry {
+                    index_id: o.index_id.clone(),
+                    sort_key: o.sort_key.clone(),
+                    summary: o.summary.clone(),
+                })
+                .collect(),
+            edges: src
+                .edges
+                .iter()
+                .map(|e| WireGraphEdgeEntry {
+                    index_id: e.index_id.clone(),
+                    src_id: e.src_id.clone(),
+                    rel_label: e.rel_label.clone(),
+                    dst_id: e.dst_id.clone(),
+                    meta: if shared.is_some() {
+                        Vec::new()
+                    } else {
+                        e.meta.clone()
+                    },
+                })
+                .collect(),
+            shared_edge_meta: shared.map(ToOwned::to_owned),
+        }
+    }
 }
 
 impl From<&IndexMutations> for WireIndexMutations {
@@ -145,12 +225,14 @@ impl From<&IndexMutations> for WireIndexMutations {
                     meta: e.meta.clone(),
                 })
                 .collect(),
+            shared_edge_meta: None,
         }
     }
 }
 
 impl From<WireIndexMutations> for IndexMutations {
     fn from(src: WireIndexMutations) -> Self {
+        let shared = src.shared_edge_meta;
         Self {
             ordered: src
                 .ordered
@@ -164,12 +246,19 @@ impl From<WireIndexMutations> for IndexMutations {
             edges: src
                 .edges
                 .into_iter()
-                .map(|e| GraphEdgeEntry {
-                    index_id: e.index_id,
-                    src_id: e.src_id,
-                    rel_label: e.rel_label,
-                    dst_id: e.dst_id,
-                    meta: e.meta,
+                .map(|e| {
+                    let meta = if e.meta.is_empty() {
+                        shared.clone().unwrap_or_default()
+                    } else {
+                        e.meta
+                    };
+                    GraphEdgeEntry {
+                        index_id: e.index_id,
+                        src_id: e.src_id,
+                        rel_label: e.rel_label,
+                        dst_id: e.dst_id,
+                        meta,
+                    }
                 })
                 .collect(),
         }
@@ -600,4 +689,37 @@ pub(in crate::mesh) fn build_envelope_from_log_entry(
         standalone_search_ops,
         standalone_origin,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_index_mutations_factored_round_trips_and_shrinks_shared_meta() {
+        let pin = vec![0x5Au8; 1024];
+        let src = IndexMutations {
+            ordered: vec![],
+            edges: (0..50)
+                .map(|i| GraphEdgeEntry {
+                    index_id: "links".into(),
+                    src_id: b"owner".to_vec(),
+                    rel_label: b"rel".to_vec(),
+                    dst_id: format!("dst-{i:03}").into_bytes(),
+                    meta: pin.clone(),
+                })
+                .collect(),
+        };
+        let inline_json = serde_json::to_vec(&WireIndexMutations::from(&src)).unwrap();
+        let factored = WireIndexMutations::from_factored(&src);
+        let factored_json = serde_json::to_vec(&factored).unwrap();
+        assert!(
+            factored_json.len() * 5 < inline_json.len(),
+            "expected >5x reduction: inline={} factored={}",
+            inline_json.len(),
+            factored_json.len()
+        );
+        let decoded: WireIndexMutations = serde_json::from_slice(&factored_json).unwrap();
+        assert_eq!(IndexMutations::from(decoded), src);
+    }
 }

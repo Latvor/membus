@@ -7,6 +7,7 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode, Version};
 use bytes::Bytes;
 use http_body_util::Full;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -27,19 +28,60 @@ use crate::router::endpoint::{load_secret_file, SlotEndpointConfig};
 use crate::router::http_headers::{is_hop_by_hop, strip_hop_by_hop_headers};
 use crate::router::route_effect;
 use crate::router::slot::SlotId;
-use crate::transport::tls::{build_tls_connector, TlsClientConfig};
+use crate::transport::http::HEADER_MEMBUS_H2;
+use crate::transport::tls::{build_http_tls_connector, TlsClientConfig};
 use crate::types::{
     Ack, CollectionDescriptor, DeltaLogPage, HealthStatus, MembusError, NamespaceParityDigest,
     ParityDigestMode, ReplicatedDelta, SlotRole, SlotRoleState,
 };
 
-/// Upper bound on idle keep-alive connections retained per upstream slot.
-const MAX_IDLE_CONNS: usize = 128;
+/// Upper bound on idle HTTP/1.1 keep-alive connections retained per upstream slot (fallback path).
+const MAX_IDLE_CONNS: usize = 512;
+/// Persistent multiplexed HTTP/2 (`h2` / `h2c`) connection lanes per upstream slot.
+/// 8 lanes eliminate single-TCP-socket HOL blocking while capping upstream sockets at 8 total
+/// (0 `TIME_WAIT` churn even under 10,000+ concurrent agents).
+const H2_LANES: usize = 8;
+/// Bounded retries for transient pre-send TCP connect errors (`AddrInUse` / reset) before
+/// any request bytes leave the router.
+const MAX_TRANSIENT_CONNECT_RETRIES: usize = 2;
 /// Idle connections older than this are discarded instead of reused, so a peer-side idle timeout
 /// rarely turns into a stale-connection retry.
 const IDLE_CONN_TTL: Duration = Duration::from_secs(30);
 /// How long a pooled connection may take to report itself ready before it is discarded.
 const IDLE_READY_PROBE: Duration = Duration::from_millis(100);
+
+const H2_MODE_UNKNOWN: u8 = 0;
+const H2_MODE_ENABLED: u8 = 1;
+const H2_MODE_DISABLED: u8 = 2;
+/// Peer advertised `x-membus-h2: 1`; verify one HTTP/2 exchange succeeds before locking in H2
+/// so an HTTP/1.1-only middlebox forwarding backend headers transparently falls back to HTTP/1.1.
+const H2_MODE_PROBING: u8 = 3;
+
+type H2Sender = hyper::client::conn::http2::SendRequest<Full<Bytes>>;
+
+struct H2SendArgs<'a> {
+    method: &'a Method,
+    path_and_query: &'a str,
+    headers: &'a HeaderMap,
+    body: &'a Bytes,
+    attach_control_auth: bool,
+    replay_safe: bool,
+    probing: bool,
+}
+
+struct H2Lane {
+    sender: parking_lot::Mutex<Option<H2Sender>>,
+    connect_lock: tokio::sync::Mutex<()>,
+}
+
+impl H2Lane {
+    fn new() -> Self {
+        Self {
+            sender: parking_lot::Mutex::new(None),
+            connect_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+}
 
 mod response;
 use response::UpstreamSender;
@@ -229,16 +271,21 @@ impl AsyncWrite for UpstreamStream {
     }
 }
 
-/// HTTP/1.1 + optional TLS/mTLS client targeting one Membus slot.
+/// HTTP/2 (`h2` / `h2c`) multiplexed + HTTP/1.1 keep-alive + optional TLS/mTLS client targeting
+/// one Membus slot.
 pub struct UpstreamClient {
     slot: SlotId,
     url: ParsedUpstreamUrl,
     control_bearer_token: Option<String>,
     tls: Option<(TlsConnector, rustls_pki_types::ServerName<'static>)>,
     max_body_bytes: usize,
-    /// Bounded LIFO pool of idle HTTP/1.1 keep-alive connections. Without reuse every upstream
-    /// request burns one ephemeral port (`TIME_WAIT`), which exhausts the range under sustained
-    /// load and surfaces as connect failures, dropped shadow writes and a stuck `parity_dirty`.
+    /// Protocol capability state: switches to multiplexed HTTP/2 once the slot advertises
+    /// `x-membus-h2: 1` (plaintext `h2c`) or negotiates ALPN `h2` (TLS).
+    h2_mode: AtomicU8,
+    /// Fixed pool of persistent multiplexed HTTP/2 connections (`H2_LANES` TCP sockets total).
+    h2_lanes: Box<[H2Lane]>,
+    h2_next_lane: AtomicUsize,
+    /// Bounded LIFO pool of idle HTTP/1.1 keep-alive connections for legacy/HTTP1-only peers.
     idle: Mutex<Vec<IdleConn>>,
 }
 
@@ -288,7 +335,7 @@ impl UpstreamClient {
                     client_cert_pem_path: cfg.tls_cert_file.clone(),
                     client_key_pem_path: cfg.tls_key_file.clone(),
                 };
-                Some(build_tls_connector(&tls_cfg)?)
+                Some(build_http_tls_connector(&tls_cfg)?)
             }
         };
 
@@ -298,6 +345,9 @@ impl UpstreamClient {
             control_bearer_token,
             tls,
             max_body_bytes: max_body_bytes.max(1024),
+            h2_mode: AtomicU8::new(H2_MODE_UNKNOWN),
+            h2_lanes: (0..H2_LANES).map(|_| H2Lane::new()).collect(),
+            h2_next_lane: AtomicUsize::new(0),
             idle: Mutex::new(Vec::new()),
         })
     }
@@ -459,18 +509,38 @@ impl UpstreamClient {
         }
     }
 
-    async fn connect_new(&self) -> Result<UpstreamSender, MembusError> {
-        let tcp = TcpStream::connect(self.url.connect_addr())
-            .await
-            .map_err(|err| {
-                MembusError::Io(format!(
-                    "failed to connect to {} ({}): {err}",
-                    self.slot, self.url.authority
-                ))
-            })?;
+    async fn dial_stream(&self) -> Result<(UpstreamStream, bool), MembusError> {
+        let addr = self.url.connect_addr();
+        let mut attempt = 0usize;
+        let tcp = loop {
+            match TcpStream::connect(&addr).await {
+                Ok(stream) => break stream,
+                Err(err)
+                    if attempt < MAX_TRANSIENT_CONNECT_RETRIES
+                        && matches!(
+                            err.kind(),
+                            io::ErrorKind::AddrInUse
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    attempt += 1;
+                    let backoff_ms = 10u64.saturating_mul(attempt as u64);
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                }
+                Err(err) => {
+                    return Err(MembusError::Io(format!(
+                        "failed to connect to {} ({}): {err}",
+                        self.slot, self.url.authority
+                    )));
+                }
+            }
+        };
         let _ = tcp.set_nodelay(true);
 
-        let stream = match &self.tls {
+        match &self.tls {
             Some((connector, server_name)) => {
                 let tls_stream =
                     connector
@@ -482,11 +552,35 @@ impl UpstreamClient {
                                 self.slot, self.url.authority
                             ))
                         })?;
-                UpstreamStream::Tls(Box::new(tls_stream))
+                let alpn_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                Ok((UpstreamStream::Tls(Box::new(tls_stream)), alpn_h2))
             }
-            None => UpstreamStream::Plain(tcp),
-        };
+            None => Ok((UpstreamStream::Plain(tcp), false)),
+        }
+    }
 
+    async fn handshake_h2(&self, stream: UpstreamStream) -> Result<H2Sender, MembusError> {
+        let io = TokioIo::new(stream);
+        let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+        builder
+            .timer(TokioTimer::new())
+            .initial_stream_window_size(2 * 1024 * 1024)
+            .initial_connection_window_size(16 * 1024 * 1024)
+            .adaptive_window(true)
+            .keep_alive_interval(Duration::from_secs(15))
+            .keep_alive_timeout(Duration::from_secs(10))
+            .keep_alive_while_idle(true);
+        let (sender, conn) = builder.handshake(io).await.map_err(|err| {
+            MembusError::Io(format!("HTTP/2 handshake to {} failed: {err}", self.slot))
+        })?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(sender)
+    }
+
+    async fn connect_new(&self) -> Result<UpstreamSender, MembusError> {
+        let (stream, _alpn_h2) = self.dial_stream().await?;
         let io = TokioIo::new(stream);
         let (sender, conn) = hyper::client::conn::http1::handshake(io)
             .await
@@ -498,6 +592,121 @@ impl UpstreamClient {
             let _ = conn.await;
         });
         Ok(sender)
+    }
+
+    async fn get_h2_sender(&self, lane_idx: usize) -> Result<H2Sender, MembusError> {
+        let lane = &self.h2_lanes[lane_idx];
+        if let Some(existing) = lane.sender.lock().as_ref().filter(|s| !s.is_closed()) {
+            return Ok(existing.clone());
+        }
+        let _connect_guard = lane.connect_lock.lock().await;
+        if let Some(existing) = lane.sender.lock().as_ref().filter(|s| !s.is_closed()) {
+            return Ok(existing.clone());
+        }
+        let (stream, alpn_h2) = self.dial_stream().await?;
+        if self.tls.is_some() && !alpn_h2 {
+            self.h2_mode.store(H2_MODE_DISABLED, Ordering::Release);
+            return Err(MembusError::Io("TLS peer did not negotiate h2 ALPN".into()));
+        }
+        let sender = self.handshake_h2(stream).await?;
+        *lane.sender.lock() = Some(sender.clone());
+        Ok(sender)
+    }
+
+    fn build_h2_request(
+        &self,
+        method: &Method,
+        path_and_query: &str,
+        headers: &HeaderMap,
+        body: &Bytes,
+        attach_control_auth: bool,
+    ) -> Result<hyper::Request<Full<Bytes>>, MembusError> {
+        let scheme = match self.url.scheme {
+            Scheme::Http => "http",
+            Scheme::Https => "https",
+        };
+        let target_path = self.url.resolve_path(path_and_query);
+        let full_uri = format!("{scheme}://{}{target_path}", self.url.authority);
+        let mut builder = hyper::Request::builder()
+            .method(method.clone())
+            .uri(&full_uri)
+            .version(Version::HTTP_2);
+
+        for (name, value) in headers {
+            if is_hop_by_hop(name) || *name == header::HOST {
+                continue;
+            }
+            if attach_control_auth && *name == header::AUTHORIZATION {
+                continue;
+            }
+            builder = builder.header(name, value);
+        }
+        if attach_control_auth {
+            if let Some(tok) = &self.control_bearer_token {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+            }
+        }
+
+        builder.body(Full::new(body.clone())).map_err(|err| {
+            MembusError::Protocol(format!("failed to build upstream HTTP/2 request: {err}"))
+        })
+    }
+
+    async fn send_h2(&self, args: H2SendArgs<'_>) -> Result<UpstreamResponse, MembusError> {
+        let lane_idx = if args.probing {
+            0
+        } else {
+            self.h2_next_lane.fetch_add(1, Ordering::Relaxed) % self.h2_lanes.len()
+        };
+        let mut retried = false;
+        loop {
+            let mut sender = self.get_h2_sender(lane_idx).await?;
+            if sender.ready().await.is_err() {
+                *self.h2_lanes[lane_idx].sender.lock() = None;
+                if !args.probing && !retried {
+                    retried = true;
+                    continue;
+                }
+                return Err(MembusError::Io(format!(
+                    "upstream {} HTTP/2 lane not ready",
+                    self.slot
+                )));
+            }
+            let req = self.build_h2_request(
+                args.method,
+                args.path_and_query,
+                args.headers,
+                args.body,
+                args.attach_control_auth,
+            )?;
+            match sender.try_send_request(req).await {
+                Ok(resp) => {
+                    if args.probing {
+                        let _ = self.h2_mode.compare_exchange(
+                            H2_MODE_PROBING,
+                            H2_MODE_ENABLED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                    let mut response = UpstreamResponse::read(resp, self.max_body_bytes).await?;
+                    response.headers.remove(&HEADER_MEMBUS_H2);
+                    return Ok(response);
+                }
+                Err(err) => {
+                    *self.h2_lanes[lane_idx].sender.lock() = None;
+                    if !args.probing && !retried && (err.message().is_some() || args.replay_safe) {
+                        retried = true;
+                        continue;
+                    }
+                    return Err(MembusError::Io(format!(
+                        "upstream {} HTTP/2 request failed: {}",
+                        self.slot,
+                        err.error()
+                    )));
+                }
+            }
+        }
     }
 
     fn build_request(
@@ -546,6 +755,95 @@ impl UpstreamClient {
             .split_once('?')
             .map_or(path_and_query, |(path, _)| path);
         let replay_safe = route_effect::replay_allowed(&method, path, &headers);
+
+        match self.h2_mode.load(Ordering::Acquire) {
+            H2_MODE_ENABLED => {
+                return self
+                    .send_h2(H2SendArgs {
+                        method: &method,
+                        path_and_query,
+                        headers: &headers,
+                        body: &body,
+                        attach_control_auth,
+                        replay_safe,
+                        probing: false,
+                    })
+                    .await;
+            }
+            H2_MODE_PROBING if replay_safe => {
+                match self
+                    .send_h2(H2SendArgs {
+                        method: &method,
+                        path_and_query,
+                        headers: &headers,
+                        body: &body,
+                        attach_control_auth,
+                        replay_safe: true,
+                        probing: true,
+                    })
+                    .await
+                {
+                    Ok(resp) => return Ok(resp),
+                    Err(_) => {
+                        // Middlebox or peer rejected HTTP/2 prior-knowledge preface: permanently
+                        // disable H2 for this client and transparently fall back to HTTP/1.1.
+                        self.h2_mode.store(H2_MODE_DISABLED, Ordering::Release);
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // For HTTPS upstreams on first connect, inspect ALPN directly so TLS h2 activates on
+        // the very first request without an extra round trip.
+        if self.tls.is_some() && self.h2_mode.load(Ordering::Acquire) == H2_MODE_UNKNOWN {
+            let lane = &self.h2_lanes[0];
+            let _connect_guard = lane.connect_lock.lock().await;
+            if self.h2_mode.load(Ordering::Acquire) == H2_MODE_UNKNOWN {
+                let (stream, alpn_h2) = self.dial_stream().await?;
+                if alpn_h2 {
+                    let sender = self.handshake_h2(stream).await?;
+                    *lane.sender.lock() = Some(sender);
+                    self.h2_mode.store(H2_MODE_ENABLED, Ordering::Release);
+                    drop(_connect_guard);
+                    return self
+                        .send_h2(H2SendArgs {
+                            method: &method,
+                            path_and_query,
+                            headers: &headers,
+                            body: &body,
+                            attach_control_auth,
+                            replay_safe,
+                            probing: false,
+                        })
+                        .await;
+                }
+                self.h2_mode.store(H2_MODE_DISABLED, Ordering::Release);
+                let io = TokioIo::new(stream);
+                let (sender, conn) = hyper::client::conn::http1::handshake(io)
+                    .await
+                    .map_err(|err| {
+                        MembusError::Io(format!("HTTP/1.1 handshake to {} failed: {err}", self.slot))
+                    })?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                self.put_idle(sender);
+            } else if self.h2_mode.load(Ordering::Acquire) == H2_MODE_ENABLED {
+                drop(_connect_guard);
+                return self
+                    .send_h2(H2SendArgs {
+                        method: &method,
+                        path_and_query,
+                        headers: &headers,
+                        body: &body,
+                        attach_control_auth,
+                        replay_safe,
+                        probing: false,
+                    })
+                    .await;
+            }
+        }
 
         let mut allow_pooled = true;
         const MAX_IDLE_READY_PROBES: usize = 3;
@@ -602,8 +900,31 @@ impl UpstreamClient {
                         .map(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")))
                         .unwrap_or(true)
                 });
-            let response = UpstreamResponse::read(resp, self.max_body_bytes).await?;
-            if keep_alive {
+            let mut response = UpstreamResponse::read(resp, self.max_body_bytes).await?;
+            let advertised_h2 = response
+                .headers
+                .remove(&HEADER_MEMBUS_H2)
+                .and_then(|v| v.to_str().ok().map(|s| s.trim() == "1"))
+                .unwrap_or(false);
+            if advertised_h2 {
+                // Backend advertised native HTTP/2 (`h2c`): transition UNKNOWN -> PROBING so the
+                // next replay-safe request verifies no HTTP/1.1-only middlebox sits in between
+                // before switching all traffic onto the fixed multiplexed H2 lane pool.
+                if self
+                    .h2_mode
+                    .compare_exchange(
+                        H2_MODE_UNKNOWN,
+                        H2_MODE_PROBING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    self.idle.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                } else if keep_alive && self.h2_mode.load(Ordering::Acquire) != H2_MODE_ENABLED {
+                    self.put_idle(sender);
+                }
+            } else if keep_alive {
                 self.put_idle(sender);
             }
             return Ok(response);
@@ -1480,5 +1801,75 @@ mod tests {
             1,
             "expired bottom entry must be evicted below cap"
         );
+    }
+
+    #[tokio::test]
+    async fn h2c_multiplexing_caps_tcp_sockets_under_200_concurrent_requests() {
+        use axum::routing::get as axum_get;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        struct CountingListener {
+            inner: TcpListener,
+            accepts: Arc<AtomicUsize>,
+        }
+        impl axum::serve::Listener for CountingListener {
+            type Io = TcpStream;
+            type Addr = SocketAddr;
+            async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+                loop {
+                    if let Ok(pair) = self.inner.accept().await {
+                        self.accepts.fetch_add(1, Ordering::SeqCst);
+                        return pair;
+                    }
+                }
+            }
+            fn local_addr(&self) -> io::Result<Self::Addr> {
+                self.inner.local_addr()
+            }
+        }
+
+        let inner = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = inner.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let listener = CountingListener {
+            inner,
+            accepts: Arc::clone(&accepts),
+        };
+        let app = Router::new().route(
+            "/ping",
+            axum_get(|| async {
+                let mut resp = axum::response::IntoResponse::into_response("ok");
+                resp.headers_mut()
+                    .insert(HEADER_MEMBUS_H2, HeaderValue::from_static("1"));
+                resp
+            }),
+        );
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Arc::new(client_for(addr));
+        // Request 1 discovers `x-membus-h2: 1` (PROBING); request 2 verifies H2 end-to-end (ENABLED).
+        assert_eq!(get(&client).await.unwrap().status, StatusCode::OK);
+        assert_eq!(client.h2_mode.load(Ordering::Acquire), H2_MODE_PROBING);
+        assert_eq!(get(&client).await.unwrap().status, StatusCode::OK);
+        assert_eq!(client.h2_mode.load(Ordering::Acquire), H2_MODE_ENABLED);
+
+        let mut tasks = Vec::new();
+        for _ in 0..200 {
+            let c = Arc::clone(&client);
+            tasks.push(tokio::spawn(async move { get(&c).await.unwrap().status }));
+        }
+        for t in tasks {
+            assert_eq!(t.await.unwrap(), StatusCode::OK);
+        }
+        let total_accepts = accepts.load(Ordering::SeqCst);
+        assert!(
+            total_accepts <= 1 + H2_LANES,
+            "expected <= {} TCP sockets for 202 requests via H2 multiplexing, got {total_accepts}",
+            1 + H2_LANES
+        );
+        server_task.abort();
     }
 }

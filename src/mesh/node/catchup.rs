@@ -61,6 +61,54 @@ pub(super) fn spawn_catchup_queryable_task(
     })
 }
 
+/// Drop safely superseded intermediate `Put` editions for the same `(namespace, key)` across
+/// an ordered catch-up batch (where receivers advance non-contiguous watermarks).
+fn coalesce_catchup_envelopes(envelopes: &mut [(u64, MeshDeltaEnvelope)]) {
+    use std::collections::HashMap;
+    use crate::mesh::protocol::WireMutationOp;
+
+    // Map `(namespace, key)` -> `(env_idx, delta_idx)` of the most recent kept delta.
+    let mut last_pos: HashMap<(String, Vec<u8>), (usize, usize)> = HashMap::new();
+    let mut drop_flags: Vec<Vec<bool>> = envelopes
+        .iter()
+        .map(|(_, env)| vec![false; env.deltas.len()])
+        .collect();
+
+    for env_idx in 0..envelopes.len() {
+        let delta_len = envelopes[env_idx].1.deltas.len();
+        for delta_idx in 0..delta_len {
+            let (ns, key) = {
+                let d = &envelopes[env_idx].1.deltas[delta_idx];
+                (d.namespace.clone(), d.key.clone())
+            };
+            if let Some((prev_env, prev_delta)) = last_pos.insert((ns, key), (env_idx, delta_idx)) {
+                let d1 = &envelopes[prev_env].1.deltas[prev_delta];
+                let d2 = &envelopes[env_idx].1.deltas[delta_idx];
+                let supersedes = matches!(d1.op, WireMutationOp::Put { .. })
+                    && d1.idempotency_receipt.is_none()
+                    && d1.search_op.is_none()
+                    && (!d2.preserve_indexes || d1.preserve_indexes)
+                    && d2.stamp.cmp_lww(&d1.stamp) == std::cmp::Ordering::Greater;
+                if supersedes {
+                    drop_flags[prev_env][prev_delta] = true;
+                }
+            }
+        }
+    }
+
+    for (env_idx, (_, env)) in envelopes.iter_mut().enumerate() {
+        if drop_flags[env_idx].iter().any(|&dropped| dropped) {
+            let flags = &drop_flags[env_idx];
+            let mut idx = 0usize;
+            env.deltas.retain(|_| {
+                let keep = !flags[idx];
+                idx += 1;
+                keep
+            });
+        }
+    }
+}
+
 fn handle_catchup_payload(
     storage: &dyn StorageEngine,
     node_id: &str,
@@ -122,38 +170,42 @@ fn build_catchup_response(
 
     match storage.scan_deltas_after(req.since_origin_seq, limit) {
         Ok(page) => {
+            let mut raw_envelopes = Vec::new();
+            for entry in &page.entries {
+                match build_envelope_from_log_entry(node_id, entry) {
+                    Ok(Some(env)) => raw_envelopes.push((entry.seq, env)),
+                    Ok(None) => {}
+                    Err(err) => return CatchupResponse::Error(err.to_string()),
+                }
+            }
+            coalesce_catchup_envelopes(&mut raw_envelopes);
+
             let mut envelopes = Vec::new();
             let mut accum_bytes = 0usize;
             let mut scanned_through_seq = req.since_origin_seq;
             let mut stopped_early_for_bytes = false;
 
-            for entry in &page.entries {
-                match build_envelope_from_log_entry(node_id, entry) {
-                    Ok(Some(env)) => {
-                        let env_bytes = serde_json::to_vec(&env)
-                            .map(|v| v.len())
-                            .unwrap_or(usize::MAX);
-                        let item_cost = env_bytes.saturating_add(1);
-                        if !envelopes.is_empty()
-                            && accum_bytes.saturating_add(item_cost) > budget_bytes
-                        {
-                            stopped_early_for_bytes = true;
-                            break;
-                        }
-                        if item_cost > budget_bytes {
-                            return CatchupResponse::Error(format!(
-                                "single catchup envelope ({env_bytes} bytes) exceeds max_bytes ({max_bytes})"
-                            ));
-                        }
-                        accum_bytes = accum_bytes.saturating_add(item_cost);
-                        envelopes.push(env);
-                        scanned_through_seq = entry.seq;
-                    }
-                    Ok(None) => {
-                        scanned_through_seq = entry.seq;
-                    }
-                    Err(err) => return CatchupResponse::Error(err.to_string()),
+            for (seq, env) in raw_envelopes {
+                if env.deltas.is_empty() && env.standalone_search_ops.is_empty() {
+                    scanned_through_seq = scanned_through_seq.max(seq);
+                    continue;
                 }
+                let env_bytes = serde_json::to_vec(&env)
+                    .map(|v| v.len())
+                    .unwrap_or(usize::MAX);
+                let item_cost = env_bytes.saturating_add(1);
+                if !envelopes.is_empty() && accum_bytes.saturating_add(item_cost) > budget_bytes {
+                    stopped_early_for_bytes = true;
+                    break;
+                }
+                if item_cost > budget_bytes {
+                    return CatchupResponse::Error(format!(
+                        "single catchup envelope ({env_bytes} bytes) exceeds max_bytes ({max_bytes})"
+                    ));
+                }
+                accum_bytes = accum_bytes.saturating_add(item_cost);
+                envelopes.push(env);
+                scanned_through_seq = scanned_through_seq.max(seq);
             }
 
             if !stopped_early_for_bytes && page.scanned_through_seq > scanned_through_seq {

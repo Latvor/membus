@@ -260,18 +260,37 @@ impl Patch<'_> {
             let (mut doc, version, before_bytes) = load(current.as_ref())?;
             let exists = version.is_some();
             self.check_guards(&doc, exists, version)?;
-            let original = doc.clone();
-            let mut wrote_set = false;
-            for op in &self.req.ops {
-                match op {
+            let changed = if exists && self.req.ops.len() == 1 {
+                // Fast path: avoid cloning the entire JSON document for single-op patches.
+                match &self.req.ops[0] {
                     PatchOp::Set { pointer, value, .. } => {
+                        let same = lookup(&doc, true, pointer) == Some(value);
                         set(&mut doc, pointer, value.clone())?;
-                        wrote_set = true;
+                        !same
                     }
-                    PatchOp::Remove { pointer, .. } => remove(&mut doc, pointer)?,
+                    PatchOp::Remove { pointer, .. } => {
+                        let existed = lookup(&doc, true, pointer).is_some();
+                        remove(&mut doc, pointer)?;
+                        existed
+                    }
                 }
-            }
-            let changed = if exists { doc != original } else { wrote_set };
+            } else {
+                let original = exists.then(|| doc.clone());
+                let mut wrote_set = false;
+                for op in &self.req.ops {
+                    match op {
+                        PatchOp::Set { pointer, value, .. } => {
+                            set(&mut doc, pointer, value.clone())?;
+                            wrote_set = true;
+                        }
+                        PatchOp::Remove { pointer, .. } => remove(&mut doc, pointer)?,
+                    }
+                }
+                match original {
+                    Some(orig) => doc != orig,
+                    None => wrote_set,
+                }
+            };
             let encoded = if changed {
                 serde_json::to_vec(&doc)
                     .map_err(|err| MembusError::Protocol(format!("encode record patch: {err}")))?

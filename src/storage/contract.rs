@@ -30,6 +30,14 @@ pub enum CasReadSource {
     HotFallback,
 }
 
+/// Result of a streaming MVCC namespace XOR support-digest scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamedNamespaceDigest {
+    pub entry_count: u64,
+    pub xor_digest: [u8; 32],
+    pub index_xor_digest: [u8; 32],
+}
+
 /// Core storage engine contract implemented by [`crate::storage::RocksDbStorage`].
 pub trait StorageEngine: Send + Sync {
     fn data_dir(&self) -> Option<&Path>;
@@ -657,6 +665,19 @@ pub trait StorageEngine: Send + Sync {
     ) -> Result<Option<Vec<u8>>, MembusError> {
         let enc = crate::storage::codec::encode_kv_key(namespace, key);
         snapshot.index_rev_get(&enc)
+    }
+        /// Optional fast-path streaming XOR support-digest directly from the pinned MVCC snapshot.
+    /// Returns `Ok(None)` when the backend delegates to paged `scan_prefix` / `scan_prefix_keys`.
+    fn stream_namespace_xor_digest(
+        &self,
+        _snapshot: &OwnedSnapshot,
+        _namespace: &str,
+        _key_prefix: &[u8],
+        _mode: crate::types::ParityDigestMode,
+        _deadline: Option<std::time::Instant>,
+        _include_index_digest: bool,
+    ) -> Result<Option<StreamedNamespaceDigest>, MembusError> {
+        Ok(None)
     }
     fn meta_put(&self, key: &[u8], value: &[u8], sync: bool) -> Result<(), MembusError>;
     fn meta_scan_prefix(&self, prefix: &[u8]) -> Result<Vec<RawKeyValue>, MembusError>;

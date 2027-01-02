@@ -1,6 +1,6 @@
 use crate::{
     bytes, decode,
-    transport::{post, Client, Failure, Result},
+    transport::{Client, Failure, ReadRequest, Result},
 };
 use membus::{
     index::{EDGE_DIR_REVERSE, MAX_BATCH_FRONTIER},
@@ -127,10 +127,8 @@ pub async fn neighbors(client: &mut Client, query: Neighbors) -> Result<Value> {
             return Err(Failure::input("empty_cursor"));
         }
     }
-    let page: NeighborPage = client
-        .send(post("/v2/index/graph/neighbors", &query)?)
-        .await?
-        .json()?;
+    let req = ReadRequest::post("/v2/index/graph/neighbors", &query)?;
+    let page: NeighborPage = client.send_idempotent(&req).await?.json()?;
     page.check_cursor()?;
     if page.direction != query.direction
         || page.edges.len() > limit
@@ -270,10 +268,8 @@ pub async fn batch(client: &mut Client, query: Batch) -> Result<Value> {
         .iter()
         .map(|id| bytes(id.utf8.as_deref(), id.b64.as_deref()))
         .collect::<Result<BTreeSet<_>>>()?;
-    let page: BatchPage = client
-        .send(post("/v2/index/graph/batch-neighbors", &query)?)
-        .await?
-        .json()?;
+    let req = ReadRequest::post("/v2/index/graph/batch-neighbors", &query)?;
+    let page: BatchPage = client.send_idempotent(&req).await?.json()?;
     if page.read_cut.pin == 0
         || page.limit != limit
         || page.max_bytes != max_bytes

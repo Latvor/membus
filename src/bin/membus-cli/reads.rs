@@ -1,7 +1,7 @@
 use crate::{
     bytes, decode,
     projection::Projection,
-    transport::{self, Client, Failure, Message, Reply, Result},
+    transport::{Client, Failure, ReadRequest, Reply, Result},
 };
 use membus::types::{RecordMeta, ScanOptions};
 use serde::{Deserialize, Serialize};
@@ -103,7 +103,7 @@ enum Bounds {
 
 struct Prepared {
     kind: &'static str,
-    request: Message,
+    request: ReadRequest,
     expected: Expected,
 }
 
@@ -165,7 +165,7 @@ impl Scan {
         body["projection"] = PROJECTION.into();
         Ok(Prepared {
             kind,
-            request: transport::post(path, &body)?,
+            request: ReadRequest::post(path, &body)?,
             expected: Expected::Scan {
                 bounds,
                 after,
@@ -182,14 +182,14 @@ impl Read {
     fn prepare(self) -> Result<Prepared> {
         match self {
             Self::Point(p) => {
-                let mut path = transport::kv_path(&p.namespace, &p.key)?;
+                let mut path = crate::transport::kv_path(&p.namespace, &p.key)?;
                 path.push_str("?projection=records-base64%2F1");
                 if let Some(v) = p.version {
                     path.push_str(&format!("&version={v}"));
                 }
                 Ok(Prepared {
                     kind: "point",
-                    request: transport::get(&path)?,
+                    request: ReadRequest::get(&path)?,
                     expected: Expected::Point(p.key, p.version),
                 })
             }
@@ -254,7 +254,7 @@ impl Expected {
 
 impl Prepared {
     async fn execute(self, client: &mut Client, projection: &Projection) -> Result<Value> {
-        match client.send(self.request).await {
+        match client.send_idempotent(&self.request).await {
             Err(e)
                 if self.kind == "point"
                     && e.status == Some(404)

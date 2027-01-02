@@ -548,11 +548,46 @@ fn framing_close_and_status_errors() {
     ] {
         invoke(&["get"], point(), vec![response], false);
     }
-    for (status, error) in [(401, "unauthorized"), (409, "conflict"), (503, "busy")] {
-        let run = invoke(&["get"], point(), vec![refusal(status, error)], false);
+    for (status, error, count) in [
+        (401, "unauthorized", 1),
+        (409, "conflict", 1),
+        (502, "primary_upstream_error", 3),
+        (503, "busy", 3),
+    ] {
+        let run = invoke(
+            &["get"],
+            point(),
+            vec![refusal(status, error); count],
+            false,
+        );
         assert_eq!(run.output["failure"]["status"], status);
         assert_eq!(run.output["failure"]["error"], error);
     }
+    // Idempotent reads recover transparently from 1-2 transient 502/503 responses.
+    let recovered_get = invoke(
+        &["get"],
+        point(),
+        vec![
+            refusal(502, "primary_upstream_error"),
+            refusal(503, "busy"),
+            ok(&hit()),
+        ],
+        true,
+    );
+    assert_eq!(recovered_get.output["result"], hit());
+    let recovered_batch = invoke(
+        &["get-batch"],
+        json!([point(), point()]),
+        vec![
+            refusal(502, "primary_upstream_error"),
+            ok(&hit()),
+            refusal(503, "busy"),
+            ok(&hit()),
+        ],
+        true,
+    );
+    assert_eq!(recovered_batch.output["results"][0]["result"], hit());
+    assert_eq!(recovered_batch.output["results"][1]["result"], hit());
     let run = invoke(&["get"], point(), vec![refusal(404, "not_found")], true);
     assert_eq!(run.output["miss"], true);
 }

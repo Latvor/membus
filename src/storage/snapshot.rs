@@ -1,9 +1,9 @@
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
-use rocksdb::{OptimisticTransactionDB, SnapshotWithThreadMode};
+use rocksdb::{DBRawIteratorWithThreadMode, OptimisticTransactionDB, ReadOptions, SnapshotWithThreadMode};
 
-use crate::storage::constants::{CF_IDX_REV, CF_META};
+use crate::storage::constants::{CF_IDX_REV, CF_KV, CF_META};
 use crate::storage::snapshot_admission::SnapshotPermit;
 use crate::types::{validate_key, MembusError};
 
@@ -79,6 +79,32 @@ impl OwnedSnapshot {
         self.inner()
             .get_cf(&rev_cf, enc_kv_key)
             .map_err(|err| MembusError::Storage(err.to_string()))
+    }
+
+    /// Open a raw streaming iterator over `CF_KV`, `CF_META` (`kdir:`), or `CF_IDX_REV` bound
+    /// to this MVCC snapshot without copying values onto the heap.
+    pub(crate) fn raw_iter_cf(
+        &self,
+        cf_name: &str,
+        opts: ReadOptions,
+    ) -> Result<DBRawIteratorWithThreadMode<'_, OptimisticTransactionDB>, MembusError> {
+        let cf = self
+            ._db
+            .cf_handle(cf_name)
+            .ok_or_else(|| MembusError::Storage(format!("missing column family {cf_name}")))?;
+        Ok(self.inner().raw_iterator_cf_opt(&cf, opts))
+    }
+
+    pub(crate) fn cf_kv_name() -> &'static str {
+        CF_KV
+    }
+
+    pub(crate) fn cf_meta_name() -> &'static str {
+        CF_META
+    }
+
+    pub(crate) fn cf_idx_rev_name() -> &'static str {
+        CF_IDX_REV
     }
 
     fn belongs_to(&self, db: &Arc<OptimisticTransactionDB>) -> bool {

@@ -1716,6 +1716,7 @@ impl RouterRuntime {
                     )),
                     other => other,
                 })?;
+            let mut page_deltas: Vec<(u64, ReplicatedDelta)> = Vec::new();
             for entry in &page.entries {
                 total_entries = total_entries.saturating_add(1);
                 if !entry.search_ops.is_empty() {
@@ -1796,62 +1797,74 @@ impl RouterRuntime {
                     } else {
                         None
                     };
-                    let delta = ReplicatedDelta {
-                        stamp,
-                        namespace: m.namespace.clone(),
-                        key: m.key.clone(),
-                        op: m.op.clone(),
-                        preserve_indexes: m.preserve_indexes,
-                        indexes: m.indexes.clone(),
-                        search_op: m.search_op.clone(),
-                        idempotency_receipt,
-                    };
-                    let resp = shadow
-                        .apply_replicated_delta(&delta, &route_origin, epoch_opt, timeout)
-                        .await?;
-                    if !resp.status.is_success() {
-                        let body_txt = String::from_utf8_lossy(&resp.body);
-                        if resp.status.as_u16() == 413 {
-                            return Err(MembusError::Io(format!(
-                                "shadow {} refused replication body for seq {} as too large (HTTP 413): {}",
-                                shadow.slot(),
-                                entry.seq,
-                                body_txt.trim()
-                            )));
-                        }
+                    page_deltas.push((
+                        entry.seq,
+                        ReplicatedDelta {
+                            stamp,
+                            namespace: m.namespace.clone(),
+                            key: m.key.clone(),
+                            op: m.op.clone(),
+                            preserve_indexes: m.preserve_indexes,
+                            indexes: m.indexes.clone(),
+                            search_op: m.search_op.clone(),
+                            idempotency_receipt,
+                        },
+                    ));
+                }
+            }
+            // Coalesce superseded intermediate editions of the same `(namespace, key)` within
+            // this catch-up page so hot-record bursts transmit only the winning edition instead
+            // of replaying every overwritten intermediate value over HTTP.
+            let keep = mark_coalesced_deltas(&page_deltas);
+            for ((entry_seq, delta), should_send) in page_deltas.into_iter().zip(keep) {
+                if !should_send {
+                    continue;
+                }
+                let resp = shadow
+                    .apply_replicated_delta(&delta, &route_origin, epoch_opt, timeout)
+                    .await?;
+                if !resp.status.is_success() {
+                    let body_txt = String::from_utf8_lossy(&resp.body);
+                    if resp.status.as_u16() == 413 {
                         return Err(MembusError::Io(format!(
-                            "shadow {} rejected catch-up delta seq {} with HTTP {}: {}",
+                            "shadow {} refused replication body for seq {} as too large (HTTP 413): {}",
                             shadow.slot(),
-                            entry.seq,
-                            resp.status.as_u16(),
+                            entry_seq,
                             body_txt.trim()
                         )));
                     }
-                    match classify_replicated_apply_body(
-                        &resp.body,
-                        &primary_node_id,
-                        &shadow_node_id,
-                        true,
-                    ) {
-                        ApplyDeliveryDisposition::Applied => {
-                            total_mutations = total_mutations.saturating_add(1);
-                            self.shadow_applied_total.fetch_add(1, Ordering::AcqRel);
-                        }
-                        ApplyDeliveryDisposition::ConvergedDuplicate
-                        | ApplyDeliveryDisposition::Superseded => {
-                            total_mutations = total_mutations.saturating_add(1);
-                        }
-                        ApplyDeliveryDisposition::Unapplied(reason) => {
-                            self.shadow_unapplied_total.fetch_add(1, Ordering::AcqRel);
-                            self.set_dirty_reason(DirtyReason::Failure);
-                            self.mark_parity_dirty();
-                            return Err(MembusError::Conflict {
-                                namespace: delta.namespace.clone(),
-                                key: format!("shadow_unapplied:{reason}").into_bytes(),
-                                expected: crate::types::ExpectedVersion::Any,
-                                actual: None,
-                            });
-                        }
+                    return Err(MembusError::Io(format!(
+                        "shadow {} rejected catch-up delta seq {} with HTTP {}: {}",
+                        shadow.slot(),
+                        entry_seq,
+                        resp.status.as_u16(),
+                        body_txt.trim()
+                    )));
+                }
+                match classify_replicated_apply_body(
+                    &resp.body,
+                    &primary_node_id,
+                    &shadow_node_id,
+                    true,
+                ) {
+                    ApplyDeliveryDisposition::Applied => {
+                        total_mutations = total_mutations.saturating_add(1);
+                        self.shadow_applied_total.fetch_add(1, Ordering::AcqRel);
+                    }
+                    ApplyDeliveryDisposition::ConvergedDuplicate
+                    | ApplyDeliveryDisposition::Superseded => {
+                        total_mutations = total_mutations.saturating_add(1);
+                    }
+                    ApplyDeliveryDisposition::Unapplied(reason) => {
+                        self.shadow_unapplied_total.fetch_add(1, Ordering::AcqRel);
+                        self.set_dirty_reason(DirtyReason::Failure);
+                        self.mark_parity_dirty();
+                        return Err(MembusError::Conflict {
+                            namespace: delta.namespace.clone(),
+                            key: format!("shadow_unapplied:{reason}").into_bytes(),
+                            expected: crate::types::ExpectedVersion::Any,
+                            actual: None,
+                        });
                     }
                 }
             }
@@ -2092,6 +2105,35 @@ fn classify_replicated_apply_body(
             }
         }
     }
+}
+
+/// Mark which deltas in an ordered catch-up page must be transmitted.
+///
+/// An earlier `Put` delta `d1` for `(namespace, key)` is safely superseded by a later delta `d2`
+/// for the exact same `(namespace, key)` when:
+/// - `d1` has no idempotency receipt and no explicit search op;
+/// - `d2` strictly wins LWW over `d1`;
+/// - `d2` replaces indexes (`!d2.preserve_indexes`) or `d1` also preserved them
+///   (`d1.preserve_indexes`), so no index mutation from `d1` is ever lost.
+fn mark_coalesced_deltas(deltas: &[(u64, ReplicatedDelta)]) -> Vec<bool> {
+    use std::collections::HashMap;
+    let mut keep = vec![true; deltas.len()];
+    let mut last_idx_by_key: HashMap<(&str, &[u8]), usize> = HashMap::with_capacity(deltas.len());
+    for (i, (_, d2)) in deltas.iter().enumerate() {
+        let key = (d2.namespace.as_str(), d2.key.as_slice());
+        if let Some(prev_i) = last_idx_by_key.insert(key, i) {
+            let d1 = &deltas[prev_i].1;
+            let supersedes = matches!(d1.op, MutationOp::Put { .. })
+                && d1.idempotency_receipt.is_none()
+                && d1.search_op.is_none()
+                && (!d2.preserve_indexes || d1.preserve_indexes)
+                && d2.stamp.cmp_lww(&d1.stamp) == std::cmp::Ordering::Greater;
+            if supersedes {
+                keep[prev_i] = false;
+            }
+        }
+    }
+    keep
 }
 
 /// Read a slot's whole CAS inventory for `namespace`. `Ok(None)` when its binary has no

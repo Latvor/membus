@@ -50,7 +50,7 @@ pub use log_reclamation::{
 pub use opening::{accepted_lineage_epochs, decode_restore_lineage, RestoreLineageEntry};
 pub(crate) use opening::{generate_unique_epoch, rotate_restored_incarnation};
 pub use state::RocksDbStorage;
-use state::LEASE_LOCK_STRIPES;
+use state::{LEASE_LOCK_STRIPES, ORDERED_INDEX_LOCK_STRIPES};
 pub(crate) use tier_placement::placement_key;
 
 impl RocksDbStorage {
@@ -130,6 +130,9 @@ impl RocksDbStorage {
             kv_hash: Default::default(),
             kv_stripes: (0..4096).map(|_| FastMutex::new(())).collect(),
             lease_stripes: (0..LEASE_LOCK_STRIPES)
+                .map(|_| FastMutex::new(()))
+                .collect(),
+            ordered_index_stripes: (0..ORDERED_INDEX_LOCK_STRIPES)
                 .map(|_| FastMutex::new(()))
                 .collect(),
             hlc_reserved_through: RwLock::new(metadata.initial_hlc_ms),
@@ -939,6 +942,27 @@ impl StorageEngine for RocksDbStorage {
         snapshot.verify_owner(&self.db)?;
         let enc = crate::storage::codec::encode_kv_key(namespace, key);
         snapshot.index_rev_get(&enc)
+    }
+
+    fn stream_namespace_xor_digest(
+        &self,
+        snapshot: &OwnedSnapshot,
+        namespace: &str,
+        key_prefix: &[u8],
+        mode: crate::types::ParityDigestMode,
+        deadline: Option<Instant>,
+        include_index_digest: bool,
+    ) -> Result<Option<crate::storage::contract::StreamedNamespaceDigest>, MembusError> {
+        snapshot.verify_owner(&self.db)?;
+        crate::storage::parity::stream_snapshot_xor_digest(
+            snapshot,
+            namespace,
+            key_prefix,
+            mode,
+            deadline,
+            include_index_digest,
+        )
+        .map(Some)
     }
 
     fn meta_put(&self, key: &[u8], value: &[u8], sync: bool) -> Result<(), MembusError> {
