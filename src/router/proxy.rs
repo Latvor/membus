@@ -19,14 +19,17 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use crate::mesh::WireReplicatedIdempotencyReceipt;
+use crate::router::coalesce::{CoalescedOutcome, ReadCoalescer, DEFAULT_COALESCE_WINDOW_MS};
 use crate::router::cutover_hold::CutoverHoldError;
 use crate::router::http_headers::{is_hop_by_hop, strip_hop_by_hop_headers};
 use crate::router::route_effect::{self, Disposition, EffectClass, RouteId, RouteMatch};
 use crate::router::shadow_queue::{
     mutation_value_sha256, RouterRuntime, ShadowBlob, ShadowEnqueueStatus, ShadowItem,
 };
+use crate::router::shard_map::{ShardRouter, ShardTarget};
 use crate::router::slot::SlotId;
 use crate::router::stream;
+use crate::router::upstream::UpstreamClient;
 use crate::transport::http::graph_write::{
     normalize_indexes, normalize_mutations, HttpIndexedMutation, HttpIndexes, GRAPH_OWNER_PREFIX,
 };
@@ -56,6 +59,8 @@ struct ProxyState {
     max_body_bytes: usize,
     /// Ends relayed signal streams when the data listener shuts down.
     stream_stop: Option<watch::Receiver<bool>>,
+    coalescer: Arc<ReadCoalescer>,
+    shard_router: Arc<ShardRouter>,
 }
 
 #[derive(Serialize)]
@@ -66,7 +71,13 @@ struct ProxyErrorBody {
 
 /// Build the data-plane Axum router bound to `--data-listen`.
 pub fn build_data_router(runtime: Arc<RouterRuntime>, max_body_bytes: usize) -> Router {
-    data_router(runtime, max_body_bytes, None)
+    data_router(
+        runtime,
+        max_body_bytes,
+        None,
+        Arc::new(ReadCoalescer::new(true, DEFAULT_COALESCE_WINDOW_MS)),
+        Arc::new(ShardRouter::new(&[], max_body_bytes).expect("empty shard map")),
+    )
 }
 
 /// [`build_data_router`] whose relayed signal streams end once `shutdown` turns true, so an
@@ -76,18 +87,38 @@ pub fn build_data_router_with_shutdown(
     max_body_bytes: usize,
     shutdown: watch::Receiver<bool>,
 ) -> Router {
-    data_router(runtime, max_body_bytes, Some(shutdown))
+    data_router(
+        runtime,
+        max_body_bytes,
+        Some(shutdown),
+        Arc::new(ReadCoalescer::new(true, DEFAULT_COALESCE_WINDOW_MS)),
+        Arc::new(ShardRouter::new(&[], max_body_bytes).expect("empty shard map")),
+    )
+}
+
+pub(crate) fn build_data_router_full(
+    runtime: Arc<RouterRuntime>,
+    max_body_bytes: usize,
+    stream_stop: Option<watch::Receiver<bool>>,
+    coalescer: Arc<ReadCoalescer>,
+    shard_router: Arc<ShardRouter>,
+) -> Router {
+    data_router(runtime, max_body_bytes, stream_stop, coalescer, shard_router)
 }
 
 fn data_router(
     runtime: Arc<RouterRuntime>,
     max_body_bytes: usize,
     stream_stop: Option<watch::Receiver<bool>>,
+    coalescer: Arc<ReadCoalescer>,
+    shard_router: Arc<ShardRouter>,
 ) -> Router {
     let state = ProxyState {
         runtime,
         max_body_bytes: max_body_bytes.max(1024),
         stream_stop,
+        coalescer,
+        shard_router,
     };
     Router::new()
         .fallback(handle_data_request)
@@ -150,15 +181,54 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
         return err_resp;
     }
 
+    let normalized_route = route_effect::lookup(&normalized_path);
+    let shard_target = state.shard_router.resolve(normalized_route, &method, &body);
+    match shard_target {
+        ShardTarget::CrossShard(msg) => {
+            return proxy_error(StatusCode::BAD_REQUEST, "cross_shard_tx_unsupported", msg);
+        }
+        ShardTarget::Mapped { shard_id, client } => {
+            if class == EffectClass::Read {
+                return forward_read_coalesced(
+                    &state,
+                    ReadForwardArgs {
+                        shard_id: &shard_id,
+                        route: normalized_route.map(|r| r.route),
+                        mapped_client: Some(client),
+                        method,
+                        path_and_query: &path_and_query,
+                        headers,
+                        body,
+                    },
+                )
+                .await;
+            }
+            return forward_mapped_shard_write(
+                &state.runtime,
+                &shard_id,
+                &client,
+                method,
+                &path_and_query,
+                headers,
+                body,
+            )
+            .await;
+        }
+        ShardTarget::Default => {}
+    }
+
     if class == EffectClass::Read {
-        let primary_slot = state.runtime.primary_slot();
-        return forward_read(
-            &state.runtime,
-            primary_slot,
-            method,
-            &path_and_query,
-            headers,
-            body,
+        return forward_read_coalesced(
+            &state,
+            ReadForwardArgs {
+                shard_id: "default",
+                route: normalized_route.map(|r| r.route),
+                mapped_client: None,
+                method,
+                path_and_query: &path_and_query,
+                headers,
+                body,
+            },
         )
         .await;
     }
@@ -347,6 +417,153 @@ async fn handle_data_request(State(state): State<ProxyState>, req: Request) -> R
             primary_slot,
             shadow_sync,
         );
+    }
+}
+
+struct ReadForwardArgs<'a> {
+    shard_id: &'a str,
+    route: Option<RouteId>,
+    mapped_client: Option<Arc<UpstreamClient>>,
+    method: Method,
+    path_and_query: &'a str,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+async fn forward_read_coalesced(state: &ProxyState, args: ReadForwardArgs<'_>) -> Response {
+    let ReadForwardArgs {
+        shard_id,
+        route,
+        mapped_client,
+        method,
+        path_and_query,
+        headers,
+        body,
+    } = args;
+    let primary_slot = state.runtime.primary_slot();
+    let key = state
+        .coalescer
+        .build_key(shard_id, route, &method, path_and_query, &headers, &body);
+
+    if let Some(coalesce_key) = key {
+        let runtime = &state.runtime;
+        let (outcome, _hit) = state
+            .coalescer
+            .execute(coalesce_key, || async move {
+                let _dispatch = if mapped_client.is_none() && runtime.single_node {
+                    let charge = body.len().saturating_add(path_and_query.len()).max(1);
+                    match runtime
+                        .cutover_hold()
+                        .acquire_dispatch_or_wait(charge, parse_deadline_ms_header(&headers))
+                        .await
+                    {
+                        Ok(guard) => Some(guard),
+                        Err(err) => {
+                            let resp = cutover_hold_error_response(err);
+                            let status = resp.status();
+                            let resp_headers = resp.headers().clone();
+                            let resp_body = to_bytes(resp.into_body(), 64 * 1024)
+                                .await
+                                .unwrap_or_default();
+                            return CoalescedOutcome::Response {
+                                status,
+                                headers: resp_headers,
+                                body: resp_body,
+                            };
+                        }
+                    }
+                } else {
+                    None
+                };
+                let client = mapped_client.unwrap_or_else(|| runtime.client_for(primary_slot));
+                CoalescedOutcome::from_upstream(
+                    client
+                        .forward_client_raw(
+                            method,
+                            path_and_query,
+                            headers,
+                            body,
+                            runtime.primary_timeout(),
+                        )
+                        .await,
+                )
+            })
+            .await;
+
+        return match outcome.as_ref() {
+            CoalescedOutcome::Response {
+                status,
+                headers,
+                body,
+            } => build_client_response(*status, headers.clone(), body.clone(), primary_slot, None),
+            CoalescedOutcome::Error(err) => proxy_error(
+                StatusCode::BAD_GATEWAY,
+                "primary_upstream_error",
+                format!("shard {shard_id} read failed: {err}"),
+            ),
+        };
+    }
+
+    match mapped_client {
+        Some(client) => match client
+            .forward_client_raw(
+                method,
+                path_and_query,
+                headers,
+                body,
+                state.runtime.primary_timeout(),
+            )
+            .await
+        {
+            Ok(resp) => {
+                build_client_response(resp.status, resp.headers, resp.body, primary_slot, None)
+            }
+            Err(err) => proxy_error(
+                StatusCode::BAD_GATEWAY,
+                "primary_upstream_error",
+                format!("shard {shard_id} read failed: {err}"),
+            ),
+        },
+        None => {
+            forward_read(
+                &state.runtime,
+                primary_slot,
+                method,
+                path_and_query,
+                headers,
+                body,
+            )
+            .await
+        }
+    }
+}
+
+async fn forward_mapped_shard_write(
+    runtime: &RouterRuntime,
+    shard_id: &str,
+    client: &UpstreamClient,
+    method: Method,
+    path_and_query: &str,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let primary_slot = runtime.primary_slot();
+    match client
+        .forward_client_raw(
+            method,
+            path_and_query,
+            headers,
+            body,
+            runtime.primary_timeout(),
+        )
+        .await
+    {
+        Ok(resp) => build_client_response(resp.status, resp.headers, resp.body, primary_slot, None),
+        Err(err) => proxy_error(
+            StatusCode::BAD_GATEWAY,
+            "primary_upstream_error",
+            format!("shard {shard_id} write failed: {err}"),
+        ),
     }
 }
 

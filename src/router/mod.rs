@@ -3,13 +3,16 @@
 //! Data and admin routes use the router runtime, which owns the upstream clients and shadow queue.
 
 pub mod admin;
+pub mod coalesce;
 pub mod config;
 pub mod cutover_hold;
 mod endpoint;
 mod http_headers;
+pub mod local_ipc;
 pub mod proxy;
 mod route_effect;
 pub mod shadow_queue;
+pub mod shard_map;
 mod slot;
 mod stream;
 pub mod upstream;
@@ -17,6 +20,7 @@ pub mod upstream;
 use std::future::Future;
 use std::io::Write;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,10 +29,12 @@ use tokio::task::JoinHandle;
 
 use crate::types::MembusError;
 
+pub use coalesce::{CoalesceMetrics, DEFAULT_COALESCE_WINDOW_MS, MAX_COALESCE_WINDOW_MS};
 pub use config::{
     load_secret_file, parse_router_args, router_usage_text, validate_router_bind_security,
     validate_router_config, CutoverHoldConfig, RouterCliCommand, RouterConfig, ShadowQueueConfig,
-    SlotEndpointConfig, SlotId, DEFAULT_MAX_IN_FLIGHT, DEFAULT_ROUTER_DRAIN_TIMEOUT,
+    ShardRouteConfig, SlotEndpointConfig, SlotId, DEFAULT_MAX_IN_FLIGHT,
+    DEFAULT_ROUTER_DRAIN_TIMEOUT,
 };
 pub use cutover_hold::{CutoverHoldError, CutoverHoldGate, CutoverHoldGuard, CutoverHoldMetrics};
 pub use shadow_queue::{
@@ -42,10 +48,15 @@ pub use upstream::{CasBlobPage, UpstreamClient, UpstreamResponse};
 pub struct RouterHandle {
     data_addr: SocketAddr,
     admin_addr: SocketAddr,
+    data_pipe: Option<String>,
+    data_uds: Option<PathBuf>,
     runtime: Arc<RouterRuntime>,
+    coalescer: Arc<coalesce::ReadCoalescer>,
     listener_shutdown_tx: watch::Sender<bool>,
     worker_shutdown_tx: watch::Sender<bool>,
     data_task: Option<JoinHandle<()>>,
+    pipe_task: Option<JoinHandle<()>>,
+    uds_task: Option<JoinHandle<()>>,
     admin_task: Option<JoinHandle<()>>,
     worker_task: Option<JoinHandle<()>>,
 }
@@ -57,6 +68,18 @@ impl RouterHandle {
 
     pub fn admin_addr(&self) -> SocketAddr {
         self.admin_addr
+    }
+
+    pub fn data_pipe(&self) -> Option<&str> {
+        self.data_pipe.as_deref()
+    }
+
+    pub fn data_uds(&self) -> Option<&Path> {
+        self.data_uds.as_deref()
+    }
+
+    pub fn coalesce_metrics(&self) -> CoalesceMetrics {
+        self.coalescer.metrics()
     }
 
     pub fn runtime(&self) -> &Arc<RouterRuntime> {
@@ -79,6 +102,8 @@ impl RouterHandle {
         let _ = self.listener_shutdown_tx.send(true);
         for (label, slot) in [
             ("data listener", &mut self.data_task),
+            ("pipe listener", &mut self.pipe_task),
+            ("uds listener", &mut self.uds_task),
             ("admin listener", &mut self.admin_task),
         ] {
             if let Some(mut handle) = slot.take() {
@@ -207,6 +232,8 @@ impl Drop for RouterHandle {
         let _ = self.worker_shutdown_tx.send(true);
         for task in [
             &mut self.data_task,
+            &mut self.pipe_task,
+            &mut self.uds_task,
             &mut self.admin_task,
             &mut self.worker_task,
         ] {
@@ -260,11 +287,85 @@ impl AbRouterServer {
         let worker_task =
             shadow_queue::spawn_shadow_worker(Arc::clone(&runtime), worker_shutdown_rx);
 
-        let data_app = proxy::build_data_router_with_shutdown(
+        let coalescer = Arc::new(coalesce::ReadCoalescer::new(
+            cfg.coalesce_enabled,
+            cfg.coalesce_window_ms,
+        ));
+        let shard_router = Arc::new(shard_map::ShardRouter::new(
+            &cfg.shard_map,
+            cfg.max_body_bytes,
+        )?);
+
+        let data_app = proxy::build_data_router_full(
             Arc::clone(&runtime),
             cfg.max_body_bytes,
-            listener_shutdown_rx.clone(),
+            Some(listener_shutdown_rx.clone()),
+            Arc::clone(&coalescer),
+            shard_router,
         );
+
+        let (data_pipe, pipe_task) = match &cfg.data_pipe {
+            Some(pipe_name) => {
+                #[cfg(windows)]
+                {
+                    let pipe_listener = local_ipc::LocalPipeListener::bind(pipe_name)?;
+                    let bound_name = pipe_listener.pipe_name().to_owned();
+                    let pipe_app = data_app.clone();
+                    let mut pipe_shutdown = listener_shutdown_rx.clone();
+                    let task = tokio::spawn(async move {
+                        if let Err(err) = axum::serve(pipe_listener, pipe_app)
+                            .with_graceful_shutdown(async move {
+                                shadow_queue::wait_shutdown_ref(&mut pipe_shutdown).await;
+                            })
+                            .await
+                        {
+                            eprintln!("membus-ab-router pipe listener error: {err}");
+                        }
+                    });
+                    (Some(bound_name), Some(task))
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = pipe_name;
+                    return Err(MembusError::InvalidArgument(
+                        "--data-pipe is only supported on Windows".to_owned(),
+                    ));
+                }
+            }
+            None => (None, None),
+        };
+
+        let (data_uds, uds_task) = match &cfg.data_uds {
+            Some(uds_path) => {
+                #[cfg(unix)]
+                {
+                    let uds_listener = local_ipc::LocalUdsListener::bind(uds_path)?;
+                    let bound_path = uds_listener.path().to_path_buf();
+                    let uds_app = data_app.clone();
+                    let mut uds_shutdown = listener_shutdown_rx.clone();
+                    let task = tokio::spawn(async move {
+                        if let Err(err) = axum::serve(uds_listener, uds_app)
+                            .with_graceful_shutdown(async move {
+                                shadow_queue::wait_shutdown_ref(&mut uds_shutdown).await;
+                            })
+                            .await
+                        {
+                            eprintln!("membus-ab-router uds listener error: {err}");
+                        }
+                    });
+                    (Some(bound_path), Some(task))
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = uds_path;
+                    return Err(MembusError::InvalidArgument(
+                        "--data-uds is only supported on Unix".to_owned(),
+                    ));
+                }
+            }
+            None => (None, None),
+        };
+
         let mut data_shutdown = listener_shutdown_rx.clone();
         let data_task = tokio::spawn(async move {
             if let Err(err) = axum::serve(data_listener, data_app)
@@ -293,10 +394,15 @@ impl AbRouterServer {
         Ok(RouterHandle {
             data_addr,
             admin_addr,
+            data_pipe,
+            data_uds,
             runtime,
+            coalescer,
             listener_shutdown_tx,
             worker_shutdown_tx,
             data_task: Some(data_task),
+            pipe_task,
+            uds_task,
             admin_task: Some(admin_task),
             worker_task: Some(worker_task),
         })

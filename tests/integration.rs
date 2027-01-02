@@ -1,6 +1,8 @@
 //! Register new integration test files here. Each module keeps its own helpers and test names.
 
 #[cfg(feature = "server")]
+mod a2s_gateway;
+#[cfg(feature = "server")]
 mod ab_cutover_qualification;
 #[cfg(feature = "server")]
 mod ab_deployment;

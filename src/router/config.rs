@@ -7,11 +7,14 @@ use std::time::Duration;
 use crate::protocol::DEFAULT_MAX_FRAME_BODY;
 use crate::types::MembusError;
 
+pub use super::coalesce::{CoalesceMetrics, DEFAULT_COALESCE_WINDOW_MS, MAX_COALESCE_WINDOW_MS};
 pub use super::cutover_hold::{
     CutoverHoldConfig, DEFAULT_CUTOVER_HOLD_MAX_BYTES, DEFAULT_CUTOVER_HOLD_MAX_OPS,
     DEFAULT_CUTOVER_HOLD_TIMEOUT_MS,
 };
 pub use super::endpoint::{load_secret_file, SlotEndpointConfig};
+pub use super::local_ipc::{validate_pipe_name, validate_uds_path};
+pub use super::shard_map::{parse_shard_map_entries, ShardRouteConfig};
 pub use super::slot::SlotId;
 
 impl SlotId {
@@ -80,6 +83,16 @@ impl Default for ShadowQueueConfig {
 pub struct RouterConfig {
     pub data_listen: SocketAddr,
     pub admin_listen: SocketAddr,
+    /// Optional Windows IOCP Named Pipe downstream data listener (`\\.\pipe\<name>`).
+    pub data_pipe: Option<String>,
+    /// Optional Unix Domain Socket downstream data listener path.
+    pub data_uds: Option<PathBuf>,
+    /// Optional namespace-prefix shard routing rules (`PREFIX=URL`).
+    pub shard_map: Vec<ShardRouteConfig>,
+    /// Enable single-flight in-flight read coalescing on pure read routes (default: `true`).
+    pub coalesce_enabled: bool,
+    /// Single-flight read coalescing join window in milliseconds (0–15ms default; max 50ms).
+    pub coalesce_window_ms: u64,
     pub slot_a: SlotEndpointConfig,
     pub slot_b: SlotEndpointConfig,
     pub initial_primary: SlotId,
@@ -117,6 +130,11 @@ impl Default for RouterConfig {
         Self {
             data_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
             admin_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8081),
+            data_pipe: None,
+            data_uds: None,
+            shard_map: Vec::new(),
+            coalesce_enabled: true,
+            coalesce_window_ms: DEFAULT_COALESCE_WINDOW_MS,
             slot_a: SlotEndpointConfig::new("http://127.0.0.1:18080"),
             slot_b: SlotEndpointConfig::new("http://127.0.0.1:18081"),
             initial_primary: SlotId::SlotA,
@@ -168,6 +186,11 @@ USAGE:
 
 OPTIONS:
     --data-listen <ADDR>                Data-plane listen address (default: 127.0.0.1:8080)
+    --data-pipe <PIPE>                  Optional Windows Named Pipe data listener (\\\\.\\pipe\\<name>)
+    --data-uds <PATH>                   Optional Unix Domain Socket data listener path
+    --shard-map <PREFIX=URL[,...]>      Namespace-prefix shard routing map (repeatable)
+    --coalesce-disabled                 Disable single-flight in-flight read coalescing
+    --coalesce-window-ms <MS>           Single-flight read join window in ms (default: 15, max: 50)
     --admin-listen <ADDR>               Admin control-plane listen address (default: 127.0.0.1:8081)
     --slot-a-url <URL>                  Upstream Slot A base URL (http:// or https://)
     --slot-b-url <URL>                  Upstream Slot B base URL (http:// or https://)
@@ -242,6 +265,33 @@ where
                 idx += 1;
                 cfg.data_listen =
                     parse_addr(require_val(&raw, idx, "--data-listen")?, "--data-listen")?;
+            }
+            "--data-pipe" => {
+                idx += 1;
+                cfg.data_pipe = opt_string(require_val(&raw, idx, "--data-pipe")?);
+            }
+            "--data-uds" => {
+                idx += 1;
+                cfg.data_uds = opt_path(require_val(&raw, idx, "--data-uds")?);
+            }
+            "--shard-map" => {
+                idx += 1;
+                let parsed = parse_shard_map_entries(require_val(&raw, idx, "--shard-map")?)?;
+                cfg.shard_map.extend(parsed);
+            }
+            "--coalesce-disabled" => {
+                cfg.coalesce_enabled = false;
+            }
+            "--coalesce-window-ms" => {
+                idx += 1;
+                cfg.coalesce_window_ms = require_val(&raw, idx, "--coalesce-window-ms")?
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| {
+                        MembusError::InvalidArgument(
+                            "--coalesce-window-ms must be a non-negative integer".to_owned(),
+                        )
+                    })?;
             }
             "--admin-listen" => {
                 idx += 1;
@@ -517,6 +567,18 @@ pub fn validate_router_config(cfg: &RouterConfig) -> Result<(), MembusError> {
             "max_in_flight must be greater than 0".to_owned(),
         ));
     }
+    if cfg.coalesce_window_ms > MAX_COALESCE_WINDOW_MS {
+        return Err(MembusError::InvalidArgument(format!(
+            "--coalesce-window-ms ({}) must not exceed {MAX_COALESCE_WINDOW_MS} ms",
+            cfg.coalesce_window_ms
+        )));
+    }
+    if let Some(pipe) = &cfg.data_pipe {
+        validate_pipe_name(pipe)?;
+    }
+    if let Some(uds) = &cfg.data_uds {
+        validate_uds_path(uds)?;
+    }
     validate_base_url_syntax("slot-a", &cfg.slot_a.url)?;
     validate_base_url_syntax("slot-b", &cfg.slot_b.url)?;
     if !cfg.single_node
@@ -643,6 +705,31 @@ fn apply_env_defaults(
     if let Ok(v) = std::env::var("AB_DATA_LISTEN") {
         if !v.trim().is_empty() {
             cfg.data_listen = parse_addr(v.trim(), "AB_DATA_LISTEN")?;
+        }
+    }
+    if let Ok(v) = std::env::var("AB_DATA_PIPE") {
+        cfg.data_pipe = opt_string(&v);
+    }
+    if let Ok(v) = std::env::var("AB_DATA_UDS") {
+        cfg.data_uds = opt_path(&v);
+    }
+    if let Ok(v) = std::env::var("AB_SHARD_MAP") {
+        if !v.trim().is_empty() {
+            cfg.shard_map.extend(parse_shard_map_entries(v.trim())?);
+        }
+    }
+    if let Ok(v) = std::env::var("AB_COALESCE_ENABLED") {
+        if !v.trim().is_empty() {
+            cfg.coalesce_enabled = parse_bool_flag(v.trim(), "AB_COALESCE_ENABLED")?;
+        }
+    }
+    if let Ok(v) = std::env::var("AB_COALESCE_WINDOW_MS") {
+        if !v.trim().is_empty() {
+            cfg.coalesce_window_ms = v.trim().parse::<u64>().map_err(|_| {
+                MembusError::InvalidArgument(
+                    "AB_COALESCE_WINDOW_MS must be a non-negative integer".to_owned(),
+                )
+            })?;
         }
     }
     if let Ok(v) = std::env::var("AB_ADMIN_LISTEN") {

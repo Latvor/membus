@@ -17,8 +17,10 @@ use std::{
 };
 use transport::{Client, Failure, Result};
 
-const HELP: &str = r#"membus-cli --origin http://HOST[:PORT] COMMAND
-Set MEMBUS_TOKEN to supply a bearer token. Use a trusted origin (plaintext HTTP).
+const HELP: &str = r#"membus-cli [--origin http://HOST[:PORT] | --pipe \\.\pipe\NAME | --uds PATH] COMMAND
+Set MEMBUS_A2S_SOCKET to default to a local zero-TCP pipe/UDS gateway when no
+transport flag is given. Set MEMBUS_TOKEN to supply a bearer token. Use a
+trusted origin (plaintext HTTP or local pipe/UDS).
 Supply one JSON document on stdin except for health. Examples:
 
   health
@@ -85,18 +87,30 @@ fn variable(name: &str) -> Result<Option<String>> {
 }
 
 async fn run(args: &[String]) -> Result<Value> {
-    let [flag, origin, cmd, rest @ ..] = args else {
-        return Err(Failure::input("usage"));
+    let token = variable("MEMBUS_TOKEN")?;
+    let (mut client, cmd, rest) = match args {
+        [flag, target, cmd, rest @ ..] if flag == "--origin" => {
+            (Client::new(target, token)?, cmd, rest)
+        }
+        [flag, target, cmd, rest @ ..] if flag == "--pipe" => {
+            (Client::new_pipe(target, token)?, cmd, rest)
+        }
+        [flag, target, cmd, rest @ ..] if flag == "--uds" => {
+            (Client::new_uds(target, token)?, cmd, rest)
+        }
+        [cmd, rest @ ..] if !cmd.starts_with('-') => {
+            let Some(socket) = variable("MEMBUS_A2S_SOCKET")? else {
+                return Err(Failure::input("usage"));
+            };
+            (Client::from_a2s_socket(&socket, token)?, cmd, rest)
+        }
+        _ => return Err(Failure::input("usage")),
     };
-    if flag != "--origin" {
-        return Err(Failure::input("usage"));
-    }
     let projection = match cmd.as_str() {
         "get" | "get-batch" => Projection::parse(rest)?,
         _ if cmd == "put" || rest.is_empty() => Projection::default(),
         _ => return Err(Failure::input("usage")),
     };
-    let mut client = Client::new(origin, variable("MEMBUS_TOKEN")?)?;
     if cmd == "health" {
         let req = transport::ReadRequest::get("/v2/health")?;
         let reply = client.send_idempotent(&req).await?;

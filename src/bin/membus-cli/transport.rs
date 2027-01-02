@@ -10,6 +10,8 @@ use hyper_util::rt::TokioIo;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt::Write;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::net::TcpStream;
 
@@ -144,10 +146,33 @@ pub fn body_request(method: Method, path: &str, data: Vec<u8>) -> Result<Message
         .map_err(|_| Failure::input("path"))
 }
 
+enum Endpoint {
+    Http(Authority),
+    #[cfg(windows)]
+    Pipe(String),
+    #[cfg(unix)]
+    Uds(PathBuf),
+}
+
 pub struct Client {
-    authority: Authority,
+    endpoint: Endpoint,
+    host_header: HeaderValue,
     bearer: Option<HeaderValue>,
     connection: Option<SendRequest<Full<Bytes>>>,
+}
+
+fn parse_bearer(token: Option<String>) -> Result<Option<HeaderValue>> {
+    token
+        .map(|token| {
+            if !token.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(Failure::input("invalid_bearer"));
+            }
+            let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| Failure::input("invalid_bearer"))?;
+            value.set_sensitive(true);
+            Ok(value)
+        })
+        .transpose()
 }
 
 impl Client {
@@ -165,36 +190,126 @@ impl Client {
         {
             return Err(invalid());
         }
-        let bearer = token
-            .map(|token| {
-                if !token.bytes().all(|b| b.is_ascii_graphic()) {
-                    return Err(Failure::input("invalid_bearer"));
-                }
-                let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
-                    .map_err(|_| Failure::input("invalid_bearer"))?;
-                value.set_sensitive(true);
-                Ok(value)
-            })
-            .transpose()?;
+        let host_header =
+            HeaderValue::from_str(authority.as_str()).map_err(|_| Failure::input("host"))?;
         Ok(Self {
-            authority,
-            bearer,
+            endpoint: Endpoint::Http(authority),
+            host_header,
+            bearer: parse_bearer(token)?,
             connection: None,
         })
     }
 
+    pub fn new_pipe(pipe: &str, token: Option<String>) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            let trimmed = pipe.trim();
+            let Some(suffix) = trimmed.strip_prefix(r"\\.\pipe\") else {
+                return Err(Failure::input("invalid_pipe"));
+            };
+            if suffix.is_empty()
+                || suffix.contains(['\\', '/', '\0'])
+                || suffix.contains("..")
+                || suffix.len() > 200
+            {
+                return Err(Failure::input("invalid_pipe"));
+            }
+            Ok(Self {
+                endpoint: Endpoint::Pipe(trimmed.to_owned()),
+                host_header: HeaderValue::from_static("localhost"),
+                bearer: parse_bearer(token)?,
+                connection: None,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (pipe, token);
+            Err(Failure::input("unsupported_transport"))
+        }
+    }
+
+    pub fn new_uds(path: &str, token: Option<String>) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            let trimmed = path.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') {
+                return Err(Failure::input("invalid_uds"));
+            }
+            Ok(Self {
+                endpoint: Endpoint::Uds(PathBuf::from(trimmed)),
+                host_header: HeaderValue::from_static("localhost"),
+                bearer: parse_bearer(token)?,
+                connection: None,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (path, token);
+            Err(Failure::input("unsupported_transport"))
+        }
+    }
+
+    pub fn from_a2s_socket(socket: &str, token: Option<String>) -> Result<Self> {
+        let trimmed = socket.trim();
+        if trimmed.starts_with(r"\\.\pipe\") {
+            Self::new_pipe(trimmed, token)
+        } else {
+            Self::new_uds(trimmed, token)
+        }
+    }
+
     async fn connect(&self) -> Result<SendRequest<Full<Bytes>>> {
-        let host = self.authority.host().trim_matches(['[', ']']);
-        let socket = TcpStream::connect((host, self.authority.port_u16().unwrap_or(80)))
-            .await
-            .map_err(|_| Failure::new("connect", None))?;
-        let (sender, driver) = handshake(TokioIo::new(socket))
-            .await
-            .map_err(|_| Failure::new("connect", None))?;
-        tokio::spawn(async move {
-            let _ = driver.await;
-        });
-        Ok(sender)
+        match &self.endpoint {
+            Endpoint::Http(authority) => {
+                let host = authority.host().trim_matches(['[', ']']);
+                let socket = TcpStream::connect((host, authority.port_u16().unwrap_or(80)))
+                    .await
+                    .map_err(|_| Failure::new("connect", None))?;
+                let _ = socket.set_nodelay(true);
+                let (sender, driver) = handshake(TokioIo::new(socket))
+                    .await
+                    .map_err(|_| Failure::new("connect", None))?;
+                tokio::spawn(async move {
+                    let _ = driver.await;
+                });
+                Ok(sender)
+            }
+            #[cfg(windows)]
+            Endpoint::Pipe(pipe_name) => {
+                const ERROR_PIPE_BUSY: i32 = 231;
+                let mut attempts = 0usize;
+                let pipe = loop {
+                    match tokio::net::windows::named_pipe::ClientOptions::new().open(pipe_name) {
+                        Ok(client) => break client,
+                        Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 40 => {
+                            attempts += 1;
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        Err(_) => return Err(Failure::new("connect", None)),
+                    }
+                };
+                let (sender, driver) = handshake(TokioIo::new(pipe))
+                    .await
+                    .map_err(|_| Failure::new("connect", None))?;
+                tokio::spawn(async move {
+                    let _ = driver.await;
+                });
+                Ok(sender)
+            }
+            #[cfg(unix)]
+            Endpoint::Uds(path) => {
+                let stream = tokio::net::UnixStream::connect(path)
+                    .await
+                    .map_err(|_| Failure::new("connect", None))?;
+                let (sender, driver) = handshake(TokioIo::new(stream))
+                    .await
+                    .map_err(|_| Failure::new("connect", None))?;
+                tokio::spawn(async move {
+                    let _ = driver.await;
+                });
+                Ok(sender)
+            }
+        }
     }
 
     pub fn discard(&mut self) {
@@ -227,10 +342,7 @@ impl Client {
 
     pub async fn send(&mut self, mut request: Message) -> Result<Reply> {
         let headers = request.headers_mut();
-        headers.insert(
-            header::HOST,
-            HeaderValue::from_str(self.authority.as_str()).map_err(|_| Failure::input("host"))?,
-        );
+        headers.insert(header::HOST, self.host_header.clone());
         if let Some(auth) = &self.bearer {
             headers.insert(header::AUTHORIZATION, auth.clone());
         }
