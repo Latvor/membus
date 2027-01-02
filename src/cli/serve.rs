@@ -41,6 +41,7 @@ struct ServeOptions {
     graph_owner_factoring: bool,
     max_active_streams: Option<usize>,
     max_active_snapshots: Option<usize>,
+    max_cut_pins: Option<usize>,
     query_timeout_ms: Option<u64>,
     allow_insecure_non_loopback: bool,
     public_health_probe: bool,
@@ -94,6 +95,9 @@ impl ServeOptions {
             "--max-active-streams" => self.max_active_streams = Some(parse_usize(value()?, flag)?),
             "--max-active-snapshots" => {
                 self.max_active_snapshots = Some(parse_usize(value()?, flag)?);
+            }
+            "--max-cut-pins" => {
+                self.max_cut_pins = Some(parse_usize(value()?, flag)?);
             }
             "--query-timeout-ms" => self.query_timeout_ms = Some(parse_u64(value()?, flag)?),
             "--allow-insecure-non-loopback" => self.allow_insecure_non_loopback = true,
@@ -200,6 +204,7 @@ impl ServeOptions {
             graph_owner_factoring: self.graph_owner_factoring,
             max_active_streams: self.max_active_streams,
             max_active_snapshots: self.max_active_snapshots,
+            max_cut_pins: self.max_cut_pins,
             query_timeout_ms: self.query_timeout_ms,
             allow_insecure_non_loopback: self.allow_insecure_non_loopback,
             public_health_probe: self.public_health_probe,

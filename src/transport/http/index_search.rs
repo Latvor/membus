@@ -109,11 +109,12 @@ pub(super) async fn handle_ordered_query(
         max_bytes: req.max_bytes.unwrap_or(defaults.max_bytes),
     };
     let storage = Arc::clone(&state.ctx.storage);
+    let pins = Arc::clone(&state.ctx.cut_pins);
     let page = run_blocking_query(
         state.ctx.config.query_timeout,
         "ordered_index_query",
         move || {
-            let snap = storage.open_snapshot()?;
+            let (_, snap) = pins.acquire_snapshot(storage.as_ref(), crate::types::GroupId(0))?;
             storage.query_ordered_index(&snap, &req.namespace, &req.index_id, &options)
         },
     )
@@ -223,11 +224,12 @@ pub(super) async fn handle_graph_neighbors(
     }
     let req_max_bytes = req.max_bytes;
     let storage = Arc::clone(&state.ctx.storage);
+    let pins = Arc::clone(&state.ctx.cut_pins);
     let page = run_blocking_query(
         state.ctx.config.query_timeout,
         "graph_neighbors",
         move || {
-            let snap = storage.open_snapshot()?;
+            let (_, snap) = pins.acquire_snapshot(storage.as_ref(), crate::types::GroupId(0))?;
             if let Some(max_bytes) = req_max_bytes {
                 let posting_opts = GraphPostingQueryOptions {
                     neighbors: options,
@@ -546,9 +548,10 @@ pub(super) async fn handle_graph_bfs(
         max_bytes: None,
     };
     let storage = Arc::clone(&state.ctx.storage);
+    let pins = Arc::clone(&state.ctx.cut_pins);
     let (res, owners) =
         run_blocking_query(state.ctx.config.query_timeout, "graph_bfs", move || {
-            let snap = storage.open_snapshot()?;
+            let (_, snap) = pins.acquire_snapshot(storage.as_ref(), crate::types::GroupId(0))?;
             if include_owner_key {
                 storage.bfs_traverse_with_owners(
                     &snap,

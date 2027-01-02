@@ -175,7 +175,10 @@ impl Plan {
         let storage = &state.ctx.storage;
         // Pins compare versions and digests of their own keys. They need one consistent view,
         // not an exact cut, so commits to other keys cannot fail them.
-        let snap = storage.open_snapshot()?;
+        let (_, snap) = state
+            .ctx
+            .cut_pins
+            .acquire_snapshot(storage.as_ref(), crate::types::GroupId(0))?;
         let mut heads = HeadReader::new(
             storage.as_ref(),
             &snap,

@@ -72,6 +72,7 @@ pub struct ServeArgs {
     pub graph_owner_factoring: bool,
     pub max_active_streams: Option<usize>,
     pub max_active_snapshots: Option<usize>,
+    pub max_cut_pins: Option<usize>,
     pub query_timeout_ms: Option<u64>,
     pub allow_insecure_non_loopback: bool,
     pub public_health_probe: bool,
@@ -372,6 +373,14 @@ fn server_settings(args: &ServeArgs) -> Result<(StorageConfig, ServerConfig), Me
     }
     if let Some(max_streams) = args.max_active_streams {
         server_cfg.max_active_streams = max_streams;
+    }
+    if let Some(max_cut_pins) = args.max_cut_pins {
+        if max_cut_pins == 0 {
+            return Err(MembusError::InvalidArgument(
+                "--max-cut-pins must be positive".to_owned(),
+            ));
+        }
+        server_cfg.max_cut_pins = max_cut_pins;
     }
     if let Some(timeout_ms) = args.query_timeout_ms {
         server_cfg.query_timeout = if timeout_ms == 0 {
@@ -858,11 +867,11 @@ fn require_arg<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<&'a str
 }
 
 fn usage_text() -> &'static str {
-    "Usage:\n  membus serve --data-dir <PATH> [--http-listen <ADDR> [--http-tls-cert <PEM> --http-tls-key <PEM> [--http-tls-client-ca <PEM>]]] [--tcp <ADDR> [--tls-cert <PEM> --tls-key <PEM> [--tls-client-ca <PEM>]]] [--pipe <PIPE_NAME>] [--auth-config <JSON>] [--allow-insecure-non-loopback] [--public-health-probe] [--slot-role <active|shadow|read_only|draining>] [--node-id <ID>] [--checkpoint-root <DIR>] [--cold-blob-root <DIR>] [--os-cache-root <DIR>] [--os-max-iops <N>] [--os-max-inflight <N>] [--os-busy-cutoff-pct <N>] [--mesh-node-id <ID> [--mesh-cluster <PREFIX>] [--mesh-listen <ENDPOINT>] [--allow-plaintext-mesh] [--mesh-connect <ENDPOINT>]] [--max-in-flight-ops <N>] [--max-in-flight-bytes <N>] [--max-in-flight-per-conn <N>] [--max-http-in-flight <N>] [--strict-request-fields] [--graph-owner-factoring] [--max-active-streams <N>] [--max-active-snapshots <N>] [--query-timeout-ms <N>]\n  membus health (--tcp <ADDR> | --pipe <PIPE_NAME>) [--token <TOKEN>] [--allow-insecure-non-loopback] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]\n  membus checkpoint (--tcp <ADDR> | --pipe <PIPE_NAME>) --dest <RELATIVE_DIR> [--token <TOKEN>] [--allow-insecure-non-loopback] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]\n  membus diag accounting --data-dir <PATH> [--head-prefix <PREFIX>] [--edition-prefix <PREFIX>] [--edition-format <FORMAT>]\n  membus diag inspect --data-dir <PATH>\n  membus diag verify --data-dir <PATH>\n  membus diag restore --backup-dir <DIR> --target-dir <DIR> [--delta <FILE>...]\n  membus --help | -h | help"
+    "Usage:\n  membus serve --data-dir <PATH> [--http-listen <ADDR> [--http-tls-cert <PEM> --http-tls-key <PEM> [--http-tls-client-ca <PEM>]]] [--tcp <ADDR> [--tls-cert <PEM> --tls-key <PEM> [--tls-client-ca <PEM>]]] [--pipe <PIPE_NAME>] [--auth-config <JSON>] [--allow-insecure-non-loopback] [--public-health-probe] [--slot-role <active|shadow|read_only|draining>] [--node-id <ID>] [--checkpoint-root <DIR>] [--cold-blob-root <DIR>] [--os-cache-root <DIR>] [--os-max-iops <N>] [--os-max-inflight <N>] [--os-busy-cutoff-pct <N>] [--mesh-node-id <ID> [--mesh-cluster <PREFIX>] [--mesh-listen <ENDPOINT>] [--allow-plaintext-mesh] [--mesh-connect <ENDPOINT>]] [--max-in-flight-ops <N>] [--max-in-flight-bytes <N>] [--max-in-flight-per-conn <N>] [--max-http-in-flight <N>] [--strict-request-fields] [--graph-owner-factoring] [--max-active-streams <N>] [--max-active-snapshots <N>] [--max-cut-pins <N>] [--query-timeout-ms <N>]\n  membus health (--tcp <ADDR> | --pipe <PIPE_NAME>) [--token <TOKEN>] [--allow-insecure-non-loopback] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]\n  membus checkpoint (--tcp <ADDR> | --pipe <PIPE_NAME>) --dest <RELATIVE_DIR> [--token <TOKEN>] [--allow-insecure-non-loopback] [--tls-ca <PEM> [--tls-server-name <NAME>] [--tls-cert <PEM> --tls-key <PEM>]]\n  membus diag accounting --data-dir <PATH> [--head-prefix <PREFIX>] [--edition-prefix <PREFIX>] [--edition-format <FORMAT>]\n  membus diag inspect --data-dir <PATH>\n  membus diag verify --data-dir <PATH>\n  membus diag restore --backup-dir <DIR> --target-dir <DIR> [--delta <FILE>...]\n  membus --help | -h | help"
 }
 
 fn serve_usage_text() -> &'static str {
-    "Usage:\n  membus serve --data-dir <PATH> [--http-listen <ADDR> [--http-tls-cert <PEM> --http-tls-key <PEM> [--http-tls-client-ca <PEM>]]] [--tcp <ADDR> [--tls-cert <PEM> --tls-key <PEM> [--tls-client-ca <PEM>]]] [--pipe <PIPE_NAME>] [--auth-config <JSON>] [--allow-insecure-non-loopback] [--public-health-probe] [--slot-role <active|shadow|read_only|draining>] [--node-id <ID>] [--checkpoint-root <DIR>] [--cold-blob-root <DIR>] [--os-cache-root <DIR>] [--os-max-iops <N>] [--os-max-inflight <N>] [--os-busy-cutoff-pct <N>] [--mesh-node-id <ID> [--mesh-cluster <PREFIX>] [--mesh-listen <ENDPOINT>] [--allow-plaintext-mesh] [--mesh-connect <ENDPOINT>]] [--max-in-flight-ops <N>] [--max-in-flight-bytes <N>] [--max-in-flight-per-conn <N>] [--max-http-in-flight <N>] [--strict-request-fields] [--graph-owner-factoring] [--max-active-streams <N>] [--max-active-snapshots <N>] [--query-timeout-ms <N>]"
+    "Usage:\n  membus serve --data-dir <PATH> [--http-listen <ADDR> [--http-tls-cert <PEM> --http-tls-key <PEM> [--http-tls-client-ca <PEM>]]] [--tcp <ADDR> [--tls-cert <PEM> --tls-key <PEM> [--tls-client-ca <PEM>]]] [--pipe <PIPE_NAME>] [--auth-config <JSON>] [--allow-insecure-non-loopback] [--public-health-probe] [--slot-role <active|shadow|read_only|draining>] [--node-id <ID>] [--checkpoint-root <DIR>] [--cold-blob-root <DIR>] [--os-cache-root <DIR>] [--os-max-iops <N>] [--os-max-inflight <N>] [--os-busy-cutoff-pct <N>] [--mesh-node-id <ID> [--mesh-cluster <PREFIX>] [--mesh-listen <ENDPOINT>] [--allow-plaintext-mesh] [--mesh-connect <ENDPOINT>]] [--max-in-flight-ops <N>] [--max-in-flight-bytes <N>] [--max-in-flight-per-conn <N>] [--max-http-in-flight <N>] [--strict-request-fields] [--graph-owner-factoring] [--max-active-streams <N>] [--max-active-snapshots <N>] [--max-cut-pins <N>] [--query-timeout-ms <N>]"
 }
 
 fn health_usage_text() -> &'static str {

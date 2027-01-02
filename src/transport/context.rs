@@ -9,7 +9,10 @@ use crate::{
     protocol::DEFAULT_MAX_FRAME_BODY,
     search::SearchEngine,
     signals::SignalBroker,
-    storage::{cluster::pins::CutPins, StorageEngine},
+    storage::{
+        cluster::pins::{CutPins, DEFAULT_MAX_CUT_PINS, DEFAULT_MAX_CUT_TTL_MS},
+        StorageEngine,
+    },
     types::{HealthStatus, MembusError, OsCacheSamplerStatus, SlotRole, SlotRoleState},
 };
 use std::{
@@ -58,6 +61,11 @@ pub struct ServerConfig {
     pub initial_slot_role: SlotRole,
     /// Optional explicit node/slot identifier used for parity digests and replication echo-loop guards.
     pub node_id: Option<String>,
+    /// Maximum simultaneously retained paginated read cuts (shared by pinned scans and
+    /// multi-page `batch-neighbors`). Underlying MVCC snapshots are deduplicated by cut.
+    pub max_cut_pins: usize,
+    /// Maximum retention TTL (ms) for a single pinned read cut.
+    pub max_cut_ttl_ms: u64,
     /// Maximum time an SSE `/v2/signals/{ns}/stream` task waits for a stalled client to drain
     /// before closing the stream and releasing its global stream permit.
     pub sse_send_stall: Duration,
@@ -84,6 +92,8 @@ impl Default for ServerConfig {
             public_health_probe: false,
             initial_slot_role: SlotRole::Active,
             node_id: None,
+            max_cut_pins: DEFAULT_MAX_CUT_PINS,
+            max_cut_ttl_ms: DEFAULT_MAX_CUT_TTL_MS,
             sse_send_stall: Duration::from_secs(30),
         }
     }
@@ -172,6 +182,7 @@ impl ServerContext {
             .unwrap_or_else(|| format!("node-{:016x}", storage.epoch()));
         let _ = storage.register_local_node_id(&node_id);
         let role_policy = Arc::new(RolePolicy::new(storage.as_ref(), config.initial_slot_role));
+        let cut_pins = Arc::new(CutPins::new(config.max_cut_pins, config.max_cut_ttl_ms));
         Self {
             storage,
             broker,
@@ -192,7 +203,7 @@ impl ServerContext {
             http_write_sem,
             unknown_request_fields: Arc::default(),
             posting_gap_writes: Arc::default(),
-            cut_pins: Arc::new(CutPins::default()),
+            cut_pins,
             record_patch_locks: Arc::default(),
             renewals: Arc::new(LeaseRenewals::new()),
             next_snapshot_id: Arc::new(AtomicU64::new(1)),

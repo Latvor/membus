@@ -300,19 +300,40 @@ struct BatchJob {
     floor: Option<HttpMinPosition>,
 }
 
-/// RAII guard for a retained batch-neighbors cut pin: settles on delivery in the async
-/// handler task, and releases a freshly opened pin on Drop if the page fails, panics, times
-/// out, or is cancelled before delivery (preserving named continuation cuts for retry).
+/// RAII guard for a batch-neighbors cut:
+/// - Single-page (non-truncated) fresh calls use an ephemeral handle and never enter `CutPins`.
+/// - Truncated fresh calls retain their refcounted snapshot in `CutPins` and release it on Drop
+///   if the handler fails, panics, times out, or is cancelled before delivery.
+/// - Continuation calls resolve a named retained cut and release it only on final page settle.
 struct BatchCutGuard {
     position: Option<ShardPosition>,
+    retained: bool,
     fresh: bool,
     pins: Arc<CutPins>,
 }
 
 impl BatchCutGuard {
+    fn ephemeral(position: ShardPosition, pins: Arc<CutPins>) -> Self {
+        Self {
+            position: Some(position),
+            retained: false,
+            fresh: false,
+            pins,
+        }
+    }
+
+    fn retained(position: ShardPosition, fresh: bool, pins: Arc<CutPins>) -> Self {
+        Self {
+            position: Some(position),
+            retained: true,
+            fresh,
+            pins,
+        }
+    }
+
     fn settle(mut self, truncated: bool) -> ShardPosition {
         let pos = self.position.take().expect("batch cut settled twice");
-        if !truncated {
+        if self.retained && !truncated {
             self.pins.release(&pos);
         }
         pos
@@ -321,7 +342,7 @@ impl BatchCutGuard {
 
 impl Drop for BatchCutGuard {
     fn drop(&mut self) {
-        if self.fresh {
+        if self.retained && self.fresh {
             if let Some(pos) = &self.position {
                 self.pins.release(pos);
             }
@@ -335,21 +356,34 @@ fn run_batch(
     mut job: BatchJob,
     can_read: &dyn Fn(&[u8]) -> bool,
 ) -> Result<(BatchCutGuard, BatchNeighborPage), MembusError> {
-    let (position, fresh) = match job.cursor.as_deref() {
-        Some(token) => {
-            let (position, storage_cursor) = decode_cursor(token, &job.digest)?;
-            job.options.after_cursor = Some(storage_cursor);
-            (position, false)
-        }
-        None => (pins.pin(storage, LOCAL_GROUP, job.retain_ms)?.0, true),
+    if let Some(token) = job.cursor.as_deref() {
+        let (position, storage_cursor) = decode_cursor(token, &job.digest)?;
+        job.options.after_cursor = Some(storage_cursor);
+        let guard = BatchCutGuard::retained(position, false, Arc::clone(pins));
+        check_floor(&position, job.floor)?;
+        let snapshot = pins.resolve(&position)?;
+        let page = storage.batch_neighbors(
+            &snapshot,
+            &job.namespace,
+            &job.index_id,
+            &job.allowed,
+            &job.options,
+            can_read,
+        )?;
+        return Ok((guard, page));
+    }
+
+    // Fresh first page: acquire a refcounted shared snapshot first and only consume a retained
+    // `CutPins` slot when pagination actually continues (`page.next_cursor.is_some()`).
+    let (generation, snapshot) = pins.acquire_snapshot(storage, LOCAL_GROUP)?;
+    let ephemeral_pos = ShardPosition {
+        group: LOCAL_GROUP,
+        generation,
+        term: 0,
+        index: snapshot.snapshot_seq(),
+        pin: pins.ephemeral_handle(),
     };
-    let guard = BatchCutGuard {
-        position: Some(position),
-        fresh,
-        pins: Arc::clone(pins),
-    };
-    check_floor(&position, job.floor)?;
-    let snapshot = pins.resolve(&position)?;
+    check_floor(&ephemeral_pos, job.floor)?;
     let page = storage.batch_neighbors(
         &snapshot,
         &job.namespace,
@@ -358,7 +392,15 @@ fn run_batch(
         &job.options,
         can_read,
     )?;
-    Ok((guard, page))
+    if page.next_cursor.is_some() {
+        let (retained_pos, _) =
+            pins.retain_snapshot(LOCAL_GROUP, generation, snapshot, job.retain_ms)?;
+        let guard = BatchCutGuard::retained(retained_pos, true, Arc::clone(pins));
+        Ok((guard, page))
+    } else {
+        let guard = BatchCutGuard::ephemeral(ephemeral_pos, Arc::clone(pins));
+        Ok((guard, page))
+    }
 }
 
 impl HttpBatchNeighborsReq {

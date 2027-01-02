@@ -27,6 +27,10 @@ use tokio::net::TcpStream;
 const NS: &str = "inventory";
 
 async fn start(dir: &TempDir) -> (ServerHandle, SocketAddr) {
+    start_with_config(dir, ServerConfig::default()).await
+}
+
+async fn start_with_config(dir: &TempDir, config: ServerConfig) -> (ServerHandle, SocketAddr) {
     let signal_cfg = SignalConfig::default();
     let ring = Arc::new(SignalRing::new(signal_cfg));
     let storage = Arc::new(
@@ -42,11 +46,7 @@ async fn start(dir: &TempDir) -> (ServerHandle, SocketAddr) {
         ring,
         signal_cfg,
     ));
-    let server = MembusServer::new(
-        storage as Arc<dyn StorageEngine>,
-        broker,
-        ServerConfig::default(),
-    );
+    let server = MembusServer::new(storage as Arc<dyn StorageEngine>, broker, config);
     let handle = server
         .bind_http("127.0.0.1:0".parse().expect("addr"))
         .await
@@ -588,8 +588,16 @@ async fn expired_future_and_unpaired_snapshot_continuations_fail_closed() {
 
 #[tokio::test]
 async fn retained_scan_snapshots_are_bounded_and_released() {
+    const CAP: usize = 64;
     let dir = TempDir::new().expect("tempdir");
-    let (_handle, addr) = start(&dir).await;
+    let (_handle, addr) = start_with_config(
+        &dir,
+        ServerConfig {
+            max_cut_pins: CAP,
+            ..ServerConfig::default()
+        },
+    )
+    .await;
     seed(addr, 8).await;
     let first = json!({"namespace": NS, "prefix_utf8": "inv-", "limit": 2, "pin": true});
 
@@ -602,18 +610,24 @@ async fn retained_scan_snapshots_are_bounded_and_released() {
         }
         assert_eq!(status, StatusCode::OK, "{page}");
         open.push(page);
-        assert!(
-            open.len() <= membus::storage::cluster::pins::DEFAULT_MAX_CUT_PINS,
-            "pins must not exceed DEFAULT_MAX_CUT_PINS"
-        );
+        assert!(open.len() <= CAP, "pins must not exceed configured max_cut_pins");
     }
     assert_eq!(
         open.len(),
-        membus::storage::cluster::pins::DEFAULT_MAX_CUT_PINS,
-        "retained scan pins must fill exactly DEFAULT_MAX_CUT_PINS slots"
+        CAP,
+        "retained scan pins must fill exactly configured max_cut_pins slots"
     );
 
-    // Finishing one scan releases its snapshot for the next caller.
+    // All 64 retained cuts at the same MVCC seq share ONE underlying RocksDB snapshot.
+    let (h_status, health) = call(addr, Method::GET, "/v2/health", json!({})).await;
+    assert_eq!(h_status, StatusCode::OK, "{health}");
+    assert_eq!(
+        health["active_snapshots"].as_u64(),
+        Some(1),
+        "shared read cut must deduplicate underlying RocksDB snapshots: {health}"
+    );
+
+    // Finishing one scan releases its snapshot pin for the next caller.
     let page = &open[0];
     let request = json!({
         "namespace": NS, "prefix_utf8": "inv-", "limit": 100,
@@ -635,31 +649,75 @@ async fn retained_scan_snapshots_are_bounded_and_released() {
 
 #[tokio::test]
 async fn scan_pins_and_batch_neighbors_share_cut_pin_budget() {
+    const CAP: usize = 64;
     let dir = TempDir::new().expect("tempdir");
-    let (_handle, addr) = start(&dir).await;
+    let (_handle, addr) = start_with_config(
+        &dir,
+        ServerConfig {
+            max_cut_pins: CAP,
+            ..ServerConfig::default()
+        },
+    )
+    .await;
     seed(addr, 8).await;
+    // Seed 3 graph edges on n0 so limit=1 produces a truncated multi-page cut while limit=10 fits
+    // on a single page.
+    let (status, body) = call(
+        addr,
+        Method::PUT,
+        &format!("/v2/kv/{NS}/graph-owner"),
+        json!({
+            "value_utf8": "owner",
+            "indexes": {
+                "ordered": [],
+                "edges": [
+                    {"index_id": "g", "src_id": b"n0".to_vec(), "rel_label": b"r".to_vec(), "dst_id": b"n1".to_vec(), "meta": []},
+                    {"index_id": "g", "src_id": b"n0".to_vec(), "rel_label": b"r".to_vec(), "dst_id": b"n2".to_vec(), "meta": []},
+                    {"index_id": "g", "src_id": b"n0".to_vec(), "rel_label": b"r".to_vec(), "dst_id": b"n3".to_vec(), "meta": []}
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 
     let first_scan = json!({"namespace": NS, "prefix_utf8": "inv-", "limit": 2, "pin": true});
     let mut open = Vec::new();
-    for _ in 0..membus::storage::cluster::pins::DEFAULT_MAX_CUT_PINS {
+    for _ in 0..CAP {
         let (status, page) = post(addr, "/v2/scan/prefix", first_scan.clone()).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         open.push(page);
     }
 
-    // All 64 CutPins slots are held by scans -> /v2/index/graph/batch-neighbors MUST fail 503 busy!
-    let batch_req = json!({
+    // Single-page (non-truncated) batch-neighbors needs no retained cut pin and MUST succeed
+    // even when all retained pagination slots are occupied.
+    let single_page_req = json!({
         "namespace": NS,
         "index_id": "g",
         "frontier": [{"utf8": "n0"}],
         "direction": "Out",
         "limit": 10
     });
-    let (status, body) = post(addr, "/v2/index/graph/batch-neighbors", batch_req.clone()).await;
+    let (status, body) = post(addr, "/v2/index/graph/batch-neighbors", single_page_req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["truncated"], json!(false));
+    assert!(body["read_cut"]["pin"].as_u64().unwrap_or(0) > 0);
+
+    // Truncated (multi-page) batch-neighbors MUST retain a cut pin -> shares CutPins budget and
+    // fails 503 busy when all CAP slots are held by scans.
+    let truncated_req = json!({
+        "namespace": NS,
+        "index_id": "g",
+        "frontier": [{"utf8": "n0"}],
+        "direction": "Out",
+        "limit": 1
+    });
+    let (status, body) =
+        post(addr, "/v2/index/graph/batch-neighbors", truncated_req.clone()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"], json!("busy"), "{body}");
 
-    // Completing one pinned scan frees a slot for batch-neighbors immediately.
+    // Completing one pinned scan frees a slot for truncated batch-neighbors immediately.
     let page = &open[0];
     let finish = json!({
         "namespace": NS,
@@ -673,6 +731,102 @@ async fn scan_pins_and_batch_neighbors_share_cut_pin_budget() {
     assert_eq!(status, StatusCode::OK, "{last}");
     assert_eq!(last["truncated"], json!(false));
 
-    let (status, body) = post(addr, "/v2/index/graph/batch-neighbors", batch_req).await;
+    let (status, body) = post(addr, "/v2/index/graph/batch-neighbors", truncated_req).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["truncated"], json!(true));
+}
+
+#[tokio::test]
+async fn concurrent_300_batch_neighbors_never_hit_legacy_64_cut_limit_and_share_snapshot() {
+    let dir = TempDir::new().expect("tempdir");
+    let (_handle, addr) = start(&dir).await;
+    let (status, body) = call(
+        addr,
+        Method::PUT,
+        &format!("/v2/kv/{NS}/graph-owner"),
+        json!({
+            "value_utf8": "owner",
+            "indexes": {
+                "ordered": [],
+                "edges": [
+                    {"index_id": "g", "src_id": b"n0".to_vec(), "rel_label": b"r".to_vec(), "dst_id": b"n1".to_vec(), "meta": []},
+                    {"index_id": "g", "src_id": b"n0".to_vec(), "rel_label": b"r".to_vec(), "dst_id": b"n2".to_vec(), "meta": []},
+                    {"index_id": "g", "src_id": b"n0".to_vec(), "rel_label": b"r".to_vec(), "dst_id": b"n3".to_vec(), "meta": []}
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Launch 150 single-page + 150 truncated multi-page concurrent batch-neighbors requests
+    // (300 total, well past the old 64 limit).
+    let mut handles = Vec::with_capacity(300);
+    for i in 0..300usize {
+        let limit = if i < 150 { 10 } else { 1 };
+        handles.push(tokio::spawn(async move {
+            let req = json!({
+                "namespace": NS,
+                "index_id": "g",
+                "frontier": [{"utf8": "n0"}],
+                "direction": "Out",
+                "limit": limit
+            });
+            let (status, body) = post(addr, "/v2/index/graph/batch-neighbors", req).await;
+            (limit, status, body)
+        }));
+    }
+
+    let mut cursors = Vec::with_capacity(150);
+    for h in handles {
+        let (limit, status, body) = h.await.expect("join");
+        assert_eq!(status, StatusCode::OK, "limit={limit} failed: {body}");
+        assert!(body["read_cut"]["pin"].as_u64().unwrap_or(0) > 0);
+        if limit == 1 {
+            assert_eq!(body["truncated"], json!(true));
+            cursors.push(body["next_cursor"].as_str().expect("next_cursor").to_owned());
+        } else {
+            assert_eq!(body["truncated"], json!(false));
+            assert!(body["next_cursor"].is_null());
+        }
+    }
+    assert_eq!(cursors.len(), 150);
+
+    // All 150 retained cuts at the same MVCC seq share ONE RocksDB snapshot handle.
+    let (h_status, health) = call(addr, Method::GET, "/v2/health", json!({})).await;
+    assert_eq!(h_status, StatusCode::OK, "{health}");
+    assert_eq!(
+        health["active_snapshots"].as_u64(),
+        Some(1),
+        "150 concurrent retained cuts should share 1 RocksDB snapshot: {health}"
+    );
+
+    // Drain all 150 continuations to completion -> active_snapshots returns cleanly to 0.
+    let mut drain = Vec::with_capacity(150);
+    for cursor in cursors {
+        drain.push(tokio::spawn(async move {
+            let req = json!({
+                "namespace": NS,
+                "index_id": "g",
+                "frontier": [{"utf8": "n0"}],
+                "direction": "Out",
+                "limit": 10,
+                "after_cursor": cursor
+            });
+            post(addr, "/v2/index/graph/batch-neighbors", req).await
+        }));
+    }
+    for h in drain {
+        let (status, body) = h.await.expect("join drain");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["truncated"], json!(false));
+    }
+
+    let (h_status, health) = call(addr, Method::GET, "/v2/health", json!({})).await;
+    assert_eq!(h_status, StatusCode::OK, "{health}");
+    assert_eq!(
+        health["active_snapshots"].as_u64(),
+        Some(0),
+        "draining all retained cuts must release the shared RocksDB snapshot: {health}"
+    );
 }

@@ -35,7 +35,7 @@ pub(super) struct ScanPinRequest {
 }
 
 enum Held {
-    Fresh(OwnedSnapshot),
+    Fresh(Arc<OwnedSnapshot>),
     Retained {
         snapshot: Arc<OwnedSnapshot>,
         position: ShardPosition,
@@ -61,7 +61,9 @@ impl ScanSnapshot {
         request: &ScanPinRequest,
     ) -> Result<Self, MembusError> {
         let held = match (request.snapshot_seq, request.snapshot_pin) {
-            (None, None) if !request.pin => Held::Fresh(storage.open_snapshot()?),
+            (None, None) if !request.pin => {
+                Held::Fresh(pins.acquire_snapshot(storage, LOCAL_GROUP)?.1)
+            }
             (None, None) => {
                 let retain_ms = request.retain_ms.unwrap_or(DEFAULT_SCAN_RETAIN_MS);
                 let (position, _) = pins.pin(storage, LOCAL_GROUP, retain_ms)?;
